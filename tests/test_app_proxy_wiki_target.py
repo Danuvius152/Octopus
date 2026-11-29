@@ -15,7 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from starlette.middleware.cors import CORSMiddleware
 
 from server import deps
-from server.app_backends import backend_supervisor
+from server.app_backends import BackendCapacityError, backend_supervisor
 from server.applications import ApplicationManager
 from server.database import Database
 from server.main import app
@@ -252,6 +252,55 @@ async def test_proxy_preserves_service_cors_and_404_cache_policy(sapphire_proxy,
         assert response.headers.get_list("cache-control") == ["no-store"]
         assert response.headers.get_list("access-control-allow-origin") == expected
         assert response.headers.get_list("vary") == ["*"]
+
+
+async def test_client_construction_failure_releases_original_wiki_write(sapphire_proxy, monkeypatch):
+    ctx = sapphire_proxy
+    client, headers = ctx["client"], ctx["headers"]
+    url = ctx["base"] + "/api/save?vault=obv"
+    original = (await client.get("/api/wiki/read", headers=headers, params={"doc": "note.md"})).json()
+    body = {"path": "note.md", "content": "# Recovered write\n", "revision": original["revision"]}
+    journal = ctx["state"] / "external-change.json"
+    registry = app_bridge.registry
+    original_use = None
+
+    def fail_construction(**kwargs):
+        nonlocal original_use
+        state = backend_supervisor.get(ctx["id"])
+        original_use, = state._uses
+        assert original_use.target.process is state.process
+        assert state.process is not None and state.process.returncode is None
+        assert journal.is_file()
+        assert registry.drain_blockers() == ("Wiki Store still owns operations or observer cleanup",)
+        raise RuntimeError("HTTP client construction failed")
+
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(httpx, "AsyncClient", fail_construction)
+            with pytest.raises(RuntimeError, match="HTTP client construction failed"):
+                await client.post(url, headers=headers, json=body)
+        assert original_use is not None and original_use.retired
+        process = original_use.target.process
+        assert backend_supervisor.get(ctx["id"]).process is process
+        assert process.returncode is None
+        assert not (ctx["data"] / "dispatched").exists()
+        assert (ctx["root"] / "note.md").read_bytes() == ctx["original"]
+        assert not app_bridge.drain_blockers()
+        assert not journal.exists()
+        assert not registry.drain_blockers()
+        assert not backend_supervisor.drain_blockers()
+        with (ctx["state"] / "vault.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        response = await asyncio.wait_for(client.post(url, headers=headers, json=body), 4)
+        assert response.status_code == 200, response.text
+        assert response.json()["observed"]["locked"] is True
+        assert backend_supervisor.get(ctx["id"]).process is process
+        assert (ctx["root"] / "note.md").read_text() == body["content"]
+    finally:
+        # Retire the original owner even if an assertion exposes a leaked mutation.
+        await app_bridge.shutdown(user_id=ctx["owner"])
+        app_bridge.reopen(user_id=ctx["owner"])
 
 
 @pytest.mark.parametrize("vaults", [
@@ -512,22 +561,27 @@ async def test_waiting_mutation_refuses_an_exited_backend_even_if_its_port_is_re
             await asyncio.gather(pending, return_exceptions=True)
 
 
-@pytest.mark.parametrize("terminal", ["done", "unrecognized"])
+@pytest.mark.parametrize("terminal", ["done", "unrecognized", "exit"])
 async def test_async_mutation_keeps_its_original_job_after_http_waiter_cancellation(sapphire_proxy, monkeypatch, terminal):
     ctx = sapphire_proxy
     polled, release = asyncio.Event(), asyncio.Event()
     forwarded = app_bridge.forward
     clients, closed = [], []
     real_client = httpx.AsyncClient
+    original_use = original_target = follower = None
+    document = ctx["root"] / "note.md"
+    journal = ctx["state"] / "external-change.json"
 
     async def backend(request):
         if request.url.path == "/api/git":
             return httpx.Response(202, json={"id": "original-job"})
         assert request.url.path == "/api/jobs/original-job"
+        assert original_use.owner is asyncio.current_task()
+        assert request.url.port == original_target.port
+        document.write_text("# Original async effect\n")
         polled.set()
         await release.wait()
-        (ctx["root"] / "note.md").write_text("# Original async effect\n")
-        return httpx.Response(200, json={"id": "original-job", "status": terminal})
+        return httpx.Response(200, json={"id": "original-job", "status": "running" if terminal == "exit" else terminal})
 
     class Client(real_client):
         async def aclose(self):
@@ -539,9 +593,13 @@ async def test_async_mutation_keeps_its_original_job_after_http_waiter_cancellat
         clients.append(owned)
         return owned
 
-    async def disconnect_before_receipt_delivery(*args):
-        receipt = await forwarded(*args)
+    async def disconnect_before_receipt_delivery(row, use, request):
+        nonlocal original_use, original_target, follower
+        original_use = use
+        original_target = use.target
+        receipt = await forwarded(row, use, request)
         assert receipt.status_code == 202
+        follower = use.owner
         await asyncio.Event().wait()
 
     monkeypatch.setattr(httpx, "AsyncClient", client)
@@ -550,20 +608,39 @@ async def test_async_mutation_keeps_its_original_job_after_http_waiter_cancellat
         headers=ctx["headers"], json={"action": "sync"}))
     try:
         await asyncio.wait_for(polled.wait(), 3)
+        state = backend_supervisor.get(ctx["id"])
+        process = state.process
         waiting.cancel("client disconnected after job transfer")
         with pytest.raises(asyncio.CancelledError):
             await waiting
-        assert app_bridge._pending and not clients[0].is_closed
+        assert tuple(app_bridge._pending) == (follower,) and original_use.owner is follower
+        assert not original_use.retired and original_use.target is original_target and original_target.process is process
+        assert not clients[0].is_closed and state.process is process
+        assert journal.exists()
         with (ctx["state"] / "vault.lock").open("a+b") as probe:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if terminal == "exit":
+            process.terminate()
+            await asyncio.wait_for(process.wait(), 3)
         release.set()
-        await asyncio.wait_for(asyncio.gather(*(asyncio.shield(task) for task in tuple(app_bridge._pending))), 5)
+        if terminal == "exit":
+            with pytest.raises(BackendCapacityError):
+                await asyncio.wait_for(asyncio.shield(follower), 5)
+        else:
+            await asyncio.wait_for(asyncio.shield(follower), 5)
+        if terminal != "done":
+            assert state._retirement is not None
+            await asyncio.wait_for(asyncio.shield(state._retirement), 3)
+            assert process.returncode is not None
         assert closed == clients and len(clients) == 1
-        assert not app_bridge._pending
-        assert not (ctx["state"] / "external-change.json").exists()
-        assert (ctx["root"] / "note.md").read_text() == "# Original async effect\n"
-        assert backend_supervisor.get(ctx["id"]).state == ("running" if terminal == "done" else "stopped")
+        assert original_use.retired and not app_bridge.drain_blockers()
+        assert not backend_supervisor.drain_blockers() and not app_bridge.registry.drain_blockers()
+        assert not journal.exists()
+        assert document.read_text() == "# Original async effect\n"
+        changes = (await ctx["client"].get("/api/wiki/history", headers=ctx["headers"], params={"path": "note.md"})).json()["items"]
+        assert [change["status"] for change in changes] == ["applied"]
+        assert state.state == ("running" if terminal == "done" else "stopped")
     finally:
         release.set()
         if not waiting.done():

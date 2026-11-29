@@ -39,7 +39,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -54,6 +54,7 @@ from .process_groups import (
     group_has_live_members_after_kill as _group_has_live_members_after_kill,
 )
 from .service_health import ServiceUnavailable
+from .sessions.configuration import SessionConfigurationError
 from .sessions.publication import WorkPublication, WorkPublications
 from .sessions.runtime_types import AdmissionIntegrityError
 from .sessions.submission import (
@@ -63,6 +64,10 @@ from .sessions.submission import (
     SubmissionReceipt,
 )
 from .submission_models import SubmissionConflict
+
+if TYPE_CHECKING:
+    from .sessions import SessionManager
+    from .sessions.base import Session
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +250,7 @@ class BgTaskManager:
 
     def __init__(self) -> None:
         self._db: Database | None = None
+        self._session_mgr: SessionManager | None = None
         self._deliver_cb: DeliveryCallback | None = None
         self._broadcast_cb: BroadcastCallback | None = None
         self._running: dict[str, _RunningTask] = {}
@@ -262,11 +268,13 @@ class BgTaskManager:
         db: Database,
         deliver_cb: DeliveryCallback,
         broadcast_cb: BroadcastCallback,
+        *, session_mgr: SessionManager | None = None,
     ) -> None:
         """Wire up dependencies. Called once from main.py lifespan."""
         self._shutting_down = False
         self._closed_sessions.clear()
         self._db = db
+        self._session_mgr = session_mgr
         self._deliver_cb = deliver_cb
         self._broadcast_cb = broadcast_cb
 
@@ -358,6 +366,7 @@ class BgTaskManager:
         work_id: str | None = None,
         scope: McpScope | None = None,
         owned_context: OwnedTaskContext | None = None,
+        parent_session: Session | None = None,
     ) -> BgTaskRecord:
         """Create the row, spawn the process, return immediately.
 
@@ -366,10 +375,11 @@ class BgTaskManager:
         that need the latest state should re-fetch via get_task().
         """
         assert self._db is not None, "BgTaskManager not bound"
-        if self._shutting_down:
-            raise BgTaskError("Background task manager is shutting down")
-        if session_id in self._closed_sessions:
-            raise BgTaskError("Background task session admission is closed")
+        session_mgr = self._session_mgr
+        if session_mgr is not None and parent_session is None:
+            parent_session = session_mgr.get_session(session_id, scope.user_id if scope is not None else None)
+            if parent_session is None:
+                raise SessionConfigurationError("Session not found", 404)
         try:
             require_live_scope(scope, session_id)
         except ValueError as exc:
@@ -429,6 +439,11 @@ class BgTaskManager:
             work_id=work_id,
             knowledge_context=encode(owned_context),
         )
+        if session_mgr is not None:
+            assert parent_session is not None
+            session_mgr.require_independent_session_admission(parent_session)
+        if self._shutting_down:
+            raise BgTaskError("Background task manager is shutting down")
         if session_id in self._closed_sessions:
             raise BgTaskError("Background task session admission is closed")
         reservation = _StartingTask(task_id, work_id, session_id, owner=asyncio.current_task())

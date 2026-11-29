@@ -412,6 +412,7 @@ class TurnsMixin(SessionManagerBase):
         client_request_id: str | None = None, recovery_of_client_id: str | None = None,
         schedule: OneShotFire | None = None, return_parent: AdmittedRequest | None = None,
         expected_backend: str | None = None,
+        before_submit: Callable[[], None] | None = None,
     ) -> SubmissionReceipt:
         database = self.input_database()
         session = self.sessions.get(session_id)
@@ -448,6 +449,9 @@ class TurnsMixin(SessionManagerBase):
             request_id=request_id or uuid.uuid4().hex,
         )
         owner = self._session_owners.get(id(session)) or self._session_owner(session)
+        if before_submit is not None:
+            # Submit has no waiting path before its mailbox registration.
+            before_submit()
         return await owner.call_runtime(Submit(queued, steerable, client_request_id, tuple(files), recovery_of_client_id,
                                               schedule, return_parent=return_parent, expected_backend=expected_backend))
 

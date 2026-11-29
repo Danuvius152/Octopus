@@ -117,6 +117,53 @@ afterEach(() => {
 });
 
 describe("text file tabs", () => {
+  it.each([
+    { fragment: "L5", label: "line 5", suffix: ":5" },
+    { fragment: "destination", label: "heading destination", suffix: "#destination" },
+  ])("locates a background-ready tab at #$fragment when selected", async ({ fragment, label, suffix }) => {
+    const files = documentRead({ "a.md": `# Original\n\n[Read B](b.md#${fragment})` });
+    const source = `${root}/shared`;
+    files.meta("b.md", () => metadata("b.md", source));
+    const b = files.body("b.md");
+    openReader();
+    fireEvent.click(await screen.findByRole("button", { name: `Open file: Read B at ${label}` }));
+    await waitFor(() => expect(files.fileRequests("b.md")).toHaveLength(2));
+    expect(screen.getByRole("button", { name: "Cancel opening b.md" })).toBeVisible();
+    const original = tab("a.md");
+    fireEvent.click(original);
+    const scroller = screen.getByRole("tabpanel").querySelector(".file-viewer-body")!;
+    scroller.scrollTop = 175;
+
+    await act(async () => b.resolve(new Response("# B\n\n## Destination\n\nTarget line")));
+    const background = tab("b.md");
+    expect(selected()).toBe(original);
+    expect(screen.getByRole("heading", { name: "Original" })).toBeVisible();
+    expect(scroller.scrollTop).toBe(175);
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const heading = document.getElementById(background.getAttribute("aria-controls")!)?.querySelector("article h2");
+      const scroll = vi.fn();
+      if (heading) Object.defineProperty(heading, "scrollIntoView", { value: scroll });
+      fireEvent.click(background);
+      expect(selected()).toBe(background);
+      if (fragment === "L5") {
+        expect(screen.getByRole("button", { name: "Source", pressed: true })).toBeVisible();
+        expect(screen.getByText("Target line")).toHaveAttribute("data-located", "true");
+      } else {
+        expect(screen.getByRole("heading", { name: "Destination" })).toBe(heading);
+        expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: "start" });
+      }
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy /showme command" })));
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(`/showme "${source}/b.md" --source "${source}"${suffix}`);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("expires only the current link notice and ignores a superseded failure", async () => {
     const files = documentRead({ "a.md": "# Original\n\n[Read B](b.md)\n\n[Read C](c.md)\n\n[Read D](d.md)" });
     const b = files.body("b.md");
@@ -783,7 +830,7 @@ describe("text file tabs", () => {
   });
 
   it.each(["resolve", "reject"] as const)("ignores a closed entry's late %s after reopening the same file", async (outcome) => {
-    const files = documentRead({ "a.md": "# A\n\n[Read B](b.md)" });
+    const files = documentRead({ "a.md": "# A\n\n[Read B](b.md#L1)" });
     const former = files.body("b.md");
     const current = files.body("b.md");
     openReader();
@@ -797,7 +844,7 @@ describe("text file tabs", () => {
       if (outcome === "resolve") former.resolve(new Response("# Retired text"));
       else former.reject(new Error("Retired error"));
     });
-    expect(screen.getByRole("heading", { name: "Current attempt" })).toBeVisible();
+    expect(screen.getByText("# Current attempt")).toHaveAttribute("data-located", "true");
     expect(screen.queryByText("Retired text")).not.toBeInTheDocument();
     fireEvent.click(tab("a.md"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -1840,7 +1887,7 @@ describe("text file tabs", () => {
   }, 15_000);
 
   it.each(["close", "leave", "switch", "account", "delete"] as const)("retires the text response when users %s the originating context", async (exit) => {
-    const files = documentRead({ "a.md": "# A\n\n[Read B](b.md)" });
+    const files = documentRead({ "a.md": "# A\n\n[Read B](b.md#L1)" });
     const b = files.body("b.md");
     openReader();
     await openLink("Read B");

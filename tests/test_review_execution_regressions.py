@@ -312,12 +312,16 @@ async def test_f20_sequential_timeouts_respect_default_four_execution_limit(aam,
     release.set()
     await mgr.await_session_execution(row["session_id"], timeout=5)
     release.clear()
+    entered.clear()
     starts.clear()
     try:
         for index in range(4):
             with pytest.raises(AppAgentError) as error:
                 await aam.ask(row, message=f"Timed out original request {index}")
             assert error.value.status_code == 504
+            # Observe the original model start independently of the response deadline.
+            await asyncio.wait_for(entered.wait(), 3)
+            entered.clear()
         with pytest.raises(AppAgentError) as refused:
             await aam.ask(row, message="The fifth request must not start")
         assert refused.value.status_code == 429

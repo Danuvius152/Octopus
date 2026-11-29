@@ -2046,8 +2046,14 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 360, height: 640 
   previewTest(`text file tabs retain reading state and keyboard focus at ${viewport.width}px`, async ({
     page, request, previewDirectory: directory,
   }) => {
+    const paragraphs = Array.from({ length: 40 }, () => "Reading context.\n").join("\n");
+    const positionedPrefix = `# Positioned file\n\n${paragraphs}\n`;
+    const targetLine = positionedPrefix.split("\n").length;
+    const lineTarget = viewport.width >= 800;
+    const fragment = lineTarget ? `L${targetLine}` : "positioned-destination";
+    writeFileSync(path.join(directory, "positioned.md"), `${positionedPrefix}## Positioned destination\n\n${paragraphs}`);
     writeFileSync(path.join(directory, "first.md"), [
-      "# Shared heading", "[Read the second file](second.md)", "First citation [^shared]", spacing,
+      "# Shared heading", "[Read the second file](second.md)", `[Read a position](positioned.md#${fragment})`, "First citation [^shared]", spacing,
       Array.from({ length: 2100 }, (_, line) => `Source line ${line + 1}`).join("\n"),
       "[^shared]: First document note.",
     ].join("\n\n"));
@@ -2077,6 +2083,39 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 360, height: 640 
     const a = reader.getByRole("tab", { name: "first.md" });
     const b = reader.getByRole("tab", { name: "second.md" });
     const visible = reader.getByRole("tabpanel");
+    const body = visible.locator(".file-viewer-body");
+    const positionedBody = (url: URL) => url.pathname === `/api/sessions/${id}/files` && url.searchParams.get("path") === "positioned.md";
+    let releaseBody!: () => void;
+    const bodyMayFinish = new Promise<void>((resolve) => { releaseBody = resolve; });
+    await page.route(positionedBody, async (route) => {
+      await bodyMayFinish;
+      await route.continue();
+    }, { times: 1 });
+    const readStarted = page.waitForRequest((read) => positionedBody(new URL(read.url())));
+    try {
+      await visible.getByRole("button", { name: /^Open file: Read a position/ }).press("Enter");
+      await readStarted;
+      await expect(reader.getByRole("button", { name: "Cancel opening positioned.md" })).toBeVisible();
+      await a.click();
+      await body.evaluate((node) => { node.scrollTop = 240; });
+      await expect(body).toHaveJSProperty("scrollTop", 240);
+    } finally {
+      releaseBody();
+    }
+    const positioned = reader.getByRole("tab", { name: "positioned.md" });
+    await expect(positioned).toHaveAttribute("aria-selected", "false");
+    await expect(a).toHaveAttribute("aria-selected", "true");
+    await expect(body).toHaveJSProperty("scrollTop", 240);
+    await positioned.click();
+    if (lineTarget) {
+      await expect(visible.getByRole("button", { name: "Source", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(visible.locator(`[data-line="${targetLine}"][data-located="true"]`)).toBeInViewport();
+    } else {
+      await expect(visible.getByRole("heading", { name: "Positioned destination" })).toBeInViewport();
+    }
+    await positioned.press("Delete");
+    await expect(a).toBeFocused();
+
     const link = visible.getByRole("button", { name: "Open file: Read the second file" });
     await link.press("Enter");
     await expect(b).toBeFocused();
@@ -2084,7 +2123,8 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 360, height: 640 
     await expect(link).toHaveCount(0);
     const inactive = reader.locator('[role="tabpanel"][inert]');
     await expect(inactive).toHaveAttribute("aria-hidden", "true");
-    await inactive.locator(".markdown-file-link").evaluate((node) => (node as HTMLElement).focus());
+    await inactive.locator(".markdown-file-link").filter({ hasText: /^Read the second file$/ })
+      .evaluate((node) => (node as HTMLElement).focus());
     await expect(b).toBeFocused();
 
     const noteLinks = reader.locator("a[data-footnote-ref]");
@@ -2102,7 +2142,6 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 360, height: 640 
     expect(new Set(headingIds).size).toBe(2);
     await visible.locator("a[data-footnote-ref]").click();
     await expect(visible.getByText("Second document note.")).toBeInViewport();
-    const body = visible.locator(".file-viewer-body");
     const secondScroll = await body.evaluate((node) => node.scrollTop);
     expect(secondScroll).toBeGreaterThan(0);
 
@@ -2127,7 +2166,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 360, height: 640 
       await expect(visible.getByRole("navigation", { name: "Source line sections" })).toContainText("Lines 2001–");
       await expect.poll(() => body.evaluate((node) => node.scrollTop)).toBe(450);
     }
-    expect(reads).toEqual(["first.md", "second.md"]);
+    expect(reads).toEqual(["first.md", "positioned.md", "second.md"]);
 
     await a.press("Delete");
     await expect(b).toBeFocused();

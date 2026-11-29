@@ -28,7 +28,6 @@ from ..delegations import (
 )
 from ..deps import ScopeUser, SessionMgr, resolve_principal
 from ..mcp_identity import verify
-from ..sessions import SessionManager
 
 router = APIRouter(prefix="/api/sessions", tags=["delegations"])
 
@@ -87,28 +86,12 @@ class FollowUpDelegationRequest(BaseModel):
     caller_request_id: str | None = None
 
 
-def _require_session(
-    session_manager: SessionManager, session_id: str, user_id: str | None = None
-) -> None:
-    """Live sessions only — delegations attach to in-memory sessions so
-    the broadcast listener has a target. Archived sessions are
-    read-only history. Scoped: another account's session is a 404, so a
-    delegation cannot be started from, or listed out of, somebody else's
-    conversation."""
-    session = session_manager.get_session(session_id, user_id)
-    if session is None:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, f"Session {session_id} not found"
-        )
-
-
 @router.post(
     "/{session_id}/delegations",
     status_code=status.HTTP_201_CREATED,
     response_model=DelegationResponse,
 )
 async def start_delegation(
-    session_manager: SessionMgr,
     session_id: str,
     req: StartDelegationRequest,
     user_id: ScopeUser = None,
@@ -124,7 +107,6 @@ async def start_delegation(
       doesn't resolve
     - 409 on cycle, depth, self-delegation, or ambiguous name
     """
-    _require_session(session_manager, session_id, user_id)
     try:
         rec = await delegation_manager.start_delegation(
             parent_session_id=session_id,
@@ -134,6 +116,7 @@ async def start_delegation(
             scope=verify(_),
             purpose=req.purpose,
             caller_request_id=req.caller_request_id,
+            user_id=user_id,
         )
     except DelegationError as e:
         raise HTTPException(e.status_code, str(e))
@@ -196,7 +179,6 @@ async def cancel_delegation(
 
 @router.post("/{session_id}/delegations/{delegation_id}/follow-up", response_model=DelegationResponse)
 async def follow_up_delegation(
-    session_manager: SessionMgr,
     session_id: str,
     delegation_id: str,
     req: FollowUpDelegationRequest,
@@ -220,12 +202,6 @@ async def follow_up_delegation(
       first), or if the child session is hard-deleted (start a
       fresh `ask` instead)
     """
-    # Vera-round-5 finding: without this guard, an archived /
-    # deleted parent session could still receive a follow-up that
-    # round-resets the record, starts the child, and then silently
-    # drops the terminal turn because there's no live parent to
-    # inject into. Matches the start_delegation route's behaviour.
-    _require_session(session_manager, session_id, user_id)
     try:
         rec = await delegation_manager.follow_up_delegation(
             parent_session_id=session_id,
@@ -234,6 +210,7 @@ async def follow_up_delegation(
             scope=verify(_),
             purpose=req.purpose,
             caller_request_id=req.caller_request_id,
+            user_id=user_id,
         )
     except DelegationError as e:
         raise HTTPException(e.status_code, str(e))

@@ -8,12 +8,16 @@
 
 ## 接纳与启动
 
-`POST /api/sessions/{session_id}/bg-tasks` 先验证当前账户、live session、工具
-scope、原 work 与[可信知识请求](knowledge-requests.md)，不借用会话最近一次请求。
-manager 在任何 OS 命令执行前登记原启动责任并提交任务行；存储失败或提交未知
-不继续 spawn。任务行提交后，启动方再次检查关停、会话和原 work 的准入状态。
-会话已认领删除或原 work 已封闭时，启动方将该行记为取消。已经发起的启动由
-原启动 owner 接管迟到的句柄并确认进程组退出，即使启动等待者已取消。
+`POST /api/sessions/{session_id}/bg-tasks` 按当前账户取得原会话实例，并用工具
+scope 和[可信知识请求](knowledge-requests.md)绑定原 work。manager 在登记启动
+责任前同步复核原实例仍可接纳独立工作。原实例消失或被替换返回 404，归档保留位
+已取得或 Owner 不可用返回 503，其他会话配置接纳冲突返回 409。
+
+复核和登记之间没有挂起。登记先于普通归档保留位时，原启动 owner 继续收尾。
+提交任务行后，原启动方依据服务关停、会话删除及原 work 状态决定执行或补偿。
+应用历史归档仍主动退休关联任务。任务行提交失败或结果未知时停在 spawn 之前。
+已经发起的启动由原启动 owner 接管迟到的句柄并确认进程组退出，即使启动等待者
+已取消。
 
 启动方把原补偿 task 或 running 责任登记好后，同步撤销 caller 的取消资格并完成
 有限的 handoff Future。原 work／session 退休即使在交接前捕获 reservation，也只

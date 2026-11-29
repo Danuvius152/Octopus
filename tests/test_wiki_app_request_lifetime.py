@@ -1,6 +1,7 @@
 """Wiki HTTP 202 retains original process and journal responsibility."""
 
 import asyncio
+import fcntl
 import gc
 import json
 import os
@@ -158,24 +159,116 @@ async def test_follower_exit_keeps_original_target_and_never_replays_mutation(br
 
 
 @pytest.mark.parametrize("trigger", ["disconnect", "stop"])
-async def test_partial_mutation_receipt_keeps_original_cleanup_without_stop_wait_cycle(bridge, trigger):
+async def test_partial_mutation_receipt_keeps_original_cleanup_without_stop_wait_cycle(bridge, monkeypatch, trigger):
     supervisor, row, history = bridge
     directory = Path(row["app_dir"])
     (directory / "hold-receipt").touch()
+    stopping, confirm_exit = asyncio.Event(), asyncio.Event()
+    stop_process = supervisor._stop_process
+
+    async def hold_before_process_exit(state):
+        stopping.set()
+        await confirm_exit.wait()
+        await stop_process(state)
+
+    monkeypatch.setattr(supervisor, "_stop_process", hold_before_process_exit)
     pending = asyncio.create_task(dispatch(row))
-    await wait_until(lambda: (directory / "receipt-started").exists())
-    original = supervisor.get(row["id"]).process
-    if trigger == "disconnect":
-        pending.cancel()
-    else:
-        await asyncio.wait_for(supervisor.stop(row["id"]), 4)
+    stop = None
+    journal = history.state / "external-change.json"
+    try:
+        await wait_until(lambda: (directory / "receipt-started").exists())
+        original = supervisor.get(row["id"]).process
+        if trigger == "disconnect":
+            pending.cancel()
+        else:
+            stop = asyncio.create_task(supervisor.stop(row["id"]))
+        await asyncio.wait_for(stopping.wait(), 4)
+        assert original.returncode is None
+        assert not pending.done()
+        assert journal.exists()
+        assert supervisor.drain_blockers() and app_bridge.drain_blockers()
+        assert app_bridge.registry.drain_blockers() == ("Wiki Store still owns operations or observer cleanup",)
+        with (history.state / "vault.lock").open("a+b") as probe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        confirm_exit.set()
+        if stop is not None:
+            await asyncio.wait_for(stop, 4)
     result = (await asyncio.gather(pending, return_exceptions=True))[0]
     assert isinstance(result, BaseException)
     await wait_until(lambda: not supervisor.drain_blockers() and not app_bridge.drain_blockers())
     assert original.returncode is not None
+    assert not app_bridge.registry.drain_blockers()
     assert (directory / "mutations").read_text() == "once\n"
     assert history.store.read("note.md")["content"] == "original"
-    assert not (history.state / "external-change.json").exists()
+    assert not journal.exists()
+
+
+@pytest.mark.parametrize("failure", ["effect", "client-close"])
+async def test_sync_mutation_retains_only_unconfirmed_cleanup(sapphire, monkeypatch, failure):
+    row, history = sapphire
+    supervisor = BackendSupervisor()
+    directory = Path(row["app_dir"])
+    write_backend(directory, "import http.server,os; http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),http.server.BaseHTTPRequestHandler).serve_forever()")
+    journal = history.state / "external-change.json"
+    document = history.store.path("note.md")
+    real_read = Path.read_bytes
+    real_client = httpx.AsyncClient
+    dispatched = close_attempted = False
+    original_use = failed_cleanup = None
+
+    async def authorized(*args):
+        return row
+
+    def read_bytes(path):
+        if dispatched and failure == "effect" and path == document:
+            raise OSError("effect unconfirmed")
+        return real_read(path)
+
+    async def backend(request):
+        nonlocal dispatched, original_use, failed_cleanup
+        assert request.method == "POST"
+        assert journal.is_file()
+        original_use, = supervisor.get(row["id"])._uses
+        close_client, retire_effect = original_use._cleanups
+        failed_cleanup = retire_effect if failure == "effect" else close_client
+        document.write_text("original backend effect")
+        dispatched = True
+        return httpx.Response(200, json={})
+
+    class Transport(httpx.MockTransport):
+        async def aclose(self):
+            nonlocal close_attempted
+            close_attempted = True
+            assert journal.exists() is (failure == "effect")
+            assert not app_bridge.registry.drain_blockers()
+            with (history.state / "vault.lock").open("a+b") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if failure == "client-close":
+                raise OSError("client-close unconfirmed")
+            await super().aclose()
+
+    monkeypatch.setattr(route, "backend_supervisor", supervisor)
+    monkeypatch.setattr(route, "_application_for_request", authorized)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=Transport(backend), **kwargs))
+    try:
+        with pytest.raises(OSError, match=f"{failure} unconfirmed"):
+            await dispatch(row)
+        assert close_attempted
+        assert not original_use.retired and original_use._cleanups == [failed_cleanup]
+        assert supervisor.drain_blockers()
+        assert app_bridge.drain_blockers() == (("unconfirmed external-change journal",) if failure == "effect" else ())
+        assert real_read(document) == b"original backend effect"
+        if failure == "client-close":
+            assert history.history("note.md")["items"][0]["status"] == "applied"
+    finally:
+        # The synthetic transport has no socket to leak. The real process
+        # exits while its unconfirmed cleanup registration remains visible.
+        with pytest.raises(RuntimeError, match="request cleanup unconfirmed"):
+            await supervisor.shutdown()
+    assert supervisor.get(row["id"]).process.returncode is not None
 
 
 @pytest.mark.parametrize("failure", ["receipt", "handoff"])

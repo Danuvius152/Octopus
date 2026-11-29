@@ -22,6 +22,7 @@ from ..deps import ScopeUser, SessionMgr
 from ..knowledge import capture, derive
 from ..mcp_identity import verify
 from ..sessions import SessionManager
+from ..sessions.configuration import SessionConfigurationError
 
 router = APIRouter(prefix="/api/sessions", tags=["bg-tasks"])
 
@@ -62,20 +63,6 @@ class BgTaskSummaryResponse(BgTaskMetadata):
     preview_truncated: bool
 
 
-def _require_session(
-    session_manager: SessionManager, session_id: str, user_id: str | None = None
-) -> str:
-    """Live sessions only — bg tasks attach to in-memory sessions so
-    the cross-turn delivery has a target. Archived sessions are
-    read-only history. Scoped: another account's session is a 404."""
-    session = session_manager.get_session(session_id, user_id)
-    if session is None:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, f"Session {session_id} not found"
-        )
-    return session.working_dir
-
-
 @router.post(
     "/{session_id}/bg-tasks",
     status_code=status.HTTP_201_CREATED,
@@ -96,22 +83,27 @@ async def start_bg_task(
     """
     if not req.command.strip():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "command must be non-empty")
-    working_dir = _require_session(session_manager, session_id, user_id)
+    session = session_manager.get_session(session_id, user_id)
+    if session is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Session {session_id} not found")
     try:
+        session_manager.require_independent_session_admission(session)
         scope = verify(_)
-        session = session_manager.get_session(session_id, user_id)
         parent = capture(session, scope, prompt=req.command)
         owned = derive(parent, req.command)
         rec = await bg_task_manager.start_task(
             session_id=session_id,
             command=req.command,
-            working_dir=working_dir,
+            working_dir=session.working_dir,
             description=req.description,
             idle_timeout_seconds=req.idle_timeout_seconds,
             timeout_seconds=req.timeout_seconds,
             scope=scope,
             owned_context=owned,
+            parent_session=session,
         )
+    except SessionConfigurationError as e:
+        raise HTTPException(e.status_code, str(e)) from e
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     except BgTaskError as e:

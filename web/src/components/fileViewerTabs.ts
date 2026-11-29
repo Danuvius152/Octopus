@@ -446,8 +446,7 @@ export function useFileViewerTabs(intent: FileViewerIntent) {
           return;
         }
         const activate = !tab.reload && tab.opening.action === snapshot.action;
-        const ready: ReaderTab = { ...tab, phase: "ready", slow: undefined, reload: undefined, retained: undefined,
-          position: tab.reload || activate ? tab.position : undefined };
+        const ready: ReaderTab = { ...tab, phase: "ready", slow: undefined, reload: undefined, retained: undefined };
         const next = replaceTab(snapshot, ready);
         commit(activate ? activateTab(next, tab.id) : next);
       },

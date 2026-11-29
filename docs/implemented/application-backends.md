@@ -293,18 +293,26 @@ policy headers on applicable responses. When that policy needs an origin
 vary and the response varies on neither `Origin` nor `*`, it appends a
 separate `Vary: Origin` field.
 
-A valid 202 transfers the same client and mutation to the
-existing job follower, retaining the lock and original job ID after the HTTP
-consumer leaves. Malformed receipts, mismatched job identity, unknown terminal
-status or uncertain dispatch use the original abort/retirement path and preserve
-file effects for reconciliation. The proxy does not orchestrate transfer flags or finish/abort
-ordering. Its ordinary exception path also retains transport cleanup across
-repeated cancellation.
+Before constructing the HTTP client, `AppMutation` registers effect retirement
+and conditional client closure on the original `BackendUse`. Cleanup runs effect
+retirement before client closure. A constructor failure settles the original
+external mutation journal, if present, and releases the Wiki lock and Store
+borrow while the healthy backend stays available. With uncertain dispatch, the
+original backend must exit before effect retirement can release the lock.
+Unconfirmed effect or transport cleanup remains registered independently for drain.
+
+A valid 202 transfers the same client, mutation and use to the existing job
+follower, retaining the lock and original job ID after the HTTP consumer leaves.
+Malformed receipts, mismatched job identity and unknown terminal status use the
+original abort/retirement path and preserve file effects for reconciliation. The
+ordinary proxy path also retains transport cleanup across repeated cancellation.
 
 `tests/test_app_proxy_wiki_target.py` covers real stop/restart and spontaneous
 exit during waits, including another HTTP service reusing the old port with zero
 body dispatch after refusal. It also covers transferred 202 work, consumer
 cancellation, invalid receipts, ordered repeated fields and the cookie jar.
+The [constructor failure regression](../../tests/test_app_proxy_wiki_target.py#L257)
+verifies cleanup and a subsequent successful write on the same backend.
 `tests/test_application_proxy_encoding.py` covers raw/decoded bodies and
 repeated-cancellation cleanup.
 `tests/test_app_request_lifetime.py` additionally covers ordinary slow bodies,

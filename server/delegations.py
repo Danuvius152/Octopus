@@ -81,6 +81,7 @@ from .question_resolution import UNKNOWN_SOURCE, AnswerSource, QuestionAnswerInv
 from .research.manager import research_manager
 from .service_health import ServiceUnavailable
 from .sessions.base import TICKET_BATCH_ORIGINS
+from .sessions.configuration import SessionConfigurationError
 from .sessions.presentation import session_info
 from .sessions.publication import WorkPublication, WorkPublications
 from .sessions.runtime_types import (
@@ -151,6 +152,10 @@ class DelegationError(Exception):
     def __init__(self, message: str, *, status_code: int = 400) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class _ParentAdmissionRefused(DelegationError):
+    """The original parent refused a new round before child input handoff."""
 
 
 class _PersistedRound(BaseModel):
@@ -532,7 +537,8 @@ class DelegationManager:
 
     async def _submit_child(
         self, rec: DelegationRunState, child: Session, prompt: str,
-        *, recover: Callable[[SubmissionReceipt | None], Awaitable[None]],
+        *, parent: Session, scope: McpScope | None,
+        recover: Callable[[SubmissionReceipt | None], Awaitable[None]],
     ) -> SubmissionReceipt:
         """After a lost acknowledgment, observe the one original child submission."""
         assert self.session_mgr is not None and rec.owned_context is not None
@@ -544,9 +550,10 @@ class DelegationManager:
             receipt = await self.session_mgr.start_message(
                 rec.delegation_id, prompt, source="delegation", work_id=rec.work_id,
                 request_id=request_id, knowledge_context=rec.owned_context.execution,
+                before_submit=lambda: self._require_parent_admission(parent, scope, rec.parent_work_id),
             )
-        except (AgentConfigurationError, SessionAdmissionClosed, SessionAdmissionBusy, SessionMailboxFull,
-                AdmissionIntegrityError, SubmissionConflict, ServiceUnavailable):
+        except (_ParentAdmissionRefused, AgentConfigurationError, SessionAdmissionClosed, SessionAdmissionBusy,
+                SessionMailboxFull, AdmissionIntegrityError, SubmissionConflict, ServiceUnavailable):
             raise
         except Exception as error:
             async def observe_original() -> None:
@@ -653,6 +660,7 @@ class DelegationManager:
     async def _commit_admission(self, previous: DelegationRunState, proposed: DelegationRunState,
                                 parent_session: Session, scope: McpScope | None, *, child: Session | None = None) -> str:
         """One parent-work ordering point for child responsibility and seal."""
+        self._require_parent_admission(parent_session, scope, proposed.parent_work_id)
         self._require_child_admission(proposed.delegation_id, expected=child)
         user_id = parent_session.user_id
         if proposed.review_ticket_id is not None:
@@ -672,6 +680,7 @@ class DelegationManager:
         if parent is None or parent.work_id != proposed.parent_work_id:
             raise DelegationError("Original parent work is unavailable", status_code=409)
         async with parent._save_lock:
+            self._require_parent_admission(parent_session, scope, proposed.parent_work_id)
             if (self._records.get(parent.delegation_id) is not parent or parent.state != "running"
                     or not work_is_open(parent.work_id)):
                 raise DelegationError("Original parent work is closed", status_code=409)
@@ -891,18 +900,20 @@ class DelegationManager:
         self, *, parent_session_id: str, agent_name: str, request: str,
         files: list[str] | None = None, scope: McpScope | None = None,
         purpose: DelegationPurpose = "consultation", caller_request_id: str | None = None,
+        user_id: str | None = None,
     ) -> DelegationRunState:
         if self.session_mgr is None or self.db is None:
             raise DelegationError("DelegationManager not bound", status_code=500)
+        parent = self._capture_parent_session(parent_session_id, user_id, scope)
         return await self._command(self._start_delegation(
-            parent_session_id=parent_session_id, agent_name=agent_name,
+            parent=parent, agent_name=agent_name,
             request=request, files=files, scope=scope, purpose=purpose, caller_request_id=caller_request_id,
         ), parent_session_id=parent_session_id, parent_work_id=scope.work_id if scope else None)
 
     async def _start_delegation(
         self,
         *,
-        parent_session_id: str,
+        parent: Session,
         agent_name: str,
         request: str,
         files: list[str] | None,
@@ -926,12 +937,8 @@ class DelegationManager:
         command = asyncio.current_task()
         assert command is not None
         admission = self._commands[command]
-        parent = self.session_mgr.get_session(parent_session_id)
-        if parent is None:
-            raise DelegationError(
-                f"Parent session {parent_session_id!r} not found",
-                status_code=404,
-            )
+        parent_session_id = parent.id
+        self._require_parent_admission(parent, scope, scope.work_id if scope else None)
         caller = self._capture_caller(parent, scope, request, caller_request_id)
         try:
             await self.db.require_application_session_writable(parent_session_id)
@@ -939,7 +946,7 @@ class DelegationManager:
             raise DelegationError(str(error), status_code=409) from error
         owned_context = derive(caller, request)
         parent_work_id = caller.work_id
-        self._require_caller(scope, parent_session_id, parent_work_id)
+        self._require_parent_admission(parent, scope, parent_work_id)
         review_ticket_id = None
         if purpose == "ticket_review":
             self._require_review_scope(parent, scope, caller_request_id)
@@ -948,7 +955,7 @@ class DelegationManager:
                 raise DelegationError("Formal review requires an active, confirmed ticket", status_code=409)
 
         target = await self._resolve_target_agent(agent_name, parent.user_id)
-        self._require_caller(scope, parent_session_id, parent_work_id)
+        self._require_parent_admission(parent, scope, parent_work_id)
         if target is None:
             raise DelegationError(
                 f"No agent named {agent_name!r}", status_code=404
@@ -970,7 +977,7 @@ class DelegationManager:
             else None
         )
         parent_name = (parent_agent or {}).get("name") or "another agent"
-        self._require_caller(scope, parent_session_id, parent_work_id)
+        self._require_parent_admission(parent, scope, parent_work_id)
 
         composed = self._compose_initial_prompt(
             parent_name=parent_name,
@@ -999,7 +1006,7 @@ class DelegationManager:
                                                                 release_notice=admission.release_notice)
 
         try:
-            self._require_caller(scope, parent_session_id, parent_work_id)
+            self._require_parent_admission(parent, scope, parent_work_id)
         except DelegationError:
             await self._finish_admission_cleanup(admission, archive_empty_child)
             raise
@@ -1123,9 +1130,7 @@ class DelegationManager:
             raise
         try:
             self._require_child_admission(child.id, expected=child)
-            if self.session_mgr.get_session(parent.id) is not parent:
-                raise DelegationError("Parent session is no longer live", status_code=404)
-            self._require_caller(scope, parent_session_id, parent_work_id)
+            self._require_parent_admission(parent, scope, parent_work_id)
         except DelegationError:
             await self._finish_admission_cleanup(admission, abandon_setup)
             raise
@@ -1137,7 +1142,11 @@ class DelegationManager:
                 self._watch_completion(child.id, rec.work_id, receipt)
 
         try:
-            receipt = await self._submit_child(rec, child, composed, recover=recover_initial_input)
+            receipt = await self._submit_child(rec, child, composed, parent=parent, scope=scope,
+                                               recover=recover_initial_input)
+        except _ParentAdmissionRefused:
+            await self._finish_admission_cleanup(admission, abandon_setup)
+            raise
         except AgentConfigurationError as exc:
             message = str(exc)
             await self._finish_admission_cleanup(admission, lambda: abandon_setup(message))
@@ -1329,29 +1338,30 @@ class DelegationManager:
         self, *, parent_session_id: str, delegation_id: str, request: str,
         scope: McpScope | None = None,
         purpose: DelegationPurpose | None = None, caller_request_id: str | None = None,
+        user_id: str | None = None,
     ) -> DelegationRunState:
         """Continue a terminal round in its existing child conversation."""
         if self.session_mgr is None or self.db is None:
             raise DelegationError("DelegationManager not bound", status_code=500)
+        parent = self._capture_parent_session(parent_session_id, user_id, scope)
         previous = self._records.get(delegation_id)
         if previous is not None and previous.parent_session_id == parent_session_id:
             self._require_child_admission(delegation_id)
         return await self._command(self._follow_up_delegation(
-            parent_session_id=parent_session_id, delegation_id=delegation_id,
+            parent=parent, delegation_id=delegation_id,
             request=request, scope=scope, purpose=purpose, caller_request_id=caller_request_id,
         ), parent_session_id=parent_session_id, parent_work_id=scope.work_id if scope else None,
             child_session_id=delegation_id)
 
     async def _follow_up_delegation(
-        self, *, parent_session_id: str, delegation_id: str, request: str,
+        self, *, parent: Session, delegation_id: str, request: str,
         scope: McpScope | None, purpose: DelegationPurpose | None, caller_request_id: str | None,
     ) -> DelegationRunState:
         assert self.session_mgr is not None and self.db is not None
         if not request or not request.strip():
             raise DelegationError("request must be a non-empty string", status_code=400)
-        parent = self.session_mgr.get_session(parent_session_id)
-        if parent is None:
-            raise DelegationError("Parent session is no longer live", status_code=404)
+        parent_session_id = parent.id
+        self._require_parent_admission(parent, scope, scope.work_id if scope else None)
         caller = self._capture_caller(parent, scope, request, caller_request_id)
         try:
             await self.db.require_application_session_writable(parent_session_id)
@@ -1359,7 +1369,7 @@ class DelegationManager:
             raise DelegationError(str(error), status_code=409) from error
         owned_context = derive(caller, request)
         parent_work_id = caller.work_id
-        self._require_caller(scope, parent_session_id, parent_work_id)
+        self._require_parent_admission(parent, scope, parent_work_id)
         previous = self._records.get(delegation_id)
         if previous is None or previous.parent_session_id != parent_session_id:
             raise DelegationError(f"No delegation {delegation_id!r} owned by this session", status_code=404)
@@ -1372,11 +1382,11 @@ class DelegationManager:
         # The old round's lock also coordinates every continuation. A winning
         # CAS publishes the new round before another contender can enter.
         async with previous._save_lock:
+            self._require_parent_admission(parent, scope, parent_work_id)
             if self._records.get(delegation_id) is not previous:
                 raise DelegationError("Delegation already has a new round", status_code=409)
             if previous.state == "running":
                 raise DelegationError(f"Delegation {delegation_id!r} is still running; wait for its reply before following up", status_code=409)
-            self._require_caller(scope, parent_session_id, parent_work_id)
             work_id = uuid.uuid4().hex
             rec = replace(
                 previous, work_id=work_id, parent_work_id=parent_work_id,
@@ -1470,16 +1480,18 @@ class DelegationManager:
                 f"this transcript.\n\n{_DELEGATION_PROTOCOL}\n\nTheir new request follows.\n\n"
                 f"---\n{request.strip()}"
             )
-            if self.session_mgr.get_session(parent_session_id) is not parent:
-                raise DelegationError("Parent session is gone", status_code=404)
+            self._require_parent_admission(parent, scope, parent_work_id)
             self._require_child_admission(delegation_id, expected=child)
-            self._require_caller(scope, parent_session_id, parent_work_id)
             if rec.state != "running" or not work_is_open(rec.work_id) or self._records.get(delegation_id) is not rec:
                 return rec
             try:
                 admission = "unknown"
                 assert child is not None
-                receipt = await self._submit_child(rec, child, composed, recover=recover_follow_up_input)
+                receipt = await self._submit_child(rec, child, composed, parent=parent, scope=scope,
+                                                   recover=recover_follow_up_input)
+            except _ParentAdmissionRefused:
+                admission = "refused"
+                raise
             except (SessionAdmissionClosed, SessionAdmissionBusy, SessionMailboxFull, AdmissionIntegrityError,
                     AgentConfigurationError) as exc:
                 admission = "refused"
@@ -1746,6 +1758,30 @@ class DelegationManager:
         if caller_request_id is None:
             raise DelegationError("Formal review requires the original requesting turn ID", status_code=409)
 
+    def _capture_parent_session(self, session_id: str, user_id: str | None, scope: McpScope | None) -> Session:
+        assert self.session_mgr is not None
+        if user_id is None and scope is not None:
+            user_id = scope.user_id
+        parent = self.session_mgr.get_session(session_id, user_id)
+        if parent is None:
+            raise DelegationError("Parent session is no longer live", status_code=404)
+        return parent
+
+    def _require_parent_admission(self, parent: Session, scope: McpScope | None, work_id: str | None) -> None:
+        assert self.session_mgr is not None
+        try:
+            self.session_mgr.require_independent_session_admission(parent)
+            if self._closing:
+                raise DelegationError("Delegation admission is closed", status_code=503)
+            self._require_caller(scope, parent.id, work_id)
+        except SessionConfigurationError as error:
+            detail = "Parent session is gone" if error.status_code == 404 else str(error)
+            raise _ParentAdmissionRefused(detail, status_code=error.status_code) from error
+        except DelegationError as error:
+            raise _ParentAdmissionRefused(str(error), status_code=error.status_code) from error
+        except SessionOwnerUnavailable as error:
+            raise _ParentAdmissionRefused(str(error), status_code=503) from error
+
     def _require_caller(self, scope: McpScope | None, session_id: str, work_id: str | None, *, allow_closed: bool = False) -> None:
         if not allow_closed and session_id in self._closed_parents:
             raise DelegationError("Caller session admission is closed", status_code=409)
@@ -1757,7 +1793,7 @@ class DelegationManager:
             raise DelegationError("Caller work is closed", status_code=409)
         caller = self._rounds.get(work_id) if work_id is not None else None
         if not allow_closed and caller is not None and caller.state != "running":
-            raise DelegationError("Original delegation work is finalized; start a new follow-up to add delegated work", status_code=409)
+            raise DelegationError("Original delegation work is closed; start a new follow-up to add delegated work", status_code=409)
 
     async def _resolve_target_agent(
         self, name: str, user_id: str | None = None

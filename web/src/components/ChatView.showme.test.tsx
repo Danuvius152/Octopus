@@ -182,8 +182,10 @@ it.each(["resolving", "reading"])("keeps a background /showme %s retry tied to a
       await act(async () => stalled.resolve(new Response("# Retired plan")));
       expect(screen.getByRole("tab", { name: "other.md", selected: true })).toBeVisible();
       fireEvent.click(screen.getByRole("tab", { name: "plan.md" }));
-      expect(screen.getByText("Confirmed line")).toBeVisible();
-      expect(screen.getByText("Confirmed line")).not.toHaveAttribute("data-located");
+      expect(screen.getByRole("button", { name: "Source", pressed: true })).toBeVisible();
+      const line = screen.getByText("Confirmed line", { selector: '[data-line="3"]' });
+      expect(line).toBeVisible();
+      expect(line).toHaveAttribute("data-located", "true");
       expect(screen.queryByText("Retired plan")).not.toBeInTheDocument();
     }
     expect(reads).toHaveLength(1);

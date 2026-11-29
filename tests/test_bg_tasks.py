@@ -36,6 +36,7 @@ from server.main import app
 from server.session_manager import SessionManager, session_manager
 from server.sessions.submission import ReturnRefused, SubmissionReceipt
 from tests.accounts import create_account
+from tests.session_runtime import fail_destination_owner
 
 # ---------------------------------------------------------------------------
 # BgTaskManager unit tests
@@ -1235,16 +1236,20 @@ async def api_client(tmp_path, monkeypatch, request):
         db=db,
         deliver_cb=session_manager.deliver_bg_result,
         broadcast_cb=session_manager._broadcast,
+        session_mgr=session_manager,
     )
     await bg_task_manager.start()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test",
-                           headers={"Authorization": "Bearer " + bearer}) as c:
-        yield c, tmp_path
-
-    await bg_task_manager.shutdown()
-    await db.close()
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test",
+                               headers={"Authorization": "Bearer " + bearer}) as c:
+            yield c, tmp_path
+    finally:
+        await bg_task_manager.shutdown()
+        await session_manager.close_session_owners()
+        session_manager._session_owners.clear()
+        await db.close()
 
 
 async def test_rest_start_and_get_bg_task(api_client):
@@ -1378,6 +1383,7 @@ async def test_rest_task_keeps_its_explicit_limits_in_details_and_results(api_cl
         db=session_manager.db,
         deliver_cb=capture,
         broadcast_cb=capture_event,
+        session_mgr=session_manager,
     )
     sess = await session_manager.create_session(
         (await session_manager.db.get_system_agent())["id"],
@@ -1482,23 +1488,37 @@ async def test_rest_list(api_client):
 
 
 async def test_rest_cancel_running(api_client):
+    import os
+    import select
+
     client, wd = api_client
     sess = await session_manager.create_session(
         (await session_manager.db.get_system_agent())["id"], name="rest", working_dir=str(wd)
     )
-    start = await client.post(
-        f"/api/sessions/{sess.id}/bg-tasks",
-        json={"command": "sleep 30"},
-        headers=client.headers,
-    )
+    url = f"/api/sessions/{sess.id}/bg-tasks"
+    start = await client.post(url, json={"command": "exec sleep 30"})
+    assert start.status_code == 201, start.text
     task_id = start.json()["id"]
-    # Give it a moment to enter `running` state.
-    await asyncio.sleep(0.05)
-    r = await client.post(
-        f"/api/sessions/{sess.id}/bg-tasks/{task_id}/cancel", headers=client.headers
-    )
-    assert r.status_code == 200
-    assert r.json()["cancelled"] is True
+    process = bg_task_manager._running[task_id].proc
+    assert process is not None
+    process_fd = os.pidfd_open(process.pid)
+    try:
+        sess._admission_closed = True
+        refused = await client.post(url, json={"command": "touch forbidden"})
+        assert refused.status_code == 409, refused.text
+        cancelled = await client.post(f"{url}/{task_id}/cancel")
+        assert cancelled.status_code == 200 and cancelled.json()["cancelled"] is True
+        retired = select.poll()
+        retired.register(process_fd, select.POLLIN)
+        await _wait_for(lambda: bool(retired.poll(0)))
+        await _wait_for(lambda: task_id not in bg_task_manager._running)
+        rows = (await client.get(url)).json()
+        assert [(row["id"], row["status"], row["stop_reason"]) for row in rows] == [
+            (task_id, "cancelled", "user_cancel"),
+        ]
+        assert not (wd / "forbidden").exists()
+    finally:
+        os.close(process_fd)
 
 
 async def test_rest_cancel_already_finished(api_client):
@@ -1536,6 +1556,112 @@ async def test_rest_session_required(api_client):
         headers=client.headers,
     )
     assert r.status_code == 404
+
+
+@pytest.mark.parametrize("close", ["session", "owner", "archive"])
+async def test_rest_rejects_new_bg_work_when_session_admission_is_closed(api_client, monkeypatch, close):
+    client, wd = api_client
+    session = await session_manager.create_session(
+        (await session_manager.db.get_system_agent())["id"], name="closed", working_dir=str(wd),
+    )
+    url = f"/api/sessions/{session.id}/bg-tasks"
+    archived, release = asyncio.Event(), asyncio.Event()
+    archive = None
+    if close == "session":
+        session._admission_closed = True
+    elif close == "owner":
+        await fail_destination_owner(session_manager, session, monkeypatch)
+    else:
+        retire = session_manager._retire_application_history
+
+        async def hold_archive(target):
+            if target is session:
+                archived.set()
+                await release.wait()
+            await retire(target)
+
+        monkeypatch.setattr(session_manager, "_retire_application_history", hold_archive)
+        archive = asyncio.create_task(session_manager.archive_session(session.id, replace=False))
+
+    try:
+        if archive is not None:
+            await asyncio.wait_for(archived.wait(), 5)
+        refused = await client.post(url, json={"command": "touch started"})
+        assert refused.status_code == (409 if close == "session" else 503), refused.text
+        assert (await client.get(url)).json() == []
+        assert not (wd / "started").exists()
+        assert not bg_task_manager.drain_blockers()
+    finally:
+        release.set()
+        if archive is not None:
+            await archive
+    assert (session_manager.get_session(session.id) is None) is (close == "archive")
+
+
+@pytest.mark.parametrize("app_history", [False, True], ids=["ordinary", "application-history"])
+async def test_rest_bg_startup_registered_before_archive_keeps_original_owner(api_client, monkeypatch, app_history):
+    client, wd = api_client
+    db = session_manager.db
+    agent = await db.get_system_agent()
+    session = await session_manager.create_session(agent["id"], name="original", working_dir=str(wd))
+    await session_manager.interrupt(session.id)
+    if app_history:
+        await db.save_application(
+            app_id="launch-history", name="Launch history", app_dir=str(wd), session_id=session.id,
+            user_id=session.user_id, agent_id=agent["id"], created_at="now", updated_at="now",
+        )
+    create, retire = db.create_bg_task, bg_task_manager.retire_session
+    writing, release, retiring = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    task_ids = []
+
+    async def hold_row(**fields):
+        task_ids.append(fields["task_id"])
+        writing.set()
+        await release.wait()
+        await create(**fields)
+
+    async def observe_retirement(session_id):
+        retiring.set()
+        await retire(session_id)
+
+    monkeypatch.setattr(db, "create_bg_task", hold_row)
+    monkeypatch.setattr(bg_task_manager, "retire_session", observe_retirement)
+    url = f"/api/sessions/{session.id}/bg-tasks"
+    request = asyncio.create_task(client.post(url, json={"command": "touch started"}))
+    archive = None
+    try:
+        await asyncio.wait_for(writing.wait(), 5)
+        assert (await client.get(url)).json() == []
+        archive = asyncio.create_task(session_manager.archive_session(session.id, replace=False))
+        if app_history:
+            await asyncio.wait_for(retiring.wait(), 5)
+        else:
+            await asyncio.wait_for(asyncio.shield(archive), 5)
+        release.set()
+        response = await asyncio.wait_for(request, 5)
+        await asyncio.wait_for(archive, 5)
+        task_id, = task_ids
+        detail_url = f"{url}/{task_id}"
+        if app_history:
+            assert response.status_code == 400, response.text
+            retired = (await client.get(detail_url)).json()
+            assert retired["status"] == "cancelled" and retired["stop_reason"] == "work_cancelled"
+            assert not (wd / "started").exists() and session_manager.get_session(session.id) is None
+            assert await session_manager.source_receipt("bg", f"bg:{task_id}", session_id=session.id) is None
+            assert not bg_task_manager.drain_blockers()
+        else:
+            assert response.status_code == 201 and response.json()["id"] == task_id, response.text
+            async with asyncio.timeout(5):
+                while (receipt := await session_manager.source_receipt("bg", f"bg:{task_id}", session_id=session.id)) is None:
+                    await asyncio.sleep(.01)
+            assert receipt[0] == session.id and receipt[1].accepted
+            assert (await client.get(detail_url)).json()["status"] == "completed"
+            assert (wd / "started").is_file()
+    finally:
+        release.set()
+        if archive is not None:
+            await archive
+        await request
 
 
 # ---------------------------------------------------------------------------

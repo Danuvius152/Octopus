@@ -19,7 +19,7 @@ from server.database import Database
 from server.delegations import DelegationManager
 from server.harness import get_harness
 from server.harness.claude_code import ClaudeDriver
-from server.mcp_identity import revoke_run, scope_is_live, verify
+from server.mcp_identity import close_work, revoke_run, scope_is_live, verify
 from server.sessions import SessionManager
 from server.users import UserManager
 from tests.accounts import create_account
@@ -265,7 +265,14 @@ async def _crash_scenario(directory: Path, mode: str, applied: bool) -> None:
     database.conn.commit = unconfirmed_commit
 
     if mode == "closed":
-        manager.close_admission()
+        submit = manager.start_message
+
+        async def submit_closed_work(session_id, content, **kwargs):
+            if kwargs.get("source") == "delegation":
+                close_work(kwargs["work_id"])
+            return await submit(session_id, content, **kwargs)
+
+        manager.start_message = submit_closed_work
     if mode in {"initial", "terminal", "closed", "cancel", "close"}:
         rec = await delegations.start_delegation(
             parent_session_id=parent.id, agent_name="Worker",

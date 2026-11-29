@@ -25,9 +25,11 @@ from server.agent_manager import AgentError, AgentManager
 from server.config import settings
 from server.connector_manager import ConnectorManager
 from server.database import Database
+from server.delegations import DelegationManager
 from server.main import app
 from server.routers import agents as agents_router
 from server.routers import connectors as connectors_router
+from server.routers import delegations as delegations_router
 from server.session_manager import session_manager
 from server.users import UserManager
 from server.workspace import WorkspaceError, paths_for
@@ -118,6 +120,17 @@ async def two_accounts(tmp_path, monkeypatch):
     await db.close()
     session_manager.sessions.clear()
     session_manager._admission_closed = False
+
+
+@pytest.fixture
+def account_delegations(two_accounts, monkeypatch):
+    manager = DelegationManager()
+    manager.bind(session_mgr=session_manager, db=two_accounts["db"])
+    monkeypatch.setattr(delegations_router, "delegation_manager", manager)
+    try:
+        yield manager
+    finally:
+        manager.shutdown()
 
 
 def _as(token: str) -> dict[str, str]:
@@ -628,6 +641,7 @@ async def test_two_accounts_can_both_have_an_application_called_notes(two_accoun
     assert "already exists" in str(e.value)
 
 
+@pytest.mark.usefixtures("account_delegations")
 @pytest.mark.asyncio
 async def test_vera_cannot_reach_archers_work_through_any_surface(two_accounts):
     """One case per router, because the scoping is per route.
@@ -702,6 +716,11 @@ async def test_vera_cannot_reach_archers_work_through_any_surface(two_accounts):
             f"{method.upper()} {path} answered {res.status_code}: {res.text}"
         )
 
+    continued = await c.post(f"/api/sessions/{sid}/delegations/missing-child/follow-up",
+                             json={"request": "continue the review"}, headers=vera)
+    assert continued.status_code == 404, continued.text
+    assert continued.json()["detail"] == "Parent session is no longer live"
+
     # Multipart, so the body validates and the ownership check is what answers.
     uploaded = await c.post(
         f"/api/sessions/{sid}/attachments",
@@ -730,19 +749,16 @@ async def test_a_session_cannot_be_created_under_someone_elses_agent(two_account
 
 
 @pytest.mark.asyncio
-async def test_an_agent_cannot_delegate_into_another_account(two_accounts):
+async def test_an_agent_cannot_delegate_into_another_account(two_accounts, account_delegations):
     """A name was enough to start a turn in somebody else's workspace, on their
     credential, reporting back into yours."""
-    from server.delegations import delegation_manager
-
     ctx = two_accounts
-    delegation_manager.bind(session_mgr=session_manager, db=ctx["db"])
-    target = await delegation_manager._resolve_target_agent(
+    target = await account_delegations._resolve_target_agent(
         "Archer's agent", ctx["vera"]["user"]["id"]
     )
     assert target is None
     # And it still resolves for the account that owns it.
-    own = await delegation_manager._resolve_target_agent(
+    own = await account_delegations._resolve_target_agent(
         "Archer's agent", ctx["archer"]["user"]["id"]
     )
     assert own is not None and own["id"] == ctx["archer"]["agent"]["id"]

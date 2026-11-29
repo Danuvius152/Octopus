@@ -161,6 +161,7 @@ async def lifespan(app: FastAPI):
             db=db,
             deliver_cb=session_manager.deliver_bg_result,
             broadcast_cb=session_manager._broadcast,
+            session_mgr=session_manager,
         )
         started.add("background")
         await bg_task_manager.start()

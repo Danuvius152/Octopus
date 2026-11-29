@@ -10,13 +10,14 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from server import deps
 from server.agent_manager import AgentManager
 from server.bg_tasks import BgTaskManager
 from server.database import Database
 from server.delegations import DelegationError, DelegationManager
 from server.deps import get_session_manager
 from server.harness import get_harness
-from server.mcp_identity import mint, verify
+from server.mcp_identity import mint, scope_is_live, verify
 from server.sessions import SessionManager
 from server.sessions.runtime_types import SessionMailboxFull
 from tests.accounts import create_account
@@ -39,7 +40,7 @@ async def work_runtime(monkeypatch, tmp_path, short_process_shutdown):
     delegations = DelegationManager()
     delegations.bind(manager, database)
     bg = BgTaskManager()
-    bg.bind(database, manager.deliver_bg_result, manager._broadcast)
+    bg.bind(database, manager.deliver_bg_result, manager._broadcast, session_mgr=manager)
     from server.routers import bg_tasks as bg_router
     from server.routers import delegations as delegation_router
     monkeypatch.setattr(bg_router, "bg_task_manager", bg)
@@ -1195,8 +1196,8 @@ async def test_application_delete_retires_direct_and_completed_delegated_writers
         await asyncio.wait_for(stopping.wait(), 3)
         refused_bg = await manager.work_test_client.post(f"/api/sessions/{sid}/bg-tasks", json={"command": "touch forbidden"})
         refused_delegation = await manager.work_test_client.post(f"/api/sessions/{sid}/delegations", json={"agent_name": "Worker", "request": "new work"})
-        assert refused_bg.status_code == 400 and "closed" in refused_bg.text, refused_bg.text
-        assert refused_delegation.status_code == 409 and "deletion" in refused_delegation.text, refused_delegation.text
+        assert refused_bg.status_code == 409 and "closed" in refused_bg.text, refused_bg.text
+        assert refused_delegation.status_code == 409 and "closed" in refused_delegation.text, refused_delegation.text
         finish_stop.set()
         deleted = await asyncio.wait_for(deletion, 3)
         assert deleted.status_code == 204, deleted.text
@@ -1353,6 +1354,71 @@ async def test_explicit_cancel_stops_owned_bg_and_late_tool_call_is_rejected(wor
         path, headers=headers, json={"command": f"touch {tmp_path}/late"},
     )
     assert not (tmp_path / "late").exists()
+
+
+async def test_bg_archive_during_mcp_account_lookup_refuses_start(work_runtime, monkeypatch, tmp_path):
+    from server.main import app
+    from server.sessions.runtime_types import SessionOwnerUnavailable
+
+    manager, delegations, parent, starts = work_runtime
+    manager.work_test_app.add_exception_handler(SessionOwnerUnavailable, app.exception_handlers[SessionOwnerUnavailable])
+    worker = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held caller")
+    context = await asyncio.wait_for(starts.get(), 5)
+    scope = await wait_live_scope(context)
+    credential = next(entry.credential for entry in context.mcp_servers if entry.key == "bg")
+    session = manager.get_session(worker.delegation_id)
+    checking, release_lookup = asyncio.Event(), asyncio.Event()
+    archived, release_archive = asyncio.Event(), asyncio.Event()
+    available = deps.owner_is_available
+    retire = manager._retire_application_history
+    lookups = 0
+
+    async def hold_account_lookup(user_id):
+        nonlocal lookups
+        lookups += 1
+        # ScopeUser has resolved the account. verify_token has checked the
+        # same run lease and is about to read the account again.
+        if lookups == 2:
+            checking.set()
+            await release_lookup.wait()
+        return await available(user_id)
+
+    async def hold_archive(target):
+        if target is session:
+            archived.set()
+            await release_archive.wait()
+        await retire(target)
+
+    async def unexpected_registration(**fields):
+        pytest.fail(f"Refused BG startup reached task-row creation for {fields['session_id']}")
+
+    monkeypatch.setattr(deps, "owner_is_available", hold_account_lookup)
+    monkeypatch.setattr(manager, "_retire_application_history", hold_archive)
+    monkeypatch.setattr(manager.db, "create_bg_task", unexpected_registration)
+    url = f"/api/sessions/{session.id}/bg-tasks"
+    starting = asyncio.create_task(manager.work_test_client.post(
+        url, json={"command": "touch forbidden"}, headers={"Authorization": f"Bearer {credential}"},
+    ))
+    archive = None
+    try:
+        await asyncio.wait_for(checking.wait(), 5)
+        assert scope_is_live(scope)
+        archive = asyncio.create_task(manager.archive_session(session.id, replace=False))
+        await asyncio.wait_for(archived.wait(), 5)
+        assert session._archive_reservation is not None and not scope_is_live(scope)
+        release_lookup.set()
+        refused = await asyncio.wait_for(starting, 5)
+        assert refused.status_code == 503, refused.text
+        assert await manager.db.list_bg_tasks_for_session(session.id) == []
+        assert not manager.work_test_bg.drain_blockers()
+        assert not (tmp_path / "forbidden").exists()
+    finally:
+        release_lookup.set()
+        release_archive.set()
+        if archive is not None:
+            await archive
+        await starting
+    assert manager.get_session(session.id) is None
 
 
 async def test_cancel_cleans_bg_whose_spawn_returns_after_work_closed(work_runtime, monkeypatch):

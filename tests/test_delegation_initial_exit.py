@@ -157,10 +157,13 @@ async def test_closed_initial_receipt_still_retires_the_existing_relationship(no
     ))
     try:
         child_id = await asyncio.wait_for(checking.get(), 2)
-        runtime.manager.close_admission()
+        child = runtime.delegations.get_delegation(child_id)
+        close_work(child.work_id)
         release.set()
         rec = await asyncio.wait_for(starting, 2)
         assert rec.delegation_id == child_id and rec.state == "cancelled"
+        receipt, = [item for sid, work, item in runtime.receipts if sid == child_id and work == rec.work_id]
+        assert not receipt.accepted
         assert not work_is_open(rec.work_id)
         assert runtime.manager.get_session(child_id) is None
         assert (await runtime.manager.db.get_session_binding(child_id))["archived"]

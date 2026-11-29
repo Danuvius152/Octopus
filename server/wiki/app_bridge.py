@@ -101,10 +101,18 @@ class AppMutation:
         """Own dispatch, receipt interpretation and the original client transfer."""
         self.use = use
         self._dispatched = self._settled = False
-        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
-        use.add_cleanup(client.aclose)
+        client: httpx.AsyncClient | None = None
+
+        async def close_client() -> None:
+            if client is not None:
+                await client.aclose()
+
+        # LIFO cleanup retires the effect before closing the client, even if
+        # construction fails with the original lock and journal already owned.
+        use.add_cleanup(close_client)
         use.add_cleanup(self._retire_effect)
         try:
+            client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
             use.require_running()
             self._dispatched = True
             response = await client.send(request, stream=True)

@@ -62,16 +62,24 @@ including follow-ups that inherit the formal purpose. Claude can keep the same
 process and bearer across requests. Ordinary consultation accepts an optional
 caller request ID.
 
-Dynamic admission converges at `_require_caller`: initial work and
-follow-ups recheck the original caller at their actual boundaries. They retain
-different child-creation, compare-and-set and rollback preconditions. Request
-formatting also resolves file paths with I/O; it is not a shared pure formatter.
-Initial prompt/reference preparation finishes before creating a child, publishing
-its round or registering parent responsibility. File resolution uses `resolve`
-and `stat`: missing files retain a not-found annotation; symlink loops,
-permissions and other resolution failures retain a could-not-resolve annotation,
-including the RuntimeError form on older supported Python versions. A preparation
-failure cannot leave a running round that never submitted input.
+Initial work and follow-ups capture the original parent Session under the caller's
+account. The manager rechecks that instance's independent-work admission, the
+captured tool scope and the original work before the round CAS, including after
+waiting for the parent save lock. The CAS commits the candidate round, applicable
+parent responsibility and any formal review binding. Initial prompt preparation
+resolves file references before creating the child or publishing its round.
+`resolve` and `stat` distinguish missing files from resolution failures such as
+symlink loops or permission errors. The prompt annotates each accordingly.
+
+After file preparation, the final parent check runs synchronously with the child
+`Submit` enqueue. A missing or replaced parent returns 404, an admission conflict
+returns 409, and an archive reservation or unavailable parent Owner returns 503.
+A confirmed parent refusal before enqueue withdraws the initial candidate and its
+parent responsibility or restores the previous follow-up round. Cleanup can retire
+the original empty child or the instance reopened for that follow-up. An enqueue
+that wins the race fixes parent permission for that input. The child Owner then
+settles its own admission and receipt, and eligible return delivery uses the
+original work binding.
 
 After setup publication, a typed `SessionAdmissionClosed`,
 `SessionAdmissionBusy`, `SessionMailboxFull` or `AdmissionIntegrityError` proves
