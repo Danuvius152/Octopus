@@ -11,7 +11,8 @@ for (const [width, colorScheme] of [[1280, "light"], [390, "dark"]] as const) {
     test("shows remaining beside Attach file, readable details and persistent stale state", async ({ page }) => {
       test.setTimeout(15_000);
       const session = { id: "context-browser", agent_id: "context-agent", name: "Context observation",
-        backend: "codex", status: "idle", archived: false, working_dir: "/tmp", created_at: "2026-11-07T00:00:00Z" };
+        backend: "codex", status: "idle", archived: false, can_observe_context: true,
+        working_dir: "/tmp", created_at: "2026-11-07T00:00:00Z" };
       const dispatch = { generation: "context-service", revision: 1, paused: false,
         active_request_id: null, active_operation: null, items: [] };
       let state: ContextState = contextState();

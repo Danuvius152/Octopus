@@ -106,6 +106,40 @@ def test_offline_backend_refuses_real_mode_before_installing_any_substitute(tmp_
     assert "requires OCTOPUS_E2E_MODE=offline" in child.stderr
 
 
+def test_offline_entrypoint_only_allows_the_selected_fake_agy_commands(tmp_path):
+    audit = tmp_path / "audit.jsonl"
+    code = """
+import asyncio, os
+import tests.e2e_backend
+from server.config import settings
+
+async def main():
+    binary = os.environ['OCTOPUS_ANTIGRAVITY_CLI_BINARY']
+    assert binary == settings.antigravity_cli_binary
+    child = await asyncio.create_subprocess_exec(binary, '--version', stdout=asyncio.subprocess.PIPE)
+    stdout, _ = await child.communicate()
+    assert child.returncode == 0 and stdout.strip() == b'1.5.20'
+    try:
+        await asyncio.create_subprocess_exec(binary, '-p', 'disallowed')
+    except RuntimeError as error:
+        assert 'process_dispatch' in str(error)
+    else:
+        raise AssertionError('boundary accepted unlisted agy arguments')
+
+asyncio.run(main())
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "OCTOPUS_E2E_MODE": "offline", "OCTOPUS_E2E_AUDIT_FILE": str(audit)},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert child.returncode == 0, child.stderr
+    assert [json.loads(line) for line in audit.read_text().splitlines()] == [
+        {"kind": "guard_installed"}, {"kind": "offline_ready"}, {"kind": "offline_dispatch"},
+        {"kind": "violation", "reason": "process_dispatch"},
+    ]
+
+
 @pytest.mark.parametrize("backend", ["claude-code", "codex"])
 def test_offline_entrypoint_runs_both_profiles_without_real_cli(tmp_path, backend):
     audit = tmp_path / "audit.jsonl"

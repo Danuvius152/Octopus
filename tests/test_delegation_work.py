@@ -21,7 +21,11 @@ from server.mcp_identity import mint, scope_is_live, verify
 from server.sessions import SessionManager
 from server.sessions.runtime_types import SessionMailboxFull
 from tests.accounts import create_account
-from tests.harness_profiles import process_profile, session_turn_argv
+from tests.harness_profiles import (
+    oneshot_with_builder,
+    process_profile,
+    session_turn_argv,
+)
 from tests.test_delegation_restart_security import wait_live_scope
 
 
@@ -706,7 +710,7 @@ async def test_parent_delete_prevents_research_leaf_spawn_during_authorization(w
             launch.set_result(args)
         return await spawn(*args, **kwargs)
 
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, build_oneshot_argv=leaf_argv))
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, oneshot=oneshot_with_builder(harness.profile, leaf_argv)))
     monkeypatch.setattr(db, "require_run_authority", hold_leaf)
     monkeypatch.setattr(manager, "_close_original_execution", hold_owner)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)

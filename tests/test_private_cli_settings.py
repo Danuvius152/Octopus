@@ -21,6 +21,7 @@ from server.harness import (
 )
 from server.harness.private_settings import PrivateSettings
 from server.harness.run import prepare_spawn
+from tests.harness_profiles import oneshot_with_builder
 
 
 @pytest.fixture
@@ -47,9 +48,11 @@ def settings_harness(tmp_path):
             return [sys.executable, str(script), *args[1:]], kwargs
         return argv
 
+    assert original.oneshot is not None
+    adapter = original.oneshot
     profile = replace(original, binary=sys.executable,
                       build_turn_argv=wrap(original.build_turn_argv),
-                      build_oneshot_argv=wrap(original.build_oneshot_argv))
+                      oneshot=oneshot_with_builder(original, wrap(lambda ctx: adapter.build_argv(ctx, None))))
     return Harness(profile), evidence
 
 
@@ -133,7 +136,8 @@ async def test_oneshot_final_settings_budget_is_configuration_error(settings_har
         await release.wait()
 
     context = OneShotContext(prompt="hello", credential=_credential(), authorize_spawn=authorize)
-    argv, kwargs = harness.profile.build_oneshot_argv(context)
+    assert harness.profile.oneshot is not None
+    argv, kwargs = harness.profile.oneshot.build_argv(context, None)
     kwargs.pop("private_settings")
     argv, kwargs = prepare_spawn(argv, kwargs)
     env = kwargs["env"]
@@ -164,12 +168,13 @@ async def test_oneshot_final_settings_budget_is_configuration_error(settings_har
     if cancel:
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert observed == []
     else:
         with pytest.raises(HarnessOneshotError, match="Combined arguments/environment") as error:
             await task
         assert error.value.code == "configuration"
+        assert observed and all(not path.parent.exists() for path in observed)
     await asyncio.sleep(0)
-    assert observed and all(not path.parent.exists() for path in observed)
     assert "retirement failed" not in caplog.text
 
 

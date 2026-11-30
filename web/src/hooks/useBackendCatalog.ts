@@ -3,11 +3,20 @@ import type { BackendCatalog } from "../api";
 import { accountFetch } from "../lib/accountFetch";
 import { useSessionStore, type BackendCatalogRead } from "../stores/sessionStore";
 
-export function backendLabel(backend: string) {
+export function backendLabel(backend: string, catalog?: BackendCatalog) {
+  if (catalog?.display_name[backend]) return catalog.display_name[backend];
   if (backend === "claude-code") return "Claude Code";
   if (backend === "codex") return "Codex";
+  if (backend === "antigravity-cli") return "Antigravity";
   return backend;
 }
+
+export function usesHostNativeSignIn(backend: string, catalog?: BackendCatalog) {
+  const style = catalog?.credential_style[backend];
+  return style ? style === "host_native" : backend === "antigravity-cli";
+}
+
+export const hostNativeSignIn = "Run agy as the account that runs the Octopus service to sign in.";
 
 function isComplete(catalog: BackendCatalog | null): catalog is BackendCatalog {
   return !!catalog && Array.isArray(catalog.supported) && Array.isArray(catalog.available)
@@ -16,8 +25,16 @@ function isComplete(catalog: BackendCatalog | null): catalog is BackendCatalog {
     && catalog.supported.every((kind) => {
       const models = catalog.models?.[kind];
       const policy = catalog.tool_policy?.[kind];
+      const credentialStyle = catalog.credential_style?.[kind];
+      const canOneshot = catalog.can_oneshot?.[kind];
+      const isolation = catalog.oneshot_isolation?.[kind];
+      const displayName = catalog.display_name?.[kind];
       return typeof kind === "string" && Array.isArray(models) && models.every((model) => typeof model === "string")
-        && typeof policy?.allow === "boolean" && typeof policy?.deny === "boolean";
+        && typeof policy?.allow === "boolean" && typeof policy?.deny === "boolean"
+        && (credentialStyle === "env_secret" || credentialStyle === "home_dir" || credentialStyle === "host_native")
+        && typeof canOneshot === "boolean"
+        && (canOneshot ? isolation === "strict_tool_free" || isolation === "permission_denied_headless" : isolation === null)
+        && typeof displayName === "string" && displayName.trim().length > 0;
     });
 }
 

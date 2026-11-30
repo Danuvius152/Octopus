@@ -1,10 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentFormPage } from "./AgentFormPage";
+import { HarnessPage } from "./HarnessPage";
+import { ModelPickerDialog } from "./ModelPickerDialog";
 import { SidebarAgents } from "./SidebarAgents";
 import { handleWsMessage } from "../hooks/useWebSocket";
-import { useSessionStore, type Agent, type CredentialInfo } from "../stores/sessionStore";
-import { backendCatalogFixture } from "../test-support/backendCatalog";
+import { useSessionStore, type Agent, type CredentialInfo, type SessionInfo } from "../stores/sessionStore";
+import { antigravityCatalogFixture, backendCatalogFixture } from "../test-support/backendCatalog";
 import { deferred } from "../test-support/deferred";
 
 const agent: Agent = {
@@ -110,6 +112,76 @@ it("keeps the saved backend and model when an Agent opens before discovery finis
   expect(screen.getByRole("radio", { name: /Codex.*CLI not detected/ })).toBeChecked();
   expect(screen.getByLabelText("Model")).toHaveValue("saved-model");
   expect(screen.getByLabelText("Default sign-in")).toHaveValue("saved-sign-in");
+});
+
+it("offers uninstalled Antigravity and displays host sign-in where it can be selected", async () => {
+  const fetch = mockApi(async () => Response.json(antigravityCatalogFixture()));
+  useSessionStore.getState().openAgentForm();
+  const formView = render(<AgentFormPage onToggleSidebar={() => {}} />);
+  fireEvent.click(await screen.findByRole("radio", { name: /Antigravity.*CLI not detected/ }));
+  expect(screen.queryByLabelText("Default sign-in")).toBeNull();
+  expect(screen.getByText(/Run agy as the account/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Antigravity agent" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create Agent" }));
+  await waitFor(() => expect(useSessionStore.getState().mainView).toBe("chat"));
+  const post = fetch.mock.calls.find(([, init]) => init?.method === "POST");
+  expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({ backend: "antigravity-cli", credential_id: null });
+  formView.unmount();
+
+  const sidebar = render(<SidebarAgents />);
+  const form = await openSessionSettings();
+  fireEvent.change(form.getByLabelText("Engine"), { target: { value: "antigravity-cli" } });
+  expect(form.getByText(/Run agy as the account/)).toBeVisible();
+  expect(form.queryByLabelText("Credential")).toBeNull();
+  sidebar.unmount();
+
+  const session = { id: "session", name: "Chat", status: "idle", backend: "codex",
+    agent_id: agent.id, configuration_version: 1, has_inputs: true } as SessionInfo;
+  const picker = render(<ModelPickerDialog open onOpenChange={() => {}} session={session} />);
+  fireEvent.click(screen.getByRole("radio", { name: /Antigravity/ }));
+  expect(screen.getByText(/Run agy as the account/)).toBeVisible();
+  expect(screen.queryByLabelText("Sign-in for this conversation")).toBeNull();
+  expect(screen.getByRole("button", { name: "New session with Antigravity" })).toBeVisible();
+  picker.unmount();
+
+  render(<HarnessPage onToggleSidebar={() => {}} />);
+  expect(screen.getByRole("heading", { name: "Antigravity" })).toBeVisible();
+  expect(screen.getByText(/CLI not detected.*Run agy as the account/)).toBeVisible();
+});
+
+it("refreshes Antigravity controls for the selected model and keeps effort while verification is unavailable", async () => {
+  const session = { id: "antigravity-session", name: "Chat", status: "idle", backend: "antigravity-cli",
+    model: "fixture", reasoning_effort: "high", configuration_version: 0, defaults_source: "backend" } as SessionInfo;
+  const reads: URL[] = [];
+  const alternate = deferred<Response>();
+  const models = [{ id: "fixture", name: "Fixture" }, { id: "alternate", name: "Alternate" }];
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    if (url.pathname === "/api/backends") return Response.json(antigravityCatalogFixture());
+    if (url.pathname.endsWith("/models")) {
+      reads.push(url);
+      if (url.searchParams.get("model") === "alternate") return alternate.promise;
+      return Response.json({ models: [{ ...models[0], reasoning_efforts: ["high"], reasoning_effort_labels: { high: "Deep" },
+        reasoning_effort_support: "supported" }, models[1]] });
+    }
+    return Response.json([]);
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(<ModelPickerDialog open onOpenChange={() => {}} session={session} />);
+  expect(await screen.findByRole("option", { name: "Deep" })).toBeInTheDocument();
+  expect(reads.at(-1)?.searchParams.get("session_id")).toBe(session.id);
+  expect(reads.at(-1)?.searchParams.get("model")).toBe("fixture");
+
+  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "alternate" } });
+  await act(async () => alternate.resolve(Response.json({
+    models, reasoning_effort_support: "unknown", catalog_error: "Antigravity could not verify the selected model.",
+  })));
+  expect(reads.at(-1)?.searchParams.get("model")).toBe("alternate");
+  expect(screen.getByLabelText("Model")).toHaveValue("alternate");
+  expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+  expect(screen.getByRole("option", { name: /high.*verification pending/i })).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "" } });
+  expect(screen.getByLabelText("Reasoning effort")).toHaveValue("");
 });
 
 it("keeps inheritance available during failure and sends only a discovered explicit override", async () => {

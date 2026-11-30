@@ -619,10 +619,10 @@ async def test_healthy_database_lock_timeout_rearms_and_same_live_owner_can_admi
     blocked = None
 
     @asynccontextmanager
-    async def short_timeout(*, write=True, timeout=5.0):
+    async def short_timeout(*, write=True, timeout=5.0, **kwargs):
         this_attempt = asyncio.current_task() is blocked
         try:
-            async with transaction(write=write, timeout=.02 if this_attempt else timeout) as tx:
+            async with transaction(write=write, timeout=.02 if this_attempt else timeout, **kwargs) as tx:
                 yield tx
         except TimeoutError:
             if this_attempt:

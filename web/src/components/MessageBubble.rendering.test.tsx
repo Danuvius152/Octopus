@@ -299,3 +299,8 @@ it("keeps unchanged completed Markdown isolated from current output, background 
   expect(screen.getByRole("heading", { name: "Reasoning" })).toBe(original);
   expect(screen.getByRole("cell", { name: "42" })).toBeVisible();
 });
+it("shows Antigravity reasoning alongside ordinary output", () => {
+  render(<MessageBubble sessionId="acp" message={{ role: "assistant", type: "thinking", seq: 2,
+    content: "Checking the available inputs.", tool_input: { provider: "antigravity-cli" } }} />);
+  expect(screen.getByText("Checking the available inputs.")).toBeVisible();
+});

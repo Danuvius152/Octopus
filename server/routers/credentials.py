@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from ..auth import verify_token
+from ..credential_bindings import CredentialBindingError, require_storable_credential
 from ..crypto import encrypt
 from ..database import Database
 from ..deps import ScopeUser, SessionMgr
@@ -78,6 +79,13 @@ def _row_to_info(row: dict) -> CredentialInfo:
     })
 
 
+def _require_credential_write(backend: str) -> None:
+    try:
+        require_storable_credential(backend)
+    except CredentialBindingError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 @router.get("", response_model=list[CredentialInfo])
 async def list_credentials(user_id: ScopeUser = None, _: str = Depends(verify_token)):
     rows = await _require_db().load_credentials(user_id)
@@ -90,6 +98,7 @@ async def create_credential(
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ):
+    _require_credential_write(req.backend.value)
     db = _require_db()
     cid = uuid.uuid4().hex[:12]
     created_at = datetime.now(UTC).isoformat()
@@ -130,6 +139,7 @@ async def _update_credential(
     existing = await db.get_credential(credential_id, user_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="credential not found")
+    _require_credential_write(existing["backend"])
 
     update_kwargs: dict = {}
     if req.label is not None:

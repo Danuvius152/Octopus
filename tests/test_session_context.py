@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from server.routers import agents as agent_routes
 from server.routers.sessions import get_session, get_submission_status
 from server.sessions import SessionManager
 from server.sessions.client_submissions import submit_client_message
+from server.sessions.configuration import configuration_snapshot
 from server.sessions.presentation import session_info
 from server.sessions.runtime_types import SessionOwnerUnavailable
 from tests import native_app_server as native_tests
@@ -68,6 +70,9 @@ async def test_context_commit_rejects_wrong_writer_before_changing_facts(native_
     fields = ("context_state", "claude_session_id", "model")
     stored = next(row for row in await database.load_sessions() if row["id"] == session.id)
     before = (session.context_state, session.claude_session_id, session.model)
+    model = "wrong-writer-model"
+    agent = await database.get_agent(session.agent_id, session.user_id)
+    snapshot = configuration_snapshot(replace(session, model=model), agent)
     try:
         error = RuntimeError if writer == "other-task" else SessionOwnerUnavailable
         with pytest.raises(error):
@@ -77,9 +82,9 @@ async def test_context_commit_rejects_wrong_writer_before_changing_facts(native_
                 await manager._remember_resume_id(session, "wrong-writer-native-id")
             else:
                 await manager._save_session_configuration(session.id, {
-                    "model": "wrong-writer-model", "expected_backend": session.backend,
+                    "model": model, "expected_backend": session.backend,
                     "expected_configuration_version": session.configuration_version,
-                }, session.user_id)
+                }, session.user_id, snapshot=snapshot, preflight_error=None)
         assert (session.context_state, session.claude_session_id, session.model) == before
         after = next(row for row in await database.load_sessions() if row["id"] == session.id)
         assert {field: after[field] for field in fields} == {field: stored[field] for field in fields}
@@ -89,11 +94,15 @@ async def test_context_commit_rejects_wrong_writer_before_changing_facts(native_
 
 @pytest.mark.parametrize("fields", [{"model": "ownerless-model"}, {"name": "Ownerless unchanged context"}])
 async def test_configuration_alignment_without_owner_does_not_install_one(native_runtime, fields):
-    manager, _, session, _, starts, _ = native_runtime
+    manager, database, session, _, starts, _ = native_runtime
     assert not manager._session_owners
+    snapshot = None
+    if "model" in fields:
+        agent = await database.get_agent(session.agent_id, session.user_id)
+        snapshot = configuration_snapshot(replace(session, model=fields["model"]), agent)
     await manager._save_session_configuration(session.id, {
         **fields, "expected_backend": session.backend, "expected_configuration_version": session.configuration_version,
-    }, session.user_id)
+    }, session.user_id, snapshot=snapshot, preflight_error=None)
     detail = await get_session(manager, session.id, user_id=session.user_id)
     if "model" in fields:
         assert detail.context_state.validity == "stale" and detail.model == fields["model"]

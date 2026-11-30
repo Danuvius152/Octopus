@@ -12,6 +12,7 @@ export interface TurnOutcome {
   final_answer?: components["schemas"]["FinalAnswerRef"] | null;
   native_status?: "completed" | "failed" | "interrupted" | null;
   compact?: components["schemas"]["CompactResult"] | null;
+  ticket_supplement?: "adopted" | "not_applied";
   recording_integrity?: "complete" | "incomplete";
   recording_issues?: Record<string, number>;
   recording_locations?: Record<string, unknown>[];
@@ -57,6 +58,9 @@ export function normalizeMessage(message: MessageInput): Message {
       final_answer: data.final_answer as TurnOutcome["final_answer"],
       native_status: data.native_status as TurnOutcome["native_status"],
       compact: data.compact as TurnOutcome["compact"],
+      ticket_supplement: valid && data.operation !== "compact" &&
+        (data.ticket_supplement === "not_applied" || data.ticket_supplement === "adopted" && data.status === "success")
+        ? data.ticket_supplement : undefined,
       recording_integrity: data.recording_integrity as TurnOutcome["recording_integrity"],
       recording_issues: data.recording_issues as TurnOutcome["recording_issues"],
       recording_locations: Array.isArray(data.recording_locations)
@@ -82,8 +86,19 @@ export function normalizeMessage(message: MessageInput): Message {
 export function presentOutcome(message: Message) {
   const outcome = normalizeMessage(message).outcome!;
   const labels = { success: "Done", failed: "Failed", interrupted: "Interrupted", unknown: "Ended · outcome not recorded" };
-  const compactLabel = outcome.status === "success" ? outcome.compact?.effect === "not_applied" ? "No compaction needed" : "Context compacted"
-    : outcome.status === "interrupted" ? "Compaction interrupted" : outcome.status === "unknown" ? "Compaction result unknown" : "Compaction failed";
+  const compactEffect = outcome.compact?.effect;
+  let compactSuccessLabel = "Compaction effect unknown";
+  if (compactEffect === "applied") compactSuccessLabel = "Context compacted";
+  else if (compactEffect === "not_applied") compactSuccessLabel = "No compaction needed";
+  else if (compactEffect === "unknown" && outcome.compact?.command_completed === true) {
+    compactSuccessLabel = "Compaction command completed. Effect not reported.";
+  }
+  const compactLabels = {
+    success: compactSuccessLabel,
+    failed: "Compaction failed",
+    interrupted: "Compaction interrupted",
+    unknown: "Compaction result unknown",
+  };
   const compactReason = outcome.compact?.reason;
   const compactNote = outcome.compact?.effect === "applied" ? "Native history was compacted. Chat messages are preserved."
     : outcome.compact?.effect === "unknown" ? "Native history changes could not be confirmed. This operation will not be replayed automatically."
@@ -104,7 +119,9 @@ export function presentOutcome(message: Message) {
   }
   const primary = [outcome.message, recordingNote && !outcome.message?.includes(recordingNote) ? recordingNote : undefined]
     .filter(Boolean).join(" ");
-  return { outcome, label: outcome.operation === "compact" ? compactLabel : labels[outcome.status],
+  const supplement = outcome.ticket_supplement === "adopted" ? "已纳入后续批次范围"
+    : outcome.ticket_supplement === "not_applied" ? "补充未纳入" : undefined;
+  return { outcome, label: outcome.operation === "compact" ? compactLabels[outcome.status] : labels[outcome.status], supplement,
     primary: outcome.operation === "compact" ? [primary,
       compactReason && !outcome.message?.includes(compactReason) ? compactReason : undefined,
       compactNote].filter(Boolean).join(" ") : primary };

@@ -47,6 +47,7 @@ from .private_settings import PrivateSettings
 from .profile import (
     EventParser,
     McpServerEntry,
+    OneshotAdapter,
     OneShotContext,
     ParseOutput,
     RuntimeProfile,
@@ -67,7 +68,8 @@ _EFFORTS = ("low", "medium", "high", "xhigh", "max")
 def model_settings(credential: HarnessCredential | None) -> ModelSettings:
     """Advertise CLI request levels; aliases may target third-party models."""
     return ModelSettings(
-        models=[ModelOption(id=name, name=name, reasoning_efforts=list(_EFFORTS))
+        models=[ModelOption(id=name, name=name, reasoning_efforts=list(_EFFORTS),
+                            reasoning_effort_support="supported", service_tier_support="unsupported")
                 for name in ("opus", "sonnet", "haiku")],
         reasoning_efforts=list(_EFFORTS),
     )
@@ -1279,8 +1281,8 @@ CLAUDE_CODE = RuntimeProfile(
     can_continue=True,
     build_turn_argv=build_turn_argv,
     new_event_parser=ClaudeEventParser,
-    build_oneshot_argv=build_oneshot_argv,
-    parse_oneshot_stdout=parse_oneshot_stdout,
+    oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
+    display_name="Claude Code",
     # Claude has native memory (auto-injects MEMORY.md); we point it at the
     # canonical per-agent dir via CLAUDE_COWORK_MEMORY_PATH_OVERRIDE in
     # build_turn_argv, so no system-prompt blurb is needed.

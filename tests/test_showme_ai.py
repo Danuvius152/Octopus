@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from server.harness.profile import PARSER_TEXT
 from server.showme_ai import (
     _bare_path_fallback,
     _format_messages,
@@ -78,6 +79,31 @@ async def test_clarification_message_passes_through():
     result = await _run(harness, session_name=None)
     assert result.path is None
     assert result.message == "Which file do you mean?"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("injected", [False, True])
+async def test_showme_parser_receives_structured_acp_paths(injected):
+    harness = FakeHarness('{"path":"docs/plan.md"}')
+    result = await _run(harness, messages=[
+        {"type": "tool_use", "tool_name": "read_file", "tool_input": {
+            "Path": "/reports/draft.md", "_acp": {"kind": "read", "status": "pending"},
+        }},
+        {"type": "tool_result", "tool_name": "read_file", "tool_input": {"_acp": {
+            "kind": "read", "status": "completed", "locations": [{"path": "/reports/final.md"}],
+        }}, "content": "file contents are not a path claim"},
+        {"type": "tool_progress", "tool_name": "edit_file", "tool_input": {"_acp": {
+            "kind": "edit", "status": "in_progress", "locations": [{"path": "/reports/unfinished.txt"}],
+        }}, "content": "progress details stay in the transcript"},
+    ], **({"runner": harness.run_oneshot} if injected else {}))
+    assert result.path == "docs/plan.md"
+    ctx, = harness.calls
+    assert ctx.accepted_isolations == PARSER_TEXT
+    assert "Assistant used read_file with path='/reports/draft.md'" in ctx.prompt
+    assert "Assistant used read_file with path='/reports/final.md'" in ctx.prompt
+    assert "Assistant used edit_file with path='/reports/unfinished.txt'" in ctx.prompt
+    assert "file contents" not in ctx.prompt
+    assert "progress details" not in ctx.prompt
 
 
 # --- prompt includes double-check instruction ---

@@ -94,7 +94,8 @@ it.each([[200, false], [400, false], [200, true], [400, true]] as const)(
       { id: "original-model", name: "Original Model" },
       { id: "old-model", name: "Old Model" },
       { id: "new-model", name: "New Model" },
-    ].map((model) => ({ ...model, reasoning_efforts: reasoningEfforts, service_tiers: serviceTiers })),
+    ].map((model) => ({ ...model, reasoning_efforts: reasoningEfforts, service_tiers: serviceTiers,
+      reasoning_effort_support: "supported" as const, service_tier_support: "supported" as const })),
     reasoning_efforts: reasoningEfforts, service_tiers: serviceTiers,
   } satisfies ModelSettings;
   let saved: SessionInfo = selected;

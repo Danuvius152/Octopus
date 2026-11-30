@@ -64,10 +64,10 @@ class _HistoryDriver(RunDriver):
                       before_write: Callable[[str], Awaitable[None]] | None = None) -> dict[str, Any]:
         assert self._io is not None
         with self._rpc.request(method, params) as request:
-            await self._io.authorize_input()
             if before_write is not None:
+                await self._io.authorize_input()
                 await before_write(request.identifier)
-            await self._io.write_control(request.data)
+            await self._io.write_authorized_control(request.data)
             async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
                 return await request.response
 

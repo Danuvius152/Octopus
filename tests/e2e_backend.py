@@ -1,10 +1,13 @@
 """Explicit offline-only ASGI entrypoint. Never imported by the real bucket."""
 
 import asyncio
+import atexit
 import json
 import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from starlette.routing import Mount
 
@@ -13,11 +16,20 @@ from tests.e2e_boundary import OFFLINE_ARGV, install
 if os.environ.get("OCTOPUS_E2E_MODE") != "offline":
     raise RuntimeError("The offline E2E backend requires OCTOPUS_E2E_MODE=offline")
 
-record = install(Path(os.environ["OCTOPUS_E2E_AUDIT_FILE"]))
+audit_path = Path(os.environ["OCTOPUS_E2E_AUDIT_FILE"]).resolve()
+fixtures = Path(__file__).with_name("_fixtures").resolve()
+with NamedTemporaryFile(mode="w", dir=audit_path.parent, prefix=audit_path.stem + "-", suffix=".agy", delete=False) as launcher:
+    agy_binary = Path(launcher.name)
+    launcher.write(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(fixtures)!r})\n"
+                   "from fake_agy import main\nmain(offline_ui=True)\n")
+agy_binary.chmod(0o700)
+atexit.register(agy_binary.unlink, missing_ok=True)
+os.environ["OCTOPUS_ANTIGRAVITY_CLI_BINARY"] = str(agy_binary)
+record = install(audit_path, agy_binary=agy_binary)
 
 # The guard is active before the app, lifespan or harness registry is imported.
 from server import fork_git, fork_helpers
-from server.harness import all_backends, get_harness
+from server.harness import OneshotAdapter, all_backends, get_harness
 from server.harness.claude_code import CLAUDE_CODE
 from server.harness.driver import ArgvDriver
 from tests.harness_profiles import process_profile
@@ -53,13 +65,14 @@ fork_helpers._git = offline_git
 
 
 for backend in all_backends():
+    if backend == "antigravity-cli":
+        continue
     harness = get_harness(backend)
     harness.profile = process_profile(
         harness.profile,
         binary=OFFLINE_ARGV[0],
         build_turn_argv=offline_argv,
-        build_oneshot_argv=offline_oneshot_argv,
-        parse_oneshot_stdout=str.strip,
+        oneshot=OneshotAdapter.strict(offline_oneshot_argv, str.strip),
         new_event_parser=CLAUDE_CODE.new_event_parser,
         new_driver=ArgvDriver,
         premature_exit_recovery=False,

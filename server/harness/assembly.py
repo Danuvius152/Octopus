@@ -41,6 +41,8 @@ def assemble_turn(
         session_id=config.session_id, user_id=config.user_id, wiki_task_id=wiki_scope_id,
         run_lease_id=run_lease_id, work_id=work_id,
     )
+    if profile.web is None:
+        mcp_servers = [server for server in mcp_servers if server.key != "research"]
     system_prompt = compose_system_prompt(
         config.system_prompt, profile.tools_prompt, config.connectors,
         memory_dir=config.memory_dir, inject_memory=profile.injects_memory_prompt,
@@ -224,7 +226,7 @@ def _http_entries(
         n for n in _BUILTIN_MODULES if n in mcp_servers
     ]
     entries = [entry(n, n) for n in names]
-    if wiki_task_id:
+    if wiki_task_id and "wiki" not in names:
         entries.append(entry("wiki", "wiki"))
     for connector, installation in connectors:
         entries.append(

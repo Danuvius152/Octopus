@@ -126,20 +126,22 @@ async def finish_batch(ctx: Context) -> dict[str, str]:
 
 
 @mcp.tool(name="limit_ticket_batch")
-async def limit_batch(message: str, ctx: Context) -> dict[str, str]:
+async def limit_batch(message: str, ctx: Context, input_id: str | None = None) -> dict[str, Any]:
     """Apply a human instruction to finish acceptance of this ticket and stop.
 
     Pass the exact current human message before acting on it. This applies an
     instruction to keep this ticket's pending review while closing the batch to
     later tickets. A different task or a question about scope is separate work.
     Use finish_ticket_batch after recording the current ticket's acceptance.
+    If the text matches multiple inputs, pass the intended input_id from the returned candidates.
+    If registered with pending_confirmation, tell the user 已登记，等待本轮确认 and end this turn.
     """
     manager, scope = _ticket_runtime(ctx)
-    return await limit_ticket_batch(manager, scope, message)
+    return await limit_ticket_batch(manager, scope, message, input_id=input_id)
 
 
 @mcp.tool(name="adopt_ticket_batch_update")
-async def adopt_batch_update(message: str, ctx: Context, progress_only: bool = False) -> dict[str, str]:
+async def adopt_batch_update(message: str, ctx: Context, progress_only: bool = False, input_id: str | None = None) -> dict[str, Any]:
     """Keep a queued human input within the active ticket batch.
 
     Pass the exact current human message. Set progress_only only for a pure status
@@ -148,9 +150,11 @@ async def adopt_batch_update(message: str, ctx: Context, progress_only: bool = F
     Leave progress_only false for a supplement and adopt it before acting on its
     requirements. Treat a separate task as a new request. Use limit_ticket_batch
     when the user directs you to stop after accepting the current ticket.
+    An optional input_id binds the verbatim supplement. If registered with pending_confirmation,
+    answer a pure progress question now. For a supplement, tell the user 已登记，等待本轮确认 and end the turn.
     """
     manager, scope = _ticket_runtime(ctx)
-    return await adopt_ticket_batch_update(manager, scope, message, progress_only=progress_only)
+    return await adopt_ticket_batch_update(manager, scope, message, progress_only=progress_only, input_id=input_id)
 
 
 @mcp.tool(name="handoff")
@@ -180,8 +184,9 @@ async def handoff(handoff_id: str, ctx: Context, pointers: HandoffPointers | Non
     the old selection. Leave unclear or expired clauses in their original ticket.
     Keep the request_id and message even if carry is empty.
     End the current turn after registration. To check progress or reconcile a lost
-    receipt, pass only the same ID. In the new Claude execution this waits briefly
-    for the matching native record. Only started confirms the new history received input.
+    receipt, pass only the same ID. Claude waits briefly for the matching native record.
+    Antigravity can return started while native_delivery_state is unknown. The new ticket
+    can continue its own work. Automatic returns still require native delivery and successful completion.
     If a confirmed inline update withdraws the handoff, revisit acceptance and
     register the updated decision under a new ID. The old ID retains its receipt.
     """

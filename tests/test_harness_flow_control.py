@@ -16,6 +16,7 @@ from server.harness import (
     EventParser,
     Harness,
     HarnessEvent,
+    OneshotAdapter,
     ParseOutput,
     RuntimeProfile,
 )
@@ -44,8 +45,7 @@ def _profile(script: Path, *arguments: Path | str) -> RuntimeProfile:
             {"cwd": context.working_dir},
         ),
         new_event_parser=_Parser,
-        build_oneshot_argv=lambda context: ([sys.executable], {}),
-        parse_oneshot_stdout=lambda stdout: stdout,
+        oneshot=OneshotAdapter.strict(lambda context: ([sys.executable], {}), lambda stdout: stdout),
     )
 
 

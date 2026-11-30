@@ -151,19 +151,40 @@ Agent requires a successful catalog read and uses the deployment preference
 until the user chooses an engine. An existing Agent's saved engine remains
 visible during a failed read, and the form can still save other changes.
 
-The new session form shows the owning Agent's engine as the inherited choice and
-offers detected engines as explicit overrides. Inheritance stays available while
-discovery is pending or has failed. Switching between inheritance and an override
+The new session form shows the owning Agent's engine as the inherited choice.
+It lists detected engines and shows Antigravity with its installation status.
+Saving an explicit override requires a detected engine. Inheritance stays
+available while discovery is pending or has failed. Switching between inheritance and an override
 for the same engine keeps the selected credential. If an Agent update changes
 the inherited engine, an incompatible selection stays visible and blocks
 submission. The user can choose a compatible credential or switch to the engine
 that matches the existing selection and keep that credential. A different
 engine offers that engine's host sign-in and its compatible stored credentials.
+Antigravity uses the service OS account's native `agy` login. Its Agent and
+session settings have no credential picker, and saved configurations carry a
+null credential ID. A registered Antigravity configuration can be retained when
+the host lacks the binary or a login.
 
 `GET /api/backends/{backend}/models` requires authentication and account scope.
 An optional `credential_id` must belong to the caller and match the backend.
 The harness reads only model metadata from the effective credential's runtime
 home, using the same fallback to the host login as an actual invocation.
+
+Antigravity combines candidates from `agy --output-format json models` with
+the native ACP configuration snapshot. The latter establishes each supported
+control and available value for the model under validation. A missing candidate
+value stays unverified until the ACP snapshot resolves it. A failed probe
+keeps the editor draft and allows a retry. Clearing model or effort overrides
+restores the effective default for the captured configuration, including on
+resume. The native subscription tier is account metadata and does not
+populate the session speed control.
+
+Antigravity model discovery runs outside the configuration lock and the
+SessionOwner event loop. The short save then rechecks the stored version and
+the effective model, effort, speed and credential inputs, including inherited
+Agent defaults. A concurrent change returns a conflict and preserves the
+draft. Before sending a prompt the run checks the native options on its own
+connection against the captured settings.
 
 Codex reads its own `models_cache.json` and the model/effort defaults from
 `config.toml`; the response exposes no file paths, tokens or arbitrary config
@@ -249,6 +270,9 @@ thread/turn和观察序号；独立revision表达完整替换顺序，binding re
 仍是原生运行时样本的唯一持久写者，纯读不制造revision或采样时间，历史诊断读取
 不依赖其命令推进。
 
+聊天和归档详情按会话的 `can_observe_context` 展示表盘。Antigravity 的 usage
+更新尚无经验证的当前根窗口口径，表盘保持关闭。
+
 Codex App Server使用精确绑定根turn的`last.totalTokens`和同通知有效window，
 排除child、旧turn/连接、resume replay和重复通知，不将累计total作为采样序号。
 观测不累加、不估算聊天字符、不更新业务活动时钟。缺窗口时只保留实际用量，
@@ -312,9 +336,10 @@ unarchive先对齐；fork沿新会话/原生身份建立自己的适用范围，
 ## Verification
 
 Backend coverage checks independent inheritance, validation, metadata redaction,
-credential ownership, persistence, archived restore and fork inheritance. A
-configuration regression orders saves at the actual lock-acquisition boundary;
-queued, captured and retried requests use the expected complete settings.
+credential ownership, persistence, archived restore and fork inheritance.
+Configuration regressions cover save ordering at the lock boundary and refusal
+when inherited settings change during out-of-lock validation. Queued, captured
+and retried requests use the complete settings selected for each request.
 Spawn and initial-frame regressions revoke the captured credential before its
 actual effect. Frontend tests cover effort-only requests, model-specific choices,
 rejection messages, combined credential/effort repair and concurrent store

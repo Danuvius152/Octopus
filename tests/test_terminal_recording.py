@@ -324,8 +324,9 @@ async def test_committed_outcome_survives_failure_and_duplicate_input_observatio
     record, projection, broadcast = database.record_terminal, database.message_sequence_state, manager._broadcast
 
     async def record_original(**kwargs):
-        await record(**kwargs)
+        terminal = await record(**kwargs)
         committed.set()
+        return terminal
 
     async def fail_projection(session_id):
         if committed.is_set():

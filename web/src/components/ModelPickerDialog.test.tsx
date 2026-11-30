@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ModelPickerDialog } from "./ModelPickerDialog";
+import { ChatSessionHeading } from "./ChatSessionHeading";
 import { sessions } from "../lib/sessionList";
 import { useSessionStore, type Agent, type CredentialInfo, type SessionInfo } from "../stores/sessionStore";
 import { deferred } from "../test-support/deferred";
-import { backendCatalogFixture } from "../test-support/backendCatalog";
+import { antigravityCatalogFixture, backendCatalogFixture } from "../test-support/backendCatalog";
 
 const session = {
   id: "session1", name: "Existing", working_dir: "/tmp", created_at: "2026-10-11",
@@ -37,6 +38,73 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it.each([false, true])("refreshes Antigravity Agent defaults on a conflict with a delayed Agent event (before HTTP: %s)", async (eventFirst) => {
+  const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "agent" as const, model: null };
+  const old = { id: "agent1", name: "Saved assistant", backend: "antigravity-cli", model: "model-a",
+    reasoning_effort: "low", updated_at: "2026-10-11T00:00:00Z" } as Agent;
+  const delayed = { ...old, updated_at: "2026-10-11T00:00:01Z" };
+  const current = { ...old, model: "model-b", reasoning_effort: "high", updated_at: "2026-10-11T00:00:02Z" };
+  useSessionStore.setState({ sessions: [opened], agents: [old],
+    backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+  const agentRead = deferred<Response>();
+  const modelReads: Array<string | null> = [];
+  let saves = 0;
+  fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input), window.location.origin);
+    if (init?.method === "PATCH") {
+      saves += 1;
+      return json({ detail: { code: "configuration_version_conflict" } }, 409);
+    }
+    if (url.pathname === "/api/agents/agent1") return agentRead.promise;
+    if (url.pathname.endsWith("/info")) return json(opened);
+    modelReads.push(url.searchParams.get("model"));
+    return json(catalog);
+  });
+  const show = (open: boolean) => <>
+    <ChatSessionHeading session={opened} connected onOpenModel={() => {}} onToggleSidebar={() => {}} />
+    <ModelPickerDialog session={opened} open={open} onOpenChange={vi.fn()} />
+  </>;
+  const view = render(show(true));
+  const effort = await screen.findByLabelText("Reasoning effort");
+  await waitFor(() => expect(effort).toBeEnabled());
+  fireEvent.change(effort, { target: { value: "high" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/agent1"))).toBeTruthy());
+  expect(saves).toBe(1);
+  expect(screen.queryByText("Current saved settings")).not.toBeInTheDocument();
+  if (eventFirst) await act(async () => useSessionStore.getState().upsertAgent(delayed));
+  await act(async () => agentRead.resolve(json(current)));
+  expect(await screen.findByText("Current saved settings")).toBeVisible();
+  expect(screen.getByText("Agent default (model-b)", { selector: "dd" })).toBeVisible();
+  expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+  await waitFor(() => expect(modelReads).toContain("model-b"));
+  expect(useSessionStore.getState().agents[0].model).toBe("model-b");
+  if (!eventFirst) await act(async () => useSessionStore.getState().upsertAgent(delayed));
+  view.rerender(show(false));
+  expect(screen.getByRole("button", { name: /Conversation settings: .*model-b.*high/ })).toBeVisible();
+  view.rerender(show(true));
+  await waitFor(() => expect(screen.getByLabelText("Model")).toHaveDisplayValue("Agent default (Model B)"));
+});
+
+it("keeps an Antigravity selection pending until the provider confirms the target", async () => {
+  const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "backend" as const };
+  useSessionStore.setState({ sessions: [opened], backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+  fetchMock.mockImplementation(async (input: unknown) => {
+    const url = new URL(String(input), window.location.origin);
+    const verified = url.searchParams.get("model") !== "model-b";
+    return json({ ...catalog, models_verified: true, selected_model_verified: verified,
+      catalog_error: verified ? null : "Antigravity could not verify the selected model." });
+  });
+  render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />);
+  const model = await screen.findByLabelText("Model");
+  await waitFor(() => expect(model).toBeEnabled());
+  fireEvent.change(model, { target: { value: "model-b" } });
+  expect(await screen.findByText("Model verification is pending.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+  fireEvent.change(model, { target: { value: "" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled());
+});
 
 it("defaults to Normal and changes only speed while retaining the conversation", async () => {
   const close = vi.fn();

@@ -58,6 +58,12 @@ class EventsMixin(SessionManagerBase):
                 tool_use_id=event.tool_use_id,
                 runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata) if event.runtime_metadata else None,
             )
+        if event.type == "tool_progress" and event.runtime_metadata:
+            return MessageContent(
+                role=MessageRole.tool, type="tool_progress", tool_name=event.tool_name,
+                tool_input=event.tool_input, tool_use_id=event.tool_use_id,
+                runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata),
+            )
         if event.type == "tool_result":
             return MessageContent(
                 role=MessageRole.tool,
@@ -150,8 +156,9 @@ class EventsMixin(SessionManagerBase):
                 **({"runtime_metadata": event.runtime_metadata} if event.runtime_metadata else {}),
             }
         if event.type == "thinking":
-            # We persist thinking but don't broadcast it by default — the
-            # UI doesn't render it today.
+            if event.tool_input and event.tool_input.get("provider") == "antigravity-cli":
+                return {"type": "assistant_thinking", "session_id": session_id,
+                        "content": event.content, "tool_input": event.tool_input}
             return None
         if event.type == "tool_use":
             return {

@@ -13,6 +13,55 @@ from typing import Any
 from ..models import NativeSource, RuntimeMetadata
 from .events import HarnessEvent, SubagentUpdate
 
+ACP_FILE_KINDS = ("edit", "delete", "move")
+ACP_READ_ONLY_KINDS = ("read", "search", "think")
+
+
+def acp_file_path_groups(fields: dict[str, Any]) -> tuple[tuple[str | None, ...], tuple[str | None, ...]]:
+    """Read path claims only from ACP locations and diff blocks."""
+    def path(item: Any) -> str | None:
+        value = item.get("path") if isinstance(item, dict) else None
+        return value if isinstance(value, str) and value else None
+
+    locations = fields.get("locations", [])
+    content = fields.get("content", [])
+    return (
+        tuple(map(path, locations)) if isinstance(locations, list) else (None,),
+        tuple(path(item) for item in content if isinstance(item, dict) and item.get("type") == "diff")
+        if isinstance(content, list) else (None,),
+    )
+
+
+def recorded_acp_tool_metadata(message: dict[str, Any]) -> dict[str, Any]:
+    tool_input = message.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return {}
+    value = tool_input.get("_acp")
+    if isinstance(value, dict):
+        return value
+    if message.get("type") == "tool_result":
+        # Earlier ACP tool results stored these fields directly. They can
+        # disclose paths but lack authoritative producer observations.
+        return {key: tool_input[key] for key in ("kind", "locations", "content") if key in tool_input}
+    return {}
+
+
+def recorded_acp_file_paths(message: dict[str, Any], *, include_reads: bool = False) -> list[str]:
+    """Expose ACP path claims for disclosure and optional read context."""
+    fields = recorded_acp_tool_metadata(message)
+    kind = fields.get("kind")
+    if kind not in ACP_FILE_KINDS and not (include_reads and kind == "read"):
+        return []
+    locations, diffs = acp_file_path_groups(fields)
+    observed = fields.get("observed_paths")
+    paths = [path for path in observed if isinstance(path, str) and path] if isinstance(observed, list) else []
+    paths.extend(path for path in (*locations, *diffs) if path is not None)
+    if not paths and message.get("type") == "tool_use":
+        raw = message["tool_input"]
+        paths.extend(raw[key] for key in ("Path", "path", "file_path")
+                     if isinstance(raw.get(key), str) and raw[key])
+    return list(dict.fromkeys(paths))
+
 
 def recorded_file_change_paths(message: dict[str, Any], *, successful_only: bool = False) -> list[str]:
     """Read saved native patch facts, including a completion without a start.

@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 from ..config import settings
+from ..harness.antigravity import ordinary_binary as antigravity_binary
 from ..harness.run import _which_with_fallback
 from . import Sample, sample
 
@@ -112,6 +113,8 @@ def collect() -> list[Sample]:
     codex_paths = {configured_path, *([os.path.realpath(codex_path)] if codex_path else [])}
     claude_path = _which_with_fallback("claude")
     claude_path = os.path.realpath(claude_path) if claude_path else None
+    agy_binary = antigravity_binary()
+    agy_path = os.path.realpath(_which_with_fallback(agy_binary) or agy_binary)
     for entry in _PROC.iterdir():
         if not entry.name.isdigit():
             continue
@@ -138,7 +141,9 @@ def collect() -> list[Sample]:
         command = argv[command_index] if len(argv) > command_index else None
         codex = cli_entry in codex_paths or not script and base == "codex"
         claude = cli_entry == claude_path or not script and base == "claude"
-        if (codex and command in ("app-server", "exec")) or (claude and command == "--print"):
+        agy = cli_entry == agy_path or not script and base == "agy"
+        if ((codex and command in ("app-server", "exec")) or (claude and command == "--print")
+                or (agy and command in ("acp", "--worker"))):
             if _is_descendant(entry.name, own):
                 engines += 1
                 pss = _pss_kb(entry.name)

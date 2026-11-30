@@ -26,6 +26,7 @@ from .login import LoginDriver, LoginMethod
 from .profile import (
     EventParser,
     McpServerEntry,
+    OneshotAdapter,
     OneShotContext,
     ParseOutput,
     RuntimeProfile,
@@ -55,6 +56,7 @@ __all__ = [
     "TurnContext",
     "WebCapability",
     "OneShotContext",
+    "OneshotAdapter",
     "McpServerEntry",
     "EventParser",
     "ParseOutput",
@@ -79,3 +81,7 @@ from . import (
     claude_code,  # noqa: E402,F401  (registers the claude-code harness)
     codex,  # noqa: E402,F401  (registers the codex harness)
 )
+
+# Keep the established catalog order when adding the third profile.
+# isort: split
+from . import antigravity  # noqa: E402,F401

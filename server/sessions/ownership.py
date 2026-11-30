@@ -82,7 +82,7 @@ class OwnershipMixin(SessionManagerBase):
         session._dispatch_paused = True
         session._steer_open = False
         error = SessionOwnerUnavailable("Session owner failed; retained input requires review")
-        owner.runtime.end_completions()
+        ended_inputs = owner.runtime.end_completions()
         for question in session._questions.values():
             if question.state == "pending":
                 question.state = "closed"
@@ -106,7 +106,7 @@ class OwnershipMixin(SessionManagerBase):
         logger.error("Session owner failed session=%s error=%s\n%s", session.id, type(cause).__name__, detail)
         owner.resource_cleanup = asyncio.create_task(self._retire_failed_owner(owner), name=f"owner-resources-{session.id}")
         self._own_task(owner.resource_cleanup)
-        owner.cleanup = asyncio.create_task(self._cleanup_failed_owner(owner), name=f"owner-cleanup-{session.id}")
+        owner.cleanup = asyncio.create_task(self._cleanup_failed_owner(owner, ended_inputs), name=f"owner-cleanup-{session.id}")
         self._own_task(owner.cleanup)
 
     def _session_removed(self, session: Session) -> None:
@@ -170,17 +170,24 @@ class OwnershipMixin(SessionManagerBase):
         # Failure admission stays closed; releasing the original claim does
         # not create a writer or discard any unconfirmed resource.
 
-    async def _cleanup_failed_owner(self, owner: SessionOwner) -> None:
+    async def _cleanup_failed_owner(self, owner: SessionOwner, ended_inputs: tuple[str, ...]) -> None:
         # Resource uncertainty already has the fatal deadline above. Slow
         # subscribers instead remain owned by external publication drain;
         # they must not turn confirmed retirement into a resource failure.
         assert owner.resource_cleanup is not None
-        await asyncio.shield(owner.resource_cleanup)
+        session = owner.session
+        final_event = None
         try:
+            await asyncio.shield(owner.resource_cleanup)
+            if await owner.runtime.record_ended_native_steers(ended_inputs):
+                final_event = owner.manager._dispatch_event(session)
             operation = owner.runtime._auto_archive_operation
             if operation is not None:
                 await asyncio.shield(operation)
         finally:
+            owner.runtime.finish_unconfirmed_ended_steer(ended_inputs)
+            if final_event is not None:
+                owner.publisher.seal_with_final(final_event, session.user_id)
             await owner.publisher.close()
 
     async def close_session_owners(self) -> None:

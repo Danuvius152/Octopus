@@ -24,7 +24,7 @@ from ..config import settings
 from ..credential_bindings import validate_credential_binding
 from ..db.applications import ApplicationDeleting, application_deletion_blocks_session
 from ..db.base import DatabaseBusy
-from ..db.sessions import prepare_imported_message_rows
+from ..db.sessions import prepare_imported_message_rows, transcript_result_content
 from ..db.users import owner_is_available as owner_is_available_in_transaction
 from ..fork_git import WorktreeChanged, require_rewind_worktree
 from ..harness import get_harness, model_settings
@@ -54,7 +54,12 @@ from .base import (
     resolve_working_dir,
     rewind_restore_marker,
 )
-from .configuration import validate_session_settings, validate_session_tool_policy
+from .configuration import (
+    SessionConfigurationConflict,
+    configuration_snapshot,
+    validate_session_settings,
+    validate_session_tool_policy,
+)
 from .handoff import TICKET_BATCH_RETURN_STATES
 from .owner import SessionOwner, SessionOwnerUnavailable
 from .owner_runtime import (
@@ -80,13 +85,15 @@ _IMPORT_MESSAGES_JSON = TypeAdapter(Sequence[MessageContent])
 
 
 def _imported_tool_input(message: MessageContent) -> dict[str, Any] | None:
-    # Request and replay readers interpret these keys on dialogue rows.
+    # Request, replay and result readers interpret these keys on history rows.
     # Other rows can carry tool arguments with the same names.
-    if message.type != "text" or not message.tool_input:
+    if not message.tool_input:
         return message.tool_input
-    if message.role == MessageRole.user:
+    if message.type == "result":
+        reserved = {"ticket_supplement_receipt"}
+    elif message.type == "text" and message.role == MessageRole.user:
         reserved = {"request_context", "handoff_id", "handoff_withdrawn", "copied_input"}
-    elif message.role == MessageRole.assistant:
+    elif message.type == "text" and message.role == MessageRole.assistant:
         reserved = {"handoff_withdrawn"}
     else:
         return message.tool_input
@@ -485,6 +492,10 @@ class LifecycleMixin(SessionManagerBase):
                         raise ValueError("Agent archive retirement is not confirmed")
                     if action == "archive" or (action == "restore" and agent["archived"]):
                         self._closed_agents.add(agent_id)
+                    if action in ("archive", "delete"):
+                        admission = self._agent_model_admissions.pop(agent_id, None)
+                        if admission is not None:
+                            admission.set()
                     pending = tuple(self._agent_operations.get(agent_id, ())) if action != "restore" else ()
                     task = asyncio.create_task(finish(pending), name=f"{action}-agent-{agent_id}")
                     self._agent_lifecycle_tasks[agent_id] = (action, task, agent["user_id"])
@@ -511,21 +522,69 @@ class LifecycleMixin(SessionManagerBase):
         app_id: str | None = None,
         *, model: str | None = None, reasoning_effort: str | None = None, service_tier: str | None = None,
         validate_models: bool = False,
+        bearer: str | None = None,
     ) -> Session:
         db = self.input_database()
+        async def read_candidate() -> tuple[Session, dict[str, Any] | None]:
+            return await self._new_session_candidate(
+                agent_id, name or None, working_dir, credential_id, origin, backend,
+                parent_session_id, delegation_request, app_id, model=model,
+                reasoning_effort=reasoning_effort, service_tier=service_tier,
+            )
+
+        preflight = validate_models or any(value is not None for value in (model, reasoning_effort, service_tier))
+        snapshot = None
+        preflight_error = None
+        if preflight:
+            admission = self._agent_model_admissions.setdefault(agent_id, asyncio.Event())
+
+            async def require_active() -> None:
+                await self.require_active_agent(agent_id)
+
+            def check_active() -> None:
+                change = self._agent_lifecycle_tasks.get(agent_id) if agent_id is not None else None
+                if admission.is_set() or agent_id in self._closed_agents or (change is not None and change[0] == "delete"):
+                    raise SessionAdmissionClosed("Agent admission is closed")
+
+            await require_active()
+            check_active()
+            candidate, agent = await read_candidate()
+            snapshot = configuration_snapshot(candidate, agent)
+            try:
+                await validate_session_settings(
+                    db, candidate, agent, bearer=bearer,
+                    require_live=model_settings.ModelAdmission(("Agent", agent_id, admission), check_active, require_active),
+                )
+            except ValueError as error:
+                preflight_error = error
 
         async def create() -> Session:
             async with db.configuration_lock:
-                return await self._create_session(
-                    agent_id, name or None, working_dir, credential_id, origin, backend,
-                    parent_session_id, delegation_request, app_id,
-                    model=model, reasoning_effort=reasoning_effort, service_tier=service_tier,
-                    validate_models=validate_models or any(value is not None for value in (model, reasoning_effort, service_tier)),
-                )
+                session, agent = await read_candidate()
+                if preflight and snapshot != configuration_snapshot(session, agent):
+                    raise SessionConfigurationConflict()
+                if preflight_error is not None:
+                    raise preflight_error
+                return await self._finalize_session_creation(session, agent, persist=True)
 
         return await self._run_agent_operation(agent_id, create)
 
     async def _create_session(
+        self, agent_id: str | None, name: str | None = None, working_dir: str | None = None,
+        credential_id: str | None = None, origin: str = "user", backend: str | None = None,
+        parent_session_id: str | None = None, delegation_request: str | None = None,
+        app_id: str | None = None, *, persist: bool = True, defaults_source: SessionDefaultsSource | None = None,
+        model: str | None = None, reasoning_effort: str | None = None, service_tier: str | None = None,
+        session_id: str | None = None,
+    ) -> Session:
+        session, agent = await self._new_session_candidate(
+            agent_id, name, working_dir, credential_id, origin, backend, parent_session_id, delegation_request,
+            app_id, defaults_source=defaults_source, model=model, reasoning_effort=reasoning_effort,
+            service_tier=service_tier, session_id=session_id,
+        )
+        return await self._finalize_session_creation(session, agent, persist=persist)
+
+    async def _new_session_candidate(
         self,
         agent_id: str | None,
         name: str | None = None,
@@ -536,11 +595,11 @@ class LifecycleMixin(SessionManagerBase):
         parent_session_id: str | None = None,
         delegation_request: str | None = None,
         app_id: str | None = None,
-        *, persist: bool = True, defaults_source: SessionDefaultsSource | None = None,
+        *, defaults_source: SessionDefaultsSource | None = None,
         model: str | None = None, reasoning_effort: str | None = None, service_tier: str | None = None,
-        validate_models: bool = False, session_id: str | None = None,
-    ) -> Session:
-        """Create a conversation thread owned by `agent_id`.
+        session_id: str | None = None,
+    ) -> tuple[Session, dict[str, Any] | None]:
+        """Resolve a conversation thread owned by `agent_id`.
 
         A session is *an instance of talking to an agent* (agent-refactor.md
         §5.2). Refuses a missing/unknown agent. `working_dir` defaults to
@@ -599,14 +658,14 @@ class LifecycleMixin(SessionManagerBase):
             # requires that agent's current account.
             user_id=owner_id,
         )
+        return session, agent
+
+    async def _finalize_session_creation(
+        self, session: Session, agent: dict[str, Any] | None, *, persist: bool,
+    ) -> Session:
         if self.db:
-            if validate_models:
-                await validate_session_settings(self.db, session, agent)
-            else:
-                # With no new model controls, validate binding now and check
-                # inherited or carried controls when a turn runs.
-                credential = model_settings.effective_settings(session, agent)["credential_id"]
-                await validate_credential_binding(self.db, credential, backend, owner_id)
+            credential = model_settings.effective_settings(session, agent)["credential_id"]
+            await validate_credential_binding(self.db, credential, session.backend, session.user_id)
         if self.db and persist:
             await self.db.save_session(
                 session_id=session.id,
@@ -626,7 +685,7 @@ class LifecycleMixin(SessionManagerBase):
                 model=session.model, reasoning_effort=session.reasoning_effort, service_tier=session.service_tier,
             )
         if persist:
-            self.sessions[sid] = session
+            self.sessions[session.id] = session
         return session
 
     async def import_session(
@@ -659,6 +718,7 @@ class LifecycleMixin(SessionManagerBase):
             message.model_copy(update={
                 "seq": seq, "created_at": message.created_at or datetime.now(UTC).isoformat(),
                 "tool_input": _imported_tool_input(message),
+                "content": transcript_result_content(message.type, message.content),
             })
             for seq, message in enumerate(messages or [])
         ]

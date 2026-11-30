@@ -67,6 +67,11 @@ can change while the copy is in progress.
   - **Fallback**: if the parent has no native transcript yet (never ran a turn),
     `prepare_fork_copy` returns `needs_replay=True`; the retained product
     history is installed through the explicit replay path.
+  - **Antigravity** uses product replay for the copied conversation.
+    Before creating the child or allocating its directory, the saga checks
+    the retained message snapshot and the child configuration against the ACP
+    prompt and startup frame budgets. The first input proves native history
+    installation through [replay verification](session-rewind.md#history-replay-and-first-turn-state).
 - The **Octopus `messages` table** (UI history) is copied independently
   (`create_fork_session`) and is unrelated to the native transcript: the DB
   feeds the sidebar/chat, the transcript feeds the model. Both are snapshotted

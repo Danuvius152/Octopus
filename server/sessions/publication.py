@@ -71,6 +71,9 @@ class SessionPublisher:
     ) -> Publication | None:
         if not self.can_offer(event):
             return None
+        return self._enqueue(event, audience, marker)
+
+    def _enqueue(self, event: dict[str, Any], audience: str | None, marker: object | None) -> Publication:
         captured = deepcopy(event)
         size = _event_bytes(captured)
         publication = Publication(captured, audience, marker)
@@ -96,6 +99,14 @@ class SessionPublisher:
 
     def in_callback(self) -> bool:
         return asyncio.current_task() is self.task
+
+    def seal_with_final(self, event: dict[str, Any], audience: str | None) -> None:
+        """Append one failure-recovery revision after the accepted prefix."""
+        if not self._sealed:
+            # The failed Owner can no longer consume completed entries to
+            # release their charge. The one closing revision has its own slot.
+            self._enqueue(event, audience, None)
+            self._sealed = True
 
     async def close(self) -> None:
         """Seal and join actual subscriber I/O, independently of owner uptake.

@@ -34,6 +34,7 @@ from .login import LoginMethod, OAuthCompletion, OAuthCredentialWriter
 from .model_settings import ModelOption, ModelSettings
 from .profile import (
     EventParser,
+    OneshotAdapter,
     OneShotContext,
     ParseOutput,
     RuntimeProfile,
@@ -230,6 +231,8 @@ def read_model_settings(credential: HarnessCredential | None = None) -> ModelSet
         result.add_model(ModelOption(
             id=slug, name=name if isinstance(name, str) else slug,
             reasoning_efforts=efforts,
+            reasoning_effort_support="supported" if efforts else "unsupported",
+            service_tier_support="supported" if tiers else "unsupported",
             default_reasoning_effort=default if isinstance(default, str) else None,
             service_tiers=tiers,
         ), visible=visible)
@@ -1006,8 +1009,8 @@ CODEX_WEB_LEAF = RuntimeProfile(
     build_turn_argv=build_turn_argv,
     activity_observer=CodexActivityObserver,
     new_event_parser=CodexEventParser,
-    build_oneshot_argv=build_oneshot_argv,
-    parse_oneshot_stdout=parse_oneshot_stdout,
+    oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
+    display_name="Codex",
     # Codex has no usable native memory in exec, so it reads/writes the shared
     # per-agent markdown dir with file tools, driven by the injected blurb
     # (docs/implemented/memory.md §3). Memory is decoupled from CODEX_HOME; the

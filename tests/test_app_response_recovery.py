@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from copy import deepcopy
+from dataclasses import replace
 from importlib.resources import files
 
 import pytest
@@ -178,7 +179,10 @@ async def test_wait_receipt_survives_committed_result_and_observation_failure_wi
             # persisted reference instead of borrowing adjacent output.
             content = deepcopy(kwargs["content"])
             content["final_answer"]["message_seqs"] = [kwargs["seq"] + 1]
-            return await record(**{**kwargs, "content": content})
+            committed = await record(**{**kwargs, "content": content})
+            # Only the persisted observer sees the fault. The notification
+            # still carries the original producer's answer while held.
+            return replace(committed, content=kwargs["content"])
         monkeypatch.setattr(database, "record_terminal", corrupt_reference)
     observing = asyncio.create_task(client.post(f"/apps/recover/agent/{delivery}", json={"message": "Finish once"}))
     try:

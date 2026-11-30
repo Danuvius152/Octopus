@@ -9,9 +9,11 @@ from pydantic import BaseModel, Field
 from ..auth import verify_token
 from ..credential_bindings import CredentialBindingError
 from ..deps import ScopeUser, SessionMgr
+from ..harness.events import HarnessOneshotError
 from ..harness.model_settings import ModelSettings, model_settings_for
-from ..harness.profile import ToolPolicySupport
+from ..harness.profile import CredentialStyle, OneshotIsolation, ToolPolicySupport
 from ..models import BackendKind
+from ..workspace import WorkspaceError, confine
 
 router = APIRouter(prefix="/api/backends", tags=["backends"])
 
@@ -22,6 +24,10 @@ class BackendCatalog(BaseModel):
     models: dict[str, list[str]]
     default: str = Field(description="Deployment preference for new agents.")
     tool_policy: dict[str, ToolPolicySupport]
+    credential_style: dict[str, CredentialStyle]
+    can_oneshot: dict[str, bool]
+    oneshot_isolation: dict[str, OneshotIsolation | None]
+    display_name: dict[str, str]
 
 
 @router.get("/{backend}/models", response_model=ModelSettings)
@@ -29,13 +35,39 @@ async def model_settings(
     session_manager: SessionMgr, backend: BackendKind,
     credential_id: str | None = None, user_id: ScopeUser = None,
     saved_model: Annotated[list[str] | None, Query(max_length=2)] = None,
-    _: str = Depends(verify_token),
+    session_id: Annotated[str | None, Query(min_length=1)] = None,
+    cwd: Annotated[str | None, Query(max_length=4096, pattern=r"^[^\x00]*$")] = None,
+    model: Annotated[str | None, Query(max_length=512)] = None, refresh: bool = False,
+    bearer: str = Depends(verify_token),
 ):
     try:
         assert session_manager.db is not None
-        catalog = await model_settings_for(session_manager.db, backend.value, credential_id, user_id)
+        scoped = session_id is not None or cwd is not None
+        if scoped and user_id is None:
+            raise HTTPException(403, "Model discovery requires an account")
+        roots = await session_manager._owner_extra_roots(user_id) if scoped else []
+        session = session_manager.get_session(session_id, user_id) if session_id else None
+        if session_id and session is None:
+            raise HTTPException(404, "Session not found")
+        directory = confine(cwd, user_id=user_id, extra_roots=roots) if cwd is not None else None
+        if session is not None:
+            session_directory = confine(session.working_dir, user_id=user_id, extra_roots=roots)
+            if directory is not None and directory != session_directory:
+                raise HTTPException(400, "The directory differs from the conversation's working directory")
+            if session_directory != session.working_dir:
+                raise HTTPException(409, "The conversation's working directory changed")
+            directory = session_directory
+
+        catalog = await model_settings_for(
+            session_manager.db, backend.value, credential_id, user_id, working_dir=directory,
+            model=model, refresh=refresh, account_bearer=bearer,
+        )
         if saved_model:
             return replace(catalog, saved_model_options=catalog.options_for_saved_models(saved_model))
         return catalog
     except CredentialBindingError as error:
         raise HTTPException(404 if str(error) == "Credential not found" else 400, str(error)) from error
+    except WorkspaceError as error:
+        raise HTTPException(403, str(error)) from error
+    except HarnessOneshotError as error:
+        raise HTTPException(403 if error.code == "unauthorized" else 503, str(error)) from error

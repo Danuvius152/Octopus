@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal
@@ -38,6 +41,82 @@ _PROVIDER_HOMES = {
     "codex_default_home": ("CODEX_HOME", ".codex"),
     "claude_default_home": ("CLAUDE_CONFIG_DIR", ".claude"),
 }
+
+
+@dataclass(frozen=True)
+class AntigravityHomePaths:
+    """Login tree roots and the components traversed to reach them."""
+
+    roots: frozenset[Path]
+    components: frozenset[Path]
+
+    def contains(self, path: Path) -> bool:
+        return any(path.is_relative_to(root) for root in self.roots)
+
+    def file_conflicts_at(self, path: Path) -> bool:
+        return path in self.components or any(_overlaps(path, root) for root in self.roots)
+
+    def file_conflicts(self, path: Path) -> bool:
+        return self.file_conflicts_at(path) or self.file_conflicts_at(path.resolve())
+
+    def write_root_conflicts(self, path: Path) -> bool:
+        return (any(_overlaps(path, root) for root in self.roots)
+                or any(path in component.parents for component in self.components))
+
+
+def _trace_antigravity_path(path: Path, components: set[Path]) -> Path:
+    """Keep names visited before `..`, including components reserved by dangling links."""
+    active: set[Path] = set()
+
+    def walk(target: str, parent: Path) -> tuple[Path, bool]:
+        if target.startswith("/"):
+            parent = Path("/")
+        can_traverse = True
+        # Keep `.` and the trailing slash from raw link targets. Both require
+        # their preceding component to be a directory, just like `..` does.
+        for part in target.split("/"):
+            if not can_traverse:
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), parent)
+            if part in ("", "."):
+                continue
+            if part == "..":
+                parent = parent.parent
+                continue
+            component = parent / part
+            components.add(component)
+            try:
+                mode = component.lstat().st_mode
+            except FileNotFoundError:
+                # A future directory can complete this path. Keep its name
+                # reserved against file or link writes in the meantime.
+                parent = component
+                continue
+            if stat.S_ISLNK(mode):
+                if component in active:
+                    raise RuntimeError(f"Symlink loop at {component}")
+                active.add(component)
+                parent, can_traverse = walk(os.readlink(component), parent)
+                active.remove(component)
+            else:
+                parent, can_traverse = component, stat.S_ISDIR(mode)
+        return parent, can_traverse
+
+    resolved, _ = walk(str(path), Path("/"))
+    return resolved
+
+
+def antigravity_home_paths(home: Path | None = None) -> AntigravityHomePaths:
+    """Protect the host login tree and the names used to resolve its location."""
+    host = Path.home()
+    paths = {root.absolute() / ".gemini" for root in (host, home or host)}
+    roots: set[Path] = set(paths)
+    components: set[Path] = set()
+    for path in paths:
+        try:
+            roots.add(_trace_antigravity_path(path, components))
+        except (OSError, RuntimeError) as error:
+            raise InstallationError(f"Cannot resolve the host Antigravity home: {path}") from error
+    return AntigravityHomePaths(frozenset(roots), frozenset(components))
 
 
 class ServiceProfile(BaseModel):
@@ -89,15 +168,13 @@ def _service_environment(config: Settings) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _markers(paths: dict[str, str]):
-    for name in _DIRECTORIES:
-        if name in paths:
-            yield Path(paths[name]) / ".octopus-installation"
+def _ownership_markers(paths: dict[str, str]) -> dict[str, Path]:
+    markers = {name: Path(paths[name]) / ".octopus-installation" for name in _DIRECTORIES if name in paths}
     for name in ("metrics_db_path", "master_key_file", *_PROVIDER_HOMES):
-        if name not in paths:
-            continue
-        path = Path(paths[name])
-        yield path.with_name(path.name + ".installation")
+        if name in paths:
+            path = Path(paths[name])
+            markers[name] = path.with_name(path.name + ".installation")
+    return markers
 
 
 def _account_work_roots(config: Settings) -> list[Path] | None:
@@ -309,7 +386,8 @@ def read_service_profile(config: Settings) -> ServiceProfile | None:
     expected = profile_path(config)
     paths = _paths(config)
     claimed = _claimed_paths(config, paths)
-    markers = set(_markers(claimed))
+    ownership_markers = _ownership_markers(claimed)
+    markers = set(ownership_markers.values())
     # Descendants remain part of the same installation. A different DB name
     # or a narrower Wiki/user root must not silently reuse managed resources.
     for path in claimed.values():
@@ -332,7 +410,7 @@ def read_service_profile(config: Settings) -> ServiceProfile | None:
         differences.append("workers (WEB_CONCURRENCY)")
     if differences:
         raise InstallationError(f"Configuration differs from managed installation {profile.unit}: {', '.join(differences)}; update its environment and rerun service setup")
-    if any(not marker.is_file() or marker.read_text().strip() != str(expected) for marker in _markers(claimed)):
+    if any(not marker.is_file() or marker.read_text().strip() != str(expected) for marker in ownership_markers.values()):
         raise InstallationError("Managed installation setup is incomplete; rerun service setup before startup")
     return profile
 
@@ -351,8 +429,10 @@ def _claim_vault(config: Settings, root: Path, state: Path, target: Path | None,
                  health: ServiceHealth | None = None):
     if not root.is_dir():
         raise InstallationError("Wiki vault root is unavailable; retained ownership requires verification")
+    if target is not None:
+        check_wiki_installation_paths(state, root=root)
     with _claim_range(root):
-        _check_registrations(config, root=root, state=state)
+        _check_registrations(list(_registered_vaults(config)), root=root, state=state)
         references = _check_installation_range(root, target)
         for marker in _vault_markers(root):
             if marker.parent != root or _references([marker]) != {state}:
@@ -395,8 +475,34 @@ def _overlaps(first: Path, second: Path) -> bool:
     return first == second or first in second.parents or second in first.parents
 
 
-def _check_registrations(config: Settings, *, root: Path | None = None, state: Path | None = None):
-    registrations = list(_registered_vaults(config))
+def _check_antigravity_file(path: Path, native_home: AntigravityHomePaths) -> None:
+    try:
+        overlaps = native_home.file_conflicts(path)
+    except (OSError, RuntimeError) as error:
+        raise InstallationError(f"Cannot resolve service file: {path}") from error
+    if overlaps:
+        raise InstallationError(f"Service file {path} overlaps the host Antigravity home")
+
+
+def check_wiki_installation_paths(state: Path, *, root: Path | None = None, config: Settings | None = None) -> None:
+    """Protect the ledger and vault ranges. Known managed callers can omit config."""
+    try:
+        native_home = antigravity_home_paths()
+    except InstallationError:
+        if config is not None and read_service_profile(config) is None:
+            return
+        raise
+    for label, path in (("Wiki state", state), ("Wiki vault", root)):
+        if path is None:
+            continue
+        resolved = path.expanduser().resolve()
+        if native_home.write_root_conflicts(resolved):
+            if config is None or read_service_profile(config) is not None:
+                raise InstallationError(f"{label} overlaps the host Antigravity home")
+            return
+
+
+def _check_registrations(registrations: list[tuple[Path, Path]], *, root: Path | None = None, state: Path | None = None):
     if root is not None:
         assert state is not None
         # Registry forbids changing an existing state's root without migration.
@@ -493,50 +599,63 @@ def _claim(marker: Path, target: Path, *, health: ServiceHealth | None = None) -
 def configure_service(config: Settings, *, unit: str, manager: Literal["user", "system"]) -> ServiceProfile:
     if config.db_path == ":memory:" or config.debug:
         raise InstallationError("A managed installation requires a persistent database and reload disabled")
+    paths = _paths(config)
+    native_home = antigravity_home_paths()
+    for name, raw in paths.items():
+        resource = Path(raw)
+        if (native_home.contains(resource) or (name in _FILES and native_home.file_conflicts_at(resource))
+                or (name in _PROVIDER_HOMES and any(native.is_relative_to(resource) for native in native_home.roots))):
+            raise InstallationError(f"Service resource {name} overlaps the host Antigravity home")
     target = profile_path(config)
-    environment = _service_environment(config)
     active_environment = environment_path(config)
+    owner = InstallationOwner(config)
+    lock_path = owner.lock_path
+    assert lock_path is not None
+    ownership_markers = _ownership_markers(paths)
+    for destination in (lock_path, target, active_environment, *ownership_markers.values()):
+        _check_antigravity_file(destination, native_home)
+    environment = _service_environment(config)
     if active_environment.exists():
         from dotenv import dotenv_values
 
         token = dotenv_values(active_environment, interpolate=False).get("OCTOPUS_AUTH_TOKEN")
         if token != config.auth_token:
             raise InstallationError("Setup token differs from the active service; supply its current token to setup")
-    paths = _paths(config)
     profile = ServiceProfile(unit=unit, manager=manager, paths=paths, host=config.host, port=config.port, enable_tunnel=config.enable_tunnel)
-    owner = InstallationOwner(config)
     owner._acquire_lock()
     try:
         claimed = _claimed_paths(config, paths)
-        markers = set(_markers(claimed))
+        claimed_markers = {name: marker for name, marker in ownership_markers.items() if name in claimed}
+        markers = set(claimed_markers.values())
         for path in claimed.values():
             markers.update(_resource_markers(Path(path)))
-        _check_registrations(config)
-        vaults = {(root, state) for root, state in _registered_vaults(config) if root.is_dir()}
-        for root, _ in vaults:
-            markers.update(_resource_markers(root))
+        registrations = list(_registered_vaults(config))
+        _check_registrations(registrations)
+        vaults = set()
+        for root, state in registrations:
+            check_wiki_installation_paths(state, root=root)
+            if root.is_dir():
+                vaults.add((root, state))
+                markers.update(_resource_markers(root))
         if _references(markers) - {target}:
             raise InstallationError("Resource is already bound to another managed installation")
-        for marker in _markers(claimed):
+        for marker in claimed_markers.values():
             if marker.exists() and marker.read_text().strip() != str(target):
                 raise InstallationError("Resource is already bound to another managed installation")
         # References contain no copied settings. The central profile is the
         # authority; interrupted setup is closed to startup and repeatable.
-        for name in (*_DIRECTORIES, "metrics_db_path", "master_key_file", *_PROVIDER_HOMES):
-            if name not in claimed:
-                continue
+        for name, service_marker in claimed_markers.items():
             resource = Path(paths[name])
             directory = name not in _FILES
             with _claim_range(resource, directory=directory):
                 _check_installation_range(resource, target, directory=directory)
-                for marker in _vault_markers(resource) if directory else ():
-                    if not _references([marker]) <= {state for _, state in vaults}:
+                for vault_marker in _vault_markers(resource) if directory else ():
+                    if not _references([vault_marker]) <= {state for _, state in vaults}:
                         raise InstallationError("Resource overlaps another authoritative Wiki state")
-                marker = resource / ".octopus-installation" if name in _DIRECTORIES else resource.with_name(resource.name + ".installation")
-                _claim(marker, target)
+                _claim(service_marker, target)
         for root, state in vaults:
             _claim_vault(config, root, state, target, bind=True)
-        _publish(environment_path(config), environment)
+        _publish(active_environment, environment)
         _publish(target, profile.model_dump_json(indent=2) + "\n")
     finally:
         owner.close()
@@ -605,6 +724,9 @@ def main() -> int:
                 raise InstallationError("The system service owner does not exist") from error
             if os.geteuid() != service_uid:
                 raise InstallationError("Run setup as the configured service owner; only unit installation and daemon-reload use sudo")
+        directory = Path.home() / ".config/systemd/user" if args.manager == "user" else Path("/etc/systemd/system")
+        unit_path = directory / args.unit
+        _check_antigravity_file(unit_path, antigravity_home_paths())
         command = ["systemctl", *(["--user"] if args.manager == "user" else [])]
         result = subprocess.run([*command, "show", "--property=ActiveState", "--property=DropInPaths", "--", args.unit],
                                 check=True, capture_output=True, text=True)
@@ -613,7 +735,6 @@ def main() -> int:
             raise InstallationError("Wait for natural drain and stop the existing service before installing its managed profile")
         if actual.get("DropInPaths"):
             raise InstallationError("Existing unit drop-ins must be reconciled with the rendered contract before setup")
-        directory = Path.home() / ".config/systemd/user" if args.manager == "user" else Path("/etc/systemd/system")
         with tempfile.TemporaryDirectory(prefix="octopus-unit-") as scratch:
             candidate = Path(scratch) / args.unit
             candidate.write_text(text)
@@ -621,9 +742,9 @@ def main() -> int:
             configure_service(settings, unit=args.unit, manager=args.manager)
             privileged = args.manager == "system" and not os.access(directory, os.W_OK)
             if privileged:
-                subprocess.run(["sudo", "-n", "install", "-m", "0644", "--", str(candidate), str(directory / args.unit)], check=True)
+                subprocess.run(["sudo", "-n", "install", "-m", "0644", "--", str(candidate), str(unit_path)], check=True)
             else:
-                _publish(directory / args.unit, text)
+                _publish(unit_path, text)
             subprocess.run([*(["sudo", "-n"] if privileged else []), *command, "daemon-reload"], check=True)
         print(f"Installed {args.unit}; start it after the candidate has passed release checks. Readiness: /ready")
         return 0
@@ -683,14 +804,18 @@ class InstallationOwner:
             self.close()
             raise
 
+    @property
+    def lock_path(self) -> Path | None:
+        return self.db_path.with_name(self.db_path.name + ".owner") if self.db_path is not None else None
+
     def _acquire_lock(self) -> None:
         if self._lock is not None:
             raise InstallationError("Installation ownership was already acquired")
-        if self.db_path is None:
+        lock_path = self.lock_path
+        if lock_path is None:
             return
-        lock_path = self.db_path.with_name(self.db_path.name + ".owner")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = lock_path.open("a+b")
+        handle = open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o666))
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:

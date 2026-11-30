@@ -63,6 +63,29 @@ if TYPE_CHECKING:
 
 class ForkingMixin(SessionManagerBase):
 
+    async def _validate_fork_replay(self, candidate: Session, messages: list[MessageContent]) -> None:
+        from .handoff import recheck_replay_scope
+
+        assert self.db is not None
+        async with self.db.configuration_lock:
+            agent = await self._load_agent(candidate)
+        connectors = await self._load_connectors(agent)
+        config = self._run_config(candidate, agent, connectors)
+        try:
+            credential = await self.read_credential_for_validation(
+                config.credential_id, backend=candidate.backend, user_id=candidate.user_id)
+        except CredentialBindingError as error:
+            raise ForkError(str(error), reason="fork_credential_unavailable", status_code=400) from error
+        try:
+            replay = await recheck_replay_scope(self.db, messages, user_id=candidate.user_id)
+            get_harness(candidate.backend).validate_replay(
+                config, fork_helpers.wrap_for_fork_replay("x" * 4096, replay), candidate.working_dir, credential)
+        except ValueError as error:
+            raise ForkError(
+                f"Fork history cannot fit with 4096 bytes of new-input reserve: {error}",
+                reason="replay_capacity_exceeded", status_code=400,
+            ) from error
+
     def _fork_hooks(
         self, owner: SessionOwner, fork: Session, metadata: dict[str, Any],
         directory: CopyDirectory | None = None,
@@ -417,15 +440,13 @@ class ForkingMixin(SessionManagerBase):
         # 2. Acquire the lock, validate no live parent work, claim `_forking`.
         owner = self._session_owner(parent)
         source = await owner.call_runtime(ReserveFork(True))
-        harness = get_harness(source.backend)
-
         reservation_held = True
         fork_id = uuid.uuid4().hex[:12]
         try:
             assert self.db is not None  # The reservation retains its database binding.
             snapshot = await self.db.snapshot_fork_messages(parent_id, fork_after_seq)
             copied = [MessageContent(**row) for row in snapshot.messages]
-            summary = await fork_helpers.classify_side_effects(self.db, parent_id, M)
+            summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=source.backend)
             metadata: dict[str, Any] = {
                 "prefilled_prompt": prefilled_prompt,
                 "side_effect_summary": summary,
@@ -437,26 +458,7 @@ class ForkingMixin(SessionManagerBase):
                 metadata["rewind_worktree_id"] = worktree.identity
             candidate = replace(source, id=fork_id, claude_session_id=None,
                                 fork_metadata=json.dumps(metadata), _run=ActiveRun())
-            async with self.db.configuration_lock:
-                agent = await self._load_agent(candidate)
-            connectors = await self._load_connectors(agent)
-            config = self._run_config(candidate, agent, connectors)
-            try:
-                credential = await self.read_credential_for_validation(
-                    config.credential_id, backend=source.backend, user_id=source.user_id)
-            except CredentialBindingError as error:
-                raise ForkError(str(error), reason="fork_credential_unavailable", status_code=400) from error
-            try:
-                from .handoff import recheck_replay_scope
-
-                replay = await recheck_replay_scope(self.db, copied, user_id=source.user_id)
-                harness.validate_replay(config, fork_helpers.wrap_for_fork_replay("x" * 4096, replay),
-                                        source.working_dir, credential)
-            except ValueError as error:
-                raise ForkError(
-                    f"Rewind history cannot fit with 4096 bytes of new-input reserve: {error}",
-                    reason="replay_capacity_exceeded", status_code=400,
-                ) from error
+            await self._validate_fork_replay(candidate, copied)
             # 5. DB-only transaction: insert fork row + copied messages.
             assert self.db is not None  # Fork reservation and compensation retain the binding.
             now = datetime.now(UTC).isoformat()
@@ -710,13 +712,26 @@ class ForkingMixin(SessionManagerBase):
             if harness.profile.credential_style == "home_dir":
                 fork_meta_dict["cleanup_credential_id"] = eff_cred_id
             fork_meta = json.dumps(fork_meta_dict)
+            fork = Session(
+                id=fork_id, name=fork_name, working_dir=dest, created_at=now,
+                claude_session_id=resume_id_hint, credential_id=source.credential_id,
+                agent_id=parent.agent_id, origin="fork", backend=source.backend,
+                model=source.model, reasoning_effort=source.reasoning_effort, service_tier=source.service_tier,
+                defaults_source=source.defaults_source, user_id=parent.user_id,
+                forked_from_session_id=parent_id, fork_after_seq=last_seq,
+                fork_metadata=fork_meta, fork_status="initializing",
+            )
+            assert self.db is not None  # Original saga drains before DB close.
+            replay_snapshot = None
+            if harness.profile.fork_copy is None:
+                replay_snapshot = await self.db.snapshot_fork_messages(parent_id, last_seq)
+                await self._validate_fork_replay(fork, [MessageContent(**row) for row in replay_snapshot.messages])
             # 1. Commit recovery responsibility before any directory copy.
             #    fork_after_seq = last_seq is the replay cutoff (it's also what
             #    HISTORY_REPLAY backends inject on turn 1 — so it MUST stay set,
             #    or the duplicate would continue with no copied context). The UI
             #    distinguishes a full copy from a rewind via fork_metadata's
             #    `full_copy` flag.
-            assert self.db is not None  # Original saga drains before DB close.
             await self.db.create_fork_session(
                 fork_id=fork_id, name=fork_name, working_dir=dest,
                 created_at=now, parent_id=parent_id, backend=source.backend,
@@ -728,19 +743,8 @@ class ForkingMixin(SessionManagerBase):
                 agent_id=parent.agent_id, credential_id=source.credential_id,
                 resume_id=resume_id_hint, fork_after_seq=last_seq,
                 fork_metadata=fork_meta,
+                message_snapshot=replay_snapshot,
                 inherit_application=False,
-            )
-            fork = Session(
-                id=fork_id, name=fork_name, working_dir=dest, created_at=now,
-                claude_session_id=resume_id_hint, credential_id=source.credential_id,
-                agent_id=parent.agent_id, origin="fork", backend=source.backend,
-                model=source.model,
-                reasoning_effort=source.reasoning_effort,
-                service_tier=source.service_tier,
-                defaults_source=source.defaults_source,
-                user_id=parent.user_id,
-                forked_from_session_id=parent_id, fork_after_seq=last_seq,
-                fork_metadata=fork_meta, fork_status="initializing",
             )
             fork.restore_message_state(len(messages), last_seq + 1, 0)
 
@@ -908,7 +912,7 @@ class ForkingMixin(SessionManagerBase):
                 reason="target_not_user_message",
                 status_code=400,
             )
-        summary = await fork_helpers.classify_side_effects(self.db, parent_id, M)
+        summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=parent.backend)
         try:
             worktree = worktree_for(parent.working_dir)
             require_rewind_worktree(parent.working_dir, parent.fork_metadata, worktree=worktree)

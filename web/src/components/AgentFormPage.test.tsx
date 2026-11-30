@@ -82,6 +82,33 @@ afterEach(() => {
 });
 
 describe("AgentFormPage", () => {
+  it("waits for Antigravity to confirm the target from its model list before saving", async () => {
+    const saved = agent({ backend: "antigravity-cli", model: "model-a" });
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname.endsWith("/models")) {
+        const verified = url.searchParams.get("model") !== "model-b";
+        return json({ models: [{ id: "model-a", name: "Model A" }, { id: "model-b", name: "Model B" }],
+          models_verified: true, selected_model_verified: verified,
+          catalog_error: verified ? null : "Antigravity could not verify the selected model." });
+      }
+      if (init?.method === "PATCH") return json({ ...saved, ...JSON.parse(String(init.body)) });
+      return emptyRead(input);
+    });
+    mount(saved.id, [saved]);
+    fireEvent.click(screen.getByText("Model defaults", { exact: true }));
+    const model = await screen.findByRole("combobox", { name: "Model" });
+    await waitFor(() => expect(model).toBeEnabled());
+    fireEvent.change(model, { target: { value: "model-b" } });
+    await screen.findByText("Antigravity could not verify the selected model.");
+    fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
+    expect(await screen.findByText("Wait for the model catalog or retry its request.")).toBeVisible();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
+    fireEvent.change(model, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
+    await waitFor(() => expect(patchBody()).toEqual({ model: null }));
+  });
+
   it("groups model defaults while keeping agent identity, sign-in and tools in the edit form", async () => {
     fetchMock.mockImplementation(async (url: unknown) => String(url).includes("/models")
       ? json({ models: [{ id: "sonnet", name: "Claude Sonnet", reasoning_efforts: ["low"], service_tiers: [] }] })

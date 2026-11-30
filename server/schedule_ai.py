@@ -32,6 +32,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from .harness import HarnessCredential, HarnessOneshotError, OneShotContext
+from .harness.profile import PARSER_TEXT
 
 logger = logging.getLogger(__name__)
 
@@ -584,6 +585,22 @@ def validate_parsed(obj: dict, *, default_tz: str, original_text: str) -> Parsed
 
 # Map a harness one-shot failure code to a user-facing schedule message.
 _ONESHOT_ERROR_MESSAGES = {
+    "unsupported": (
+        "This engine doesn't support natural-language scheduling. "
+        'Use the explicit form, e.g. "/schedule 30m check the build".'
+    ),
+    "isolation_unavailable": (
+        "Natural-language scheduling is unavailable because this engine has no verified launch isolation. "
+        'Use the explicit form, e.g. "/schedule 30m check the build".'
+    ),
+    "auth_required": (
+        "Sign in with agy as the account running the Octopus service, "
+        'or use the explicit form, e.g. "/schedule 30m check the build".'
+    ),
+    "auth_probe_unavailable": (
+        "Couldn't verify the engine's sign-in status. "
+        'Try again or use the explicit form, e.g. "/schedule 30m check the build".'
+    ),
     "not_found": (
         "Natural-language scheduling needs the agent's CLI installed. Use the "
         'explicit form instead, e.g. "/schedule 30m check the build".'
@@ -633,6 +650,7 @@ async def parse_schedule_text(
         prompt=prompt, model=model, credential=credential, working_dir=working_dir,
         reasoning_effort=reasoning_effort,
         service_tier=service_tier,
+        accepted_isolations=PARSER_TEXT,
     )
     try:
         model_text = await run(ctx)

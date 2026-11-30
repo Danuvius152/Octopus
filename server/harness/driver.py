@@ -9,14 +9,16 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..session_operations import CompactResult
 from .profile import ParseOutput, RuntimeProfile, TurnContext
 
 if TYPE_CHECKING:
-    from .events import NativeQuestionRef
+    from .events import HarnessEvent, NativeQuestionRef
     from .run import HarnessRun
+
+MAX_PENDING_STEERS = 8
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,32 @@ class ActiveTurnRef:
     attempt_id: str
     thread_id: str
     turn_id: str
+
+
+@dataclass(frozen=True)
+class CodexTurnTarget:
+    thread_id: str
+    turn_id: str
+
+
+@dataclass(frozen=True)
+class AcpSessionTarget:
+    session_id: str
+
+
+@dataclass(frozen=True)
+class InputTarget:
+    owner_request_id: str
+    attempt_id: str
+    connection_generation: str
+    provider: CodexTurnTarget | AcpSessionTarget
+
+
+@dataclass(frozen=True)
+class InputDispatch:
+    input_id: str
+    rpc_id: str | None
+    state: Literal["pending", "accepted", "unknown"]
 
 
 class SteerNotAccepted(RuntimeError):
@@ -40,6 +68,9 @@ class RunDriver(ABC):
 
     input_in_argv: bool
     multiplexed = False
+    retire_on_result = False
+    strict_json = False
+    strict_event_budget = False
     # Some JSONL runtimes also report irreversible history changes while
     # retiring. Their finite reader must outlive Stop without adopting RPC.
     retains_retirement_output = False
@@ -103,6 +134,10 @@ class RunDriver(ABC):
         return None
 
     @property
+    def active_input_target(self) -> InputTarget | None:
+        return None
+
+    @property
     def observed_root(self) -> ActiveTurnRef | None:
         """Original accepted identity for recording; grants no execution right."""
         return None
@@ -115,9 +150,14 @@ class RunDriver(ABC):
     def steering_open(self) -> bool:
         return True
 
+    @property
+    def pending_steer_inputs(self) -> frozenset[str]:
+        """Original inputs still owned by an asynchronous steer writer or RPC."""
+        return frozenset()
+
     async def steer(self, io: HarnessRun, text: str, *, input_id: str | None,
-                    target: ActiveTurnRef | None) -> str:
-        return await io.send_input(text, input_id=input_id)
+                    target: InputTarget | None) -> InputDispatch:
+        return InputDispatch(await io.send_input(text, input_id=input_id), None, "accepted")
 
     def begin_turn(self) -> None:
         self.parser.begin_turn()
@@ -126,13 +166,24 @@ class RunDriver(ABC):
         """Consume one frame without waiting on I/O or product recording."""
         return self.parser.parse(obj)
 
+    def receive_frame(self, io: HarnessRun, obj: dict[str, Any]) -> ParseOutput:
+        """Dispatch with the original run's controlled I/O available."""
+        return self.receive(obj)
+
+    def diagnostic_secrets(self, context: TurnContext) -> tuple[str, ...]:
+        return ()
+
     async def interrupt(self, io: HarnessRun) -> None:
         """Existing JSONL transports retire by EOF and process-group signals."""
         return None
 
-    def connection_closed(self) -> None:
-        """Release protocol waiters when the owned reader ends."""
+    def connection_closed(self) -> list[HarnessEvent] | None:
+        """Release protocol waiters and return any final reader observations."""
         return None
+
+    def connection_eof(self, io: HarnessRun, *, clean: bool) -> ParseOutput:
+        """Release reader-owned protocol observations when its stream ends."""
+        return ParseOutput(self.connection_closed() or [])
 
     async def finish_observations(self) -> None:
         """Join already observed evidence before closing this stream."""

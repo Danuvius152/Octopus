@@ -1,14 +1,29 @@
 """The actual Wiki MCP result must fit even when HTTP metadata is very large."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult
 
-from server.mcp_identity import mint, reset_current_scope, set_current_scope, verify
+from server import mcp_http
+from server.database import Database
+from server.mcp_identity import (
+    ACP_INPUT_FIELD,
+    AcpMcpInput,
+    mint,
+    register_run,
+    reset_current_scope,
+    revoke_run,
+    set_current_scope,
+    verify,
+)
 from server.mcp_servers import wiki
 from server.wiki.tasks import tasks
+from tests.accounts import create_account
 
 
 @pytest.fixture
@@ -28,6 +43,85 @@ async def invoke(tool, arguments):
     actual = await wiki.mcp._mcp_server.request_handlers[CallToolRequest](request)
     assert isinstance(actual.root, CallToolResult)
     return actual.root
+
+
+async def test_mounted_wiki_keeps_the_final_result_budget():
+    server = wiki.TaskWiki("mounted-wiki-budget", stateless_http=True, json_response=True)
+    calls = []
+    contend = False
+    locked, release = asyncio.Event(), asyncio.Event()
+    db = Database(":memory:")
+
+    @server.tool()
+    async def oversized(octopus_input_token: str | None = None) -> dict:
+        assert octopus_input_token is None
+        calls.append("oversized")
+        return {"content": "甲" * 36_000}
+
+    async def hold_db_lock():
+        async with db.transaction():
+            locked.set()
+            await release.wait()
+
+    async def authorize():
+        if not contend:
+            return
+        # The HTTP bearer check has already read the database. Contend only
+        # with the later input-authorization transaction.
+        writer = asyncio.create_task(hold_db_lock())
+        try:
+            await locked.wait()
+            async with db.transaction(write=False, timeout=.05):
+                pytest.fail("Authorization acquired the held transaction lock")
+        finally:
+            release.set()
+            await writer
+
+    servers = {"wiki": server}
+    mcp_http.mount_all(FastAPI(), servers)
+    app = FastAPI()
+    mcp_http.mount_all(app, servers)
+    await db.initialize()
+    admission = AcpMcpInput(authorize)
+    admission.open = True
+    session = "mounted-wiki"
+    lease = "mounted-wiki-lease"
+    try:
+        owner, _ = await create_account(db)
+        register_run(lease, session, owner["id"], None, acp_input=admission)
+        async with mcp_http.lifespan(app, servers), AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1:8001",
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client:
+            async def call(arguments, *, run_lease_id=None):
+                bearer = mint(session, user_id=owner["id"], run_lease_id=run_lease_id)
+                response = await asyncio.wait_for(client.post("/mcp/wiki/mcp", json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "oversized", "arguments": arguments},
+                }, headers={"Authorization": f"Bearer {bearer}"}), 3)
+                assert response.status_code == 200, response.text[:120]
+                body = response.json()
+                assert "error" not in body, body.get("error")
+                return CallToolResult.model_validate(body["result"])
+
+            legacy = await call({})
+            denied = await call({}, run_lease_id=lease)
+            assert denied.isError and calls == ["oversized"]
+            contend = True
+            busy = await call({ACP_INPUT_FIELD: admission.challenge}, run_lease_id=lease)
+            assert busy.isError and "transaction lock" in busy.content[0].text
+            assert not admission.opening_input_seen and calls == ["oversized"]
+            assert db.health.cause is None
+            contend = False
+            acp = await call({ACP_INPUT_FIELD: admission.challenge}, run_lease_id=lease)
+            assert admission.opening_input_seen and calls == ["oversized", "oversized"]
+            for result in (legacy, acp):
+                assert result.isError
+                assert json.loads(result.content[0].text)["code"] == "response_too_large"
+                assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 32768
+    finally:
+        revoke_run(lease)
+        await db.close()
 
 
 @pytest.mark.parametrize("tool,arguments,payload", [

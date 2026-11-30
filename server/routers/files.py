@@ -58,8 +58,9 @@ from ..file_viewer import (
     load_safe_file,
     open_session_working_directory,
 )
-from ..harness import HarnessOneshotError, OneShotContext, get_harness
+from ..harness import HarnessOneshotError, OneShotContext, get_harness, has_backend
 from ..harness.model_settings import effective_settings
+from ..harness.profile import PARSER_TEXT
 from ..models import (
     FilePickerSources,
     FileViewerMetadata,
@@ -338,7 +339,9 @@ async def resolve_showme(
     if direct is not None:
         if source is not None and direct.source is None:
             direct = replace(direct, source=source)
-        return await _resolve_showme_file(session_manager, session_id, token, direct, reload_source=reload_source)
+        return await _resolve_showme_file(
+            session_manager, session_id, token, direct, user_id=user_id, reload_source=reload_source,
+        )
     return await _resolve_showme_description(session_manager, session_id, token, user_id, req.text)
 
 
@@ -348,7 +351,7 @@ def _showme_error(status_code: int, failure: ShowMeFileErrorResponse) -> JSONRes
 
 async def _resolve_showme_file(
     session_manager: SessionManager, session_id: str, token: str, file: ShowMeTarget, *,
-    description: str | None = None, expected_cwd: os.stat_result | None = None,
+    user_id: str, description: str | None = None, expected_cwd: os.stat_result | None = None,
     reload_source: str | None = None,
 ) -> ShowMeFileResponse | JSONResponse:
     target = ShowMeEditTarget(path=file.path)
@@ -366,7 +369,10 @@ async def _resolve_showme_file(
         if description is None or error.status_code != 403:
             failure.target = target
         if file.ambiguous_filename and error.missing:
-            failure.can_search_description = True
+            live = session_manager.get_session(session_id, user_id)
+            if (live is not None and has_backend(live.backend)
+                    and get_harness(live.backend).oneshot_isolation in PARSER_TEXT):
+                failure.can_search_description = True
         return _showme_error(error.status_code, failure)
     result = ShowMeFileResponse(metadata=_file_metadata(resolved), target=target)
     if description is not None:
@@ -390,7 +396,23 @@ async def _resolve_showme_description(
             error.status_code if isinstance(error, SessionConfigurationError) else 409,
             ShowMeFileErrorResponse(detail=str(error), description=description),
         )
-    except (ValueError, HarnessOneshotError) as error:
+    except HarnessOneshotError as error:
+        failure = ShowMeFileErrorResponse(detail=str(error), description=description)
+        match error.code:
+            case "unsupported":
+                failure.code = "unsupported"
+                failure.detail = "This engine doesn't support searching the conversation for a file."
+            case "isolation_unavailable":
+                failure.code = "isolation_unavailable"
+                failure.detail = "Searching the conversation is unavailable because this engine has no verified launch isolation."
+            case "auth_required":
+                failure.code = "auth_required"
+                failure.detail = "Sign in with agy as the account running the Octopus service to search the conversation."
+            case "auth_probe_unavailable":
+                failure.code = "auth_probe_unavailable"
+                failure.detail = "Couldn't verify the engine's sign-in status. Try again or open a file by path."
+        return _showme_error(422, failure)
+    except ValueError as error:
         return _showme_error(422, ShowMeFileErrorResponse(detail=str(error), description=description))
     except Exception:
         logger.exception("showme resolve failed for session %s", session_id)
@@ -419,7 +441,10 @@ async def _infer_showme_file(
     working_dir = session.working_dir
     workspace = paths_for(user_id).workspace
     backend = session.backend
+    if not has_backend(backend):
+        raise HarnessOneshotError("unsupported")
     harness = get_harness(backend)
+    harness.require_oneshot_isolation(PARSER_TEXT)
     effective = effective_settings(session, agent)
     cred_id = effective["credential_id"]
 
@@ -474,7 +499,7 @@ async def _infer_showme_file(
         result.path.encode("utf-8")
         return await _resolve_showme_file(
             session_manager, session_id, token, ShowMeTarget(result.path, quoted=True),
-            description=description, expected_cwd=expected_cwd,
+            user_id=user_id, description=description, expected_cwd=expected_cwd,
         )
 
 

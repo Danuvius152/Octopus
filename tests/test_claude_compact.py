@@ -115,6 +115,8 @@ async def test_confirmed_native_noop_preserves_last_valid_sample(claude_runtime,
     assert result["outcome"]["compact"]["reason"] == "Not enough messages to compact."
     after = (await get_session(manager, session.id, user_id=session.user_id)).context_state
     assert after.validity == "valid" and after.activity is None and after.sample == before.sample
+    with closing(sqlite3.connect(tmp_path / "product.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
 
 
 @pytest.mark.parametrize("mode", ["success_without_boundary", "auto_only", "no_start", "disconnect",

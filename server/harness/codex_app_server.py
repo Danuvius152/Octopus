@@ -26,7 +26,7 @@ from ..context_models import (
     ContextSource,
 )
 from ..session_operations import CompactResult
-from ..submission_models import NativeInputEvidence
+from ..submission_models import CodexNativeInputEvidence
 from . import codex_rpc
 from .codex import (
     _CODEX_TRANSIENT_ERROR_PATTERNS,
@@ -48,7 +48,14 @@ from .codex_items import (
 )
 from .codex_rpc import NativeProtocolError, NativeRpcError, RpcConnection
 from .codex_rpc import encode_frame as _encode_frame
-from .driver import ActiveTurnRef, RunDriver, SteerNotAccepted
+from .driver import (
+    ActiveTurnRef,
+    CodexTurnTarget,
+    InputDispatch,
+    InputTarget,
+    RunDriver,
+    SteerNotAccepted,
+)
 from .events import HarnessEvent, HarnessPreparationError, NativeQuestionRef
 from .native_output import NativeOutput
 from .profile import ParseOutput, RuntimeProfile, TurnContext
@@ -111,7 +118,7 @@ def profile(base: RuntimeProfile) -> RuntimeProfile:
     return replace(base, new_driver=AppServerDriver, build_turn_argv=build_argv,
                    turn_binary=ordinary_binary,
                    activity_observer=None, prepare_resume=None, can_steer=True,
-                   native_input_evidence=True, tools_prompt=_OCTOPUS_SYSTEM_PROMPT_CODEX,
+                   native_input_transport="codex-app-server", tools_prompt=_OCTOPUS_SYSTEM_PROMPT_CODEX,
                    injects_memory_prompt=True, can_fork=True,
                    reusable=False, can_continue=True, can_observe_context=True, can_compact=True, stale_session_patterns=(),
                    auth_error_patterns=(), transient_error_patterns=_CODEX_TRANSIENT_ERROR_PATTERNS,
@@ -211,7 +218,7 @@ async def initialize_connection(io: HarnessRun, working_dir: str,
     """Shared native handshake and required configuration, without turn state."""
     await request("initialize", {"clientInfo": {"name": "octopus", "version": "1"},
                                   "capabilities": {"experimentalApi": True}})
-    await io.write_control(b'{"method":"initialized"}\n')
+    await io.write_authorized_control(b'{"method":"initialized"}\n')
     try:
         reply = await request("config/read", {"includeLayers": True, "cwd": working_dir})
     except NativeRpcError as error:
@@ -244,7 +251,7 @@ class AppServerDriver(RunDriver):
         super().__init__(profile)
         self._io: HarnessRun | None = None
         self._rpc = RpcConnection()
-        self._input: NativeInputEvidence | None = None
+        self._input: CodexNativeInputEvidence | None = None
         self._buffer: list[dict[str, Any]] = []
         self._buffer_bytes = 0
         self._terminal: str | None = None
@@ -252,7 +259,7 @@ class AppServerDriver(RunDriver):
         self._summary_finals: dict[str, str] = {}
         # Retain original evidence after a waiter times out or is cancelled;
         # a late ACK can still settle only that input on this connection.
-        self._steers: dict[str, NativeInputEvidence] = {}
+        self._steers: dict[str, CodexNativeInputEvidence] = {}
         self._questions: dict[str | int, NativeQuestionRef] = {}
         self._proof_tail: asyncio.Task[None] | None = None
         self._proofs: set[asyncio.Task[None]] = set()
@@ -302,7 +309,7 @@ class AppServerDriver(RunDriver):
             raise ValueError("Native recovery cannot change its transport")
         self._controls = previous._controls
 
-    def _save_proof(self, evidence: NativeInputEvidence, completed: Any) -> None:
+    def _save_proof(self, evidence: CodexNativeInputEvidence, completed: Any) -> None:
         assert self._io is not None
         if len(self._proofs) >= 256:
             raise NativeProtocolError("Native input proof handoff exceeded capacity")
@@ -496,6 +503,14 @@ class AppServerDriver(RunDriver):
         return None if self._terminal else self.observed_root
 
     @property
+    def active_input_target(self) -> InputTarget | None:
+        root = self.active_turn
+        if root is None or self._input is None:
+            return None
+        return InputTarget(self._input.input_id, root.attempt_id, root.connection_generation,
+                           CodexTurnTarget(root.thread_id, root.turn_id))
+
+    @property
     def observed_root(self) -> ActiveTurnRef | None:
         evidence = self._input
         if evidence is None or evidence.state != "accepted" or evidence.turn_id is None:
@@ -522,19 +537,21 @@ class AppServerDriver(RunDriver):
             item_ids=sorted(self._compacted_items))
 
     async def steer(self, io: HarnessRun, text: str, *, input_id: str | None,
-                    target: ActiveTurnRef | None) -> str:
-        if target is None or io.active_turn != target or input_id is None:
+                    target: InputTarget | None) -> InputDispatch:
+        if (target is None or not isinstance(target.provider, CodexTurnTarget)
+                or io.active_input_target != target or input_id is None):
             raise SteerNotAccepted("The original native target is not active")
+        provider = target.provider
         try:
-            request = self._rpc.request("turn/steer", {"threadId": target.thread_id,
-                "expectedTurnId": target.turn_id, "input": [{"type": "text", "text": text}],
+            request = self._rpc.request("turn/steer", {"threadId": provider.thread_id,
+                "expectedTurnId": provider.turn_id, "input": [{"type": "text", "text": text}],
                 "clientUserMessageId": input_id})
         except ValueError as error:
             raise SteerNotAccepted(str(error)) from error
         identifier = request.identifier
         with request:
-            evidence = NativeInputEvidence(input_id=input_id, attempt_id=target.attempt_id, kind="steer",
-                connection_generation=target.connection_generation, thread_id=target.thread_id, target_turn_id=target.turn_id)
+            evidence = CodexNativeInputEvidence(input_id=input_id, attempt_id=target.attempt_id, kind="steer",
+                connection_generation=target.connection_generation, thread_id=provider.thread_id, target_turn_id=provider.turn_id)
             writing = False
             try:
                 await io.record_input(evidence)
@@ -546,7 +563,7 @@ class AppServerDriver(RunDriver):
                 await io.write_input(request.data, target=target)
                 async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
                     await request.response
-                return identifier
+                return InputDispatch(input_id, identifier, "accepted")
             except (SteerNotAccepted, asyncio.CancelledError) as error:
                 if not writing or isinstance(error, SteerNotAccepted):
                     # Only this pre-write boundary can prove no bytes escaped.
@@ -564,7 +581,7 @@ class AppServerDriver(RunDriver):
                     self._steers.pop(identifier)
                     self._steer_started.pop(identifier, None)
 
-    def _accept_steer(self, identifier: str, evidence: NativeInputEvidence, source: str) -> None:
+    def _accept_steer(self, identifier: str, evidence: CodexNativeInputEvidence, source: str) -> None:
         assert self._io is not None and self._input is not None
         if evidence.state != "accepted":
             began = self._steer_started.pop(identifier, None)
@@ -574,7 +591,7 @@ class AppServerDriver(RunDriver):
                      "native_thread_id": evidence.thread_id, "native_turn_id": evidence.target_turn_id,
                      "state": "accepted", "acceptance_source": source}),
                 request_id=self._input.input_id, attempt_id=evidence.attempt_id)
-            updated = NativeInputEvidence.model_validate({**evidence.model_dump(), "state": "accepted",
+            updated = CodexNativeInputEvidence.model_validate({**evidence.model_dump(), "state": "accepted",
                 "turn_id": evidence.target_turn_id, "acceptance_source": source})
             self._steers[identifier] = updated
 
@@ -621,7 +638,7 @@ class AppServerDriver(RunDriver):
         self._metrics_started = time.time()
         self._preparation_mode = "resume" if resume_id else "new"
         request_id, attempt_id = io.input_identity
-        self._input = NativeInputEvidence(input_id=request_id, attempt_id=attempt_id, thread_id=resume_id,
+        self._input = CodexNativeInputEvidence(input_id=request_id, attempt_id=attempt_id, thread_id=resume_id,
                                           kind="compact" if io.operation == "compact" else "start",
                                           connection_generation=self._rpc.generation)
         await self._record()
@@ -651,7 +668,7 @@ class AppServerDriver(RunDriver):
 
     async def _record(self, **changes: Any) -> None:
         assert self._input is not None and self._io is not None
-        updated = NativeInputEvidence.model_validate({**self._input.model_dump(), **changes})
+        updated = CodexNativeInputEvidence.model_validate({**self._input.model_dump(), **changes})
         await self._io.record_input(updated)
         self._input = updated
 
@@ -675,8 +692,7 @@ class AppServerDriver(RunDriver):
                 else:
                     if controller_change:
                         await self._record(controller="unknown")
-                    await self._io.authorize_input()
-                    await self._io.write_control(request.data)
+                    await self._io.write_authorized_control(request.data)
                 async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
                     if business and self._input is not None and self._input.kind == "compact":
                         return await self._wait_compact_start(request.response)
@@ -763,7 +779,7 @@ class AppServerDriver(RunDriver):
                 except TimeoutError:
                     observer.invalidate("metrics_preparation_cutoff")
                     await observer.close(deadline=asyncio.get_running_loop().time())
-            await io._emit(HarnessEvent(type="session_started", session_id=thread_id))
+            await io.emit_event(HarnessEvent(type="session_started", session_id=thread_id))
             if context.resume_id and context.operation == "message":
                 checkpoint = await asyncio.to_thread(_latest_checkpoint, thread["path"], thread_id)
                 if checkpoint != controller:
@@ -800,7 +816,7 @@ class AppServerDriver(RunDriver):
             raise NativeProtocolError("Conflicting accepted native root identities")
         if self._input.turn_id is None:
             self._accepted_at = time.monotonic()
-            self._input = NativeInputEvidence.model_validate({**self._input.model_dump(), "turn_id": turn_id,
+            self._input = CodexNativeInputEvidence.model_validate({**self._input.model_dump(), "turn_id": turn_id,
                 "state": "accepted", "acceptance_source": self._input.acceptance_source or source})
 
             def completed() -> None:
@@ -927,7 +943,7 @@ class AppServerDriver(RunDriver):
                     if self._input.kind == "compact":
                         if result != {}:
                             raise NativeProtocolError("Malformed native compact acknowledgment")
-                        self._input = NativeInputEvidence.model_validate({**self._input.model_dump(),
+                        self._input = CodexNativeInputEvidence.model_validate({**self._input.model_dump(),
                             "state": "accepted", "acknowledged": True,
                             "acceptance_source": self._input.acceptance_source or "compact_response"})
 

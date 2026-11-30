@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from ..attachments import AttachmentUnavailable, validate_message_attachments
 from ..service_health import ServiceUnavailable
-from ..session_operations import adopted_ticket_batch
+from ..session_operations import TicketExecutionBinding, adopted_ticket_batch
 from ..submission_models import (
     ClientSubmissionStatus,
     CompactInProgress,
@@ -25,6 +25,7 @@ from .runtime_types import PreviousWriterUnconfirmed, QuotaExceeded
 
 if TYPE_CHECKING:
     from ..database import Database
+    from ..db.transaction import Transaction
     from ..knowledge import AdmittedRequest, KnowledgeContext
     from ..submission_models import ClientSubmissionRequest
     from . import SessionManager
@@ -62,7 +63,7 @@ def saved_context(session_id: str, row: dict[str, Any]) -> KnowledgeContext | No
 
 
 @dataclass(frozen=True)
-class ConfirmedExecution:
+class ExecutionHumanInputs:
     original: KnowledgeContext
     effective: KnowledgeContext
     primary: tuple[int, AdmittedRequest] | None
@@ -71,8 +72,8 @@ class ConfirmedExecution:
     progress_only: bool
 
 
-def confirmed_human_input(session_id: str, user_id: str | None, row: dict[str, Any],
-                          *, steered: bool) -> tuple[int, AdmittedRequest] | None:
+def _bound_human_input(session_id: str, user_id: str | None, row: dict[str, Any],
+                       *, steered: bool, proposal: TicketExecutionBinding | None) -> tuple[int, AdmittedRequest] | None:
     """Bind a human submission to the matching user message in its execution."""
     from ..knowledge import AdmittedRequest, RequestRef, decode_context
 
@@ -81,10 +82,11 @@ def confirmed_human_input(session_id: str, user_id: str | None, row: dict[str, A
             or not isinstance(receipt, dict) or receipt.get("accepted") is not True
             or receipt.get("disposition") != ("steered" if steered else "accepted")):
         return None
-    if row["delivery_state"] not in ({"confirmed"} if steered else {"none", "confirmed"}):
+    pending = proposal is not None and acp_proposal_input(row, proposal, "steer" if steered else "start")
+    if not pending and row["delivery_state"] not in ({"confirmed"} if steered else {"none", "confirmed"}):
         return None
     entries = row["native_inputs"]
-    if entries:
+    if entries and not pending:
         kind = "steer" if steered else "start"
         if row["delivery_state"] != "confirmed" or any(item["state"] == "unknown" for item in entries) or not any(
                 item["state"] == "accepted" and item["kind"] == kind and item["input_id"] == row["request_id"] for item in entries):
@@ -103,13 +105,40 @@ def confirmed_human_input(session_id: str, user_id: str | None, row: dict[str, A
     return row["seq"], AdmittedRequest(RequestRef(session_id, row["request_id"], user_id), context, payload.get("work_id"))
 
 
+def acp_execution_input(row: dict[str, Any], binding: TicketExecutionBinding, kind: str,
+                        state: str) -> dict[str, Any] | None:
+    """Find the exact ACP input owned by the bound execution and connection."""
+    return next((item for item in row["native_inputs"] if (
+        item.get("transport") == "antigravity-acp" and item["kind"] == kind and item["state"] == state
+        and item["input_id"] == row["request_id"] and item["attempt_id"] == binding.attempt_id
+        and (item["owner_request_id"] or item["input_id"]) == binding.request_id
+        and item["thread_id"] == binding.native_session_id
+        and item["connection_generation"] == binding.connection_generation)), None)
+
+
+def acp_proposal_input(row: dict[str, Any], binding: TicketExecutionBinding, kind: str) -> bool:
+    return row["delivery_state"] == "unknown" and acp_execution_input(row, binding, kind, "unknown") is not None
+
+
+def acp_execution_binding(row: dict[str, Any], attempt_id: str, native_id: str) -> TicketExecutionBinding | None:
+    item = next((item for item in row["native_inputs"] if (
+        item.get("transport") == "antigravity-acp" and item["kind"] == "start"
+        and item["state"] in {"unknown", "accepted"} and item["attempt_id"] == attempt_id
+        and item["input_id"] == row["request_id"] and item["thread_id"] == native_id)), None)
+    if item is None:
+        return None
+    return TicketExecutionBinding(request_id=row["request_id"], attempt_id=attempt_id,
+                                  connection_generation=item["connection_generation"], native_session_id=native_id)
+
+
 async def execution_context(database: Database, session_id: str, original_row: dict[str, Any]) -> KnowledgeContext | None:
     execution = await confirmed_execution(database, session_id, original_row["request_id"])
     return execution.effective if execution else None
 
 
 async def confirmed_execution(database: Database, session_id: str, request_id: str,
-                              *, require_terminal: bool = True) -> ConfirmedExecution | None:
+                              *, require_terminal: bool = True,
+                              transaction: Transaction | None = None) -> ExecutionHumanInputs | None:
     """Recover an execution's confirmed human inputs and effective contract.
 
     Continuations require the original terminal. Handoff registration can inspect
@@ -117,13 +146,26 @@ async def confirmed_execution(database: Database, session_id: str, request_id: s
     delivery acknowledgments and verify the execution owner and message order.
     """
     try:
-        snapshot = await database.execution_context_inputs(session_id, request_id)
+        snapshot = await database.execution_context_inputs(session_id, request_id, transaction=transaction)
     except (KeyError, TypeError, ValueError):
         return None
-    return confirmed_execution_from_inputs(session_id, snapshot, require_terminal=require_terminal) if snapshot is not None else None
+    return (confirmed_execution_from_inputs(session_id, snapshot, require_terminal=require_terminal)
+            if snapshot is not None else None)
 
 
-def confirmed_execution_from_inputs(session_id: str, snapshot: dict[str, Any], *, require_terminal: bool) -> ConfirmedExecution | None:
+def confirmed_execution_from_inputs(session_id: str, snapshot: dict[str, Any], *,
+                                    require_terminal: bool) -> ExecutionHumanInputs | None:
+    return _execution_human_inputs(session_id, snapshot, require_terminal=require_terminal, proposal=None)
+
+
+def ticket_proposal_inputs(session_id: str, snapshot: dict[str, Any],
+                           binding: TicketExecutionBinding) -> ExecutionHumanInputs | None:
+    """Read exact live ACP inputs for a proposal that still needs terminal validation."""
+    return _execution_human_inputs(session_id, snapshot, require_terminal=False, proposal=binding)
+
+
+def _execution_human_inputs(session_id: str, snapshot: dict[str, Any], *, require_terminal: bool,
+                            proposal: TicketExecutionBinding | None) -> ExecutionHumanInputs | None:
     from ..knowledge import decode_context, revise
 
     try:
@@ -132,12 +174,14 @@ def confirmed_execution_from_inputs(session_id: str, snapshot: dict[str, Any], *
             return None
         context = saved_context(session_id, original)
         if (context is None or context.origin.user_id != owner or (require_terminal and original["terminal"] is None)
-                or original["delivery_state"] == "unknown"
+                or original["delivery_state"] == "unknown" and (
+                    proposal is None or not acp_proposal_input(original, proposal, "start"))
                 or original["execution_owner"] != original["request_id"]):
             return None
         base = context
         primary_row = snapshot["primary"]
-        primary = confirmed_human_input(session_id, owner, primary_row, steered=False) if primary_row is not None else None
+        primary = (_bound_human_input(session_id, owner, primary_row, steered=False, proposal=proposal)
+                   if primary_row is not None else None)
         seen = set()
         steers: list[tuple[int, AdmittedRequest]] = []
         for inline in snapshot["inputs"]:
@@ -149,10 +193,10 @@ def confirmed_execution_from_inputs(session_id: str, snapshot: dict[str, Any], *
             delivery = inline["delivery_state"]
             if delivery == "none":
                 continue  # The durable unknown marker precedes any frame send.
-            if delivery != "confirmed" or inline["request_id"] in seen:
+            if inline["request_id"] in seen:
                 return None
             seen.add(inline["request_id"])
-            member = confirmed_human_input(session_id, owner, inline, steered=True)
+            member = _bound_human_input(session_id, owner, inline, steered=True, proposal=proposal)
             if member is None:
                 return None
             _, admitted = member
@@ -162,8 +206,8 @@ def confirmed_execution_from_inputs(session_id: str, snapshot: dict[str, Any], *
                 return None
             context = merged
             steers.append(member)
-        return ConfirmedExecution(base, context, primary, steers, adopted_ticket_batch(original["payload"]),
-                                  original["payload"].get("ticket_batch_progress_only", False))
+        return ExecutionHumanInputs(base, context, primary, steers, adopted_ticket_batch(original["payload"]),
+                                    original["payload"].get("ticket_batch_progress_only", False))
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -209,6 +253,7 @@ async def load_pending_input(manager: SessionManager, session_id: str, pending: 
         delivery_id=payload["delivery_id"], work_id=payload["work_id"], order=payload["order"],
         question_session_id=payload["question_session_id"], question_id=payload["question_id"],
         batch_return=payload.get("batch_return", False),
+        return_handoff_parent=payload.get("return_handoff_parent"),
         ticket_batch_candidate_for=payload.get("ticket_batch_candidate_for"),
     )
 
@@ -218,6 +263,11 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
     state = row["execution_state"]
     owner = row["execution_owner"] or row["request_id"]
     terminal = row["terminal"]
+    if row["delivery_state"] == "unknown" and any(
+        evidence.get("transport") == "antigravity-acp" and evidence.get("kind") == "steer"
+        and evidence.get("owner_request_id") == owner for evidence in row["native_inputs"]
+    ):
+        terminal = None
     if terminal is not None and row["delivery_state"] != "unknown" and not (
         row["native_inputs"] and row["delivery_state"] == "none"
     ):
@@ -263,6 +313,8 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
         handoff = handoff_receipt(row, row["payload"]["delivery_id"])
         result["execution"]["recoverable_input"] = False
         result["message"] = f"Ticket handoff {handoff['handoff_id']}: {handoff['state']}. Check this original handoff ID to resume."
+        if handoff.get("native_delivery_state") == "unknown":
+            result["message"] = f"Ticket handoff {handoff['handoff_id']} started. Native input delivery is unconfirmed."
     if include_input and row["payload"] is not None:
         payload = row["payload"]
         result["input"] = (payload["operation"] if payload["operation"]["kind"] == "compact" else

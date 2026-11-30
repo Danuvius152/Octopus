@@ -12,7 +12,7 @@ from server.harness import codex_rpc, get_harness
 from server.oauth_providers import get_provider
 from server.sessions import ForkError
 from server.sessions.client_submissions import submit_client_message
-from server.submission_models import NativeInputEvidence
+from server.submission_models import CodexNativeInputEvidence
 from server.users import UserManager
 from server.workspace import paths_for
 from tests.claude_runtime import claude_runtime as claude_runtime
@@ -94,7 +94,7 @@ async def test_encoded_reserve_boundary_and_first_turn_after_restart(native_runt
         await db.admit_client_submission(session.id, "source", "digest", "0" * 32,
             payload={"content": history, "attachment_ids": [], "order": 1}, receipt={"accepted": True})
         await db.claim_client_submission(session.id, "0" * 32, "0" * 32, "generation")
-        await db.record_native_input(session.id, "0" * 32, NativeInputEvidence(input_id="0" * 32, attempt_id="1" * 32))
+        await db.record_native_input(session.id, "0" * 32, CodexNativeInputEvidence(input_id="0" * 32, attempt_id="1" * 32))
         await db.complete_client_submission(session.id, "0" * 32, owner="0" * 32, state="withdrawn")
         await db.append_message(session_id=session.id, seq=0, role="user", type="text", content=history,
             tool_input={"request_context": {"request_id": "0" * 32}})

@@ -46,7 +46,7 @@ async def test_native_tool_scope_closes_before_settlement_and_resource_retiremen
     async def blocked_terminal(**kwargs):
         entered.set()
         await release_terminal.wait()
-        await record(**kwargs)
+        return await record(**kwargs)
 
     monkeypatch.setattr(database, "record_terminal", blocked_terminal)
     monkeypatch.setattr(schedules, "_db", database)

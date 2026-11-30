@@ -14,13 +14,14 @@ from typing import Any
 import pytest
 
 from server.config import settings
-from server.diagnostics import diagnostic_text
+from server.diagnostics import DiagnosticStream, diagnostic_text
 from server.harness import (
     EventParser,
     Harness,
     HarnessCredential,
     HarnessEvent,
     HarnessOneshotError,
+    OneshotAdapter,
     OneShotContext,
     ParseOutput,
     RunConfig,
@@ -35,6 +36,48 @@ PRIVATE_PROMPT = "PRIVATE-PROMPT-46-原始输入\n第二行"
 PRIVATE_PERSONA = "PRIVATE-PERSONA-46-私有指令"
 PRIVATE_TOKEN = "PRIVATE-TOKEN-46-credential"
 PRIVATE_TAIL = "PRIVATE-TAIL-46-原生后续"
+
+
+@pytest.mark.parametrize("name", ["Cookie", "Set-Cookie"])
+def test_cookie_headers_mask_complete_values_across_diagnostic_reads(name):
+    secret = "private-cookie-payload-" * 1000
+    header = f"{name}: first=public; session_id={secret}; Expires=Fri, 24 Jan 2030 00:00:00 GMT"
+    suffix = "\r\nFollowing diagnostic"
+    stream = DiagnosticStream()
+    logged = "".join(
+        stream.feed(header[:2]) + stream.feed(header[2:8192])
+        + stream.feed(header[8192:]) + stream.feed(suffix, final=True)
+    )
+    assert "private-cookie-payload-" not in logged
+    assert "[redacted]" in logged and suffix in logged
+    assert diagnostic_text(header + suffix) == f"{name}: [redacted]" + suffix
+    assert diagnostic_text(f'"{name}": "{header[header.index(":") + 2:]}", "message": "visible"') == (
+        f'"{name}": "[redacted]", "message": "visible"'
+    )
+
+
+@pytest.mark.parametrize("name", ["Cookie", "Set-Cookie"])
+@pytest.mark.parametrize("space", ["", " " * 9000 + "\r\n\t"], ids=["adjacent", "split-label"])
+def test_cookie_json_field_keeps_its_identity_and_escape_state_between_reads(name, space):
+    stream = DiagnosticStream()
+    parts = [
+        '{"' + name + '"',
+        space,
+        ': "first=visible; session_id=' + "cookie-private-first-" * 600 + "\\",
+        '"cookie-private-second\\\\',
+        '", "status": "diagnostic survives"}\n',
+    ]
+    logged = "".join(chunk for part in parts for chunk in stream.feed(part)) + "".join(stream.feed("", final=True))
+    assert "cookie-private-" not in logged
+    assert json.loads(logged) == {name: "[redacted]", "status": "diagnostic survives"}
+    assert json.loads(diagnostic_text("".join(parts))) == json.loads(logged)
+
+
+def test_credential_like_text_inside_cookie_preserves_following_fields():
+    source = '{"Set-Cookie":"https://private-cookie-host","Cookie":"private-cookie","status":"visible"}'
+    stream = DiagnosticStream()
+    logged = "".join(stream.feed(source[:34]) + stream.feed(source[34:], final=True))
+    assert json.loads(logged) == {"Set-Cookie": "[redacted]", "Cookie": "[redacted]", "status": "visible"}
 
 
 class _TranscriptParser(EventParser):
@@ -64,8 +107,7 @@ def _profile(script: str) -> RuntimeProfile:
         new_driver=ArgvDriver,
         build_turn_argv=build_turn_argv,
         new_event_parser=_TranscriptParser,
-        build_oneshot_argv=lambda ctx: ([sys.executable, "-c", script, ctx.prompt], {}),
-        parse_oneshot_stdout=lambda text: text,
+        oneshot=OneshotAdapter.strict(lambda ctx: ([sys.executable, "-c", script, ctx.prompt], {}), lambda text: text),
     )
 
 
@@ -178,6 +220,26 @@ async def test_long_url_credentials_are_masked_across_stderr_chunks(tmp_path, ca
     logged = "".join(record.getMessage() for record in caplog.records if "Harness CLI stderr" in record.getMessage())
     assert "private-url-password" not in logged and "private-url-password" not in run.stderr_text
     assert "[redacted]" in logged and "@host/path" in logged and "后续诊断" in logged
+
+
+async def test_cookie_json_credentials_never_reach_stderr_logs_or_tail(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    value = "opaque-cookie-first-" * 1000 + '"opaque-cookie-tail'
+    diagnostic = '{"Cookie"' + " " * 18000 + ": " + json.dumps(value) + ', "status": "still visible"}\n'
+    (tmp_path / "diagnostic.txt").write_text(diagnostic)
+    script = ('import sys; from pathlib import Path; sys.stderr.write(Path("diagnostic.txt").read_text()); '
+              'print(\'{"type":"result"}\', flush=True)')
+    run = Harness(_profile(script)).create_run(RunConfig(mcp_servers=[]))
+    try:
+        await run.start("cookie diagnostic", str(tmp_path))
+        await asyncio.wait_for(_collect(run), 3)
+    finally:
+        await run.stop()
+    logged = "".join(record.getMessage().split(": ", 1)[1] for record in caplog.records
+                     if record.getMessage().startswith("Harness CLI stderr "))
+    for output in (logged, run.stderr_text):
+        assert "opaque-cookie-" not in output
+        assert json.loads(output) == {"Cookie": "[redacted]", "status": "still visible"}
 
 
 @pytest.mark.parametrize("prefix", ["refresh_token=", "refresh_token", "Authorization: Bearer", "client_secret="])

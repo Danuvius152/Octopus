@@ -85,7 +85,7 @@ interface MessageBubbleProps {
 }
 
 function OutcomeResult({ message, onRestoreInput, restoreInputDisabled }: Pick<MessageBubbleProps, "message" | "onRestoreInput" | "restoreInputDisabled">) {
-  const { outcome, label, primary } = presentOutcome(message);
+  const { outcome, label, primary, supplement } = presentOutcome(message);
   const rejected = message.tool_input?.rejected_input as { attachment_ids?: unknown } | undefined;
   const hasFiles = Array.isArray(rejected?.attachment_ids) && rejected.attachment_ids.length > 0;
   return <div className="msg msg-system flex flex-col items-center gap-1 py-1">
@@ -95,6 +95,7 @@ function OutcomeResult({ message, onRestoreInput, restoreInputDisabled }: Pick<M
       {label}{message.cost != null ? ` · $${message.cost.toFixed(4)}` : ""}
     </span>
     {primary && <div className="max-w-[85%] whitespace-pre-wrap break-words text-sm">{primary}</div>}
+    {supplement && <div className="text-sm text-muted-foreground">{supplement}</div>}
     {rejected && onRestoreInput &&
       <button type="button" className="text-sm text-primary underline" disabled={restoreInputDisabled}
         onClick={() => onRestoreInput(message)}>{hasFiles ? "Restore draft and re-upload files" : "Restore draft"}</button>}
@@ -212,6 +213,11 @@ function MessageBody({
     case "native_subagent":
       return typeof message.tool_input?.card_id === "string"
         ? <NativeSubagentCard sessionId={sessionId} cardId={message.tool_input.card_id} /> : null;
+    case "thinking":
+      return message.tool_input?.provider === "antigravity-cli"
+        ? <p className="msg msg-thinking whitespace-pre-wrap break-words border-l border-border pl-3 text-sm text-muted-foreground"
+            aria-label="Antigravity reasoning">{message.content}</p>
+        : null;
     case "text":
       if (message.role === "user") {
         const source = requestSource(message);

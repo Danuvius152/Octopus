@@ -19,7 +19,7 @@ from server.harness import (
 from server.harness.private_settings import PrivateSettings
 from server.mcp_identity import close_work
 from server.process_groups import group_has_live_members_after_kill
-from tests.harness_profiles import process_profile
+from tests.harness_profiles import oneshot_with_builder, process_profile
 
 
 @pytest.mark.parametrize("pipe", ["stdout", "stderr"])
@@ -39,7 +39,7 @@ async def test_cancelled_oneshot_drains_output_from_a_late_process_handle(tmp_pa
     script = f"import os,time\nfor _ in range(192): os.write({descriptor}, b'x'*65536)\ntime.sleep(60)"
     profile = process_profile(
         get_harness("codex").profile,
-        build_oneshot_argv=lambda ctx: ([sys.executable, "-c", script], {"cwd": str(tmp_path)}),
+        oneshot=oneshot_with_builder(get_harness("codex").profile, lambda ctx: ([sys.executable, "-c", script], {"cwd": str(tmp_path)})),
     )
     harness = Harness(profile)
     invocation = asyncio.create_task(harness.run_oneshot(OneShotContext(prompt="late output")))
@@ -165,7 +165,7 @@ async def test_definitive_spawn_failure_does_not_become_retirement_failure(
     profile = process_profile(
         get_harness("codex").profile,
         build_turn_argv=lambda ctx: (argv, {"cwd": str(cwd)}),
-        build_oneshot_argv=lambda ctx: (argv, {"cwd": str(cwd)}),
+        oneshot=oneshot_with_builder(get_harness("codex").profile, lambda ctx: (argv, {"cwd": str(cwd)})),
     )
     harness = Harness(profile)
     run = harness.create_run()
@@ -223,7 +223,7 @@ async def test_failed_launch_still_exposes_private_settings_cleanup_failure(tmp_
     def render(ctx):
         return [str(tmp_path / "missing"), "settings-placeholder"], {"private_settings": private}
 
-    profile = process_profile(get_harness("codex").profile, build_turn_argv=render, build_oneshot_argv=render)
+    profile = process_profile(get_harness("codex").profile, build_turn_argv=render, oneshot=oneshot_with_builder(get_harness("codex").profile, render))
     harness = Harness(profile)
     run = harness.create_run()
     try:
@@ -349,7 +349,7 @@ async def test_late_handle_retires_descendant_pipes_after_the_leader_has_exited(
     )
     def render(ctx):
         return [sys.executable, "-c", script], {"cwd": str(tmp_path)}
-    profile = process_profile(get_harness("codex").profile, build_turn_argv=render, build_oneshot_argv=render)
+    profile = process_profile(get_harness("codex").profile, build_turn_argv=render, oneshot=oneshot_with_builder(get_harness("codex").profile, render))
     harness = Harness(profile)
     run = harness.create_run()
     starting = asyncio.create_task(

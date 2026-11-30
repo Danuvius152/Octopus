@@ -68,6 +68,32 @@ Knowledge history and source/effect evidence are not executable work and must
 not be discarded as a cache. Exclusion from an archive does not delete or
 reconfigure source chats, tasks, logins or files.
 
+Antigravity Agent settings travel with the account. The archive excludes
+`sessions`, `messages` and `client_submissions`, including their ACP and Ticket
+facts. The import verifier rejects archives containing rows from these tables.
+The host `~/.gemini` directory and its resolved location are excluded from
+account collection, including links to that location. The managed service
+keeps its registered paths and ownership files outside the Antigravity home.
+Setup checks the derived lock, marker, profile, environment and unit paths,
+including when the Antigravity home is a link to a location yet to be created.
+The check retains the intermediate names visited while following links,
+including a missing component traversed before `..`.
+Setup, account transfer and managed Wiki reject a route that traverses an
+existing non-directory component. Setup also rejects Claude or Codex provider
+homes that contain the Antigravity home.
+Setup and live Wiki registration check the resolved paths of both vault content
+and ledger state before creating registration files or claiming ownership.
+The managed Wiki rejects writable roots that overlap the login directory or
+contain an intermediate component. Wiki opens the registration lock with symlink
+following disabled so a redirected lock cannot create a file outside its state.
+Export checks the archive destination and offline lock before pausing the source.
+Import checks the archive inventory, rebound settings, workspace grants and
+derived import control files against the target Antigravity home. It rejects
+archive files or links that would obstruct or redirect a path to that home.
+Ordinary parent directories on that path can be restored.
+Workspace grants include external directories excluded from the archive. An
+imported Agent uses the target service account's own `agy` login.
+
 Pending Connector OAuth logins, including their original Reconnect target, are
 process-local. Agent-binding reservations and receipts also live in the
 original process. Restoring committed installation records preserves saved
@@ -129,9 +155,10 @@ leases, waiters, threads, writers or permission to replay an operation.
 | Device-login staging and publication | Exclude model subscription authorization; completed credential metadata follows the existing account rules. | Staging, reservations, commit/cleanup tasks and deletion proofs are process-local. Require retired writers and matching DB/provider-home files. Uncommitted staging or uncertain cross-file/DB publication cannot restore a login. See [credential publication](implemented/harness-credential-reauth.md#codex-device-operation-ownership). |
 | Native child messages and result references | Exclude with chats. | Retain original request/attempt/thread/turn/item/question and seq associations, `native_subagent`, `native_status` and `final_answer` references. Invalid references cannot borrow another session's text. Restore does not revive reply eligibility or the card cache. |
 | Native tool/image metadata | Exclude message metadata with chats; ordinary files follow included-root rules. | Retain `tool_input.native_item` status/failure/hook/image metadata and actual referenced image files. Inline image bytes are not stored; ID/hash/size cannot reconstruct an image. `savedPath` has no historical snapshot guarantee. See [native images](implemented/codex-backend.md#native-generated-images). |
+| Antigravity file progress | Exclude `tool_progress` with chats. Ordinary files follow included-root rules. | Verify that the saved progress rows retain their tool, request and attempt identities and observed paths alongside the original tool calls. Restored progress supplies rewind disclosure only. See [ACP file evidence](implemented/session-rewind.md#the-one-revert-we-offer-file-edits-via-git). |
 | App Server input evidence | Exclude `client_submissions` with chats. | Preserve original input/attempt/RPC/thread/turn associations and matching provider history. Unknown acceptance and preparation changes stay unknown; saved terminals do not establish consumption. Missing native history remains a resume failure. |
-| Ticket handoff | Exclude with chats and task history. | Preserve the batch registration and marked returns with the human input, and the original receipt, replay boundary, human scope, source task position and native history with the handoff. Preserve `ticket_batch_progress_only` with its adoption binding and confirmed input records in `client_submissions`. An adopted update without the flag remains a supplement. Preserve legacy answered progress input IDs with their original steer records. Later tickets inherit the selection once the handoff has a confirmed native first input. Check pending or uncertain work under the [original ID](implemented/input-reliability.md#ticket-handoffs). |
-| Fork creation and copied history | Exclude fork message/session records and work trees collected solely for excluded conversations. | Preserve `copied_input`, copied terminal keys, native creation checkpoints, selected native home and copied cwd while recovery depends on them. Unknown creation stays unknown. Cleanup requires saved actual artifact identity and confirmed non-executing retirement; an ACK, preallocated hint or current transport cannot substitute. |
+| Ticket handoff | Exclude with chats and task history. | Preserve batch registration and marked returns with the human input. Preserve original receipt, replay boundary, exact human scope, source task position and matching native history. For Antigravity also preserve `handoff_intent`, `handoff_start`, `ticket_instruction_intent`, `settled_ticket_limit_instruction_id` and the terminal's `ticket_supplement` status and `ticket_supplement_receipt`. Check the bound request and attempt, settlement and exact limit selection as described in the [storage contract](implemented/current-storage-format.md#json-facts-and-unknown-values). Verify `return_handoff_parent` against the successful, natively accepted opening. Preserve `ticket_batch_progress_only` with its confirmed adoption binding and legacy answered progress IDs with their steer records. An adopted update without the progress flag remains a supplement. Check pending or uncertain work under the [original ID](implemented/input-reliability.md#ticket-handoffs). |
+| Fork creation and copied history | Exclude fork message/session records and work trees collected solely for excluded conversations. | Preserve `copied_input`, copied terminal keys, native creation checkpoints, selected native home and copied cwd while recovery depends on them. For a copied Antigravity supplement result, retain `ticket_supplement_receipt` with its terminal and verify the settlement against the fork's own terminal binding and copied carrier. Unknown creation stays unknown. Cleanup requires saved actual artifact identity and confirmed non-executing retirement; an ACK, preallocated hint or current transport cannot substitute. |
 | Rewind file revert | Exclude with chats. | Retain the `reverting` row, copied history, worktree path, saved writer scope and any revert result. A relocated backup carries the original writer identity. Reopening it cannot prove retirement outside that scope, and recovery never repeats Git file operations. See [rewind recovery](implemented/session-rewind.md#crash-recovery). |
 | Fork-owned copy directory | Same session-JSON exclusion. | Keep the initializing row, `fork_metadata.owned_copy_dir` receipt and referenced independent directory while recovery depends on them. Missing/mismatched proof preserves the directory; relocation does not grant cleanup rights. Restore does not recreate the copy thread. See [fork recovery](implemented/session-fork.md#crash-safety--limits). |
 
@@ -318,6 +345,14 @@ key**. `crypto.master_key()` may create one when absent and is not a read-only
 backup check. Use the read-only publication verifier for retained current
 storage; normal initialization can start writers or projection repair. It does
 not convert historical formats. Keep keys out of logs and Git.
+
+The existing complete Octopus backup preserves Antigravity chats, input
+proof and Ticket facts in the primary database. Unconfirmed input stays
+unconfirmed after restore. These records provide no authority to rerun a
+prompt, execute a pending intent or reopen a previous process. Antigravity
+resume depends on the target host's existing matching native history. If the
+host cannot open the saved session ID, Octopus reports the resume error before
+sending business input.
 
 ### Resolve target bindings and restore
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,7 +72,8 @@ def decode_receipt(tool_name: str | None, content: Any, is_error: bool) -> ToolR
 class ToolIdentityTracker:
     """One actual HarnessRun's captured calls and native child provenance."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, verify_receipt: Callable[[str, ToolReceipt], bool] | None = None) -> None:
+        self._verify_receipt = verify_receipt
         self._attempt_id: str | None = None
         self._calls: dict[str | tuple[str, ...], _CapturedCall] = {}
         self._children: dict[str, _ChildRun] = {}
@@ -88,9 +89,11 @@ class ToolIdentityTracker:
             identity, name = captured.identity, captured.name
             if not captured.observed_children:
                 self._calls.pop(raw_id, None)
-            event.runtime_metadata = identity.model_copy(update={
-                "receipt": decode_receipt(name, event.content, event.is_error)
-            }).model_dump()
+            receipt = decode_receipt(name, event.content, event.is_error)
+            if receipt is not None and name is not None and self._verify_receipt is not None:
+                if not self._verify_receipt(name, receipt):
+                    receipt = None
+            event.runtime_metadata = identity.model_copy(update={"receipt": receipt}).model_dump()
             raw = event.raw or {}
             if (name in {"subagent:send_input", "subagent:resume_agent"}
                     and not event.is_error and raw.get("status") == "completed"):
@@ -257,6 +260,8 @@ class ToolIdentityTracker:
                 elif event.tool_name in _SPAWN_TOOLS:
                     self._spawn_claims[raw] = self._calls[raw].identity
             event.runtime_metadata = self._calls[raw].identity.model_dump()
+        elif event.type == "tool_progress" and (call := self._calls.get(raw)) is not None:
+            event.runtime_metadata = call.identity.model_dump()
         elif raw and event.type == "tool_result":
             if native is not None and raw not in self._calls:
                 self._calls[raw] = _CapturedCall(RuntimeMetadata(request_id=request_id, attempt_id=attempt_id,

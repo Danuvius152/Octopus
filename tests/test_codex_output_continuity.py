@@ -42,7 +42,7 @@ async def test_large_log_preview_pressure_second_tool_and_committed_final_share_
     original_root, original_lease = run.active_turn, run.run_lease_id
     monkeypatch.setattr(run_module, "_EVENT_BUFFER_COUNT", 4)
     entered, release = asyncio.Event(), asyncio.Event()
-    append, emit, retirement = database.append_message, run._emit, run._driver.retirement_events
+    append, emit, retirement = database.append_message, run.emit_event, run._driver.retirement_events
     observed = []
 
     async def gated_append(**kwargs):
@@ -61,7 +61,7 @@ async def test_large_log_preview_pressure_second_tool_and_committed_final_share_
         return values
 
     monkeypatch.setattr(database, "append_message", gated_append)
-    monkeypatch.setattr(run, "_emit", observe)
+    monkeypatch.setattr(run, "emit_event", observe)
     monkeypatch.setattr(run._driver, "retirement_events", observe_retirement)
     first = "HEAD\n" + "ordinary-log-line\n" * 80_000 + "TAIL\n"
     try:
@@ -151,14 +151,14 @@ async def test_native_error_diagnostics_keep_their_source_without_whole_frame_co
     manager, database, session, _, _, _ = native_runtime
     receipt = await start_output(native_runtime)
     run = session._run.backend
-    emit, errors = run._emit, []
+    emit, errors = run.emit_event, []
 
     async def observe(value):
         if value.type == "error":
             errors.append(value)
         await emit(value)
 
-    monkeypatch.setattr(run, "_emit", observe)
+    monkeypatch.setattr(run, "emit_event", observe)
     detail = {"message": "Original diagnostic chain", "additionalDetails": "Inner cause", "codexErrorInfo": "other"}
     inject(tmp_path, child_start(), {"method": "error", "params": {"threadId": ROOT, "turnId": "turn-1",
         "willRetry": True, "error": detail}}, {"method": "turn/completed", "params": {"threadId": "child",

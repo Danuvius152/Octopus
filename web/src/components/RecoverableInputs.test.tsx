@@ -40,7 +40,7 @@ it.each(["empty", "pending", "unknown"])("clears a %s notice once the server con
   vi.stubGlobal("fetch", fetch);
   render(<RecoverableInputs sessionId="s" connected disabled={false} onRestore={vi.fn()} />);
   if (previous === "empty") await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-  else await screen.findByText(previous === "pending" ? "Added to active turn · acceptance pending" : "Execution result unknown");
+  else await screen.findByText("Added to active turn · acceptance pending");
   accepted = true;
   act(() => handleWsMessage({ type: "dispatch_state", session_id: "s", dispatch_state: {
     generation: "steer-evidence-service", revision: 10, paused: false, active_request_id: "root", active_operation: "message" as const, items: [],
@@ -48,6 +48,32 @@ it.each(["empty", "pending", "unknown"])("clears a %s notice once the server con
   await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Saved inputs" })).toBeNull());
   expect(screen.queryByRole("button", { name: "Restore to input" })).toBeNull();
+});
+
+it.each(["unknown", "rejected"])("refreshes active ACP steering when it settles as %s", async (terminal) => {
+  let running = true;
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: [{ ...item, execution: {
+    ...execution,
+    state: running ? "running" : terminal === "rejected" ? "withdrawn" : "unknown",
+    recoverable_input: !running && terminal === "rejected",
+    native_inputs: [{ transport: "antigravity-acp", kind: "steer", state: running ? "unknown" : terminal }],
+  } }] })));
+  render(<RecoverableInputs sessionId="s" connected disabled={false} onRestore={vi.fn()} />);
+  await screen.findByText("Added to active turn · acceptance pending");
+  expect(screen.queryByText("Execution result unknown")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Restore to input" })).toBeNull();
+
+  running = false;
+  act(() => handleWsMessage({ type: "dispatch_state", session_id: "s", dispatch_state: {
+    generation: "acp-steer-terminal", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [],
+  } }));
+  if (terminal === "rejected") {
+    await screen.findByText("Not executed · input saved");
+    expect(screen.getByRole("button", { name: "Restore to input" })).toBeTruthy();
+  } else {
+    await screen.findByText("Execution result unknown");
+    expect(screen.queryByRole("button", { name: "Restore to input" })).toBeNull();
+  }
 });
 
 beforeEach(() => useSessionStore.setState({ token: "recovery-test", activeSessionId: "s", dispatchStates: {}, dispatchGeneration: null }));

@@ -21,6 +21,7 @@ export interface OpenError {
   recovery?: "edit" | "retry" | "reconfirm" | "reopen-source";
   denied?: boolean;
   clarification?: true;
+  descriptionUnavailable?: boolean;
   originalPdf?: FileViewerMetadata;
 }
 
@@ -206,8 +207,8 @@ function activateTab(snapshot: ReaderState, id: number) {
 }
 
 function reportOpeningFailure(snapshot: ReaderState, opening: Opening, error: OpenError): ReaderState {
-  const { message, recovery, denied, clarification, originalPdf } = error;
-  const failure = { ...opening, message, recovery, denied, clarification, originalPdf };
+  const { message, recovery, denied, clarification, descriptionUnavailable, originalPdf } = error;
+  const failure = { ...opening, message, recovery, denied, clarification, descriptionUnavailable, originalPdf };
   if (opening.origin === undefined) {
     return opening.action === snapshot.action ? { ...snapshot, readerFailure: failure } : snapshot;
   }
@@ -401,7 +402,8 @@ export function useFileViewerTabs(intent: FileViewerIntent) {
       },
       editReaderFailure(failure: OpeningFailure) {
         if (!isCurrentFileViewer(intent) || current.current.picker || current.current.readerFailure !== failure) return;
-        start({ ...failedFileRead(failure), mode: "edit" });
+        const request = failedFileRead(failure);
+        start({ ...request, mode: "edit", description: failure.descriptionUnavailable ? undefined : request.description });
       },
       retryReuse(attempt: number) {
         const snapshot = current.current;

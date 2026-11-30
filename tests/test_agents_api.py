@@ -241,6 +241,32 @@ async def test_new_agents_and_sessions_use_the_configured_backend(client, monkey
     assert explicit["backend"] == "claude-code"
 
 
+async def test_antigravity_configuration_survives_a_missing_cli(client, monkeypatch, tmp_path):
+    from server.config import settings
+
+    executable = tmp_path / "agy"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(settings, "antigravity_cli_binary", str(tmp_path / "missing-agy"))
+
+    catalog = (await client.get("/api/backends")).json()
+    assert "antigravity-cli" in catalog["supported"]
+    assert "antigravity-cli" not in catalog["available"]
+    assert catalog["credential_style"]["antigravity-cli"] == "host_native"
+    assert catalog["display_name"]["antigravity-cli"] == "Antigravity"
+    assert catalog["can_oneshot"]["antigravity-cli"] is False
+    assert catalog["oneshot_isolation"]["antigravity-cli"] is None
+
+    agent = await _create_agent(client, name="Uninstalled Antigravity", backend="antigravity-cli")
+    session = await client.post(f"/api/agents/{agent['id']}/sessions", json={})
+    assert session.status_code == 201, session.text
+    assert session.json()["backend"] == "antigravity-cli"
+
+    monkeypatch.setattr(settings, "antigravity_cli_binary", str(executable))
+    assert "antigravity-cli" in (await client.get("/api/backends")).json()["available"]
+
+
 @pytest.mark.parametrize("discovered", [[], ["claude-code"]])
 async def test_backend_catalog_separates_support_discovery_and_deployment_default(
     client, monkeypatch, tmp_path, discovered,
@@ -260,7 +286,7 @@ async def test_backend_catalog_separates_support_discovery_and_deployment_defaul
     response = await client.get("/api/backends")
     assert response.status_code == 200, response.text
     catalog = response.json()
-    assert set(catalog["supported"]) == {"claude-code", "codex"}
+    assert set(catalog["supported"]) == {"claude-code", "codex", "antigravity-cli"}
     assert catalog["available"] == discovered
     assert catalog["default"] == "codex"
     assert set(catalog["models"]) == set(catalog["supported"])
@@ -268,6 +294,7 @@ async def test_backend_catalog_separates_support_discovery_and_deployment_defaul
     assert catalog["tool_policy"] == {
         "claude-code": {"allow": False, "deny": True},
         "codex": {"allow": False, "deny": False},
+        "antigravity-cli": {"allow": False, "deny": False},
     }
 
     agent = await _create_agent(client, name="Uninstalled default", backend="codex")
@@ -1500,6 +1527,25 @@ async def test_rigid_schedule_does_not_require_model_authentication(client, monk
     natural = await client.post(url, json={"text": "check the build every morning"})
     assert natural.status_code == 422, natural.text
     assert "unavailable" in natural.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_antigravity_schedule_from_text_keeps_the_explicit_format(client, monkeypatch):
+    agent = await _create_agent(client, name="Antigravity Sched", backend="antigravity-cli")
+    async def unexpected_spawn(*args, **kwargs):
+        pytest.fail("Antigravity's schedule requests should submit no subprocess")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_spawn)
+    endpoint = f"/api/agents/{agent['id']}/schedules/from_text"
+    denied = await client.post(endpoint, json={"text": "check the build every weekday"})
+    assert denied.status_code == 422
+    assert "no verified launch isolation" in denied.json()["detail"]
+    assert "/schedule 30m" in denied.json()["detail"]
+
+    created = await client.post(endpoint, json={"text": "30m check the build"})
+    assert created.status_code == 201, created.text
+    assert created.json()["interval_seconds"] == 1800
+    assert created.json()["prompt"] == "check the build"
 
 
 @pytest.mark.asyncio

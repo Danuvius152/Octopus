@@ -75,6 +75,41 @@ it("keeps the original structured Owner outcome through the decoder and store", 
   expect(message.outcome).toMatchObject({ request_id: "recording-replay", status: "success" });
 });
 
+it("validates optional compact command evidence on the wire", () => {
+  const event = (evidence: object) => ({
+    type: "result", session_id: "session", terminal: true, content: {
+      kind: "outcome", operation: "compact", status: "success", request_id: "compact",
+      compact: { effect: "unknown", ...evidence },
+    },
+  });
+  for (const valid of [{}, { command_completed: true, command_source: "fixture" },
+    { command_completed: false }, { command_completed: null, command_source: null }]) {
+    expect(decodeWsEvent(event(valid))).toMatchObject({ kind: "event", event: event(valid) });
+  }
+  for (const invalid of [{ command_completed: "true" }, { command_completed: 1 }, { command_source: {} }]) {
+    expect(decodeWsEvent(event(invalid)).kind).toBe("invalid");
+  }
+});
+
+it("accepts correlated ACP and Codex input evidence and rejects mixed transports", () => {
+  const identity = { version: 1, attempt_id: "original-attempt", input_id: "follow-up", kind: "steer",
+    connection_generation: "connection", rpc_id: "rpc", thread_id: "provider-session", state: "accepted" };
+  const acp = { ...identity, transport: "antigravity-acp", owner_request_id: "owner",
+    acceptance_source: "prompt_response", stop_reason: "end_turn" };
+  const codex = { ...identity, transport: "codex-app-server", turn_id: "turn", target_turn_id: "turn",
+    acceptance_source: "steer_response", controller: "not_needed", acknowledged: false };
+  const frame = (input: unknown) => ({ type: "submission", session_id: "session", client_request_id: "browser",
+    request_id: "follow-up", accepted: true, execution: { state: "running", delivery_state: "confirmed", state_version: 1,
+      execution_owner_request_id: "owner", recoverable_input: true, native_inputs: [input] } });
+
+  expect(decodeWsEvent(frame(acp))).toMatchObject({ kind: "event", event: frame(acp) });
+  expect(decodeWsEvent(frame(codex))).toMatchObject({ kind: "event", event: frame(codex) });
+  for (const input of [{ ...acp, transport: "unknown" }, { ...acp, controller: "not_needed" },
+    { ...acp, owner_request_id: null }, { ...acp, rpc_id: null }]) {
+    expect(decodeWsEvent(frame(input)).kind).toBe("invalid");
+  }
+});
+
 it.each([
   null, [], "text", { type: "assistant_text", content: "No session" },
   { type: "assistant_text", session_id: "s", content: "Text", seq: -1 },

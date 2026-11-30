@@ -14,6 +14,7 @@ import pytest
 from server.harness import HarnessCredential, HarnessOneshotError, OneShotContext
 from server.harness.codex import CODEX, build_oneshot_argv
 from server.harness.harness import Harness
+from tests.harness_profiles import oneshot_with_builder
 
 
 @pytest.fixture
@@ -66,7 +67,7 @@ def worker_harness(endpoint):
         args, kwargs = build_oneshot_argv(context)
         return args[:2] + ["-c", launcher] + args[2:], kwargs
 
-    return Harness(replace(CODEX, build_oneshot_argv=argv))
+    return Harness(replace(CODEX, oneshot=oneshot_with_builder(CODEX, argv)))
 
 
 @pytest.fixture

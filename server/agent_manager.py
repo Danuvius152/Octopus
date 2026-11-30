@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import uuid
+from collections.abc import Hashable
 from datetime import UTC, datetime
 from functools import wraps
 from typing import Any
@@ -29,7 +30,7 @@ from .credential_bindings import (
 from .database import Database
 from .db.agents import AgentDeleteRefused, AgentDeletionPending
 from .db.base import DatabaseBusy
-from .harness import RunConfig, get_harness, model_settings
+from .harness import RunConfig, get_harness, has_backend, model_settings
 from .session_operations import is_utf8_text
 
 
@@ -56,6 +57,10 @@ class AgentError(Exception):
 
 class AgentDeleteRetry(AgentError):
     """Deletion did not settle, and can be retried using the original ID."""
+
+
+class AgentConfigurationConflict(AgentError):
+    """An Agent's defaults changed while validating an edit."""
 
 
 def _memory_mutation(operation):
@@ -85,14 +90,26 @@ class AgentManager:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    async def _validate_controls(self, backend: str, fields: dict[str, Any], user_id: str | None) -> None:
-        if fields.get("reasoning_effort") is None and fields.get("service_tier") is None:
-            return
-        catalog = await model_settings.model_settings_for(self.db, backend, fields.get("credential_id"), user_id)
+    @staticmethod
+    def _model_revision(backend: str, fields: dict[str, Any], user_id: str | None) -> Hashable | None:
+        return model_settings.model_discovery_revision(backend, user_id, None, fields.get("reasoning_effort"))
+
+    async def _validate_controls(
+        self, backend: str, fields: dict[str, Any], user_id: str | None, bearer: str | None,
+    ) -> None:
+        from .harness.events import HarnessOneshotError
+        from .workspace import WorkspaceError
+
         try:
-            model_settings.validate_controls(catalog, fields.get("model"), fields.get("reasoning_effort"), fields.get("service_tier"))
+            await model_settings.validate_saved_controls(
+                self.db, backend, fields.get("credential_id"), user_id, model=fields.get("model"),
+                effort=fields.get("reasoning_effort"), tier=fields.get("service_tier"),
+                account_bearer=bearer,
+            )
         except model_settings.ModelControlError as error:
             raise AgentError(error.describe(backend, inherited=True), field=error.field) from error
+        except (HarnessOneshotError, WorkspaceError) as error:
+            raise AgentError(f"Model settings cannot be verified right now. {error}") from error
 
 
     async def list_agents(
@@ -116,7 +133,6 @@ class AgentManager:
         """This account's protected Default Agent (is_system=1)."""
         return await self.db.get_system_agent(user_id)
 
-    @_memory_mutation
     async def create_agent(
         self,
         *,
@@ -134,50 +150,48 @@ class AgentManager:
         tool_allow: str = "",
         tool_deny: str = "",
         subagents: list[dict[str, Any]] | None = None,
+        bearer: str | None = None,
     ) -> dict[str, Any]:
         name = (name or "").strip()
         if not name:
             raise AgentError("Agent name is required")
         if not is_utf8_text(name):
             raise AgentError("Agent name must be valid Unicode text")
-        if await self.db.find_live_agent_id(name, user_id) is not None:
-            raise AgentError(f"An agent named {name!r} already exists")
         backend = settings.default_backend if backend is None else backend
         credential_id = credential_id or None
+        fields = dict(
+            name=name, description=description, avatar=avatar, system_prompt=system_prompt, model=model,
+            reasoning_effort=reasoning_effort, service_tier=service_tier, credential_id=credential_id,
+            backend=backend, mcp_servers=mcp_servers, tool_allow=tool_allow, tool_deny=tool_deny, subagents=subagents,
+        )
+        revision = self._model_revision(backend, fields, user_id)
         try:
-            _validate_runtime_configuration(backend, {
-                "system_prompt": system_prompt, "model": model, "reasoning_effort": reasoning_effort,
-                "service_tier": service_tier, "subagents": subagents, "tool_allow": tool_allow, "tool_deny": tool_deny,
-            })
+            _validate_runtime_configuration(backend, fields)
             await validate_credential_binding(self.db, credential_id, backend, user_id)
-            await self._validate_controls(backend, {
-                "model": model, "reasoning_effort": reasoning_effort,
-                "service_tier": service_tier, "credential_id": credential_id,
-            }, user_id)
+            await self._validate_controls(backend, fields, user_id, bearer)
         except ValueError as exc:
             raise AgentError(str(exc)) from exc
+        return await self._save_new_agent(user_id, fields, revision)
+
+    @_memory_mutation
+    async def _save_new_agent(
+        self, user_id: str | None, fields: dict[str, Any], revision: Hashable | None,
+    ) -> dict[str, Any]:
+        name, backend, credential_id = fields["name"], fields["backend"], fields["credential_id"]
+        if revision != self._model_revision(backend, fields, user_id):
+            raise AgentConfigurationConflict("The model directory changed. Review the settings before saving.")
+        if await self.db.find_live_agent_id(name, user_id) is not None:
+            raise AgentError(f"An agent named {name!r} already exists")
         agent_id = uuid.uuid4().hex[:12]
         now = datetime.now(UTC).isoformat()
         try:
             await self.db.save_agent(
                 agent_id=agent_id,
-                name=name,
                 created_at=now,
                 updated_at=now,
-                description=description,
-                avatar=avatar,
-                system_prompt=system_prompt,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                service_tier=service_tier,
-                credential_id=credential_id,
-                backend=backend,
-                mcp_servers=mcp_servers,
-                tool_allow=tool_allow,
-                tool_deny=tool_deny,
-                subagents=subagents,
                 is_system=False,
                 user_id=user_id,
+                **fields,
             )
         except AgentConfigurationError as exc:
             raise AgentError(str(exc)) from exc
@@ -198,23 +212,50 @@ class AgentManager:
         return agent
 
     async def update_agent(
-        self, agent_id: str, user_id: str | None = None, **fields: Any
+        self, agent_id: str, user_id: str | None = None, *, bearer: str | None = None, **fields: Any
     ) -> dict[str, Any]:
-        async def save() -> dict[str, Any]:
-            async with self.db.configuration_lock:
-                return await self._update_agent(agent_id, user_id, **fields)
-
-        return await complete_cleanup(save())
-
-    async def _update_agent(
-        self, agent_id: str, user_id: str | None, **fields: Any,
-    ) -> dict[str, Any]:
-        agent = await self.db.get_agent(agent_id, user_id=user_id)
-        if agent is None:
-            raise AgentError("Agent not found")
         fields = self.db.normalize_agent_update(fields)
         if "credential_id" in fields:
             fields["credential_id"] = fields["credential_id"] or None
+        control_fields = ("backend", *model_settings.SESSION_OVERRIDE_FIELDS)
+        validates_controls = not fields.keys().isdisjoint(control_fields)
+        checked = None
+        checked_live = False
+        preflight_error: AgentError | ValueError | None = None
+        while True:
+            async with self.db.configuration_lock:
+                agent = await self.db.get_agent(agent_id, user_id=user_id)
+                if agent is None:
+                    raise AgentError("Agent not found")
+                if not validates_controls:
+                    return await complete_cleanup(self._update_agent(agent, fields))
+                candidate = {**agent, **fields}
+                backend, owner = candidate["backend"], candidate["user_id"]
+                revision = self._model_revision(backend, candidate, owner)
+                snapshot = (*(candidate.get(field) for field in control_fields), owner, revision)
+                if checked == snapshot:
+                    if isinstance(preflight_error, AgentError):
+                        raise preflight_error
+                    if preflight_error is not None:
+                        raise AgentError(str(preflight_error)) from preflight_error
+                    return await complete_cleanup(self._update_agent(agent, fields))
+                live = has_backend(backend) and get_harness(backend).profile.discover_model_settings is not None
+                if checked is not None and (checked_live or live):
+                    raise AgentConfigurationConflict("The Agent defaults or model directory changed. Review the current settings before saving.")
+
+            # Legacy catalogs can revalidate the new merge if a concurrent
+            # edit commits while the local preflight is in progress.
+            checked, checked_live = snapshot, live
+            preflight_error = None
+            try:
+                await self._validate_controls(backend, candidate, owner, bearer)
+            except (AgentError, ValueError) as error:
+                preflight_error = error
+
+    async def _update_agent(
+        self, agent: dict[str, Any], fields: dict[str, Any],
+    ) -> dict[str, Any]:
+        agent_id = agent["id"]
         credential_id = fields.get("credential_id", agent.get("credential_id"))
         backend = fields.get("backend")
         if backend is None:
@@ -225,8 +266,6 @@ class AgentManager:
             await validate_credential_binding(
                 self.db, credential_id, backend, owner_id
             )
-            if {"model", "reasoning_effort", "service_tier", "backend", "credential_id"} & fields.keys():
-                await self._validate_controls(backend, {**agent, **fields}, owner_id)
         except ValueError as exc:
             raise AgentError(str(exc)) from exc
         if "name" in fields and fields["name"] is not None:

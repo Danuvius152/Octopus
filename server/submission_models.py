@@ -1,8 +1,8 @@
 """Public browser submission status and manual input recovery contracts."""
 
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from .models import AttachmentMetadata, BackendKind, TurnOutcome
 from .session_operations import (
@@ -96,7 +96,7 @@ class SubmissionInput(MessageOperation):
     attachments: list[SavedAttachment]
 
 
-class NativeInputEvidence(BaseModel):
+class CodexNativeInputEvidence(BaseModel):
     """Protocol facts for one original input attempt, never proof of consumption."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -118,7 +118,7 @@ class NativeInputEvidence(BaseModel):
     controller: Literal["not_needed", "unknown", "confirmed"] = "not_needed"
 
     @model_validator(mode="after")
-    def require_evidence(self) -> "NativeInputEvidence":
+    def require_evidence(self) -> "CodexNativeInputEvidence":
         if self.kind == "steer" and (not self.connection_generation or not self.target_turn_id or not self.thread_id):
             raise ValueError("Native steer requires its original connection and target")
         if self.kind == "steer" and self.state == "accepted" and self.turn_id != self.target_turn_id:
@@ -152,6 +152,72 @@ class NativeInputEvidence(BaseModel):
         elif self.turn_id is not None or self.acceptance_source is not None:
             raise ValueError("An unaccepted native input cannot claim a root")
         return self
+
+
+class AcpNativeInputEvidence(BaseModel):
+    """Facts about a single input on its original ACP session and connection."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    transport: Literal["antigravity-acp"] = "antigravity-acp"
+    attempt_id: str = Field(min_length=1)
+    input_id: str = Field(min_length=1)
+    kind: Literal["start", "steer", "compact"] = "start"
+    connection_generation: str | None = Field(default=None, min_length=1)
+    rpc_id: str | None = Field(default=None, min_length=1)
+    # Preserve the stored native history key for existing projections.
+    thread_id: str | None = Field(default=None, min_length=1)
+    owner_request_id: str | None = Field(default=None, min_length=1)
+    state: Literal["not_sent", "unknown", "accepted", "rejected"] = "not_sent"
+    acceptance_source: Literal["prompt_response"] | None = None
+    stop_reason: str | None = Field(default=None, min_length=1)
+
+    @property
+    def native_session_id(self) -> str | None:
+        return self.thread_id
+
+    @model_validator(mode="after")
+    def require_evidence(self) -> "AcpNativeInputEvidence":
+        if self.kind == "steer" and not (self.owner_request_id and self.connection_generation and self.thread_id):
+            raise ValueError("ACP steer requires its original owner, connection and session")
+        if self.kind != "steer" and self.owner_request_id not in (None, self.input_id):
+            raise ValueError("Opening ACP input must belong to its own execution")
+        if self.state == "not_sent":
+            if self.rpc_id is not None or self.stop_reason is not None:
+                raise ValueError("An unsent ACP input cannot claim a submitted RPC or response")
+        elif not (self.rpc_id and self.thread_id and self.connection_generation):
+            raise ValueError("A possibly submitted ACP input requires its RPC, session and connection")
+        if self.state == "accepted":
+            if self.acceptance_source != "prompt_response" or self.stop_reason is None:
+                raise ValueError("ACP acceptance requires a correlated prompt response")
+        elif self.acceptance_source is not None:
+            raise ValueError("An unaccepted ACP input cannot claim acceptance evidence")
+        return self
+
+
+NativeInputTransport = Literal["codex-app-server", "antigravity-acp"]
+NATIVE_INPUT_BACKENDS: dict[NativeInputTransport, str] = {
+    "codex-app-server": "codex",
+    "antigravity-acp": "antigravity-cli",
+}
+NativeInputEvidence = Annotated[
+    CodexNativeInputEvidence | AcpNativeInputEvidence, Field(discriminator="transport"),
+]
+_native_input = TypeAdapter(NativeInputEvidence)
+
+
+def decode_native_input(value: Any) -> NativeInputEvidence:
+    if isinstance(value, dict) and "transport" not in value:
+        return CodexNativeInputEvidence.model_validate(value)
+    return _native_input.validate_python(value)
+
+
+def new_native_input(transport: NativeInputTransport, *, input_id: str, attempt_id: str,
+                     kind: Literal["start", "compact"]) -> NativeInputEvidence:
+    if transport == "codex-app-server":
+        return CodexNativeInputEvidence(input_id=input_id, attempt_id=attempt_id, kind=kind)
+    return AcpNativeInputEvidence(input_id=input_id, attempt_id=attempt_id, kind=kind)
 
 
 class SubmissionExecution(BaseModel):

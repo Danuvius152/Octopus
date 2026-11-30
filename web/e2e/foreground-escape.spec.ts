@@ -4,7 +4,7 @@ import { expect, test } from "./test";
 
 test("Escape closes foreground controls without stopping the chat until an unconsumed chat Escape", async ({ page }) => {
   const session = { id: "escape-browser", agent_id: "escape-agent", name: "Running escape chat", backend: "codex",
-    working_dir: "/tmp", created_at: "2026-11-14T00:00:00Z", status: "running", archived: false };
+    working_dir: "/tmp", created_at: "2026-11-14T00:00:00Z", status: "running", archived: false, can_observe_context: true };
   const dispatch = { generation: "escape-service", revision: 1, paused: false, active_request_id: "escape-request",
     active_operation: "message", items: [] };
   const application = { id: "escape-app", name: "Escape App", description: "", icon: "⌨️", agent_id: session.agent_id,

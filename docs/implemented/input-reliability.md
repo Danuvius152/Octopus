@@ -114,17 +114,27 @@ Octo 根据完整消息判断哪些要求及限定语一起适用、哪些可以
 
 明确适用的限制若无法独立摘录，Octo 用 `hold: true` 引用能辨认操作的原文。接收票获得原消息序号和须暂缓的操作，其余已授权工作继续。首输入、恢复回放和自动回执采用适用的要求，只给下一票的要求在再交接时到期。混合消息的知识来源要求随适用的前导命令一同保留，单独一行的 `/wiki` 命令可随适用要求摘录。完整人工原文保存在聊天与授权证据中，运行时权限仍依据已确认的原请求和控制核验。
 
-旧 ID 的登记材料和已发送快照仍可核对。缺少已验证位置的旧摘录在当前回传和历史回放里指向原消息，提醒暂缓相关操作并继续其余授权工作。下一次登记会返回已确认原文、输入 ID 和先前的摘录，由 Octo 重选适用于接收票的所有条款，包含空选结果。修正从新交接的首输入确认起生效，原回执仍按原边界查询。复制历史中，旧展示如果与其来源身份绑定的批次原请求一致，可直接回放该请求。失去摘录依据时，回放保留交接位置和票据入口，相关操作须核对原限制。
+旧 ID 的登记材料和已发送快照仍可核对。缺少已验证位置的旧摘录在当前回传和历史回放里指向原消息，提醒暂缓相关操作并继续其余授权工作。下一次登记会返回已确认原文、输入 ID 和先前的摘录，由 Octo 重选适用于接收票的所有条款，包含空选结果。修正从接收票的启动回执生效起适用，原回执仍按原边界查询。复制历史中，旧展示如果与其来源身份绑定的批次原请求一致，可直接回放该请求。失去摘录依据时，回放保留交接位置和票据入口，相关操作须核对原限制。
 
 SessionOwner 等原轮成功、旧 Harness 和读写资源退出，复核原人类请求及已确认的修改，再保存续办输入和清理边界。原聊天、工作目录和可见记录保留。Codex 新建原生线程，以该首输入的接纳凭证确认。Claude 新开进程，以新历史中匹配的消息 UUID 和正文确认。该执行查自己的原 ID 时，会短暂等待首输入证据落盘，超时保持 `unknown`。回放和历史失联恢复从所选范围内最后一次交接开始，其中保留当时的人类约束。
 
+Antigravity 的 ACP 原生接纳由对应 `session/prompt` 响应证明。响应仍在途时，源端可以登记精确绑定到原执行和输入的 `handoff_intent`，工具返回 `registered` 和 `pending_validation`。原轮成功、依赖输入逐条获得原生接纳且旧写者退休后，Owner 复核当前授权和原文条款，再激活交接。Stop、失败、拒收、投递未知或授权变化会使待核验提案失效，保留原编号和原因。`begin_ticket_batch` 与 `finish_ticket_batch` 遇到仍在途的人工 steer 时提示等待。
+
+离线核验分别检查领域回执、在途意图及正式采纳记录。正式采纳仍须满足原
+输入、原执行和终态的证据条件。完整恢复保留原聊天中的证明、启动回执和
+未知状态，启动后的 Owner 依据当前执行授权决定是否接纳新工作。
+
+接收票在新原生会话已进入首输入路径后可以记录 `handoff_start`。`started` 允许接收轮开始本票工作、登记正式评审，或在最终验收阶段关批。工具和浏览器仍分别展示原生投递状态，成功的原生接纳才设置 `fresh_native_id`。已经启动但缺少接纳证明的 opening 仍形成历史边界。正式评审等自动回传只有在原 opening 已获原生接纳且原接收轮成功结束后才能启动新模型轮，否则结果保留在原任务。
+
 边界前的 BG、Research、委派和 Wiki 结果留在原任务中供查阅。已登记批次的自动回执等当前输入结算，Owner 接纳时复核原人类请求和所有已确认的修改。交接登记期间的暂时忙碌沿用各来源的重试规则，边界提交后关闭旧票的自动返回。Stop 和另发独立人工消息可中止待交接工作及旧批次的自动回执。Owner 在启动和解除归档时根据最新独立人工消息恢复有效登记。未发送的 steer 成为独立消息时，领取事务同时更新原回执与执行归属。Owner 收到提交确认便撤下旧批次引用，附件和 Git 准备继续异步执行。处理 Stop 时先对当前执行发起停止并关闭写入，再于返回回执前更新有效登记。SQLite 只允许更新仍属最新独立消息的登记，覆盖领取已提交但回执未到的情形。旧批次回执解除归档前也复核原授权，已停止或被替代的批次结果仍可在原任务查阅。普通独立委派沿用原请求返回合同。
 
-最后一票交接的 `pointers.next_phase="final_acceptance"` 在首输入确认后生效，省略该字段表示接收方是实施票。正常关批要求该批次仍有效且已确认进入最终验收。遇到待处理的人工输入，先判定其范围并处理。独立发出的同批补充通过 `mcp__ask_agent__adopt_ticket_batch_update` 绑定到原批次，Owner 核对原文与当前输入。Octo 记录最终检查及已授权交付的结果后调用 `mcp__ask_agent__finish_ticket_batch`。Owner 持久关闭该批次的自动续办，同一关闭请求可重试。尚未写入主聊天和关批后才到达的结果保留在原任务，重启后仍按关闭状态判定。
+最后一票交接的 `pointers.next_phase="final_acceptance"` 在接收票达到 `started` 后生效，省略该字段表示接收方是实施票。正常关批要求该批次仍有效且已确认进入最终验收。遇到待处理的人工输入，先判定其范围并处理。独立发出的同批补充通过 `mcp__ask_agent__adopt_ticket_batch_update` 绑定到原批次，Owner 核对原文与当前输入。Octo 记录最终检查及已授权交付的结果后调用 `mcp__ask_agent__finish_ticket_batch`。Owner 持久关闭该批次的自动续办，同一关闭请求可重试。尚未写入主聊天和关批后才到达的结果保留在原任务，重启后仍按关闭状态判定。
 
 排成独立轮的纯进度询问使用 `mcp__ask_agent__adopt_ticket_batch_update`，传入完整原文及 `progress_only: true`，随后在该轮答复。含有要求、限制、命令或附件的消息按实际范围处理。Owner 在确认投递后持久保存分类。同类确认可以重试，分类一经保存即固定。询问保留原聊天记录、执行授权和接纳 steer 的原有条件。原批次重建授权时跳过询问正文，仍核对同轮内所有已确认的 steer。限批可以引用同轮已确认的限批 steer，进度询问继续按自己的执行授权答复。后台结果在当前输入结算后沿原授权回传。重启时，已保存的分类可作为回传证据，答复执行仍按自身的投递和终态判定。Stop 仍可持久关闭原批次。
 
 用户要求验收当票后停止时，Octo 在该人工轮或已确认的 steer 中用原文调用 `mcp__ask_agent__limit_ticket_batch`。在范围判定期间，尚未写入对话的旧复审等当前人工输入结算，已接纳的输入沿原回执等待。Owner 检查当前作用域和精确的人类输入，在同一事务把当前批次限制在当票验收，并登记采纳的输入归属。它撤回待启动的交接，关闭该批次的新交接，保留当票验收所需的自动返回。独立任务结算后旧回传失效，显式 Stop 也能在范围判定期间关闭旧批次。已越过交接边界的回执保留在原任务。Octo 记录当票验收后调用 `mcp__ask_agent__finish_ticket_batch`，关闭该批次的后续回执并报告结果。重启和解除归档按保存的原请求及范围恢复这项限制。
+
+ACP 在途的 `limit` 或 `adopt` 先记录 `ticket_instruction_intent`。文本匹配多个输入时，工具列出候选 ID，调用者传 `input_id` 指定确切输入。已生效的限批可用同一指令重试，选用更早的指令会被拒绝。待确认的 `limit` 立即阻止新交接。纯进度问题可同轮答复，其他补充提示「已登记，等待本轮确认」，随后结束本轮。Owner 在原输入获确认并选择成功终态后，复核批次、指令和授权，将终态、载体、意图和正式范围同次提交。结果条从已提交的终态显示「已纳入后续批次范围」或「补充未纳入」，历史重读沿用同一结果。已处理的提交可重读，重启仅对账原有证据。
 
 手动 compact 沿用当前批次授权，等待正在执行的工作及其资源结束。已排队的 compact 按原队列优先级先维护旧原生历史，Owner 再复核待启动的交接。交接已占用执行位时，compact 等有新原生历史的确认才能登记。inline steer 会撤回待启动交接，让原轮处理新约束。补充已确认且原授权仍有效时，原轮可用新 ID 重申同一边界。旧 ID 保留 `withdrawn`。重申要求旧交接明确未发送且无首输入或可能发送的证据，其他冲突返回原编号。
 
@@ -650,6 +660,19 @@ input whose single `recovery_of` link identifies its source; source eligibility
 and the unique direct successor are checked in the admission transaction.
 Legacy forward links are read during migration and have no runtime writer.
 An unknown input has no one-click restore-and-run action.
+An active steer with an unsent reservation or a possible-send marker displays
+acceptance pending. After the owning execution ends, an unconfirmed ACP steer
+has an unavailable completion receipt and remains unknown in Saved inputs.
+Only acceptance allows it to inherit the owning request's outcome. An explicit
+refusal settles the original input as withdrawn, including when the proof
+arrives after the owning terminal commit. The saved input can then be restored
+to the composer. If the Owner fails, Manager refreshes the saved status of its
+original native steers after the writer retires. This includes the original
+preparation claim when its writer never started. A withdrawn preparation claim
+leaves the dispatch queues after its storage commit. If the native writer had
+started, its receipt waits for retirement to confirm whether the send began.
+The original publisher delivers the final revision after its accepted
+notification prefix.
 Accepted native steer keeps its original input and acceptance evidence without
 a success notice. Separate execution or delivery uncertainty remains reviewable,
 with no restore-and-run action. An old unsent/rejected steer that subsequently
@@ -689,6 +712,11 @@ its durable payload. Unsupported runtimes/environments and absent history are
 refused. No prompt, attachments, Wiki task, history replay or continuation/retry
 is manufactured.
 
+Antigravity refuses native compaction before sending anything to ACP. Its
+`compact` advertisement and ordinary `end_turn` response provide no
+confirmation that the native command ran. Antigravity also keeps the context
+meter disabled pending a verified current root-window reading.
+
 The existing pending queue retains its ordinary order. Its sole selection point
 first applies paused/priority eligibility, then chooses an eligible compact ahead
 of ordinary inputs. Current work, its original human question and its owned
@@ -722,10 +750,16 @@ budgets even after Owner storage waits; expiry preserves its original timeout
 reason without granting compact a message continuation or retry.
 
 Maintenance outcomes have no final answer. `compact.effect` is applied,
-not_applied or unknown independently of success, failed or interrupted. Stop can
-retain interrupted + applied; unknown effects invalidate the old context sample.
-A reliable post sample installed with its boundary stays valid. Success without
-effect evidence is unconfirmed; no-op needs affirmative native evidence.
+not_applied or unknown independently of success, failed or interrupted.
+When the effect is unknown, a successful terminal requires affirmative
+`compact.command_completed` evidence from the native driver. The optional
+`compact.command_source` identifies that evidence. A terminal without either
+effect or command confirmation is unconfirmed. Native failure, timeout and Stop
+retain their business outcomes even when command completion or effect is known.
+An unknown effect invalidates the old context sample with
+`operation_unconfirmed`. The Owner publishes the committed invalidation ahead
+of the compact terminal. A reliable post sample installed with its boundary
+stays valid. An affirmative native report is required for a successful no-op.
 
 Stop withdraws pending/dequeued-unstarted compact; Resume cannot revive it.
 Ordinary messages during compact queue instead of steering. Startup withdraws

@@ -13,11 +13,13 @@ from httpx import ASGITransport, AsyncClient
 
 from server.agent_manager import AgentManager
 from server.database import Database
+from server.db.schema import CURRENT_VERSION
 from server.db.transaction import Transaction
 from server.deps import set_user_manager
 from server.harness.claude_code import ClaudeDriver
 from server.main import app
 from server.session_manager import SessionManager, session_manager
+from server.storage_verification import verify_main
 from server.users import UserManager
 from tests.accounts import create_account
 from tests.claude_runtime import claude_runtime as claude_runtime
@@ -71,6 +73,61 @@ async def test_import_basic(client):
     assert data["name"] == "Imported"
     assert data["message_count"] == 2
     assert len(data["messages"]) == 2
+
+
+async def test_imported_compact_result_remains_readable_and_passes_full_storage_verification(client, tmp_path):
+    outcome = {"kind": "outcome", "operation": "compact", "request_id": "external-compact", "status": "success",
+               "compact": {"effect": "unknown", "provider_extension": {"detail": "retained history"}}}
+    external_context = {"attempt_context": {"request_id": "external-compact", "attempt_id": "external"}}
+    external_input = external_context | {"copied_compact": {"request_id": "external-compact"}}
+    response = await client.post("/api/sessions/import", json={
+        "name": "Imported compaction history",
+        "messages": [
+            {"role": "system", "type": "result", "content": outcome, "tool_input": external_input,
+             "runtime_metadata": {"request_id": "external-compact", "attempt_id": "external",
+                                  "compact_copy_request_id": "external-compact"}},
+            {"role": "assistant", "type": "tool_use", "tool_name": "fixture_tool", "tool_input": external_input},
+        ],
+    })
+    assert response.status_code == 201, response.text
+    imported_id = response.json()["id"]
+    detail = await client.get(f"/api/sessions/{imported_id}")
+    assert detail.status_code == 200, detail.text
+    imported = detail.json()["messages"][0]
+    assert imported["content"] == outcome and imported["tool_input"] == external_input
+    assert "compact_copy_request_id" not in imported["runtime_metadata"]
+    session = session_manager.sessions[imported_id]
+    database = session_manager.input_database()
+    await database.create_fork_session(fork_id="external-fork", name="Import fork", working_dir=str(tmp_path),
+        created_at=session.created_at, parent_id=imported_id, backend=session.backend, user_id=session.user_id,
+        agent_id=session.agent_id, credential_id=None, resume_id=None, fork_after_seq=1)
+    copied, tool = await database.load_messages("external-fork")
+    assert copied["content"] == outcome and copied["tool_input"] == external_input
+    assert tool["tool_input"] == external_input
+    with closing(sqlite3.connect(tmp_path / "import.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+
+
+async def test_imported_result_cannot_display_ticket_supplement_status(client, tmp_path):
+    outcome = {"kind": "outcome", "operation": "message", "request_id": "external", "status": "success"}
+    external = {**outcome, "ticket_supplement": "adopted"}
+    response = await client.post("/api/sessions/import", json={
+        "name": "Imported ticket history",
+        "messages": [{"role": "system", "type": "result", "content": external,
+                      "tool_input": {"ticket_supplement_receipt": {"state": "applied", "attempt_id": "external"}}}],
+    })
+    assert response.status_code == 201, response.text
+    assert response.json()["messages"][0]["content"] == outcome
+    assert response.json()["messages"][0]["tool_input"] is None
+    sid = response.json()["id"]
+    # An earlier installation could have stored this as opaque result content.
+    with closing(sqlite3.connect(tmp_path / "import.db")) as db, db:
+        db.execute("UPDATE messages SET content=? WHERE session_id=?", (json.dumps(external), sid))
+    history = await client.get(f"/api/sessions/{sid}/messages", params={"before_seq": 100})
+    assert history.status_code == 200
+    assert history.json()["messages"][0]["content"] == outcome
+    with closing(sqlite3.connect(tmp_path / "import.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
 
 
 @pytest.mark.asyncio

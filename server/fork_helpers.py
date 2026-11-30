@@ -38,7 +38,14 @@ from .fork_git import (
     worktree_retiring,
 )
 from .fork_git import run_git as _git
-from .harness.native_output import recorded_file_change_paths
+from .harness.native_output import (
+    ACP_FILE_KINDS,
+    ACP_READ_ONLY_KINDS,
+    acp_file_path_groups,
+    recorded_acp_file_paths,
+    recorded_acp_tool_metadata,
+    recorded_file_change_paths,
+)
 from .knowledge import decode_context
 from .models import MessageContent, MessageRole
 from .tool_pairs import pair_tool_records
@@ -262,6 +269,27 @@ def _absolute_file_effect_path(path: Any) -> str | None:
     return os.path.normpath(path)
 
 
+def _unambiguous_acp_file_paths(start: dict[str, Any], result: dict[str, Any]) -> set[str]:
+    opening, terminal = recorded_acp_tool_metadata(start), recorded_acp_tool_metadata(result)
+    if (opening.get("kind") not in ACP_FILE_KINDS or opening["kind"] != terminal.get("kind")
+            or terminal.get("status") != "completed" or result.get("is_error") is not False):
+        return set()
+    for row in (start, result):
+        name = row.get("tool_name") or ""
+        if name in ("run_command", "call_mcp_tool") or name.startswith("mcp__"):
+            return set()
+    for metadata in (opening, terminal):
+        if metadata.get("version") != 1 or metadata.get("ambiguous_paths") is not False:
+            return set()
+    # Every populated source must identify the same files. Compare before
+    # normalization so contradictory path spellings fail closed.
+    groups = [set(group) for metadata in (opening, terminal) for group in acp_file_path_groups(metadata) if group]
+    if not groups or any(group != groups[0] for group in groups[1:]):
+        return set()
+    paths = {_absolute_file_effect_path(path) for path in groups[0]}
+    return {path for path in paths if path is not None} if None not in paths else set()
+
+
 def _parse_bg_task_id(content: Any) -> str | None:
     """Pull the `task_id` the `mcp__bg__run` tool returns out of a tool_result
     row's content (it's surfaced as plain text: ``Started bg task `<id>` …``)."""
@@ -272,7 +300,7 @@ def _parse_bg_task_id(content: Any) -> str | None:
     return m.group(1) if m else None
 
 
-async def classify_side_effects(db, parent_id: str, from_seq: int) -> dict[str, Any]:
+async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: str | None = None) -> dict[str, Any]:
     """Bin the parent's tool activity from the rewound user message onward
     (rows with ``seq >= from_seq``) into file edits / background tasks / other
     irreversible calls (session-rewind.md §5.6.1).
@@ -294,6 +322,17 @@ async def classify_side_effects(db, parent_id: str, from_seq: int) -> dict[str, 
     rows = [m for m in messages if m["seq"] >= from_seq]
     pairs = pair_tool_records(rows)
     starts = {result: start for start, result in pairs.items()}
+    starts_by_call: dict[str, int] = {}
+    calls_with_progress: set[str] = set()
+    if backend == "antigravity-cli":
+        for index, row in enumerate(rows):
+            call_id = (row.get("runtime_metadata") or {}).get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            if row["type"] == "tool_use":
+                starts_by_call[call_id] = index
+            elif row["type"] == "tool_progress":
+                calls_with_progress.add(call_id)
 
     file_turns: dict[str, set[int]] = {}
     touched_paths: set[str] = set()
@@ -302,7 +341,41 @@ async def classify_side_effects(db, parent_id: str, from_seq: int) -> dict[str, 
     mcp_counts: dict[str, int] = {}
     other_counts: dict[str, int] = {}
 
+    def paired_result(index: int) -> dict[str, Any] | None:
+        if index not in pairs:
+            return None
+        start, result = rows[index], rows[pairs[index]]
+        raw_id = start.get("tool_use_id")
+        identity = start.get("runtime_metadata") or {}
+        result_identity = result.get("runtime_metadata") or {}
+        keys = ("request_id", "attempt_id", "tool_call_id")
+        raw_key = (identity.get("request_id"), identity.get("attempt_id"), raw_id)
+        if (not raw_id or raw_id != result.get("tool_use_id") or raw_calls[raw_key] != 1
+                or not all(identity.get(key) and identity[key] == result_identity.get(key) for key in keys)):
+            return None
+        return result
+
     for index, m in enumerate(rows):
+        acp_kind = recorded_acp_tool_metadata(m).get("kind") if backend == "antigravity-cli" else None
+        saved_call_id = (m.get("runtime_metadata") or {}).get("tool_call_id")
+        call_id = saved_call_id if isinstance(saved_call_id, str) else None
+        if acp_kind in ACP_READ_ONLY_KINDS:
+            continue
+        if acp_kind in ACP_FILE_KINDS:
+            paths = recorded_acp_file_paths(m)
+            if paths:
+                start_index = starts.get(index, index)
+                if m["type"] == "tool_progress" and call_id is not None:
+                    start_index = starts_by_call.get(call_id, index)
+                seq = rows[start_index]["seq"]
+                for observed_path in paths:
+                    file_turns.setdefault(observed_path, set()).add(seq)
+            elif m["type"] == "tool_use" and call_id not in calls_with_progress:
+                name = m.get("tool_name") or "ACP file tool"
+                other_counts[name] = other_counts.get(name, 0) + 1
+            if m["type"] == "tool_use" and (result := paired_result(index)) is not None:
+                touched_paths.update(_unambiguous_acp_file_paths(m, result))
+            continue
         native_paths = recorded_file_change_paths(m)
         if native_paths:
             seq = rows[starts.get(index, index)]["seq"]
@@ -317,21 +390,21 @@ async def classify_side_effects(db, parent_id: str, from_seq: int) -> dict[str, 
         name = m.get("tool_name") or ""
         ti = m.get("tool_input") or {}
         seq = m["seq"]
-        if name in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
+        if backend == "antigravity-cli" and not name.startswith("mcp__"):
+            shell_command = ti.get("CommandLine") if acp_kind == "execute" or name == "run_command" else None
+            targets = _bash_write_targets(shell_command) if isinstance(shell_command, str) else []
+            if targets:
+                for guessed_path in targets:
+                    file_turns.setdefault(guessed_path, set()).add(seq)
+            elif name and call_id not in calls_with_progress:
+                other_counts[name] = other_counts.get(name, 0) + 1
+        elif name in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
             path = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
             if path:
                 file_turns.setdefault(path, set()).add(seq)
-                result = rows[pairs[index]] if index in pairs else None
-                identity = m.get("runtime_metadata") or {}
-                result_identity = (result or {}).get("runtime_metadata") or {}
-                keys = ("request_id", "attempt_id", "tool_call_id")
-                raw_key = (identity.get("request_id"), identity.get("attempt_id"), m.get("tool_use_id"))
+                result = paired_result(index)
                 absolute = _absolute_file_effect_path(path)
-                if (absolute is not None
-                        and result is not None and not result.get("is_error")
-                        and m.get("tool_use_id") and m["tool_use_id"] == result.get("tool_use_id")
-                        and raw_calls[raw_key] == 1
-                        and all(identity.get(key) and identity[key] == result_identity.get(key) for key in keys)):
+                if absolute is not None and result is not None and not result.get("is_error"):
                     # Historical relative tool arguments have no saved cwd/base.
                     # Keep them in disclosure without inventing execution facts.
                     touched_paths.add(absolute)

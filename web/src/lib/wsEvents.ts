@@ -40,7 +40,7 @@ const countMap: Guard<Record<string, number>> = (v): v is Record<string, number>
 const dispatch: Guard<DispatchState> = (v): v is DispatchState => readDispatchState(v) !== null;
 const archiveResult: Guard<Dto["SessionArchiveResult"]> = (v): v is Dto["SessionArchiveResult"] => readArchiveResult(v) !== null;
 const runtime: Guard<Dto["RuntimeMetadata"]> = (v): v is Dto["RuntimeMetadata"] => readRuntimeMetadata(v) !== undefined;
-const backend = oneOf("claude-code", "codex");
+const backend = oneOf("claude-code", "codex", "antigravity-cli");
 const tier = optional(nullable(oneOf("default", "fast")));
 const settings = { model: maybeText, reasoning_effort: maybeText, service_tier: tier };
 const attachment: Guard<AttachmentMetadata> = fields({ id, filename: text, size: integer, mime_type: text });
@@ -80,14 +80,33 @@ const delegation: Guard<Delegation & { work_id: string }> = fields({
   created_at: text, finished_at: nullable(text), error: nullable(text),
   terminal_disposition: optional(nullable(terminalDisposition)), terminal_delivery_error: maybeText,
 });
-const nativeInput: Guard<Dto["NativeInputEvidence"]> = fields({
-  version: oneOf(1), transport: oneOf("codex-app-server"), attempt_id: id, input_id: id, kind: oneOf("start", "steer", "compact"),
-  connection_generation: maybeText, target_turn_id: maybeText, rpc_id: maybeText, thread_id: maybeText, turn_id: maybeText,
+const inputIdentity = {
+  version: oneOf(1), attempt_id: id, input_id: id, kind: oneOf("start", "steer", "compact"),
+  connection_generation: maybeText, rpc_id: maybeText, thread_id: maybeText,
   state: oneOf("not_sent", "unknown", "accepted", "rejected"),
+};
+const codexInput: Guard<Dto["CodexNativeInputEvidence"]> = fields({
+  ...inputIdentity, transport: oneOf("codex-app-server"), target_turn_id: maybeText, turn_id: maybeText,
   acceptance_source: optional(nullable(oneOf("start_response", "user_message", "steer_response", "compact_response", "compact_started"))),
   acknowledged: boolean,
   controller: oneOf("not_needed", "unknown", "confirmed"),
 });
+const acpInput: Guard<Dto["AcpNativeInputEvidence"]> = fields({
+  ...inputIdentity, transport: oneOf("antigravity-acp"), owner_request_id: maybeText, stop_reason: maybeText,
+  acceptance_source: optional(nullable(oneOf("prompt_response"))),
+});
+const nativeInput = (value: unknown): value is NonNullable<Dto["SubmissionExecution"]["native_inputs"]>[number] => {
+  if (codexInput(value)) return true;
+  if (!record(value) || !acpInput(value)) return false;
+  if (["turn_id", "target_turn_id", "acknowledged", "controller"].some((key) => key in value)) return false;
+  if (value.kind === "steer" && !(value.owner_request_id && value.connection_generation && value.thread_id)) return false;
+  if (value.kind !== "steer" && value.owner_request_id != null && value.owner_request_id !== value.input_id) return false;
+  if (value.state === "not_sent") return value.rpc_id == null && value.stop_reason == null && value.acceptance_source == null;
+  if (!(value.rpc_id && value.thread_id && value.connection_generation)) return false;
+  return value.state === "accepted"
+    ? value.acceptance_source === "prompt_response" && !!value.stop_reason
+    : value.acceptance_source == null;
+};
 const execution: Guard<Dto["SubmissionExecution"]> = fields({
   state: oneOf("pending", "running", "done", "withdrawn", "unknown"), delivery_state: oneOf("none", "confirmed", "unknown"),
   reason_code: maybeText, state_version: integer, updated_at: maybeText, execution_owner_request_id: id,
@@ -97,13 +116,15 @@ const finalAnswer: Guard<Dto["FinalAnswerRef"]> = fields({ thread_id: id, turn_i
 const compactResult: Guard<Dto["CompactResult"]> = fields({
   effect: oneOf("applied", "not_applied", "unknown"), reason: maybeText,
   connection_generation: maybeText, thread_id: maybeText, turn_id: maybeText, item_ids: optional(array(id)),
+  command_completed: optional(nullable(boolean)), command_source: maybeText,
 });
-const outcome: Guard<Pick<Dto["TurnOutcome"], "kind" | "operation" | "request_id" | "status" | "message" | "code" | "provider_code" | "recovery" | "final_answer" | "native_status" | "compact">> = fields({
+const outcome: Guard<Pick<Dto["TurnOutcome"], "kind" | "operation" | "request_id" | "status" | "message" | "code" | "provider_code" | "recovery" | "final_answer" | "native_status" | "compact" | "ticket_supplement">> = fields({
   kind: oneOf("outcome"), operation: oneOf("message", "compact"), request_id: id, status: oneOf("success", "failed", "interrupted"),
   message: maybeText, code: maybeText, provider_code: maybeText,
   recovery: optional(countMap), final_answer: optional(nullable(finalAnswer)),
   native_status: optional(nullable(oneOf("completed", "failed", "interrupted"))),
   compact: optional(nullable(compactResult)),
+  ticket_supplement: optional(nullable(oneOf("adopted", "not_applied"))),
   recording_integrity: optional(oneOf("complete", "incomplete")), recording_issues: optional(countMap),
   recording_locations: optional(array(record)),
 });
@@ -137,6 +158,7 @@ const definitions = [
   event("delivery_notice", { ...inSession, ...diagnostic }),
   event("assistant_delta", { ...inSession, content: text }),
   event("assistant_text", { ...inSession, content: text }),
+  event("assistant_thinking", { ...inSession, content: text }),
   event("subagent", { ...inSession, task_id: id, card_id: maybeText, native_thread_id: maybeText, native_turn_id: maybeText,
     display_truncated: optional(boolean),
     parent_thread_id: maybeText, tool_call_id: maybeText, tool_use_id: maybeText,

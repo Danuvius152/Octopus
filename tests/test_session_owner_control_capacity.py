@@ -8,12 +8,38 @@ import json
 import pytest
 
 from server.config import settings
+from server.sessions import publication
 from server.sessions.owner import SessionOwnerUnavailable
 from server.sessions.questions import QuestionClosedError
 from tests import test_question_lifecycle as question_tests
 
 question_host = question_tests.question_host
 QUESTIONS = question_tests.QUESTIONS
+
+
+async def test_final_revision_follows_the_full_accepted_publication_prefix(monkeypatch):
+    monkeypatch.setattr(publication, "_MAX_PUBLICATIONS", 1)
+    entered, release = asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    async def broadcast(event, **_kwargs):
+        if event["revision"] == 1:
+            entered.set()
+            await release.wait()
+        delivered.append(event["revision"])
+
+    publisher = publication.SessionPublisher(broadcast, lambda: None, lambda _marker, error: str(error))
+    try:
+        assert publisher.offer({"revision": 1}, None) is not None
+        await asyncio.wait_for(entered.wait(), 2)
+        assert publisher.offer({"revision": 2}, None) is None
+        publisher.seal_with_final({"revision": 3}, None)
+        assert publisher.offer({"revision": 4}, None) is None
+        assert not delivered
+    finally:
+        release.set()
+        await publisher.close()
+    assert delivered == [1, 3]
 
 
 @pytest.mark.parametrize("cancelled_kind", ["runtime", "question"])

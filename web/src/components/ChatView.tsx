@@ -263,7 +263,8 @@ export function ChatView({
     setModelDefaults((current) => {
       const values = current?.account === accountGeneration ? current.values : [];
       return { account: accountGeneration, values: [
-        ...values.filter((item) => item.backend !== observed.backend || item.credential !== observed.credential),
+        ...values.filter((item) => item.backend !== observed.backend || item.credential !== observed.credential
+          || item.sessionId !== observed.sessionId || item.model !== observed.model).slice(-63),
         observed,
       ] };
     });
@@ -1244,6 +1245,8 @@ export function ChatView({
   const renderPane = (sessionId: string, session: SessionInfo | undefined, key: string, preparation?: TranscriptPreparation) => {
     const archived = !!session?.archived;
     const damaged = session?.transcript_integrity === "duplicate_seq";
+    const contextMeter = session?.can_observe_context
+      ? <SessionContextMeter key={sessionId} sessionId={sessionId} archived={archived} /> : undefined;
     const editing = !preparation && !archived && !damaged;
     const occupied = !preparation && (inputOccupied || pendingAttachments.length > 0);
     const keptLayout = !preparation && archiveLayout?.account === accountGeneration && archiveLayout.sessionId === sessionId
@@ -1283,7 +1286,7 @@ export function ChatView({
               {archived && <ArchivedSuccessor key={`successor:${sessionId}`} sessionId={sessionId} />}
               {!preparation && <button type="button" data-open-session-file className="underline" onClick={() =>
                 useSessionStore.getState().openViewer(sessionId, "", { mode: "edit" })}>Open file</button>}
-              <SessionContextMeter key={`context:${sessionId}`} sessionId={sessionId} archived={archived} />
+              {contextMeter}
             </div>
           ) : (
             <ChatComposer sessionId={sessionId} editor={editing ? { draft: textDraft, textarea: textareaRef,
@@ -1291,7 +1294,7 @@ export function ChatView({
               attach: () => fileInputRef.current?.click(), paste: handlePaste,
               canAttach: pendingAttachments.length < MAX_ATTACHMENTS_PER_MESSAGE,
               uploadPending: hasUploadInFlight, hasAttachments: readyAttachmentIds.length > 0 } : undefined}
-              contextMeter={<SessionContextMeter key={sessionId} sessionId={sessionId} />}
+              contextMeter={contextMeter}
               running={session?.status === "running"} canSteer={preparation ? !!session?.can_steer : canSteer}>
             {editing && <>
               <input

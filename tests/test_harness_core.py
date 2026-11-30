@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from server.harness import (
     Harness,
     HarnessEvent,
     HarnessOneshotError,
+    OneshotAdapter,
     OneShotContext,
     ParseOutput,
     RunConfig,
@@ -67,8 +69,7 @@ def _stream_profile(
         reusable=True,
         build_turn_argv=build_turn_argv,
         new_event_parser=_RawParser,
-        build_oneshot_argv=lambda ctx: ([sys.executable], {}),
-        parse_oneshot_stdout=lambda s: s,
+        oneshot=OneshotAdapter.strict(lambda ctx: ([sys.executable], {}), lambda s: s),
     )
 
 
@@ -370,13 +371,7 @@ def _oneshot_profile(result_line: str, *, mode: str = "emit-lines") -> RuntimePr
     def parse_oneshot_stdout(s: str) -> str:
         return json.loads(s.strip().splitlines()[-1]).get("result", "")
 
-    return RuntimeProfile(
-        **{
-            **_stream_profile().__dict__,
-            "build_oneshot_argv": build_oneshot_argv,
-            "parse_oneshot_stdout": parse_oneshot_stdout,
-        }
-    )
+    return replace(_stream_profile(), oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout))
 
 
 @pytest.mark.asyncio
@@ -399,7 +394,7 @@ async def test_run_oneshot_not_found_raises():
     def build_oneshot_argv(ctx):
         return (["definitely-not-a-real-binary-98765"], {})
 
-    profile = RuntimeProfile(**{**_stream_profile().__dict__, "build_oneshot_argv": build_oneshot_argv})
+    profile = replace(_stream_profile(), oneshot=OneshotAdapter.strict(build_oneshot_argv, str))
     with pytest.raises(HarnessOneshotError) as ei:
         await Harness(profile).run_oneshot(OneShotContext(prompt="x"))
     assert ei.value.code == "not_found"
@@ -599,9 +594,7 @@ async def test_run_oneshot_reaps_group_on_cancel(monkeypatch):
     def build_oneshot_argv(ctx):
         return ([sys.executable, "-c", "import time; time.sleep(30)"], {})
 
-    profile = RuntimeProfile(
-        **{**_stream_profile().__dict__, "build_oneshot_argv": build_oneshot_argv}
-    )
+    profile = replace(_stream_profile(), oneshot=OneshotAdapter.strict(build_oneshot_argv, str))
     task = asyncio.create_task(
         Harness(profile).run_oneshot(OneShotContext(prompt="x"), timeout=30)
     )
@@ -632,7 +625,7 @@ async def test_cancelled_oneshot_reports_unconfirmed_process_retirement(tmp_path
         script = f"import os,time;open({str(pid_file)!r},'w').write(str(os.getpid()));time.sleep(60)"
         return [sys.executable, "-u", "-c", script], {}
 
-    profile = RuntimeProfile(**{**_stream_profile().__dict__, "build_oneshot_argv": argv})
+    profile = replace(_stream_profile(), oneshot=OneshotAdapter.strict(argv, str))
     monkeypatch.setattr(run_mod, "_terminate_process_group", lambda *args: None)
     task = asyncio.create_task(Harness(profile).run_oneshot(OneShotContext(prompt="synthetic")))
     pid = None
@@ -676,9 +669,7 @@ async def test_cancelled_oneshot_retires_process_delivered_after_cancellation(
     def oneshot_argv(context):
         return [sys.executable, str(FAKE_CLI), "sleep-then", "60"], {"cwd": str(tmp_path)}
 
-    profile = RuntimeProfile(**{
-        **_stream_profile().__dict__, "build_oneshot_argv": oneshot_argv,
-    })
+    profile = replace(_stream_profile(), oneshot=OneshotAdapter.strict(oneshot_argv, str))
     invocation = asyncio.create_task(Harness(profile).run_oneshot(OneShotContext(prompt="late handle")))
     process = await asyncio.wait_for(spawned, timeout=3)
     try:

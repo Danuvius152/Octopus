@@ -48,6 +48,12 @@ export function canApplyAgentObservation(id: string, request: AgentRequest): boo
   return !!state && !state.changed.has(id) && !state.observed.has(id);
 }
 
+export function recordAgentObservation(id: string, request: AgentRequest): void {
+  for (const [other, state] of pending) {
+    if (other.order < request.order) state.observed.add(id);
+  }
+}
+
 export function recordAgentSnapshot(request: AgentRequest, scope: AgentRequest["scope"], observed: Iterable<string>): void {
   // A complete newer snapshot already supplies every unaffected ID, including
   // absence of IDs this browser never saw. Retire observations, not operations:

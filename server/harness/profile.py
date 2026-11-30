@@ -15,12 +15,14 @@ servers, composed system prompt) into a `TurnContext`; the profile's
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from ..submission_models import NativeInputTransport
 from .events import HarnessCredential, HarnessEvent
 from .fork import ForkCleanup, ForkCopy
 from .login import LoginDriver
@@ -28,6 +30,12 @@ from .model_settings import ModelSettings
 
 if TYPE_CHECKING:
     from .driver import RunDriver
+
+CredentialStyle = Literal["env_secret", "home_dir", "host_native"]
+OneshotIsolation = Literal["strict_tool_free", "permission_denied_headless"]
+STRICT_TEXT: frozenset[OneshotIsolation] = frozenset({"strict_tool_free"})
+PARSER_TEXT: frozenset[OneshotIsolation] = frozenset({"strict_tool_free", "permission_denied_headless"})
+SpawnAuthorizer = Callable[[], Awaitable[AbstractContextManager[int] | None]]
 
 
 @dataclass
@@ -120,9 +128,9 @@ class TurnContext:
     operation: Literal["message", "compact"] = "message"
 
 
-@dataclass
+@dataclass(frozen=True)
 class OneShotContext:
-    """Inputs for a lean, tool-free single model call (`run_oneshot`)."""
+    """Inputs and accepted isolation policies for a single text call."""
 
     prompt: str
     model: str | None = None
@@ -131,7 +139,47 @@ class OneShotContext:
     reasoning_effort: str | None = None
     service_tier: str | None = None
     # An admission that binds cwd supplies the open directory for the child's chdir.
-    authorize_spawn: Callable[[], Awaitable[AbstractContextManager[int] | None]] | None = None
+    authorize_spawn: SpawnAuthorizer | None = None
+    accepted_isolations: frozenset[OneshotIsolation] = STRICT_TEXT
+
+
+class ManagedProbeRunner(Protocol):
+    async def __call__[T](
+        self, argv: list[str], options: dict[str, Any], collect: Callable[[asyncio.subprocess.Process], Awaitable[T]],
+        /, *, interactive: bool = False,
+    ) -> T: ...
+
+
+@dataclass(frozen=True)
+class OneshotLaunch:
+    argv: tuple[str, ...]
+    environment: Mapping[str, str]
+    cwd: str
+    private_settings_path: str | None
+
+
+@dataclass(frozen=True)
+class PreparedOneshot:
+    """The selected recipe's prerequisites, checked against the authorized launch."""
+
+    verify_launch: Callable[[OneshotLaunch], bool]
+
+
+@dataclass(frozen=True)
+class OneshotAdapter:
+    isolation: OneshotIsolation
+    build_argv: Callable[[OneShotContext, PreparedOneshot | None], tuple[list[str], dict[str, Any]]]
+    parse_stdout: Callable[[str], str]
+    prepare: Callable[[OneShotContext, ManagedProbeRunner], Awaitable[PreparedOneshot]] | None = None
+    classify_failure: Callable[[int, str, str], Literal["auth_required", "auth_probe_unavailable"] | None] | None = None
+
+    @classmethod
+    def strict(cls, build: Callable[[OneShotContext], tuple[list[str], dict[str, Any]]],
+               parse: Callable[[str], str]) -> OneshotAdapter:
+        return cls("strict_tool_free", lambda ctx, prepared: build(ctx), parse)
+
+
+ModelDiscovery = Callable[[HarnessCredential | None, str | None, str | None, ManagedProbeRunner], Awaitable[ModelSettings]]
 
 
 @dataclass
@@ -217,7 +265,7 @@ class RuntimeProfile:
     backend: str                 # "claude-code" | "codex" (matches the persisted field)
     binary: str                  # "claude" | "codex"
     tools_prompt: str            # in-app-tools blurb (per-framework wording)
-    credential_style: str        # "env_secret" | "home_dir"
+    credential_style: CredentialStyle
     # Internal Claude-CLI bug workaround flag (not a product capability):
     # the session_manager run loop respawns with "continue" after a
     # premature mid-turn exit only when this is set.
@@ -227,15 +275,17 @@ class RuntimeProfile:
     # Renderers / parsers (module functions in the profile's file):
     build_turn_argv: Callable[[TurnContext], tuple[list[str], dict[str, Any]]]
     new_event_parser: Callable[[], EventParser]
-    build_oneshot_argv: Callable[[OneShotContext], tuple[list[str], dict[str, Any]]]
-    parse_oneshot_stdout: Callable[[str], str]
+    oneshot: OneshotAdapter | None = None
+    # An isolation the backend could offer after its launch recipe is verified.
+    unavailable_oneshot_isolation: OneshotIsolation | None = None
+    display_name: str | None = None
     select_transport: Callable[[RuntimeProfile, str], RuntimeProfile] | None = None
     # Ordinary invocation selection can differ from the independent leaf/text
     # CLI. Discovery calls the same selector without starting a process.
     turn_binary: Callable[[], str] | None = None
     # The Owner saves an original native-input preparation record before the
     # driver's fallible startup. Synthetic and non-native profiles omit it.
-    native_input_evidence: bool = False
+    native_input_transport: NativeInputTransport | None = None
     # JSON-RPC accepts the original large input directly. Existing transports
     # retain their file-spill convention and its attachment lifecycle.
     inline_large_inputs: bool = False
@@ -298,6 +348,8 @@ class RuntimeProfile:
     # Read-only discovery from the selected runtime's local metadata. No model
     # call or auth refresh, and no credentials/config contents in the result.
     model_settings: Callable[[HarnessCredential | None], ModelSettings] | None = None
+    discover_model_settings: ModelDiscovery | None = None
+    model_discovery_identity: Callable[[str | None], Hashable] | None = None
     # Collaborators (optional features):
     activity_observer: ActivityObserverFactory | None = None
     # Deliver current controller instructions before resuming a runtime whose

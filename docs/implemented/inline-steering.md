@@ -7,7 +7,10 @@
 Steering follows the selected `RuntimeProfile.can_steer`, independently of
 `reusable` and tool-policy support. Claude declares steering and reuse; Codex
 App Server declares steering without process reuse; the independent Research
-exec leaf declares neither.
+exec leaf declares neither. Antigravity ACP keeps steering disabled. AGY 1.5.20
+correlates concurrent prompt responses by RPC ID and emits session-level output
+without a prompt identity. Individual acceptance, explicit refusal, and successful
+replacement of the main prompt remain unverified.
 Session API views use the same transport selection as run creation. Owner
 dispatch also checks the active phase and input eligibility. A native stdin
 channel grants no capability by itself.
@@ -145,6 +148,21 @@ acceptance notices while the root stays active; separate unknown execution
 still renders its recovery notice.
 The delayed-ACK cases also verify that both timely and late acceptance preserve
 the Git anchor captured before the write.
+
+The controlled ACP peer in `tests/test_antigravity_acp.py` exercises concurrent
+prompts with a test profile. Each write keeps its own RPC identity and possible-send
+marker. The main response closes new steering; the original deadline and ordered
+output collection continue until all registered prompts and pre-write reservations
+settle. Clean stdout EOF closes outstanding RPCs with their acceptance still
+unknown. An authenticated MCP call carrying the opening input's nonce before
+any overlapping write supplies independent proof for that input's matching
+response, including a cancelled response. The matching response starts its
+proof commit even while other prompts await responses or Stop closes the host.
+A submitted correction is saved with
+its original Git anchor and remains in order across disconnection or refusal.
+A confirmed pre-write failure can return
+the correction to the queue. Pending RPCs and the local sending slot share the
+eight-input admission budget, with each input counted once.
 
 The [original experiments and rationale](https://github.com/Danuvius152/Octopus/blob/a8abac5ae0a9e3b98b7e71df003cfcd88c211571/docs/plans/inline-steering.md)
 retain their tested CLI version and conditions. Current test policy is in

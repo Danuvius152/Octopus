@@ -2751,12 +2751,15 @@ async def test_finish_after_acceptance_keeps_the_current_ticket_review(native_ru
     assert len([frame for frame in wire_frames(tmp_path, finished=True) if frame.get("method") == "turn/start"]) == 3
 
 
-async def test_confirmed_inline_instruction_can_limit_the_current_batch(native_runtime, tmp_path):
+@pytest.mark.parametrize("repeated", [False, True])
+async def test_confirmed_inline_instruction_can_limit_the_current_batch(native_runtime, tmp_path, repeated):
     manager, database, chat, mode, _, _ = native_runtime
     original = await active_root(native_runtime, tmp_path)
     scope = live_scope(chat)
     await begin_ticket_batch(manager, scope)
     text = "只把目前这张校验过就好，其他先搁着。"
+    if repeated:
+        await confirm_human_steer(manager, chat, "earlier-same-text", text)
     incoming = await submit_client_message(manager, chat.id, text, [], "close-current", wiki_mode=None)
     assert incoming["disposition"] == "steered"
 

@@ -242,8 +242,9 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
     {Array.from(items.values(), (item) => {
       const native = item.execution.native_inputs ?? [];
       const savedInput = details[item.client_request_id]?.input;
-      const waiting = native.some((input) => input.kind === "steer" && input.state === "not_sent") &&
-        item.execution.state === "running";
+      const waiting = item.execution.state === "running" && native.some(
+        (input) => input.kind === "steer" && (input.state === "not_sent" || input.state === "unknown"),
+      );
       return <article key={item.client_request_id} className="mb-2 rounded-md border border-border p-3">
       <p className="font-medium">{item.operation === "compact" ? item.execution.state === "withdrawn" ? "Compaction not executed" : "Compaction result unknown" : waiting
         ? "Added to active turn · acceptance pending" : item.execution.state === "withdrawn" ? "Not executed · input saved" : "Execution result unknown"}</p>
@@ -252,12 +253,12 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
         : item.execution.state === "withdrawn"
         ? "This input was withdrawn before it ran. Restore it to review and send it again."
         : "Review the conversation and saved input before starting new work. It will not run again automatically."}</p>
-      {item.execution.native_inputs?.some((input) => input.state === "unknown")
+      {!waiting && native.some((input) => input.state === "unknown")
         ? <p className="text-xs text-muted-foreground">Native input acceptance is unconfirmed. A completed response does not resolve this uncertainty.</p>
         : item.execution.state === "unknown" && item.execution.native_inputs?.some((input) => input.state === "accepted")
           ? <p className="text-xs text-muted-foreground">Native input was accepted; model processing and the result remain unconfirmed.</p>
           : null}
-      {item.execution.native_inputs?.some((input) => input.controller === "unknown") &&
+      {item.execution.native_inputs?.some((input) => input.transport === "codex-app-server" && input.controller === "unknown") &&
         <p className="text-xs text-muted-foreground">A session preparation change is unconfirmed. Review the native history before continuing.</p>}
       <p className="my-2 whitespace-pre-wrap break-words">{item.preview || "Attachment-only input"}</p>
       {item.attachment_count > 0 && <p>{item.attachment_count} required attachment(s)</p>}
@@ -270,9 +271,9 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
       </div>}
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="outline" disabled={readingOrActing} onClick={() => void action(item, "review")}>Review saved input</Button>
-        {item.execution.recoverable_input && <Button size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}
+        {!waiting && item.execution.recoverable_input && <Button size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}
           onClick={() => void action(item, "restore")}>{busy === item.client_request_id ? "Loading…" : "Restore to input"}</Button>}
-        {missingFiles[item.client_request_id] && details[item.client_request_id]?.execution.recoverable_input && <Button
+        {!waiting && missingFiles[item.client_request_id] && details[item.client_request_id]?.execution.recoverable_input && <Button
           size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}
           onClick={() => {
             clearItemFeedback(item);

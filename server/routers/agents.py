@@ -6,7 +6,12 @@ from functools import partial
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from ..agent_configuration import AgentConfigurationError
-from ..agent_manager import AgentDeleteRetry, AgentError, AgentManager
+from ..agent_manager import (
+    AgentConfigurationConflict,
+    AgentDeleteRetry,
+    AgentError,
+    AgentManager,
+)
 from ..auth import verify_token
 from ..credential_bindings import CredentialBindingError
 from ..deps import ScopeUser, SessionMgr
@@ -60,7 +65,7 @@ async def _publish(session_manager, kind: str, agent: dict) -> None:
 
 def _agent_http_error(e: AgentError | CredentialBindingError) -> HTTPException:
     msg = str(e)
-    if isinstance(e, AgentDeleteRetry):
+    if isinstance(e, (AgentConfigurationConflict, AgentDeleteRetry)):
         return HTTPException(status.HTTP_409_CONFLICT, msg)
     if isinstance(e, AgentError) and e.field:
         return HTTPException(status.HTTP_400_BAD_REQUEST, {"message": msg, "field": e.field})
@@ -77,7 +82,7 @@ async def list_agents(
 
 
 async def create_agent(
-    session_manager: SessionMgr, req: AgentCreate, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    session_manager: SessionMgr, req: AgentCreate, user_id: ScopeUser = None, bearer: str = Depends(verify_token)
 ):
     try:
         # The owner, which is the whole point of the `ScopeUser` above: it was
@@ -85,7 +90,7 @@ async def create_agent(
         # was unowned — invisible to the account that made it, and a 404 the
         # moment they tried to open a session under it.
         agent = await _get_manager().create_agent(
-            user_id=user_id, **req.model_dump()
+            user_id=user_id, bearer=bearer, **req.model_dump()
         )
     except AgentError as e:
         raise _agent_http_error(e)
@@ -126,13 +131,13 @@ async def update_agent(
     session_manager: SessionMgr,
     agent_id: str,
     req: AgentUpdate,
-    user_id: ScopeUser = None, _: str = Depends(verify_token),
+    user_id: ScopeUser = None, bearer: str = Depends(verify_token),
 ):
     # exclude_unset so omitting a field leaves it untouched while explicitly
     # passing null clears a nullable field (model/credential_id/avatar).
     fields = req.model_dump(exclude_unset=True)
     try:
-        agent = await _get_manager().update_agent(agent_id, user_id, **fields)
+        agent = await _get_manager().update_agent(agent_id, user_id, bearer=bearer, **fields)
     except AgentError as e:
         raise _agent_http_error(e)
     await _publish(session_manager, "agent_updated", agent)
@@ -232,13 +237,13 @@ async def list_agent_sessions(session_manager: SessionMgr, agent_id: str, user_i
 )
 async def create_agent_session(
     session_manager: SessionMgr,
-    agent_id: str, req: CreateAgentSessionRequest, user_id: ScopeUser = None, _: str = Depends(verify_token)
+    agent_id: str, req: CreateAgentSessionRequest, user_id: ScopeUser = None, bearer: str = Depends(verify_token)
 ):
     """Preferred path to start a session — the agent comes from the URL, so
     the body's `agent_id` (if any) is ignored."""
     from .sessions import create_owned_session
 
-    return await create_owned_session(session_manager, agent_id, user_id, req)
+    return await create_owned_session(session_manager, agent_id, user_id, req, bearer=bearer)
 
 
 @router.get("/{agent_id}/schedules", response_model=list[ScheduleInfo])

@@ -13,7 +13,7 @@ import pytest
 
 from server.bg_tasks import BgTaskManager, BgTaskRecord
 from server.database import Database
-from server.harness import Harness, HarnessEvent, get_harness
+from server.harness import Harness, HarnessEvent, OneshotAdapter, get_harness
 from server.harness.registry import _REGISTRY
 from server.knowledge import AdmittedRequest, admit, decode_owned, derive, encode
 from server.mcp_identity import (
@@ -36,10 +36,9 @@ def _install_research_provider(monkeypatch, on_start):
     """Use the actual pipeline with a synthetic provider at its public seam."""
     profile = replace(
         get_harness("claude-code").profile, binary=sys.executable,
-        build_oneshot_argv=lambda ctx: (
+        oneshot=OneshotAdapter.strict(lambda ctx: (
             [sys.executable, "-c", 'print(\'["one angle"]\')'], {"cwd": ctx.working_dir},
-        ),
-        parse_oneshot_stdout=lambda output: output,
+        ), lambda output: output),
     )
     harness = Harness(profile)
     monkeypatch.setitem(_REGISTRY, "claude-code", harness)

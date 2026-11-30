@@ -8,9 +8,9 @@ Feature code expresses intent through `Harness`: streaming turns, one-shot text,
 login, transcript operations and capability queries. `RuntimeProfile` supplies
 backend-specific drivers, login and transcript collaborators. Each run gets its
 own driver for argv rendering, preparation, input encoding and event parsing.
-The registry currently contains `claude-code` and `codex`; unknown kinds fail
-explicitly. Availability means the native executable can be resolved, not that
-credentials or every model capability have been verified.
+The registry contains `claude-code`, `codex`, and `antigravity-cli`. Unknown kinds
+fail explicitly. Availability reports whether the native executable resolves.
+Authentication and model capabilities are verified separately.
 
 One public boundary keeps schedules, research and sessions from each choosing
 binaries, constructing credentials or interpreting native protocol events.
@@ -21,8 +21,8 @@ independent adapter declarations. Unsupported operations fail rather than
 silently changing backend or dropping a requested tool restriction.
 
 The wire and database field remains `backend`, and the shared resume field is
-still named `claude_session_id`. The latter stores either backend's native
-identity; the field name does not restrict it to Claude.
+still named `claude_session_id`. It stores the selected backend's native
+conversation identity.
 
 Login drivers also identify their original unpublished credential or unfinished
 deletion cleanup, and own deletion through binding removal and local cleanup.
@@ -136,7 +136,9 @@ For pending [fork replay](session-rewind.md#history-replay-and-first-turn-state)
 the original run records possible delivery before business I/O and asks its
 driver for saved opening-input evidence at result, EOF and retirement boundaries.
 The original recorder commits the native continuation and replay consumption
-with input delivery facts; no business outcome is selected there. A definitely
+with input delivery facts. Antigravity collects replay inside the live run
+before delivering its terminal and uses that run's lease and deadline at the
+proof commit boundary. A definitely
 unsent retirement preserves replay. Missing saved-history proof after possible
 delivery stays uncertain. Claude supplies its own session/opening-UUID/storage
 observation and keeps stream-JSON, held processes and spill handling; it does not
@@ -242,6 +244,16 @@ observed. The recorder reports a committed-change signal to the original Owner;
 only Owner advances notification revisions. The serial writer validates an
 App Server target after authorization and immediately before its write.
 
+Antigravity ACP reserves the original RPC and native session identity in
+SQLite before the locked prompt write. If cancellation or a final check
+prevents that write, the original writer records local rejection for a committed
+reservation. An existing `not_sent` record already establishes that the input
+was unsent. These records keep later MCP admission based on the actual history.
+Control requests that require active execution authority, including configuration
+writes and fork history verification, recheck it under the original connection's
+write lock after any lock wait. They do not record an input submission. Protocol
+replies and retirement frames can still use that connection during cleanup.
+
 For multiplexed App Server I/O, stdout never waits for display capacity or an
 input-proof database commit. `RunDriver.receive` synchronously separates responses,
 native requests and notifications; both RPC directions have independent IDs. Existing run-owned
@@ -265,6 +277,14 @@ There is no tail concatenation or incremental string-growth accounting. One lega
 oversized necessary event may still occupy an empty queue under the native line
 limit; further necessary events cannot expand the budget indefinitely. Complete
 text/final, tools, questions, control and structured receipts are necessary.
+
+Antigravity ACP checks normalized frame size before holding observations
+behind undecided text. The driver stages at most 256 events and 1 MiB while
+recognizing credentials across frames. A complete `end_turn` resolves ordinary
+pending text in its original event. Interrupted or truncated output masks
+undecided text. The reader closes input and tool admission at stdout EOF before
+handing off final observations. Those observations retain their original context
+and pass the regular identity and size checks.
 
 Each multiplexed admission decision yields only after its queue/count changes
 are complete, including omitted previews, failed admission and the independent
@@ -394,6 +414,12 @@ FastAPI 同步 API 继续使用默认线程池。等待本机 HTTP 的 MCP worke
 调用重复响应。真实 MCP→HTTP→同步路由回归覆盖满容量回环、普通 API 推进、
 跨 namespace 上限和两种取消窗口。
 
+Antigravity ACP 的 `tools/list` 在可见工具的 schema 中将本轮输入令牌声明为必填。
+`tools/call` 先核验令牌和本轮授权，再移除令牌，由原 namespace 的 SDK handler
+派发。输入授权遇到可恢复的数据库锁超时时返回工具错误，工具体不会执行。
+工具返回值仍经过原有的结果处理，例如 Wiki 的文本字节上限。
+背景任务与具名委派的回执从原 handler 返回的 MCP 结果中关联到本轮输入。
+
 只有 ask 的长等待使用 async。实际 SDK Request 绑定原宿主，原 QuestionOwner
 持有 `McpQuestionCall`，从建题开始保留已认证 scope、原 MCP RPC/session、
 server/tool、实际提供的 metadata 及原 CreateQuestion envelope 回执。metadata
@@ -427,15 +453,30 @@ call，留下原 attempt 内有界的精确清理凭证并确认 consumed；shut
 
 ## One-shot, login and transcripts
 
-`run_oneshot` is a bounded, tool-free text operation. Schedule parsing, file
-reference resolution and research reasoning use it without inheriting a full
-interactive agent session. The current Codex implementation uses a dedicated
+`run_oneshot` is a bounded text operation with a caller-selected isolation
+policy. Its default `strict_tool_free` requires an empty tool surface. Schedule
+parsing and file reference resolution also accept `permission_denied_headless`
+when a provider supplies a verified recipe that blocks external actions,
+including launch extensions. The current Codex implementation uses a dedicated
 text worker; its authentication, failure and protocol boundaries are in
 [the Codex contract](codex-backend.md#single-call-text-contract). Claude uses
 safe mode and an empty tool list. Normal login handling remains available
 while project hooks and MCP discovery stay disabled. A caller that owns
 process admission can supply an authorization callback with a checked working
 directory handle. The spawn uses that handle and does not create the directory.
+An adapter with asynchronous preparation admits one Harness operation. Its
+probes and model execution share a deadline, use the caller's directory
+authorization at each launch and retire before the result or failure returns.
+Preparation supplies the verified launch inputs. Setup failure, cancellation and
+deadline expiry release those resources under the same operation owner.
+
+Antigravity ordinary sessions use host-native sign-in under the service OS
+account. Each attempt owns its ACP process and resumes using the saved provider
+session ID. Antigravity's headless settings leave project hooks and MCP
+discovery reachable, so Schedule and Showme report `isolation_unavailable` for
+model-assisted parsing. Explicit schedule syntax and direct file paths remain
+available. Research requires its own web-search adapter and returns 409
+before admission on Antigravity.
 
 Login is exposed through profile login drivers rather than routed independently
 by every feature. Claude OAuth and Codex native device login keep their actual
@@ -454,11 +495,12 @@ and native history. Controlled CLI regressions in `test_codex_login.py` verify
 partial output, the deadline boundary, late exit and actual retirement.
 
 Transcript import/export and fork are separate capabilities. Claude's transcript
-codec supports handoff/pull; lack of a Codex codec produces an explicit unsupported
-result. Both backends support [rewind replay](session-rewind.md), whose policy
-belongs to the session saga. Their profile functions implement
-[full native-copy fork](session-fork.md) and artifact cleanup. Fork support does
-not imply a public export codec. `ForkCopy` and `ForkCleanup` express the exact
+codec supports handoff/pull. Codex and Antigravity return an explicit unsupported
+result for that native transcript interface. Claude, Codex and Antigravity support [rewind replay](session-rewind.md),
+whose policy belongs to the session saga. Claude and Codex provide
+[full native-copy fork](session-fork.md) and artifact cleanup. Antigravity
+uses product replay for full copies. Fork support and public export codecs
+are independent. `ForkCopy` and `ForkCleanup` express the exact
 profile signatures using `ForkArtifact`, `ForkHooks` and credential types.
 Adapters reject unsupported native artifacts explicitly. The original session
 saga still owns reservation, saved identity and compensation ordering; moving it

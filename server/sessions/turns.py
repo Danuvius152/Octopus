@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -37,7 +38,12 @@ from ..harness import (
     RunConfig,
     get_harness,
 )
-from ..harness.model_settings import effective_settings
+from ..harness.model_settings import (
+    ModelAdmission,
+    NativeModelDefaults,
+    effective_settings,
+    model_settings_for,
+)
 from ..models import (
     FinalAnswerRef,
     MessageContent,
@@ -966,6 +972,10 @@ class TurnsMixin(SessionManagerBase):
         if event.type == "context_observation":
             await self._accept_context(session, attempt, event)
             return []
+        if event.type == "config_options":
+            # These observations characterize the current native execution.
+            # Saving Octopus model overrides remains a configuration operation.
+            return []
         from ..harness.tool_identity import ToolIdentityTracker
         tracker = getattr(attempt.backend, "_tool_identity_tracker", None)
         if tracker is None:
@@ -1090,7 +1100,7 @@ class TurnsMixin(SessionManagerBase):
         A held process's stderr can arrive after its original turn ended.
         Neither a read offset nor clearing a buffer establishes attribution.
         """
-        if getattr(getattr(attempt.backend, "profile", None), "native_input_evidence", False):
+        if getattr(getattr(attempt.backend, "profile", None), "native_input_transport", None):
             # Native retry classification consumes only the original root's
             # provider failure (or preparation refusal), never stderr, tools
             # or child diagnostics. A native notification alone is not failure.
@@ -1142,7 +1152,10 @@ class TurnsMixin(SessionManagerBase):
         """
         if turn.operation == "compact":
             return None
-        native = getattr(getattr(attempt.backend, "profile", None), "native_input_evidence", False)
+        native = getattr(getattr(attempt.backend, "profile", None), "native_input_transport", None)
+        if native == "antigravity-acp" and (attempt.backend.input_may_have_run
+                or attempt.failure_code not in turn.harness.profile.transient_error_codes):
+            return None
         if native and (attempt.preparation_failed or attempt.backend.native_terminal_status == "failed"):
             failure = cls._failure_blob(attempt)
             if not turn.harness.is_transient_error(failure, code=attempt.failure_code):
@@ -1361,14 +1374,14 @@ class TurnsMixin(SessionManagerBase):
             # Preserve the common deadline decision above, while refusing every
             # message continuation/replay path for this original maintenance.
             return auth or _Decision.stop({"code": "compact_unconfirmed"}
-                if attempt.backend.compact_result.effect == "unknown" else {})
+                if attempt.backend.compact_result.unconfirmed else {})
 
         if auth is not None:
             return auth
 
         from .mcp_questions import resolved_input_gap
         if getattr(attempt.backend, "protocol_issues", None) and (
-                attempt.failed or getattr(getattr(attempt.backend, "profile", None), "native_input_evidence", False)):
+                attempt.failed or getattr(getattr(attempt.backend, "profile", None), "native_input_transport", None)):
             if not turn.settlement.protocol_issues and resolved_input_gap(attempt):
                 return _Decision.stop({"code": "input_cancelled_recording_gap"})
             return _Decision.stop({"code": "protocol_incomplete"})
@@ -1382,7 +1395,8 @@ class TurnsMixin(SessionManagerBase):
                 decision = await self._transient_decision(session, turn, attempt, blob, error_code=attempt.failure_code)
                 if decision is not None:
                     return decision
-                return _Decision.stop({"code": "preparation_failed"})
+                return _Decision.stop({"code": "preparation_failed", **({"message": safe_diagnostic(blob)}
+                    if attempt.backend.profile.native_input_transport == "antigravity-acp" and blob else {})})
             decision = await self._stale_session_decision(session, turn, attempt, blob)
             if decision is not None:
                 return decision
@@ -1530,6 +1544,19 @@ class TurnsMixin(SessionManagerBase):
             current = self.sessions.get(session.id, session)
             require_rewind_worktree(session.working_dir, current.fork_metadata)
 
+        async def discover_native_defaults(
+            directory: os.stat_result, require_live: ModelAdmission, timeout: float,
+        ) -> NativeModelDefaults | None:
+            assert database is not None
+            catalog = await model_settings_for(
+                database, backend, credential_id, user_id, working_dir=session.working_dir,
+                model="", native_defaults_only=True,
+                expected_cwd=directory, require_live=require_live, timeout=timeout,
+            )
+            if catalog.default_model:
+                return NativeModelDefaults(catalog.default_model, catalog.default_reasoning_effort)
+            return None
+
         return RunConfig(
             session_id=session.id,
             credential_id=credential_id,
@@ -1550,4 +1577,5 @@ class TurnsMixin(SessionManagerBase):
             fork_note=fork_note,
             subagents=subagents,
             authorize_spawn=authorize_spawn,
+            discover_native_defaults=discover_native_defaults,
         )

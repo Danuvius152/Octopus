@@ -171,6 +171,11 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       });
       break;
 
+    case "assistant_thinking":
+      addMessage(sessionId, { role: "assistant", type: "thinking", content: data.content,
+        tool_input: data.tool_input ?? undefined });
+      break;
+
     // A sub-agent the model spawned inside this turn (native-subagents.md).
     // Live state only — the Task / collab tool call in `messages` is the
     // durable record, so nothing is added to the transcript here.
@@ -379,13 +384,8 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
 
     case "agent_archived": {
       const store = getState();
-      const row = data.agent ?? [...store.agents, ...store.archivedAgents].find((agent) => agent.id === data.agent_id);
-      if (row) store.upsertAgent({ ...row, archived: true });
-      else {
-        store.removeAgent(data.agent_id);
-        useSessionStore.setState({ archivedAgentsRead: { ...store.archivedAgentsRead, invalidated: true } });
-        void refreshKnownAgents().catch(() => {});
-      }
+      if (data.agent) store.upsertAgent({ ...data.agent, archived: true });
+      else if (!store.archiveAgentFromId(data.agent_id)) void refreshKnownAgents().catch(() => {});
       break;
     }
     case "agent_deleted": {

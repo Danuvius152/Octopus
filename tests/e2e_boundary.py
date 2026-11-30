@@ -19,7 +19,13 @@ OFFLINE_CLI = Path(__file__).with_name("e2e_offline_cli.py").resolve()
 OFFLINE_ARGV = [sys.executable, str(OFFLINE_CLI)]
 
 
-def install(audit_path: Path):
+def install(audit_path: Path, *, agy_binary: Path | None = None):
+    agy_commands = (
+        ["acp", "--process-per-session", "--dangerously-skip-permissions"],
+        ["--output-format", "json", "models"],
+        ["--version"],
+    )
+
     def record(kind, **fields):
         # No argv, environment, URL, prompt, bearer or request body in evidence.
         line = json.dumps({"kind": kind, **fields}) + "\n"
@@ -59,8 +65,15 @@ def install(audit_path: Path):
             check_url(args[0])
 
     def check_process(executable, argv):
-        if os.fsdecode(executable) != sys.executable or list(argv) != OFFLINE_ARGV:
-            refuse("process_dispatch")
+        executable = os.fsdecode(executable)
+        arguments = list(argv)
+        if executable == sys.executable and arguments == OFFLINE_ARGV:
+            return
+        if agy_binary is not None and executable == str(agy_binary) and arguments in (
+            [str(agy_binary), *command] for command in agy_commands
+        ):
+            return
+        refuse("process_dispatch")
 
     # uvloop can launch without subprocess.Popen's audit event. Intercept the
     # async API too; the offline server also explicitly uses the stdlib loop.

@@ -101,14 +101,18 @@ function confirmedFileUrl({ sessionId, sourceDirectory }: FileViewerRequest, fil
 class FileReadFailure extends Error {
   readonly recovery: NonNullable<OpenError["recovery"]>;
   readonly denied: boolean;
+  readonly descriptionUnavailable: boolean;
   readonly originalPdf?: FileViewerMetadata;
 
-  constructor(message: string, recovery: NonNullable<OpenError["recovery"]>, { denied = false, originalPdf }: {
-    denied?: boolean; originalPdf?: FileViewerMetadata;
+  constructor(message: string, recovery: NonNullable<OpenError["recovery"]>, {
+    denied = false, descriptionUnavailable = false, originalPdf,
+  }: {
+    denied?: boolean; descriptionUnavailable?: boolean; originalPdf?: FileViewerMetadata;
   } = {}) {
     super(message);
     this.recovery = recovery;
     this.denied = denied;
+    this.descriptionUnavailable = descriptionUnavailable;
     this.originalPdf = originalPdf;
   }
 }
@@ -805,6 +809,7 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
   const error = outcome?.clarification ? undefined : outcome ?? (unsupported ? UNSUPPORTED_LINK : undefined);
   const commandTarget = opening.resolved?.target ?? reportedTarget;
   const description = opening.resolved?.description ?? reportedDescription;
+  const searchableDescription = error?.descriptionUnavailable ? undefined : description;
   const position = tab.position ?? undefined;
   const [pathDraft, setPathDraft] = useState(() => mode === "edit" ? fileEditDraft(path, position) : null);
   const draftRetired = pathDraft?.openingRequest && pathDraft.openingRequest !== opening.request;
@@ -876,6 +881,9 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
             setCanSearchDescription(failure?.can_search_description === true);
             if (failure?.code === "working_directory_unavailable") {
               throw new FileReadFailure(failure.detail, "edit", { denied: true });
+            }
+            if (failure?.code === "unsupported" || failure?.code === "isolation_unavailable") {
+              throw new FileReadFailure(failure.detail, "edit", { descriptionUnavailable: true });
             }
             throw fileStatusError(res.status, failure);
           }
@@ -1109,9 +1117,12 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
             const boundSource = editedFile?.source ?? (failure ? undefined : commandTarget?.source) ?? editedRequest.source;
             const selectedSource = !samePath && absolute ? sourceContainingPath(boundSource, filePathSegments(target)) : boundSource;
             const optionsRequest = samePath && failure ? failedFileRead(failure) : editedRequest;
+            let editedDescription = failure ? optionsRequest.description : description;
+            // An explicit path after a capability refusal should not offer a new search if the path fails.
+            if ((failure ?? error)?.descriptionUnavailable) editedDescription = undefined;
             const options = { source: selectedSource,
               sourceDirectory: absolute ? undefined : currentFile?.canonical_directory ?? optionsRequest.sourceDirectory,
-              position: editedPosition, description: failure ? optionsRequest.description : description };
+              position: editedPosition, description: editedDescription };
             if (failure) tabActions.editFailure(viewer, failure, target, options);
             else tabActions.edit(viewer, target, options, samePath);
             setDraft(null);
@@ -1150,16 +1161,16 @@ function FileViewerInner({ tab, failureDraft, setFailureDraft, reload, retained,
         </form>
       )}
       <div ref={scroller} className="file-viewer-body flex-1 min-h-0 min-w-0 overflow-auto bg-background">
-        {description && (clarification || error) && (
-          <DescriptionForm description={description} clarification={clarification} search={search} choose={choose} />
+        {searchableDescription && (clarification || error) && (
+          <DescriptionForm description={searchableDescription} clarification={clarification} search={search} choose={choose} />
         )}
         {error ? (
-          <FileError failure={error} compact={!!description}
+          <FileError failure={error} compact={!!searchableDescription}
             originalPdf={error.originalPdf && reload ?
               <OriginalPdfLinks request={viewer} meta={error.originalPdf} token={token} /> : undefined}
             retry={!resolvesCommand || !description || confirmedMeta ? retry : undefined}
             edit={!retained && draft === null ? edit : undefined} choose={choose}
-            search={canSearchDescription ? () => search(path) : undefined} />
+            search={canSearchDescription && !error.descriptionUnavailable ? () => search(path) : undefined} />
         ) : mode === "edit" || clarification ? null : !visibleMeta || !canonicalUrl || !previewUrl ? (
           tab.slow ? <SlowFileLoading onRetry={canRetryPendingFile(tab) ? retryPending : undefined}>The file has not finished loading.</SlowFileLoading>
             : <FileLoading>{mode === "description" ? "Searching the conversation…"

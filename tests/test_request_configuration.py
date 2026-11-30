@@ -24,6 +24,7 @@ from server.harness.driver import ArgvDriver
 from server.harness.model_settings import ModelSettings, effective_settings
 from server.routers import agents, credentials, sessions
 from server.sessions import SessionManager
+from server.sessions import configuration as session_configuration
 from tests.accounts import create_account
 from tests.browser_restore import restore_session
 from tests.harness_profiles import process_profile
@@ -102,11 +103,11 @@ async def test_delayed_settings_save_cannot_overwrite_a_newer_explicit_save(
     entered, release = asyncio.Event(), asyncio.Event()
     update = manager.update_session_configuration
 
-    async def delay_before_owner(session_id, fields, user_id=None):
+    async def delay_before_owner(session_id, fields, user_id=None, *, bearer=None):
         if fields.get("model") == "older-model":
             entered.set()
             await release.wait()
-        return await update(session_id, fields, user_id)
+        return await update(session_id, fields, user_id, bearer=bearer)
 
     monkeypatch.setattr(manager, "update_session_configuration", delay_before_owner)
     older = asyncio.create_task(client.patch(url, json=expected | {"model": "older-model", "name": "Obsolete name"}))
@@ -351,44 +352,49 @@ async def test_codex_home_cleanup_failure_still_wakes_contexts_after_unbinding(c
 
 async def test_request_captures_session_and_agent_after_coordinated_updates(configuration_host, monkeypatch):
     client, manager, session, credential_ids, effects = configuration_host
-    response = await client.patch(f"/api/sessions/{session.id}", json={"expected_backend": "codex", "expected_configuration_version": session.configuration_version, "model": "session-old"})
+    url = f"/api/sessions/{session.id}"
+    response = await client.patch(url, json={
+        "expected_backend": "codex", "expected_configuration_version": session.configuration_version,
+        "model": "session-old",
+    })
     assert response.status_code == 200, response.text
-    input_recorded = asyncio.Event()
+    expected_version = response.json()["configuration_version"]
+    draft = {"expected_backend": "codex", "expected_configuration_version": expected_version, "model": "session-new"}
+    entered, release = asyncio.Event(), asyncio.Event()
+    validate = session_configuration.validate_session_settings
 
-    async def observe_input(event):
-        if event.get("session_id") == session.id and event.get("type") == "user_message":
-            input_recorded.set()
+    async def hold_validation(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await validate(*args, **kwargs)
 
-    manager.on_broadcast("configuration-input", observe_input)
-    waiting = asyncio.Queue()
-    acquire = manager.configuration_lock.acquire
-
-    async def observe_acquire():
-        waiting.put_nowait(None)
-        return await acquire()
-
-    # Order real HTTP updates before capture, then release the lock before
-    # awaiting the Owner. Configuration writes now use that same Owner.
-    async with manager.configuration_lock:
-        monkeypatch.setattr(manager.configuration_lock, "acquire", observe_acquire)
-        session_update = asyncio.create_task(client.patch(f"/api/sessions/{session.id}", json={"expected_backend": "codex", "expected_configuration_version": session.configuration_version, "model": "session-new"}))
-        await asyncio.wait_for(waiting.get(), 1)
-        agent_update = asyncio.create_task(client.patch(f"/api/agents/{session.agent_id}", json={
-            "reasoning_effort": "high", "service_tier": "fast", "credential_id": credential_ids[1],
-        }))
-        await asyncio.wait_for(waiting.get(), 1)
-        submission = asyncio.create_task(manager.start_message(session.id, "Use a consistent configuration"))
+    monkeypatch.setattr(session_configuration, "validate_session_settings", hold_validation)
+    session_update = asyncio.create_task(client.patch(url, json=draft))
     try:
-        receipt = await asyncio.wait_for(submission, 3)
-        await asyncio.wait_for(input_recorded.wait(), 3)
-        replies = await asyncio.wait_for(asyncio.gather(session_update, agent_update), 3)
-        assert all(reply.status_code == 200 for reply in replies), [reply.text for reply in replies]
+        await asyncio.wait_for(entered.wait(), 3)
+        agent_update = await asyncio.wait_for(client.patch(f"/api/agents/{session.agent_id}", json={
+            "reasoning_effort": "high", "service_tier": "fast", "credential_id": credential_ids[1],
+        }), 3)
+        assert agent_update.status_code == 200, agent_update.text
+        receipt = await asyncio.wait_for(manager.start_message(session.id, "Use only committed settings"), 3)
         assert (await asyncio.wait_for(receipt.wait(), 5)).outcome.status == "success"
-        assert [json.loads(line) for line in effects.read_text().splitlines()] == [{
-            "model": "session-new", "effort": "high", "tier": "fast", "credential": credential_ids[1],
-        }]
     finally:
-        manager.remove_broadcast("configuration-input")
+        release.set()
+        rejected = await asyncio.wait_for(session_update, 3)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "configuration_version_conflict"
+    current = (await client.get(f"{url}/info")).json()
+    assert (current["model"], current["configuration_version"]) == ("session-old", expected_version)
+    confirmed = await client.patch(url, json=draft)
+    assert confirmed.status_code == 200, confirmed.text
+
+    receipt = await manager.start_message(session.id, "Use a consistent configuration")
+    assert (await asyncio.wait_for(receipt.wait(), 5)).outcome.status == "success"
+    assert [json.loads(line) for line in effects.read_text().splitlines()] == [
+        {"model": "session-old", "effort": "high", "tier": "fast", "credential": credential_ids[1]},
+        {"model": "session-new", "effort": "high", "tier": "fast", "credential": credential_ids[1]},
+    ]
 
 
 async def test_agent_archive_interrupts_an_admitted_turn_during_configuration_capture(configuration_host, monkeypatch):
@@ -866,8 +872,8 @@ async def test_each_switch_returns_its_own_committed_settings(configuration_host
     save = manager.update_session_configuration
     first_committed, send_first = asyncio.Event(), asyncio.Event()
 
-    async def delay_first_response(sid, fields, user_id):
-        saved = await save(sid, fields, user_id)
+    async def delay_first_response(sid, fields, user_id, *, bearer=None):
+        saved = await save(sid, fields, user_id, bearer=bearer)
         if fields.get("backend") == "claude-code":
             first_committed.set()
             await send_first.wait()

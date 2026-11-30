@@ -8,8 +8,8 @@ import { openAgentChat } from "../lib/openAgentChat";
 import { pinnedInOrder } from "../lib/sidebarPins";
 import { knownAgentScope, refreshAgents, withAgentRequest } from "../lib/refreshAgents";
 import { agentRequestIsCurrent } from "../lib/agentUpdates";
-import { backendLabel, useBackendCatalog } from "../hooks/useBackendCatalog";
-import { modelOption, useModelSettings } from "../hooks/useModelSettings";
+import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
+import { effortSupport, modelOption, useModelSettings } from "../hooks/useModelSettings";
 import {
   useSessionStore,
   type Agent,
@@ -182,12 +182,14 @@ function AgentFormInstance({
   const [model, setModel] = useState(initialDraft.model);
   const [reasoningEffort, setReasoningEffort] = useState(initialDraft.reasoningEffort);
   const [serviceTier, setServiceTier] = useState(initialDraft.serviceTier);
+  const antigravity = backend === "antigravity-cli";
   const modelDefaults = useRef<HTMLDetailsElement>(null);
   const { catalog: readCatalog, error: catalogError, loading: loadingCatalog, retry: retryCatalog } = useModelSettings(
     backend, credentialId, tab === "form" && !!backend, [backend === initialDraft.backend ? initialDraft.model : null],
+    antigravity ? { model } : undefined,
   );
-  const catalog = catalogError ? null : readCatalog;
-  const allowClear = !!catalogError;
+  const catalog = catalogError && !antigravity ? null : readCatalog;
+  const allowClear = antigravity || !!catalogError;
   const [toolAllow, setToolAllow] = useState(initialDraft.toolAllow);
   const [toolDeny, setToolDeny] = useState(initialDraft.toolDeny);
   const toolPolicy = engineCatalog?.tool_policy[backend];
@@ -240,9 +242,12 @@ function AgentFormInstance({
   const save = async () => {
     if (!isCurrent() || useSessionStore.getState().pageTab !== "form" || !name.trim() || !backend || saving.current) return;
     if (model && (model !== initialDraft.model || backend !== initialDraft.backend) &&
-      !catalog?.models?.some((item) => item.id === model)) {
+      (catalog?.models_verified === false || catalog?.selected_model_verified === false
+        || !catalog?.models?.some((item) => item.id === model))) {
       focusModelDefault("agent-model");
-      setError(catalog ? "Choose a model from the current catalog." : "Wait for the model catalog or retry its request.");
+      setError(catalog?.models_verified !== false && catalog?.selected_model_verified !== false && catalog
+        ? "Choose a model from the current catalog."
+        : "Wait for the model catalog or retry its request.");
       return;
     }
     for (const [field, value, supported] of [
@@ -484,12 +489,16 @@ function AgentFormInstance({
   };
 
   const backendCreds = credentials.filter((c) => c.backend === backend);
+  const hostNative = usesHostNativeSignIn(backend, engineCatalog);
   const engineOptions = engineCatalog?.supported ?? (backend ? [backend] : []);
   const defaultModel = readCatalog?.default_model;
   const selectedModel = modelOption(catalog, model);
   const modelName = selectedModel?.name ?? (model || defaultModel || "Engine default");
   const engineDefaultModel = modelOption(readCatalog, defaultModel)?.name ?? defaultModel;
   const modelEfforts = selectedModel?.reasoning_efforts ?? catalog?.reasoning_efforts;
+  const effortPending = effortSupport(catalog, model) === "unknown";
+  const defaultEffort = antigravity ? selectedModel?.default_reasoning_effort : readCatalog?.default_reasoning_effort;
+  const defaultEffortLabel = defaultEffort && (selectedModel?.reasoning_effort_labels?.[defaultEffort] ?? defaultEffort);
   const modelTiers = selectedModel?.service_tiers ?? catalog?.service_tiers;
 
   return (
@@ -624,7 +633,7 @@ function AgentFormInstance({
                 <section className="space-y-3" aria-labelledby="agent-conversation-defaults">
                   <h2 id="agent-conversation-defaults" className="text-sm font-semibold">Conversation defaults</h2>
                   <Label id="agent-backend-label">Default engine</Label>
-                  <div className="agent-backend-select grid grid-cols-2 gap-3" role="radiogroup" aria-labelledby="agent-backend-label">
+                  <div className="agent-backend-select grid grid-cols-2 gap-3 sm:grid-cols-3" role="radiogroup" aria-labelledby="agent-backend-label">
                     {engineOptions.map((b) => {
                       const picked = backend === b;
                       const detected = engineCatalog?.available.includes(b);
@@ -661,7 +670,7 @@ function AgentFormInstance({
                                 picked ? "font-semibold text-primary" : "text-gray-900"
                               }`}
                             >
-                              {backendLabel(b)}
+                              {backendLabel(b, engineCatalog)}
                             </span>
                           </span>
                           {detected === false && <span className="text-xs text-muted-foreground">CLI not detected</span>}
@@ -670,6 +679,7 @@ function AgentFormInstance({
                     })}
                   </div>
                   <BackendCatalogStatus read={backendRead} />
+                  {hostNative ? <p className="text-xs text-muted-foreground">{hostNativeSignIn}</p> : <>
                   <Label htmlFor="agent-credential">Default sign-in</Label>
                   <select
                     id="agent-credential"
@@ -688,6 +698,7 @@ function AgentFormInstance({
                       </option>
                     ))}
                   </select>
+                  </>}
                   <details ref={modelDefaults} className="group border-t border-border pt-3">
                     <summary className="cursor-pointer text-sm font-medium">
                       <span>Model defaults</span>
@@ -699,11 +710,11 @@ function AgentFormInstance({
                         disabled={busy || !backend} allowClear={allowClear}
                         inherited={engineDefaultModel ? `Engine default (${engineDefaultModel})` : "Engine default"}
                       />
-                      {(reasoningEffort || modelEfforts?.length) ? (
+                      {(reasoningEffort || modelEfforts?.length || effortPending) ? (
                         <ReasoningEffortSelect
                           id="agent-reasoning-effort" value={reasoningEffort} onChange={setReasoningEffort}
                           model={model} catalog={catalog} disabled={busy} allowClear={allowClear}
-                          inherited={`Engine default${readCatalog?.default_reasoning_effort ? ` (${readCatalog.default_reasoning_effort})` : ""}`}
+                          inherited={`Engine default${defaultEffortLabel ? ` (${defaultEffortLabel})` : ""}`}
                         />
                       ) : null}
                       {(serviceTier || modelTiers?.includes("fast")) && (
@@ -871,7 +882,7 @@ function SubagentEditor({
           Add
         </button>
       </div>
-      {backend === "codex" && (
+      {backend !== "claude-code" && (
         <p className="text-xs text-gray-700">Custom sub-agents are saved for Claude Code.</p>
       )}
 

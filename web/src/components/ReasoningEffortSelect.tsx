@@ -1,5 +1,5 @@
 import type { ModelSettings } from "../api";
-import { modelOption } from "../hooks/useModelSettings";
+import { effortSupport, modelOption } from "../hooks/useModelSettings";
 import { Label } from "./ui/label";
 
 const descriptions: Record<string, string> = {
@@ -27,6 +27,8 @@ export function ReasoningEffortSelect({
 }) {
   const selected = modelOption(catalog, model);
   const options = selected?.reasoning_efforts ?? catalog?.reasoning_efforts ?? [];
+  const pending = effortSupport(catalog, model) === "unknown";
+  const label = (effort: string) => selected?.reasoning_effort_labels?.[effort] ?? descriptions[effort] ?? effort;
   return (
     <div className="reasoning-effort-field space-y-2">
       <Label htmlFor={id}>Reasoning effort</Label>
@@ -39,10 +41,11 @@ export function ReasoningEffortSelect({
       >
         <option value="">{inherited}</option>
         {value && !options.includes(value) && <option value={value} disabled={!!catalog}>
-          {catalog ? `${value} — unavailable for this model` : descriptions[value] ?? value}
+          {pending ? `${value} — verification pending` : catalog ? `${value} — unavailable for this model` : label(value)}
         </option>}
-        {options.map((effort) => <option key={effort} value={effort}>{descriptions[effort] ?? effort}</option>)}
+        {options.map((effort) => <option key={effort} value={effort}>{label(effort)}</option>)}
       </select>
+      {pending && !value && <p className="text-xs text-muted-foreground">Reasoning effort verification pending.</p>}
     </div>
   );
 }

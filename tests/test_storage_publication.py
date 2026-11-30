@@ -2,7 +2,8 @@
 
 import json
 import sqlite3
-from contextlib import closing
+import zipfile
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from server.database import Database
 from server.db.portability import snapshot_account
 from server.db.schema import CURRENT_VERSION
 from server.portability import export_account, import_account
+from server.service_installation import InstallationError, configure_service
 from server.storage_verification import verify_main, verify_storage
 from tests.accounts import create_account
 from tests.test_service_runtime import installation_settings
@@ -238,6 +240,197 @@ async def test_full_database_backup_preserves_ignored_proof_while_account_transf
         assert reader.execute('SELECT id FROM users').fetchall() == [(owner,)]
 
 
+@pytest.mark.parametrize("alternate_layout", [False, True])
+def test_account_archive_skips_the_host_antigravity_home_even_inside_account_files(
+    installation, tmp_path, monkeypatch, alternate_layout,
+):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    account = Path(installation.users_root) / owner
+    provider = account / "host-login"
+    provider.mkdir()
+    (provider / "history.json").write_text("source host history")
+    host_home = tmp_path / "host" if alternate_layout else home
+    host_home.mkdir(exist_ok=True)
+    (host_home / ".gemini").symlink_to(provider, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+    (account / "provider-link").symlink_to(provider, target_is_directory=True)
+    (account / "keep.md").write_text("account data")
+
+    archive = tmp_path / "account.zip"
+    export_account(installation, owner, archive, home=home)
+    with zipfile.ZipFile(archive) as package:
+        entries = json.loads(package.read("manifest.json"))["entries"]
+        assert str((account / "keep.md").relative_to(home)) in entries
+        assert not any(Path(name).is_relative_to(provider.relative_to(home)) for name in entries)
+        assert str((account / "provider-link").relative_to(home)) not in entries
+
+    destination = tmp_path / "target"
+    target_provider = destination / ".gemini"
+    target_provider.mkdir(parents=True)
+    login = target_provider / "history.json"
+    login.write_text("target host history")
+    import_account(archive, home=destination)
+    assert login.read_text() == "target host history"
+    assert sorted(target_provider.iterdir()) == [login]
+    assert not (destination / ".gemini.installation").exists()
+
+
+def test_account_import_rejects_rebound_settings_inside_the_target_host_antigravity_home(installation, tmp_path):
+    home = Path(installation.db_path).parent
+    installation.metrics_db_path = str(home / "model-support" / "metrics.db")
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    archive = tmp_path / "account.zip"
+    export_account(installation, owner, archive, home=home)
+
+    destination = tmp_path / "target"
+    native_home = destination / "model-support"
+    native_home.mkdir(parents=True)
+    (destination / ".gemini").symlink_to(native_home, target_is_directory=True)
+    with pytest.raises(ValueError, match="settings overlap the host Antigravity home"):
+        import_account(archive, home=destination)
+    assert list(native_home.iterdir()) == []
+    assert not (destination / Path(installation.db_path).name).exists()
+
+
+@pytest.mark.parametrize("destination", ["lock", "archive"])
+@pytest.mark.parametrize("through_parent", [False, True], ids=["direct", "through-parent"])
+def test_account_export_checks_the_future_antigravity_home_before_pausing(
+    installation, tmp_path, monkeypatch, destination, through_parent,
+):
+    source = Path(installation.db_path)
+    with closing(sqlite3.connect(source)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.setenv("HOME", str(host))
+    lock = source.with_name(source.name + ".owner")
+    archive = tmp_path / "account.zip"
+    conflict = lock if destination == "lock" else archive
+    expected_home = conflict / ".." / "host-login" if through_parent else conflict
+    host_alias = host / ".gemini"
+    host_alias.symlink_to(expected_home, target_is_directory=True)
+
+    @contextmanager
+    def pause():
+        pytest.fail("Export paused before checking its write paths")
+        yield
+
+    with pytest.raises(ValueError, match="overlap the host Antigravity home"):
+        export_account(installation, owner, archive, home=source.parent, pause=pause())
+
+    assert not lock.exists()
+    assert not archive.exists()
+    assert host_alias.readlink() == expected_home
+
+
+@pytest.mark.parametrize("operation", ["export", "import"])
+def test_account_migration_rejects_a_non_directory_in_the_antigravity_home_path(
+    installation, tmp_path, monkeypatch, operation,
+):
+    source = Path(installation.db_path)
+    with closing(sqlite3.connect(source)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    host = tmp_path / "host"
+    host.mkdir()
+    archive = tmp_path / "account.zip"
+    if operation == "import":
+        export_account(installation, owner, archive, home=source.parent)
+    component = host / "component"
+    component.write_text("ordinary file")
+    alias = host / ".gemini"
+    alias.symlink_to("component/../login")
+
+    @contextmanager
+    def pause():
+        pytest.fail("Export paused before checking the host Antigravity home")
+        yield
+
+    with pytest.raises(InstallationError, match="Cannot resolve the host Antigravity home"):
+        if operation == "export":
+            monkeypatch.setenv("HOME", str(host))
+            export_account(installation, owner, archive, home=source.parent, pause=pause())
+        else:
+            import_account(archive, home=host)
+    assert set(host.iterdir()) == {alias, component}
+    assert component.read_text() == "ordinary file"
+    if operation == "export":
+        assert not source.with_name(source.name + ".owner").exists()
+        assert not archive.exists()
+
+
+@pytest.mark.parametrize("entry_kind", ["symlink", "file", "directory"])
+@pytest.mark.parametrize("through_parent", [False, True], ids=["direct", "through-parent"])
+def test_account_import_checks_archive_ancestors_of_the_future_antigravity_home(
+    installation, tmp_path, entry_kind, through_parent,
+):
+    source = Path(installation.db_path)
+    with closing(sqlite3.connect(source)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    account = Path(installation.users_root) / owner
+    content = account / "ordinary-content"
+    for login in (content / "login", content / "vault" / "login"):
+        login.mkdir(parents=True)
+        (login / "history.json").write_text("copied account content")
+    entry = account / "entry"
+    if entry_kind == "symlink":
+        entry.symlink_to(content / "vault", target_is_directory=True)
+    elif entry_kind == "directory":
+        entry.mkdir()
+        (entry / "account.txt").write_text("ordinary account data")
+    else:
+        entry.write_text("ordinary account file")
+    archive = tmp_path / "account.zip"
+    export_account(installation, owner, archive, home=source.parent)
+    destination = tmp_path / "target"
+    destination.mkdir()
+    published_entry = destination / entry.relative_to(source.parent)
+    host_alias = destination / ".gemini"
+    if through_parent:
+        expected_home = published_entry / ".." / "login"
+        relay = destination / "host-link"
+        relay.symlink_to(expected_home.relative_to(destination), target_is_directory=True)
+        host_alias.symlink_to(relay.name, target_is_directory=True)
+        initial_files = {host_alias, relay}
+    else:
+        expected_home = published_entry / "login"
+        host_alias.symlink_to(expected_home, target_is_directory=True)
+        initial_files = {host_alias}
+    alias_target = host_alias.readlink()
+
+    if entry_kind == "directory":
+        import_account(archive, home=destination)
+        assert (published_entry / "account.txt").read_text() == "ordinary account data"
+    else:
+        with pytest.raises(ValueError, match="Archive overlaps the host Antigravity home"):
+            import_account(archive, home=destination)
+        assert set(destination.iterdir()) == initial_files
+    assert host_alias.readlink() == alias_target
+    assert not expected_home.exists()
+
+
+@pytest.mark.parametrize("suffix", [".owner", ".import.env", ".importing"])
+def test_account_import_does_not_create_derived_files_at_the_future_antigravity_home(installation, tmp_path, suffix):
+    source = Path(installation.db_path)
+    with closing(sqlite3.connect(source)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    archive = tmp_path / "account.zip"
+    export_account(installation, owner, archive, home=source.parent)
+    destination = tmp_path / "target"
+    destination.mkdir()
+    expected_home = destination / (source.name + suffix)
+    host_alias = destination / ".gemini"
+    host_alias.symlink_to(expected_home, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="overlap the host Antigravity home"):
+        import_account(archive, home=destination)
+
+    assert list(destination.iterdir()) == [host_alias]
+    assert host_alias.readlink() == expected_home
+
+
 async def test_publication_uses_the_same_main_database_alias_as_current_startup(installation, tmp_path):
     original = Path(installation.db_path)
     alias = tmp_path / 'main-alias.db'
@@ -246,6 +439,143 @@ async def test_publication_uses_the_same_main_database_alias_as_current_startup(
     before = original.read_bytes()
     assert verify_storage(installation)['main_format_version'] == CURRENT_VERSION
     assert original.read_bytes() == before
+
+
+def test_account_import_rejects_an_unpacked_root_that_overlaps_target_antigravity_home(installation, tmp_path):
+    home = Path(installation.db_path).parent
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+        stored.execute("UPDATE users SET extra_roots=? WHERE id=?", (json.dumps([str(home / "project")]), owner))
+    archive = tmp_path / "account.zip"
+    export_account(installation, owner, archive, home=home)
+
+    destination = tmp_path / "target"
+    native_home = destination / "project" / "host-login"
+    native_home.mkdir(parents=True)
+    login = native_home / "history.json"
+    login.write_text("target history")
+    (destination / ".gemini").symlink_to(native_home, target_is_directory=True)
+    with pytest.raises(ValueError, match="workspace grant overlaps the host Antigravity home"):
+        import_account(archive, home=destination)
+    assert login.read_text() == "target history"
+    assert not (destination / Path(installation.db_path).name).exists()
+
+
+@pytest.mark.parametrize("variable", ["CODEX_HOME", "CLAUDE_CONFIG_DIR"])
+def test_service_setup_rejects_a_provider_alias_to_antigravity_home(installation, tmp_path, monkeypatch, variable):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    native_home = tmp_path / ".gemini"
+    native_home.mkdir()
+    login = native_home / "history.json"
+    login.write_text("target history")
+    alias = tmp_path / "provider-alias"
+    alias.symlink_to(native_home, target_is_directory=True)
+    monkeypatch.setenv(variable, str(alias))
+    with pytest.raises(InstallationError, match="overlaps the host Antigravity home"):
+        configure_service(installation, unit="octopus-test.service", manager="user")
+    assert list(native_home.iterdir()) == [login]
+    assert not (tmp_path / ".gemini.installation").exists()
+
+
+@pytest.mark.parametrize("destination", ["provider-marker", "directory-marker", "owner", "profile", "environment"])
+@pytest.mark.parametrize("through_parent", [False, True], ids=["direct", "through-parent"])
+def test_service_setup_does_not_create_a_derived_file_at_the_future_antigravity_home(
+    installation, tmp_path, monkeypatch, destination, through_parent,
+):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    db_path = Path(installation.db_path)
+    owner_lock = db_path.with_suffix(db_path.suffix + ".owner")
+    conflict = {
+        "provider-marker": tmp_path / "codex.installation",
+        "directory-marker": Path(installation.users_root) / ".octopus-installation",
+        "owner": owner_lock,
+        "profile": db_path.with_suffix(db_path.suffix + ".service.json"),
+        "environment": db_path.with_suffix(db_path.suffix + ".service.env"),
+    }[destination]
+    expected_home = conflict / ".." / "host-login" if through_parent else conflict
+    host_alias = tmp_path / ".gemini"
+    host_alias.symlink_to(expected_home, target_is_directory=True)
+    assert not expected_home.exists()
+
+    with pytest.raises(InstallationError, match="overlaps the host Antigravity home"):
+        configure_service(installation, unit="octopus-test.service", manager="user")
+
+    assert host_alias.readlink() == expected_home
+    assert not expected_home.exists()
+    assert not conflict.exists()
+    assert not owner_lock.exists()
+
+
+@pytest.mark.parametrize("name", ["db_path", "metrics_db_path", "attachments_dir"])
+def test_service_setup_rejects_storage_inside_antigravity_home(installation, tmp_path, monkeypatch, name):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    native_home = tmp_path / ".gemini"
+    native_home.mkdir()
+    login = native_home / "history.json"
+    login.write_text("target history")
+    alias = tmp_path / "antigravity-alias"
+    alias.symlink_to(native_home, target_is_directory=True)
+    setattr(installation, name, str(alias / name))
+    with pytest.raises(InstallationError, match="overlaps the host Antigravity home"):
+        configure_service(installation, unit="octopus-test.service", manager="user")
+    assert list(native_home.iterdir()) == [login]
+
+
+def test_service_setup_does_not_claim_a_vault_inside_antigravity_home(installation, tmp_path, monkeypatch):
+    from server.wiki.registry import registry
+
+    native_home = tmp_path / ".gemini"
+    vault = native_home / "vault"
+    vault.mkdir(parents=True)
+    registry.configure(None, vault, "curator")
+    before = sorted(vault.iterdir())
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    with pytest.raises(InstallationError, match="Wiki vault overlaps the host Antigravity home"):
+        configure_service(installation, unit="octopus-test.service", manager="user")
+    assert sorted(vault.iterdir()) == before
+    assert not (Path(installation.users_root) / ".octopus-installation").exists()
+
+
+def test_repeated_service_setup_preserves_the_owners_of_a_nested_vault(installation):
+    from server.service_installation import read_service_profile
+    from server.wiki.registry import registry
+
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+    users_root = Path(installation.users_root)
+    vault = users_root / owner / "workspace" / "vault"
+    vault.mkdir(parents=True)
+    registry.configure(owner, vault, "curator")
+    expected_state = registry.state(owner).resolve()
+    database = Path(installation.db_path)
+    expected_profile = database.with_name(database.name + ".service.json")
+
+    for _ in range(2):
+        profile = configure_service(installation, unit="octopus-test.service", manager="user")
+        assert read_service_profile(installation) == profile
+        assert (users_root / ".octopus-installation").read_text().strip() == str(expected_profile)
+        assert (vault / ".octopus-installation").read_text().strip() == str(expected_profile)
+        assert (vault / ".octopus-vault").read_text().strip() == str(expected_state)
+
+
+def test_service_setup_rejects_registered_wiki_state_at_antigravity_home(installation, tmp_path, monkeypatch):
+    from server.wiki.registry import registry
+
+    vault = tmp_path / "notes"
+    vault.mkdir()
+    registry.configure("owner", vault, "curator")
+    state = registry.state("owner")
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / ".gemini").symlink_to(state, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host))
+    before = sorted(state.iterdir())
+    with pytest.raises(InstallationError, match="Wiki state overlaps the host Antigravity home"):
+        configure_service(installation, unit="octopus-test.service", manager="user")
+    assert sorted(state.iterdir()) == before
+    assert not (vault / ".octopus-installation").exists()
 
 
 @pytest.mark.parametrize('external_id', [None, 'octocat:123', '01', '1\x00tail'])
@@ -296,6 +626,38 @@ async def test_publication_checks_native_input_correlations_without_backfilling(
         db.execute('UPDATE client_submissions SET native_inputs=?', (json.dumps(entries),))
     before = path.read_bytes()
     with pytest.raises(RuntimeError, match='invalid current native input evidence'):
+        verify_storage(installation)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("damage", "diagnostic"), [
+    ("credential-row", "credential for an invalid or host-login backend"),
+    ("agent-binding", "binding for a host-login backend in agents"),
+    ("session-binding", "binding for a host-login backend in sessions"),
+    ("acp-in-claude", "invalid current native input evidence"),
+    ("codex-in-acp", "invalid current native input evidence"),
+])
+def test_publication_checks_native_transport_and_host_login_ownership(installation, damage, diagnostic):
+    path = Path(installation.db_path)
+    with closing(sqlite3.connect(path)) as stored, stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+        if damage in {"acp-in-claude", "codex-in-acp"}:
+            evidence = {"attempt_id": "attempt", "input_id": "original-request"}
+            if damage == "acp-in-claude":
+                evidence["transport"] = "antigravity-acp"
+            else:
+                stored.execute("UPDATE sessions SET backend='antigravity-cli'")
+            stored.execute("UPDATE client_submissions SET native_inputs=?", (json.dumps([evidence]),))
+        else:
+            backend = "antigravity-cli" if damage == "credential-row" else "codex"
+            stored.execute("""INSERT INTO backend_credentials(user_id,id,backend,label,auth_type,created_at)
+                                VALUES(?,'fixture',?,'Fixture','oauth','time')""", (owner, backend))
+            if damage == "agent-binding":
+                stored.execute("UPDATE agents SET backend='antigravity-cli',credential_id='fixture'")
+            elif damage == "session-binding":
+                stored.execute("UPDATE sessions SET backend='antigravity-cli',credential_id='fixture'")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match=diagnostic):
         verify_storage(installation)
     assert path.read_bytes() == before
 

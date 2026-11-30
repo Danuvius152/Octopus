@@ -126,7 +126,8 @@ async def test_effort_reaches_new_resumed_native_requests_and_oneshot(catalog_ho
                frame["params"]["config"]["model_reasoning_effort"] == "high" for frame in frames)
     assert frames[1]["params"]["threadId"] == "exact-native-thread"
     ctx = OneShotContext(prompt="hello", reasoning_effort="low")
-    argv, _ = harness.profile.build_oneshot_argv(ctx)
+    assert harness.profile.oneshot is not None
+    argv, _ = harness.profile.oneshot.build_argv(ctx, None)
     assert argv[argv.index("--effort") + 1] == "low"
     inherited = harness.create_run(RunConfig(mcp_servers=[]))
     assert inherited._config.reasoning_effort is None
@@ -143,7 +144,8 @@ async def test_speed_reaches_new_resumed_native_requests_and_oneshot(catalog_hom
     assert [frame["method"] for frame in frames] == ["thread/start", "thread/resume"]
     assert all(frame["params"]["config"]["service_tier"] == rendered and
                frame["params"]["config"]["features.fast_mode"] is True for frame in frames)
-    argv, _ = harness.profile.build_oneshot_argv(OneShotContext(prompt="hello", service_tier=tier))
+    assert harness.profile.oneshot is not None
+    argv, _ = harness.profile.oneshot.build_argv(OneShotContext(prompt="hello", service_tier=tier), None)
     assert argv[argv.index("--tier") + 1] == rendered
     other = harness.create_run(RunConfig(service_tier="default" if tier == "fast" else "fast", mcp_servers=[]))
     assert other.spawn_signature(str(tmp_path), None) != run.spawn_signature(str(tmp_path), None)

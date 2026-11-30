@@ -689,13 +689,18 @@ async def list_backends(_: str = Depends(verify_token)):
     """List registered engines, local CLI discovery and the deployment preference."""
     from .harness import all_backends, available_backends, get_harness
 
-    profiles = {kind: get_harness(kind).profile for kind in all_backends()}
+    harnesses = {kind: get_harness(kind) for kind in all_backends()}
+    profiles = {kind: harness.profile for kind, harness in harnesses.items()}
     return backends.BackendCatalog(
         supported=list(profiles),
         available=available_backends(),
         default=settings.default_backend,
         models={kind: list(profile.models) for kind, profile in profiles.items()},
         tool_policy={kind: profile.tool_policy for kind, profile in profiles.items()},
+        credential_style={kind: profile.credential_style for kind, profile in profiles.items()},
+        can_oneshot={kind: harness.can_oneshot for kind, harness in harnesses.items()},
+        oneshot_isolation={kind: harness.oneshot_isolation for kind, harness in harnesses.items()},
+        display_name={kind: profile.display_name or kind for kind, profile in profiles.items()},
     )
 
 

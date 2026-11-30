@@ -108,7 +108,7 @@ async def _require_session_account(bearer: str) -> str:
 async def update_session(
     session_manager: SessionMgr,
     session_id: str, req: SessionUpdate, user_id: ScopeUser = None,
-    _: str = Depends(verify_token)
+    bearer: str = Depends(verify_token)
 ):
     """Save settings under the engine and configuration the client observed."""
     fields = req.model_dump(exclude_unset=True, mode="json")
@@ -119,7 +119,7 @@ async def update_session(
         raise HTTPException(428, "Reload the conversation before changing its settings.")
     try:
         return await session_manager.update_session_configuration(
-            session_id, fields, user_id,
+            session_id, fields, user_id, bearer=bearer,
         )
     except SessionConfigurationError as error:
         detail = {"code": error.code, "message": str(error)} if error.code else str(error)
@@ -133,13 +133,14 @@ async def create_session(
     session_manager: SessionMgr,
     req: CreateSessionRequest,
     user_id: ScopeUser = None,
-    _: str = Depends(verify_token),
+    bearer: str = Depends(verify_token),
 ):
-    return await create_owned_session(session_manager, req.agent_id, user_id, req)
+    return await create_owned_session(session_manager, req.agent_id, user_id, req, bearer=bearer)
 
 
 async def create_owned_session(
     session_manager: SessionManager, agent_id: str, user_id: str | None, req: CreateAgentSessionRequest,
+    *, bearer: str,
 ) -> SessionInfo:
     assert session_manager.db is not None
     if await session_manager.db.get_agent_identity(agent_id, user_id) is None:
@@ -155,9 +156,13 @@ async def create_owned_session(
             reasoning_effort=req.reasoning_effort,
             service_tier=req.service_tier,
             validate_models=bool(req.model_fields_set & {"model", "reasoning_effort", "service_tier"}),
+            bearer=bearer,
         )
     except AgentConfigurationError:
         raise
+    except SessionConfigurationError as error:
+        detail = {"code": error.code, "message": str(error)} if error.code else str(error)
+        raise HTTPException(error.status_code, detail) from error
     except CredentialBindingError as error:
         code = 404 if req.credential_id and str(error) == "Credential not found" else 400
         raise HTTPException(code, str(error)) from error

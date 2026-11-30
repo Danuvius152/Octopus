@@ -33,7 +33,9 @@ from .service_installation import (
     _FILES,
     _PROVIDER_HOMES,
     InstallationOwner,
+    _overlaps,
     _service_environment,
+    antigravity_home_paths,
 )
 from .storage_verification import _reader, verify_main
 from .workspace import account_fork_root, managed_fork_entries
@@ -311,6 +313,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
             verify_pending_agent_paths(paths["users_root"], user_id, pending_agents)
         except NotADirectoryError as error:
             raise ValueError("Unfinished Agent deletion addresses a non-directory") from error
+    native_home = antigravity_home_paths(home)
     excluded = {account / "codex", *(Path(os.environ.get(variable) or Path.home() / default).expanduser().resolve()
                  for variable, default in _PROVIDER_HOMES.values()),
                 *(Path(str(paths["db_path"]) + suffix) for suffix in ("", *_SQLITE_SIDECARS)), paths["master_key_file"]}
@@ -339,7 +342,9 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
     }
 
     def include(path: Path) -> bool:
-        if path in excluded:
+        if path in excluded or native_home.contains(path):
+            return False
+        if path.is_symlink() and (native_home.file_conflicts_at(path) or native_home.contains(path.resolve())):
             return False
         if path == fork_root or not path.is_relative_to(fork_root):
             return True
@@ -361,7 +366,9 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
     key.write_text(source_key)
     key.chmod(0o600)
     for directory in sorted(app_files.directories, key=lambda path: (-len(path.parts), path)):
-        if ".octopus-installation" in directory.parts or any(directory.is_relative_to(path) for path in excluded):
+        if ".octopus-installation" in directory.parts or any(
+            directory.is_relative_to(path) for path in excluded | native_home.roots
+        ):
             raise ValueError(f"Application traversal directory is excluded: {directory}")
         staged_directory = staging / _relative(directory, home)
         if not staged_directory.is_dir():
@@ -391,11 +398,19 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
             "config": values, "entries": entries, "roots": root_names, "wiki": wiki, "applications": app_files.targets}
 
 
-def _preflight_source(config: Settings, user_id: str, home: Path, archive: Path) -> None:
+def _preflight_source(owner: InstallationOwner, user_id: str, home: Path, archive: Path) -> None:
     """Reject static errors before entering the caller's pause context."""
+    config = owner.config
     paths = {name: Path(getattr(config, name)).expanduser().resolve() for name in PATH_SETTINGS}
-    for path in paths.values():
+    native_home = antigravity_home_paths(home)
+    for destination in (owner.lock_path, archive):
+        if destination is not None and native_home.file_conflicts(destination):
+            raise ValueError("Account export files overlap the host Antigravity home")
+    for name, path in paths.items():
         _relative(path, home)
+        conflicts = native_home.file_conflicts_at if name in _FILES else native_home.contains
+        if conflicts(path):
+            raise ValueError("Octopus migration settings overlap the host Antigravity home")
     key = config.master_key or paths["master_key_file"].read_text().strip()
     with _reader(paths["db_path"]) as source:
         rows = read_account(source, user_id, key=key)
@@ -413,6 +428,8 @@ def _preflight_source(config: Settings, user_id: str, home: Path, archive: Path)
         roots.append(Path(read_registration(state)["root"]))
     for root in roots:
         _relative(root, home)
+        if native_home.contains(root):
+            raise ValueError("An exported resource overlaps the host Antigravity home")
         if archive.is_relative_to(root):
             raise ValueError("Archive destination cannot be inside an exported resource")
 
@@ -425,11 +442,11 @@ def export_account(config: Settings, user_id: str, archive: Path, *, home: Path 
     if archive.exists() or archive.is_symlink():
         raise ValueError("Archive destination already exists")
     archive = archive.parent.resolve() / archive.name
-    _preflight_source(config, user_id, home, archive)
+    owner = InstallationOwner(config)
+    _preflight_source(owner, user_id, home, archive)
     with tempfile.TemporaryDirectory(prefix="octopus-export-") as directory:
         staging = Path(directory)
         with pause if pause is not None else nullcontext():
-            owner = InstallationOwner(config)
             owner.acquire_offline()
             try:
                 manifest = _copy_source(config, user_id, staging, home)
@@ -581,12 +598,27 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             manifest = _read_manifest(package)
         except (KeyError, TypeError, AttributeError) as error:
             raise ValueError("Malformed account migration archive") from error
+        native_home = antigravity_home_paths(home)
+        target_homes = {home, home.resolve()}
+        # Ordinary parent directories preserve the route to an excluded home.
+        # A file or link on that route can obstruct or redirect it on publication.
+        for name, entry in manifest["entries"].items():
+            paths = (target_home / name for target_home in target_homes)
+            conflicts = native_home.contains if entry["kind"] == "directory" else native_home.file_conflicts_at
+            if any(conflicts(path) for path in paths):
+                raise ValueError("Archive overlaps the host Antigravity home")
         source_home = Path(manifest["source_home"])
 
         def map_path(value: str) -> str:
             return str(home / _safe_relative(_relative(Path(value), source_home)))
 
-        values = manifest["config"] | {name: map_path(manifest["config"][name]) for name in PATH_SETTINGS}
+        mapped_paths = {name: map_path(manifest["config"][name]) for name in PATH_SETTINGS}
+        for name, value in mapped_paths.items():
+            path = Path(value)
+            conflicts = native_home.file_conflicts_at if name in _FILES else native_home.contains
+            if conflicts(path) or conflicts(path.resolve()):
+                raise ValueError("Octopus migration settings overlap the host Antigravity home")
+        values = manifest["config"] | mapped_paths
         config = Settings.model_validate(values)
         db_relative = _relative(Path(config.db_path), home)
         if any(db_relative + suffix in manifest["entries"] for suffix in _SQLITE_SIDECARS):
@@ -598,6 +630,10 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
             reader.row_factory = sqlite3.Row
             reader.deserialize(package.read("files/" + db_relative))
             rows = read_account(reader, user_id, key=key)
+            for value in json.loads(rows["users"][0]["extra_roots"] or "[]"):
+                root = Path(map_path(value))
+                if any(_overlaps(path, native) for path in (root, root.resolve()) for native in native_home.roots):
+                    raise ValueError("An imported workspace grant overlaps the host Antigravity home")
             applications = rows["applications"]
             pending_agents = [agent["id"] for agent in rows["agents"] if agent["deletion_pending"]]
             if pending_agents:
@@ -605,6 +641,13 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 _verify_agent_deletion_paths(Path(_relative(account, home)), pending_agents, manifest["entries"], manifest["roots"])
         roots = manifest["roots"]
         env_relative = db_relative + ".import.env"
+        marker = home / (db_relative + ".importing")
+        owner = InstallationOwner(config)
+        lock_path = owner.lock_path
+        assert lock_path is not None
+        for destination in (marker, lock_path, home / env_relative):
+            if native_home.file_conflicts(destination):
+                raise ValueError("Account import control files overlap the host Antigravity home")
         _empty_targets(home, [*roots, env_relative])
         _require_no_database_sidecars(home / db_relative)
         existing = home
@@ -668,9 +711,7 @@ def import_account(archive: Path, *, home: Path | None = None) -> Settings:
                 decrypt(user[0], key)
             _require_no_database_sidecars(staged_database)
             _sync_tree(staging)
-            owner = InstallationOwner(config)
             owner.acquire_offline()
-            marker = Path(config.db_path).with_name(Path(config.db_path).name + ".importing")
             marker_created = False
             published: list[Path] = []
             complete = False

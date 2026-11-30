@@ -26,7 +26,7 @@ async def session_client(manager, session=None, *, bearer=None):
 
 
 @asynccontextmanager
-async def session_socket(manager, session):
+async def session_socket_events(manager, session):
     app = FastAPI()
     app.include_router(ws_router)
     app.dependency_overrides[get_session_manager] = lambda: manager
@@ -39,19 +39,31 @@ async def session_socket(manager, session):
     task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
     assert (await asyncio.wait_for(outgoing.get(), 2))["type"] == "websocket.accept"
 
-    async def submit(payload):
-        await incoming.put({"type": "websocket.receive", "text": json.dumps({"type": "send_message", **payload})})
-        async with asyncio.timeout(3):
-            while True:
-                frame = await outgoing.get()
-                assert frame["type"] == "websocket.send"
-                value = json.loads(frame["text"])
-                if value.get("type") == "submission":
-                    return value
+    async def send(payload):
+        await incoming.put({"type": "websocket.receive", "text": json.dumps(payload)})
+
+    async def receive():
+        frame = await outgoing.get()
+        assert frame["type"] == "websocket.send"
+        return json.loads(frame["text"])
 
     try:
-        yield submit
+        yield send, receive
     finally:
         if not task.done():
             await incoming.put({"type": "websocket.disconnect", "code": 1000})
         await asyncio.wait_for(task, 3)
+
+
+@asynccontextmanager
+async def session_socket(manager, session):
+    async with session_socket_events(manager, session) as (send, receive):
+        async def submit(payload):
+            await send({"type": "send_message", **payload})
+            async with asyncio.timeout(3):
+                while True:
+                    value = await receive()
+                    if value.get("type") == "submission":
+                        return value
+
+        yield submit

@@ -19,7 +19,7 @@ from server.app_agent import AppAgentError
 from server.app_backends import RUNNING, STOPPED, BackendState, BackendSupervisor
 from server.applications import ApplicationError, app_scope_token
 from server.config import settings
-from server.harness import Harness
+from server.harness import Harness, OneshotAdapter
 from server.research import manager as research_mod
 from server.research.leaf import LeafResult
 from server.research.manager import ResearchManager
@@ -146,7 +146,8 @@ async def test_f20_departed_consumer_keeps_execution_counted_until_completion(
     aam, am, db, mgr, monkeypatch, consumer,
 ):
     monkeypatch.setattr(settings, "max_concurrent_turns_per_user", 6)
-    monkeypatch.setattr(app_agent_mod, "ASK_TIMEOUT_SECONDS", 0.04)
+    if consumer == "timeout":
+        monkeypatch.setattr(app_agent_mod, "ASK_TIMEOUT_SECONDS", 0.04)
     monkeypatch.setattr(app_agent_mod, "MAX_ACTIVE_TURNS_PER_APP", 1)
     entered, release, starts = application_model(mgr, monkeypatch, entrypoint_exists=False)
     row = await _make_app(am, db)
@@ -254,8 +255,7 @@ async def test_f12_stop_retires_redirected_children_after_parent_exit(tmp_path, 
     harness = Harness(replace(
         _stream_profile(),
         build_turn_argv=lambda ctx: ([sys.executable, str(parent)], {"cwd": str(tmp_path)}),
-        build_oneshot_argv=lambda ctx: ([sys.executable, str(parent)], {"cwd": str(tmp_path)}),
-        parse_oneshot_stdout=lambda text: text,
+        oneshot=OneshotAdapter.strict(lambda ctx: ([sys.executable, str(parent)], {"cwd": str(tmp_path)}), lambda text: text),
     ))
     proc = None
     try:

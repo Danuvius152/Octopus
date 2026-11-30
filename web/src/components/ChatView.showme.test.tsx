@@ -25,6 +25,7 @@ beforeEach(() => {
     const location = new URL(String(url), window.location.origin);
     if (location.pathname.endsWith("/files/meta")) {
       const path = location.searchParams.get("path")!;
+      if (path === "wrong.md") return Response.json({ detail: "File not found." }, { status: 404 });
       return Response.json(markdown(path));
     }
     if (location.pathname.endsWith("/files")) return new Response("# Opened document");
@@ -101,6 +102,28 @@ it("searches an ambiguous filename only on request and lets the user clarify onc
   const fileReads = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), window.location.origin).pathname);
   expect(fileReads.filter((url) => url.includes("/files"))).toEqual([`/api/sessions/${a.id}/files`]);
   expect(Object.values(useSessionStore.getState().messages).flat()).toEqual([]);
+});
+
+it.each(["unsupported", "isolation_unavailable"])("offers manual opening when description search returns %s", async (code) => {
+  await mount();
+  await command("/showme the original report");
+  await act(async () => reads[0].resolve(Response.json({ description: "the original report",
+    code, detail: "Description search is unavailable for this engine." }, { status: 422 })));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Description search is unavailable for this engine.");
+  expect(screen.queryByRole("textbox", { name: "File description" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Search conversation|Search by description/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Choose a file" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Edit path" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "File path" }), { target: { value: "wrong.md" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open file" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("File not found.");
+  expect(screen.queryByRole("textbox", { name: "File description" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Search conversation|Search by description/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Edit path" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "File path" }), { target: { value: "report.md" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open file" }));
+  await screen.findByRole("heading", { name: "Opened document" });
+  expect(reads).toHaveLength(1);
 });
 
 it.each([

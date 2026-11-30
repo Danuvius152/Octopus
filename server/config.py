@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     user_label: str = "octopus"
     # New agents use the install's preferred harness; saved agents and explicit
     # per-session choices retain their own backend.
-    default_backend: Literal["claude-code", "codex"] = "claude-code"
+    default_backend: Literal["claude-code", "codex", "antigravity-cli"] = "claude-code"
     # The key that wraps every user's data key (multi-tenancy.md §4). Set
     # `OCTOPUS_MASTER_KEY` to hand it in from a secret manager; leave it empty
     # and the server creates one at `master_key_file` on first boot, which is
@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     codex_home_dir: str = "~/.octopus/codex"
     # Ordinary requests use the verified App Server; Research owns its exec leaf.
     codex_app_server_binary: str = "codex"
+    # Shared executable for Antigravity conversation, discovery and text commands.
+    antigravity_cli_binary: str = "agy"
     # A deep-research job's scratch cwd and its report. It was hardcoded to
     # `~/.octopus/research`, which put every test run's output into whichever
     # install happened to be deployed on the box, and — once accounts exist —

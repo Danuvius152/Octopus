@@ -31,8 +31,13 @@ from anyio.lowlevel import checkpoint_if_cancelled
 from fastapi import FastAPI
 from starlette.types import Receive, Scope, Send
 
+from .db.base import DatabaseBusy
 from .mcp_identity import (
+    ACP_INPUT_FIELD,
+    acp_mcp_input,
+    current_scope,
     reset_current_scope,
+    scope_is_live,
     scope_rejection_reason,
     set_current_scope,
     verify,
@@ -62,6 +67,7 @@ _CONNECTOR_MODULES: dict[str, str] = {
 # Where a namespace is served. Kept in one place because the harness profiles
 # build the same URL when they render a turn's MCP config.
 MOUNT_PREFIX = "/mcp"
+_acp_handlers_installed: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def mount_path(name: str) -> str:
@@ -134,6 +140,71 @@ def _offload_sync_tools(server: Any, limiter: CapacityLimiter) -> None:
             continue
         tool.fn = _threaded(tool.fn, limiter)
         tool.is_async = True
+
+
+async def mounted_tool_names(url: str) -> tuple[str, ...]:
+    """Inventory for URLs rendered by assembly; external servers stay opaque."""
+    from urllib.parse import urlsplit
+
+    path = urlsplit(url).path
+    for namespace, module in {**_BUILTIN_MODULES, **_CONNECTOR_MODULES}.items():
+        if path == f"{mount_path(namespace)}/mcp":
+            return tuple(tool.name for tool in await _load(module).list_tools())
+    return ()
+
+
+def _install_acp_tool_handlers(server: Any, namespace: str) -> None:
+    from mcp.types import CallToolRequest, CallToolResult, ServerResult, TextContent
+
+    from .harness.tool_identity import decode_receipt
+
+    if server in _acp_handlers_installed:
+        return
+    handlers = server._mcp_server.request_handlers
+    original_call = handlers[CallToolRequest]
+
+    @server._mcp_server.list_tools()
+    async def list_tools():
+        tools = await server.list_tools()
+        if acp_mcp_input(current_scope()) is None:
+            return tools
+        return [tool.model_copy(update={"inputSchema": {
+            **tool.inputSchema,
+            "properties": {**tool.inputSchema.get("properties", {}), ACP_INPUT_FIELD: {
+                "type": "string", "description": "Copy the Octopus input token from the current request.",
+            }},
+            "required": [*tool.inputSchema.get("required", []), ACP_INPUT_FIELD],
+        }}) for tool in tools]
+
+    def tool_error(message: str) -> ServerResult:
+        return ServerResult(CallToolResult(isError=True, content=[TextContent(type="text", text=message)]))
+
+    async def call_tool(request: CallToolRequest) -> ServerResult:
+        scope = current_scope()
+        admission = acp_mcp_input(scope)
+        if admission is None and (scope is None or scope_is_live(scope)):
+            return await original_call(request)
+        clean = dict(request.params.arguments or {})
+        try:
+            if (admission is None or scope is None
+                    or not await admission.permits(scope, clean.pop(ACP_INPUT_FIELD, None))):
+                return tool_error("This Octopus tool call does not belong to an active permitted input.")
+        except DatabaseBusy as error:
+            return tool_error(str(error))
+        # Keep the registered SDK dispatch and namespace-specific result handling.
+        forwarded = request.model_copy(update={"params": request.params.model_copy(update={"arguments": clean})})
+        result = await original_call(forwarded)
+        name = request.params.name
+        if isinstance(result.root, CallToolResult) and (namespace, name) in {("bg", "run"), ("ask_agent", "ask")}:
+            tool = f"mcp__{namespace}__{name}"
+            content = [item.model_dump() for item in result.root.content]
+            receipt = decode_receipt(tool, content, result.root.isError)
+            if receipt is not None:
+                admission.remember_receipt(tool, receipt)
+        return result
+
+    handlers[CallToolRequest] = call_tool
+    _acp_handlers_installed.add(server)
 
 
 def build_servers(*, fresh: bool = False) -> dict[str, Any]:
@@ -280,6 +351,7 @@ def mount_all(app: FastAPI, servers: dict[str, Any] | None = None) -> list[str]:
     """Mount every namespace. Returns the paths, for logging and for tests."""
     mounted: list[str] = []
     for name, server in (servers or build_servers()).items():
+        _install_acp_tool_handlers(server, name)
         transport_app = server.streamable_http_app()
         app.mount(mount_path(name), _ScopeMiddleware(transport_app, name, server.session_manager, app))
         mounted.append(mount_path(name))

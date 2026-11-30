@@ -497,6 +497,36 @@ describe("agent and application events", () => {
     expect(useSessionStore.getState().archivedAgents).toEqual([]);
   });
 
+  it("an ID-only Agent archive still protects its membership from an overlapping list", () => {
+    const store = useSessionStore.getState();
+    const known = agentRow({ updated_at: "2026-10-11T00:00:01Z" });
+    store.upsertAgent(known);
+    const read = store.beginAgentRequest();
+    try {
+      handleWsMessage({ type: "agent_archived", agent_id: known.id });
+      store.applyAgentSnapshot([{ ...known, updated_at: "2026-10-11T00:00:02Z" }], read);
+      expect(useSessionStore.getState().agents).toEqual([]);
+      expect(useSessionStore.getState().archivedAgents.map((row) => row.id)).toEqual([known.id]);
+    } finally { store.endAgentRequest(read); }
+  });
+
+  it.each(["2026-10-11T00:00:01Z", "2026-10-11T00:00:02Z"])(
+    "an ID-only Agent archive survives a replay of %s and accepts a later restore", (replayedVersion) => {
+      const known = agentRow({ model: "model-b", updated_at: "2026-10-11T00:00:02Z" });
+      handleWsMessage({ type: "agent_updated", agent_id: known.id, agent: known });
+      handleWsMessage({ type: "agent_archived", agent_id: known.id });
+      const replay = replayedVersion === known.updated_at ? known : agentRow({ model: "model-a", updated_at: replayedVersion });
+      handleWsMessage({ type: "agent_updated", agent_id: known.id, agent: replay });
+      expect(useSessionStore.getState().agents).toEqual([]);
+      expect(useSessionStore.getState().archivedAgents).toEqual([{ ...known, archived: true }]);
+
+      const restored = agentRow({ model: "model-c", updated_at: "2026-10-11T00:00:03Z" });
+      handleWsMessage({ type: "agent_updated", agent_id: known.id, agent: restored });
+      expect(useSessionStore.getState().agents).toEqual([restored]);
+      expect(useSessionStore.getState().archivedAgents).toEqual([]);
+    },
+  );
+
   it("application_archived leaves membership to the confirming read", () => {
     useSessionStore.setState({ applications: [appRow()] });
     handleWsMessage({

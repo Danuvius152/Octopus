@@ -1,5 +1,6 @@
 """Submitted session operations, separate from the effective execution context."""
 
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
@@ -9,13 +10,17 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StringConstraints,
     TypeAdapter,
+    model_serializer,
+    model_validator,
 )
 from pydantic_core import PydanticCustomError
 
 OperationKind = Literal["message", "compact"]
 TicketPhase = Literal["ticket", "final_acceptance"]
+TicketSupplementStatus = Literal["adopted", "not_applied"]
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 
@@ -63,7 +68,7 @@ class NativeCompactCommand(BaseModel):
 
 
 class CompactResult(BaseModel):
-    """Observed history effects, independent of the request's business status."""
+    """Native command completion and history effects are independent facts."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -74,6 +79,21 @@ class CompactResult(BaseModel):
     turn_id: str | None = None
     item_ids: list[str] = Field(default_factory=list)
     native_command: NativeCompactCommand | None = None
+    command_completed: bool | None = Field(default=None, strict=True)
+    command_source: str | None = Field(default=None, strict=True)
+
+    @property
+    def unconfirmed(self) -> bool:
+        return self.effect == "unknown" and self.command_completed is not True
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        result = handler(self)
+        if self.command_completed is None:
+            result.pop("command_completed", None)
+        if self.command_source is None:
+            result.pop("command_source", None)
+        return result
 
 
 class HandoffScopeClause(BaseModel):
@@ -87,6 +107,120 @@ class HandoffScopeClause(BaseModel):
 
 HandoffHumanScope = dict[str, tuple[HandoffScopeClause, ...]]
 _handoff_scope = TypeAdapter(HandoffHumanScope)
+
+Pointer = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)]
+ProgressQuestion = Annotated[str, StringConstraints(min_length=1)]
+TicketIdentity = Annotated[str, StringConstraints(min_length=1)]
+
+
+class HumanScopeSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    message: ProgressQuestion
+    carry: tuple[HandoffScopeClause, ...]
+    request_id: str | None = Field(default=None, min_length=1, description="Saved message ID for a scope selection")
+
+
+class HandoffProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    spec: Pointer
+    accepted_ticket: Pointer
+    candidate: Pointer
+    next_work: Pointer
+    next_phase: TicketPhase = "ticket"
+    answered_progress_questions: tuple[ProgressQuestion, ...] = ()
+    human_scope: tuple[HumanScopeSelection, ...] = ()
+
+
+class TicketExecutionBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    request_id: TicketIdentity
+    attempt_id: TicketIdentity
+    connection_generation: TicketIdentity
+    native_session_id: TicketIdentity
+
+
+class HandoffIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source: TicketExecutionBinding
+    batch_id: TicketIdentity
+    input_ids: tuple[TicketIdentity, ...] = Field(min_length=1)
+    pointers: HandoffProposal
+    state: Literal["pending_validation", "validated", "activated", "withdrawn"] = "pending_validation"
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def validate_intent(self) -> "HandoffIntent":
+        if (self.source.request_id not in self.input_ids or len(set(self.input_ids)) != len(self.input_ids)
+                or (self.state == "withdrawn") != bool(self.reason)):
+            raise ValueError("Invalid ticket handoff intent")
+        return self
+
+
+class HandoffStartReceipt(TicketExecutionBinding):
+    handoff_id: TicketIdentity
+    rpc_id: TicketIdentity
+
+
+class TicketSupplementReceipt(BaseModel):
+    """The terminal's read-only proof for the supplement result."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    state: Literal["applied", "discarded"]
+    attempt_id: TicketIdentity
+
+    @property
+    def status(self) -> TicketSupplementStatus:
+        return "adopted" if self.state == "applied" else "not_applied"
+
+
+class TicketInstructionIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source: TicketExecutionBinding
+    batch_id: TicketIdentity
+    input_id: TicketIdentity
+    message: Utf8Text
+    scope_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    kind: Literal["limit", "adopt", "progress"]
+    state: Literal["pending_confirmation", "applied", "discarded"] = "pending_confirmation"
+    reason: str | None = None
+    terminal_attempt_id: TicketIdentity | None = None
+
+    @model_validator(mode="after")
+    def validate_intent(self) -> "TicketInstructionIntent":
+        if ((self.state == "discarded") != bool(self.reason)
+                or self.state == "pending_confirmation" and self.terminal_attempt_id is not None
+                or self.state == "applied" and self.terminal_attempt_id != self.source.attempt_id):
+            raise ValueError("Invalid ticket instruction intent")
+        return self
+
+    @staticmethod
+    def scope_digest(encoded: str) -> str:
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def supplement_receipt(self, payload: dict[str, Any]) -> TicketSupplementReceipt | None:
+        if (self.kind == "progress" or payload.get("ticket_batch_progress_only")
+                or payload.get("ticket_batch_candidate_for") != self.batch_id or self.state == "pending_confirmation"
+                or self.terminal_attempt_id is None):
+            return None
+        return TicketSupplementReceipt(state=self.state, attempt_id=self.terminal_attempt_id)
+
+
+def handoff_start(payload: dict[str, Any]) -> HandoffStartReceipt | None:
+    value = payload.get("handoff_start")
+    return HandoffStartReceipt.model_validate(value) if value is not None else None
+
+
+def ticket_started_native_id(payload: dict[str, Any]) -> str | None:
+    if fresh := payload.get("fresh_native_id"):
+        return fresh
+    receipt = handoff_start(payload)
+    return receipt.native_session_id if receipt is not None else None
 
 
 @dataclass(frozen=True)
@@ -142,9 +276,18 @@ def decode_payload(value: dict[str, Any]) -> dict[str, Any]:
             value["ticket_batch_progress_only"] is not True or "ticket_batch_update_for" not in value
             or operation.kind != "message" or operation.attachment_ids or operation.content.lstrip().startswith("/")):
         raise ValueError("The ticket progress question has no valid adoption binding")
+    if "ticket_instruction_intent" in value:
+        instruction = TicketInstructionIntent.model_validate(value["ticket_instruction_intent"])
+        if operation.kind != "message" or not instruction.message:
+            raise ValueError("Ticket instruction requires an original message execution")
+    if "return_handoff_parent" in value and (value.get("batch_return") is not True or operation.kind != "message"
+            or not isinstance(value["return_handoff_parent"], str) or not value["return_handoff_parent"]):
+        raise ValueError("The ticket return has no valid original opening")
     if value.get("source") == "handoff":
+        from .models import BackendKind
+
         if (operation.kind != "message" or operation.attachment_ids or value.get("recovery_of_client_id")
-                or value.get("handoff_backend") not in {"codex", "claude-code"}
+                or value.get("handoff_backend") not in tuple(BackendKind)
                 or not all(isinstance(value.get(key), str) and value[key] for key in (
                     "delivery_id", "handoff_from", "previous_native_id", "knowledge", "trusted_request"))):
             raise ValueError("Ticket handoff has no complete original binding")
@@ -159,5 +302,18 @@ def decode_payload(value: dict[str, Any]) -> dict[str, Any]:
                 or len(set(progress)) != len(progress)):
             raise ValueError("Ticket handoff contains invalid answered progress input IDs")
         handoff_human_scope(value)
+        if "handoff_intent" in value:
+            intent = HandoffIntent.model_validate(value["handoff_intent"])
+            if (value["handoff_backend"] != "antigravity-cli" or intent.source.request_id != value["handoff_from"]
+                    or intent.source.native_session_id != value["previous_native_id"]):
+                raise ValueError("Ticket handoff intent has no matching original execution")
+        if "handoff_start" in value:
+            receipt = HandoffStartReceipt.model_validate(value["handoff_start"])
+            if (value["handoff_backend"] != "antigravity-cli" or receipt.handoff_id != value["delivery_id"]
+                    or receipt.native_session_id == value["previous_native_id"]
+                    or fresh not in (None, receipt.native_session_id)):
+                raise ValueError("Ticket handoff start has no matching fresh history")
+    elif "handoff_intent" in value or "handoff_start" in value:
+        raise ValueError("Ticket handoff proof requires a handoff submission")
     return {**{key: item for key, item in value.items() if key not in {"content", "attachment_ids", "wiki_mode"}},
             "operation": operation.model_dump()}

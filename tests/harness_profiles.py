@@ -7,7 +7,7 @@ from typing import Any
 from server.harness.claude_code import ClaudeDriver
 from server.harness.codex import CODEX_WEB_LEAF
 from server.harness.driver import ArgvDriver
-from server.harness.profile import RuntimeProfile, TurnContext
+from server.harness.profile import OneshotAdapter, RuntimeProfile, TurnContext
 from server.submission_models import NativeInputEvidence
 
 
@@ -17,13 +17,18 @@ class JsonlProcessDriver(ClaudeDriver):
     retains_retirement_output = False
 
 
+def oneshot_with_builder(profile: RuntimeProfile, build: Callable) -> OneshotAdapter:
+    assert profile.oneshot is not None
+    return OneshotAdapter.strict(build, profile.oneshot.parse_stdout)
+
+
 def process_profile(profile: RuntimeProfile, **changes: Any) -> RuntimeProfile:
     """A declared synthetic process boundary for shared Owner assertions.
 
     These Python peers do not implement native RPC or provider input proofs.
     Real App Server wire, uncertainty and retirement use its controlled peer.
     """
-    selected: dict[str, Any] = {"select_transport": None, "native_input_evidence": False}
+    selected: dict[str, Any] = {"select_transport": None, "native_input_transport": None}
     if profile.backend == "codex":
         selected.update(new_driver=ArgvDriver, can_steer=False, can_continue=True,
             inline_large_inputs=False, activity_observer=None, prepare_resume=None, fork_copy=None,

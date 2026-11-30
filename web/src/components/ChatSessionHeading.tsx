@@ -18,10 +18,13 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
   const credential = activeSession?.credential_id || defaults?.credential_id || null;
   const backend = activeSession?.backend ?? "claude-code";
   const defaultsKnown = activeSession?.defaults_source === "backend" || !activeSession?.agent_id || !!activeAgent;
-  const observedDefault = defaultsKnown && runtimeModelDefaults
-    ?.find((entry) => entry.backend === backend && entry.credential === credential)?.name;
-  const model = activeSession?.model || defaults?.model || observedDefault || "Default";
-  const effort = activeSession?.reasoning_effort || defaults?.reasoning_effort;
+  const explicitModel = activeSession?.model || defaults?.model || null;
+  const observedDefault = defaultsKnown ? runtimeModelDefaults
+    ?.find((entry) => entry.backend === backend && entry.credential === credential
+      && (backend !== "antigravity-cli" || (entry.sessionId === activeSession?.id && entry.model === explicitModel))) : undefined;
+  const model = explicitModel || observedDefault?.name || "Default";
+  const effortValue = activeSession?.reasoning_effort || defaults?.reasoning_effort || observedDefault?.defaultEffort;
+  const effort = effortValue && (observedDefault?.effortLabels?.[effortValue] ?? effortValue);
   const speed = activeSession?.service_tier || defaults?.service_tier;
   const engine = backendLabel(backend);
   const settingsLabel = [engine, model, effort, speed === "fast" && "Fast"].filter(Boolean).join(" · ");

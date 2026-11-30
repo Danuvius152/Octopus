@@ -10,10 +10,10 @@ batch's code-commit boundary.
 `knowledge_eval` and `wiki_perf` are independent opt-in tiers outside commit
 and release gates; commands and selection rules are below.
 
-**Offline correctness covers both Claude Code and Codex.** Include each backend's
+**Offline correctness covers Claude Code, Codex and Antigravity.** Include each backend's
 affected argument/configuration, protocol, session lifecycle and simulated-process
 cases when changing shared behavior. Backend-specific changes run the relevant
-backend's regressions; the full hermetic gate retains both backends. These tests
+backend's regressions. The full hermetic gate retains all three. These tests
 use controlled fixtures, fake CLI subprocesses or local HTTP mocks, without a
 real provider CLI, model request or login. Claude's exclusion from live testing
 must not become a filename filter or skip in the offline gate.
@@ -31,8 +31,8 @@ injection must reach that boundary; refusal during unrelated setup is not eviden
 for rollback or retirement. Isolated installation tests bind the real producer
 identity and restore only their own copies.
 
-The transport matrix retains Claude stream-JSON, ordinary Codex App Server and
-the independent Codex exec leaf/text worker. Keep each existing test's business guarantee
+The transport matrix covers Claude stream-JSON, Codex App Server, the independent
+Codex exec leaf/text worker, and Antigravity ACP. Keep each existing test's business guarantee
 and choose its fixture from what it tests:
 
 | Test intent | Adaptation and evidence |
@@ -472,7 +472,7 @@ root; use the PATH setup in [local-wsl.md](local-wsl.md#本机测试).
 
 | Suite | Command | Scope and execution boundary |
 |-------|---------|------------------------------|
-| Backend hermetic | `./scripts/check.sh --gate pytest` | Full correctness for **Claude Code and Codex**, including simulated CLI processes, Wiki sources/jobs/maintenance, permissions, transactions and recovery. No live model or external network dependency; guards reject real model CLI execution and production callback port 8000. |
+| Backend hermetic | `./scripts/check.sh --gate pytest` | Full correctness for **Claude Code, Codex and Antigravity**, including simulated CLI processes, Wiki sources/jobs/maintenance, permissions, transactions and recovery. No live model or external network dependency. Guards reject real model CLI execution and production callback port 8000. |
 | Wiki performance (opt-in) | `.venv/bin/pytest tests/ --run-wiki-perf -m wiki_perf -v -s` | Large-dataset projection and grant-lookup cost measurements. Outside default full checks and release gates; small correctness and query-boundary checks remain in the hermetic tier. |
 | Live Codex pytest | `.venv/bin/python scripts/codex_live.py --suite pytest --output "$CODEX_EVIDENCE_DIR"` | Full live Codex selection through the explicitly selected existing login; excludes device authentication and optional evaluation/performance tiers. Set `CODEX_HOME` and a new evidence directory using [the common acceptance entry](local-wsl.md#live-凭据与网络). |
 | Supervisor integration | `.venv/bin/pytest tests/ --run-real -m "real and supervisor" -v` | Isolated systemd user units: installation ownership, environment/token handling, process retirement and managed restart. No provider CLI or production-service mutation. |
@@ -491,6 +491,7 @@ boundaries to verification without maintaining a second per-file inventory.
 | E2E ownership and runner selection | [Browser ownership](#browser-ownership-and-execution) | `resource-isolation.spec.ts`, `e2eOwnership.test.ts`, `e2eExecution.test.ts`, `e2eUI.test.ts`: real account isolation, concurrent pin writes, visible cleanup errors and native selection. |
 | Secure browser IDs and archive recovery | [Original-operation confirmation](implemented/frontend-session-observation.md#归档恢复的原操作确认), `web/eslint.config.js` | `secureIdLint.test.ts` checks the production `randomUUID` restriction and helper/test exceptions; helper tests retain secure randomness and local failure. Archive management retains direct archived navigation, first-generation overlap, original-ID confirmation and a single POST. |
 | Native start, delivery and recovery | [Codex](implemented/codex-backend.md), [input evidence](implemented/input-reliability.md#codex-native-input-evidence) | `test_codex_app_server_submission.py`, `test_codex_native_recovery.py` |
+| Antigravity ACP and offline dispatch | [Harness](implemented/harness-layer.md), [input evidence](implemented/input-reliability.md#native-compaction-requests) | `test_antigravity_acp.py` drives the product with Fake `agy`. `antigravity-models.spec.ts` selects it through `OCTOPUS_ANTIGRAVITY_CLI_BINARY` on the isolated browser backend. `test_e2e_boundary.py` verifies the offline execution guard. |
 | Context sample, native compact and busy selection | [Samples](implemented/model-reasoning.md#上下文样本与配置绑定), [compact Owner](implemented/input-reliability.md#native-compaction-requests), [Claude](implemented/harness-layer.md#claude-native-compaction) | `test_session_context.py`, `test_claude_context.py`, `test_codex_compact.py`, `test_claude_compact.py`, `test_queued_compact.py`, `context-meter.spec.ts`, `queued-compaction.spec.ts` |
 | Original request settlement and failure takeover | [Completion](implemented/input-reliability.md#原请求完成与失败交接) | `test_terminal_recording.py`, `test_session_owner_failure.py` |
 | App/build/schedule/Wiki/delegation completion | [Result selection](implemented/input-reliability.md#原请求结果读取) and each domain owner | `test_codex_app_server_results.py`, `test_unattended_domain_consumers.py` |
@@ -727,8 +728,10 @@ live-provider behavior or establishes a release threshold.
   and skipped cases do not establish acceptance. HTTP MCP question tests do not
   prove the native server-request/reply contract.
 - **Persistent state stays in temporary test roots**, including databases,
-  account/Wiki/workspace paths and provider output. Live tests reference the
-  existing selected credentials without copying secrets or changing defaults.
+  account/Wiki/workspace paths and provider output. Hermetic pytest also sets
+  `HOME` to a per-test directory for host path checks such as Antigravity's
+  `.gemini` discovery. Tests can supply an explicit host layout. Live tests
+  reference the existing selected credentials without copying secrets or changing defaults.
   Before installation, migration or supervisor write checks, resolve every
   resource and provider home outside the managed installation and account
   workspaces. Inspect all EnvironmentFiles actually loaded by the unit,

@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Hashable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..aio import complete_cleanup
 from ..context_models import align_context, context_target, invalidate_context
 from ..credential_bindings import validate_credential_binding
 from ..database import Database
+from ..db.base import DatabaseBusy
 from ..db.credentials import CredentialOwnerUnavailable
 from ..harness import all_backends, get_harness, has_backend, model_settings
-from ..models import SessionInfo
+from ..harness.events import HarnessOneshotError
+from ..models import SessionDefaultsSource, SessionInfo
+from ..workspace import WorkspaceError
 from .base import Session, SessionManagerBase
 from .presentation import session_info
 from .runtime_types import SessionOwnerUnavailable
@@ -34,19 +38,47 @@ class SessionConfigurationConflict(SessionConfigurationError):
         )
 
 
-async def validate_session_settings(db: Database, candidate: Session, agent: dict[str, Any] | None) -> None:
+@dataclass(frozen=True)
+class ConfigurationSnapshot:
+    user_id: str | None
+    backend: str
+    working_dir: str
+    defaults_source: SessionDefaultsSource
+    model: str | None
+    reasoning_effort: str | None
+    service_tier: str | None
+    credential_id: str | None
+    discovery_revision: Hashable | None
+
+
+def configuration_snapshot(candidate: Session, agent: dict[str, Any] | None) -> ConfigurationSnapshot:
     effective = model_settings.effective_settings(candidate, agent)
-    credential = effective["credential_id"]
-    if effective["reasoning_effort"] is None and effective["service_tier"] is None:
-        await validate_credential_binding(db, credential, candidate.backend, candidate.user_id)
-        return
-    catalog = await model_settings.model_settings_for(db, candidate.backend, credential, candidate.user_id)
+    return ConfigurationSnapshot(
+        candidate.user_id, candidate.backend, candidate.working_dir, candidate.defaults_source,
+        effective["model"], effective["reasoning_effort"], effective["service_tier"], effective["credential_id"],
+        model_settings.model_discovery_revision(
+            candidate.backend, candidate.user_id, candidate.working_dir, effective["reasoning_effort"],
+        ),
+    )
+
+
+async def validate_session_settings(
+    db: Database, candidate: Session, agent: dict[str, Any] | None, *, bearer: str | None,
+    require_live: model_settings.ModelAdmission | None = None,
+) -> None:
+    effective = model_settings.effective_settings(candidate, agent)
     try:
-        model_settings.validate_controls(catalog, effective["model"], effective["reasoning_effort"], effective["service_tier"])
+        await model_settings.validate_saved_controls(
+            db, candidate.backend, effective["credential_id"], candidate.user_id, working_dir=candidate.working_dir,
+            model=effective["model"], effort=effective["reasoning_effort"], tier=effective["service_tier"],
+            account_bearer=bearer, require_live=require_live,
+        )
     except model_settings.ModelControlError as error:
         raise SessionConfigurationError(error.describe(
             candidate.backend, inherited=not bool(getattr(candidate, error.field)),
         )) from error
+    except (HarnessOneshotError, WorkspaceError) as error:
+        raise SessionConfigurationError(f"Model settings cannot be verified right now. {error}") from error
 
 
 def validate_session_tool_policy(backend: str, agent: dict[str, Any] | None) -> None:
@@ -112,20 +144,45 @@ class ConfigurationMixin(SessionManagerBase):
 
     async def update_session_configuration(
         self, session_id: str, fields: dict[str, Any], user_id: str | None = None,
+        *, bearer: str | None = None,
     ) -> SessionInfo:
         from .owner_runtime import UpdateConfiguration
 
         session = self.get_session(session_id, user_id)
         if session is None:
             raise SessionConfigurationError("Session not found", 404)
-        return await self._session_owner(session).call_runtime(UpdateConfiguration(dict(fields), user_id))
+        fields = dict(fields)
+        snapshot = None
+        preflight_error = None
+        if {"backend", *model_settings.SESSION_OVERRIDE_FIELDS} & fields.keys():
+            assert self.db is not None
+            def ensure_current() -> None:
+                self.require_independent_session_admission(session)
 
-    async def _save_session_configuration(
-        self, session_id: str, fields: dict[str, Any], user_id: str | None,
-    ) -> SessionInfo:
-        session = self.get_session(session_id, user_id)
-        if session is None:
+            ensure_current()
+            try:
+                async with self.configuration_lock:
+                    updates, agent, _, _ = await self._configuration_candidate(session, fields, user_id)
+                    candidate = replace(session, **updates)
+                    snapshot = configuration_snapshot(candidate, agent)
+                try:
+                    await validate_session_settings(
+                        self.db, candidate, agent, bearer=bearer,
+                        require_live=model_settings.ModelAdmission(("Session", id(session)), ensure_current),
+                    )
+                except ValueError as error:
+                    # The Owner first checks the candidate that this verdict describes.
+                    preflight_error = error
+            except DatabaseBusy as error:
+                self.input_database().health.require_healthy()
+                raise SessionConfigurationError("Storage is busy. Try saving again shortly.", 503) from error
+        if self.get_session(session_id, user_id) is not session:
             raise SessionConfigurationError("Session not found", 404)
+        return await self._session_owner(session).call_runtime(UpdateConfiguration(fields, user_id, snapshot, preflight_error))
+
+    async def _configuration_candidate(
+        self, session: Session, fields: dict[str, Any], user_id: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, tuple[str, int] | None, bool | None]:
         assert self.db is not None
         precondition = None
         if {"backend", *model_settings.SESSION_OVERRIDE_FIELDS} & fields.keys():
@@ -162,18 +219,38 @@ class ConfigurationMixin(SessionManagerBase):
                     code="conversation_started",
                 )
             updates["backend"] = backend
-        state = session.context_state
-        if updates:
+        agent = None
+        if precondition is not None:
             agent = await self.db.get_agent(session.agent_id, user_id) if session.agent_id else None
             if switching:
                 validate_session_tool_policy(backend, agent)
                 updates["defaults_source"] = "agent" if agent is not None and agent["backend"] == backend else "backend"
+        return updates, agent, precondition, has_inputs
+
+    async def _save_session_configuration(
+        self, session_id: str, fields: dict[str, Any], user_id: str | None,
+        snapshot: ConfigurationSnapshot | None, preflight_error: ValueError | None,
+    ) -> SessionInfo:
+        session = self.get_session(session_id, user_id)
+        if session is None:
+            raise SessionConfigurationError("Session not found", 404)
+        assert self.db is not None
+        updates, agent, precondition, has_inputs = await self._configuration_candidate(session, fields, user_id)
+        state = session.context_state
+        if precondition is not None:
             candidate = replace(session, **updates)
-            await validate_session_settings(self.db, candidate, agent)
-            target = context_target(candidate, agent)
-            state = align_context(state, target)
-            if state is None and context_target(session, agent) != target:
-                state = invalidate_context(None, target, "configuration_changed", binding=True)
+            if snapshot != configuration_snapshot(candidate, agent):
+                raise SessionConfigurationConflict()
+            await validate_credential_binding(
+                self.db, model_settings.effective_settings(candidate, agent)["credential_id"], candidate.backend, candidate.user_id,
+            )
+            if preflight_error is not None:
+                raise preflight_error
+            if updates:
+                target = context_target(candidate, agent)
+                state = align_context(state, target)
+                if state is None and context_target(session, agent) != target:
+                    state = invalidate_context(None, target, "configuration_changed", binding=True)
         if fields.get("name") is not None:
             name = str(fields["name"]).strip()
             if not name:

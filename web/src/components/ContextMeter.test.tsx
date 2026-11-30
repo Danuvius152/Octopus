@@ -70,3 +70,12 @@ it("keeps an unconfirmed committed sample historical until alignment is confirme
   expect(screen.getByText("Historical sample")).toBeInTheDocument();
   expect(screen.getByText("250 / 1,000 tokens")).toBeInTheDocument();
 });
+
+it("describes an unknown operation effect without inferring whether it stopped", () => {
+  const state = contextState();
+  state.validity = "stale";
+  state.invalidation = { reason: "operation_unconfirmed", observed_at: "2026-11-30T00:00:00Z" };
+  render(<ContextMeter state={state} />);
+  fireEvent.click(screen.getByRole("button", { name: "Context remaining: —" }));
+  expect(screen.getByText("The effect on native history is unknown.")).toBeInTheDocument();
+});

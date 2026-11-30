@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,8 +13,13 @@ from httpx import ASGITransport, AsyncClient
 from server import main
 from server.config import settings
 from server.database import Database
+from server.deps import get_session_manager
 from server.knowledge import encode, for_account
-from server.service_installation import InstallationError, InstallationOwner
+from server.service_installation import (
+    InstallationError,
+    InstallationOwner,
+    configure_service,
+)
 from server.sessions import SessionManager
 from server.wiki.registry import registry
 from tests import test_api as api
@@ -204,3 +210,95 @@ async def test_invalid_wiki_registration_keeps_the_workbench_and_diagnostic_endp
             assert diagnostic.status_code == 503
             assert "registration is invalid" in diagnostic.json()["detail"]
             assert path.read_text() == config
+
+
+@pytest.mark.parametrize("overlap", ["vault", "state", "lock", "lock-route"])
+async def test_managed_wiki_registration_does_not_claim_antigravity_home(service, tmp_path, monkeypatch, overlap):
+    home = tmp_path / "host"
+    monkeypatch.setenv("HOME", str(home))
+    vault = tmp_path / "provider-state" / "notes"
+    vault.mkdir(parents=True)
+    home.mkdir()
+    # This ASGI fixture does not run in a dedicated systemd cgroup.
+    monkeypatch.setattr("server.service_installation._verify_service", lambda profile: None)
+    db = Database(settings.db_path)
+    await db.initialize()
+    try:
+        user, bearer = await create_account(db, extra_roots=[vault.parent])
+        curator = await db.get_system_agent(user["id"])
+    finally:
+        await db.close()
+    state = registry.state(user["id"])
+    protected = {"vault": vault, "state": state, "lock": home / ".gemini", "lock-route": home / "native-login"}[overlap]
+    protected.mkdir(parents=True, exist_ok=True)
+    lock = state / "config.lock"
+    if overlap == "lock":
+        state.mkdir(parents=True)
+        lock.symlink_to(protected / "lock-target")
+    elif overlap == "lock-route":
+        (home / ".gemini").symlink_to(lock / ".." / os.path.relpath(protected, state), target_is_directory=True)
+    else:
+        (home / ".gemini").symlink_to(protected, target_is_directory=True)
+    login = protected / "login.json"
+    login.write_bytes(b'{"retained":"host-fixture"}')
+    configure_service(settings, unit="octopus-wiki-test.service", manager="user")
+    main.app.include_router(main.wiki_router.router)
+    main.app.add_exception_handler(main.WikiError, main._wiki_error)
+    monkeypatch.setitem(main.app.dependency_overrides, get_session_manager, lambda: service)
+    async with main.app.router.lifespan_context(main.app):
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+            response = await client.put("/api/wiki/config", headers={"Authorization": f"Bearer {bearer}"},
+                                        json={"root": str(vault), "curator_agent_id": curator["id"]})
+    if overlap == "lock":
+        assert response.status_code == 503, response.text
+        assert "registration lock unavailable" in response.json()["detail"]
+        assert lock.readlink() == protected / "lock-target"
+    else:
+        assert response.status_code == 409, response.text
+        assert "host Antigravity home" in response.json()["detail"]
+    assert list(protected.iterdir()) == [login]
+    assert login.read_bytes() == b'{"retained":"host-fixture"}'
+    assert not (state / "config.json").exists()
+    assert not lock.exists()
+    assert not (vault / ".octopus-vault").exists()
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["standalone", "managed"])
+@pytest.mark.parametrize("path_error", ["symlink-loop", "non-directory"])
+async def test_wiki_config_with_an_unresolvable_host_antigravity_home(service, tmp_path, monkeypatch, managed, path_error):
+    home = tmp_path / "host"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("server.service_installation._verify_service", lambda profile: None)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    db = Database(settings.db_path)
+    await db.initialize()
+    try:
+        user, bearer = await create_account(db, extra_roots=[vault])
+        curator = await db.get_system_agent(user["id"])
+    finally:
+        await db.close()
+    if managed:
+        configure_service(settings, unit="octopus-wiki-test.service", manager="user")
+    main.app.include_router(main.wiki_router.router)
+    main.app.add_exception_handler(main.WikiError, main._wiki_error)
+    monkeypatch.setitem(main.app.dependency_overrides, get_session_manager, lambda: service)
+    headers = {"Authorization": f"Bearer {bearer}"}
+    async with main.app.router.lifespan_context(main.app):
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+            initial = await client.put("/api/wiki/config", headers=headers,
+                                       json={"root": str(vault), "curator_agent_id": curator["id"]})
+            assert initial.status_code == 200, initial.text
+            if path_error == "symlink-loop":
+                (home / ".gemini").symlink_to(".gemini")
+            else:
+                (home / "component").write_text("ordinary file")
+                (home / ".gemini").symlink_to("component/../login")
+            response = await client.get("/api/wiki/config", headers=headers)
+    if managed:
+        assert response.status_code == 503, response.text
+        assert "Cannot resolve the host Antigravity home" in response.json()["detail"]
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json() == initial.json()

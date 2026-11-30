@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { mergeCardSnapshot } from "../lib/cardSnapshots";
 import { confirmResearchDetail, confirmResearchJobSeen, initializeResearchJob, mergeResearchJob, researchChangedSince, researchConfirmedByDetail, researchEventPatch, type ResearchEvent, type ResearchJob } from "../lib/researchProjection";
-import { agentOrderIsProtected, agentReadStatusIsCurrent, agentRequestIsCurrent, agentSnapshotCovers, beginAgentRequest, canApplyAgent, canApplyAgentObservation, endAgentRequest, finishAgentOrder, recordAgentChanges, recordAgentOrder, recordAgentOrderReceipt, recordAgentSnapshot, type AgentRequest } from "../lib/agentUpdates";
+import { agentOrderIsProtected, agentReadStatusIsCurrent, agentRequestIsCurrent, agentSnapshotCovers, beginAgentRequest, canApplyAgent, canApplyAgentObservation, endAgentRequest, finishAgentOrder, recordAgentChanges, recordAgentObservation, recordAgentOrder, recordAgentOrderReceipt, recordAgentSnapshot, type AgentRequest } from "../lib/agentUpdates";
 import { withPinOrder } from "../lib/sidebarPins";
 import { unreadList, type ListReadState } from "../lib/listState";
 import type { ControlCommandStatus } from "../lib/submission";
@@ -144,6 +144,28 @@ export type ConnectorInstallationInfo = ApiConnectorInstallationInfo;
 export type Schedule = ScheduleInfo;
 export type AttachmentMetadata = ApiAttachmentMetadata;
 export type SessionAuxiliaryKind = "background" | "research";
+
+// An ID-only archive establishes membership, but its row keeps the timestamp
+// of the last complete Agent. Replacing the row with a complete one ends this state.
+const agentsArchivedById = new WeakSet<Agent>();
+
+function compareAgentVersion(agent: Agent, previous: Agent | undefined): -1 | 0 | 1 | undefined {
+  if (!agent.updated_at || !previous?.updated_at) return;
+  if (agent.updated_at === previous.updated_at) return 0;
+  return agent.updated_at < previous.updated_at ? -1 : 1;
+}
+
+function mergeAgentObservation(agent: Agent, previous: Agent | undefined, request: AgentRequest,
+  scope: AgentRequest["scope"]): Agent | undefined {
+  if (scope === "live" && agent.archived) return;
+  const version = compareAgentVersion(agent, previous);
+  if (version === -1) return;
+  // The timestamp can supersede request order only for two complete rows.
+  const newer = version === 1 && previous && !agentsArchivedById.has(previous);
+  if (!newer && (!canApplyAgentObservation(agent.id, request) || !agentSnapshotCovers(request, scope, agent.archived))) return;
+  return previous && !agent.archived && agentOrderIsProtected(agent.id, request, true)
+    ? { ...agent, pin_order: previous.pin_order } : agent;
+}
 
 // `Message` is a UI-only shape: it's how WS events are normalized for
 // rendering, not 1-to-1 with `MessageContent` from the contract (which has
@@ -323,6 +345,8 @@ interface SessionStore {
   confirmAgentOrder: (ids: string[], request: AgentRequest) => void;
   finishAgentOrder: (request: AgentRequest) => void;
   upsertAgent: (a: Agent, request?: AgentRequest) => void;
+  applyAgentObservation: (agent: Agent, request: AgentRequest) => void;
+  archiveAgentFromId: (id: string) => boolean;
   removeAgent: (id: string, request?: AgentRequest) => void;
   activeAgentId: string | null;
   setActiveAgentId: (id: string | null) => void;
@@ -910,14 +934,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const incoming = new Map(rows.map((agent) => [agent.id, agent]));
     const current = new Map([...s.agents, ...s.archivedAgents].map((agent) => [agent.id, agent]));
     const ids = new Set([...current.keys(), ...incoming.keys()]);
-    const accepted = [...ids].filter((id) => canApplyAgentObservation(id, request)
-      && agentSnapshotCovers(request, scope, (incoming.get(id) ?? current.get(id))!.archived));
-    for (const id of accepted) {
+    const accepted: string[] = [];
+    for (const id of ids) {
       const row = incoming.get(id);
       const previous = current.get(id);
-      if (row) current.set(id, previous && !row.archived && agentOrderIsProtected(id, request, true)
-        ? { ...row, pin_order: previous.pin_order } : row);
-      else current.delete(id);
+      if (row) {
+        const merged = mergeAgentObservation(row, previous, request, scope);
+        if (!merged) continue;
+        current.set(id, merged);
+      } else {
+        if (!previous || !canApplyAgentObservation(id, request) || !agentSnapshotCovers(request, scope, previous.archived)) continue;
+        current.delete(id);
+      }
+      accepted.push(id);
     }
     // A live absence says nothing about the archived partition. Only complete
     // rows or full-range absences protect both partitions of older requests.
@@ -946,14 +975,44 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   upsertAgent: (agent, request) =>
     set((s) => {
       if ((request && !agentRequestIsCurrent(request, s)) || !canApplyAgent(agent.id, request)) return s;
-      recordAgentChanges([agent.id], request);
       const current = new Map([...s.agents, ...s.archivedAgents].map((row) => [row.id, row]));
       const previous = current.get(agent.id);
+      const version = compareAgentVersion(agent, previous);
+      if (version === -1 || (version === 0 && previous && agentsArchivedById.has(previous))) return s;
+      recordAgentChanges([agent.id], request);
       current.set(agent.id, request && previous && !agent.archived && agentOrderIsProtected(agent.id, request)
         ? { ...agent, pin_order: previous.pin_order } : agent);
       const rows = [...current.values()];
       return { agents: rows.filter((row) => !row.archived), archivedAgents: rows.filter((row) => row.archived) };
     }),
+  applyAgentObservation: (agent, request) => set((s) => {
+    if (!agentRequestIsCurrent(request, s)) return s;
+    const current = new Map([...s.agents, ...s.archivedAgents].map((row) => [row.id, row]));
+    const merged = mergeAgentObservation(agent, current.get(agent.id), request, "all");
+    if (!merged) return s;
+    recordAgentObservation(agent.id, request);
+    current.set(agent.id, merged);
+    const rows = [...current.values()];
+    return { agents: rows.filter((row) => !row.archived), archivedAgents: rows.filter((row) => row.archived) };
+  }),
+  archiveAgentFromId: (id) => {
+    const state = get();
+    const previous = state.agents.find((agent) => agent.id === id) ?? state.archivedAgents.find((agent) => agent.id === id);
+    recordAgentChanges([id]);
+    if (!previous) {
+      set({ archivedAgentsRead: { ...state.archivedAgentsRead, invalidated: true } });
+      return false;
+    }
+    const archived = { ...previous, archived: true };
+    agentsArchivedById.add(archived);
+    set({
+      agents: state.agents.filter((agent) => agent.id !== id),
+      archivedAgents: previous.archived
+        ? state.archivedAgents.map((agent) => agent.id === id ? archived : agent)
+        : [...state.archivedAgents, archived],
+    });
+    return true;
+  },
   removeAgent: (id, request) =>
     set((s) => {
       if ((request && !agentRequestIsCurrent(request, s)) || !canApplyAgent(id, request)) return s;

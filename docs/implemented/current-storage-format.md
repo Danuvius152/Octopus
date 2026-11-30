@@ -123,6 +123,8 @@ include their appended columns. No context history, native transcript or
 additional storage root is created. Observation and binding semantics belong to
 [the context contract](model-reasoning.md#上下文样本与配置绑定).
 
+<a id="retained-compact-results"></a>
+
 Typed compact payloads/native evidence and maintenance outcomes use existing
 client-submission/message JSON, adding no DDL, format marker or storage root.
 Inspection validates operation/evidence kinds and independent ACK/root facts;
@@ -131,9 +133,28 @@ Legacy message digests and flat decoding stay unchanged. Restore grants no
 execution authority; see [input reliability](input-reliability.md#native-compaction-requests).
 Claude's additive `compact.native_command` retains the original input UUID and
 raw local-command run/outcome JSON alongside its native reason. Full backup and
-history reads preserve those facts, including failed/interrupted + applied;
-account transfer still excludes them with chats. No new format version or
-conversion is required for this JSON addition.
+history reads preserve those facts, including failed/interrupted + applied.
+The existing `compact` object reserves `command_completed` and `command_source`
+for a proven native command source. None of the enabled runtimes writes that
+proof. Full inspection checks the terminal's request, attempt and reported
+native target against the stored compact operation and available native input
+facts. When a Codex terminal has its original submission or a trusted fork copy,
+success requires an applied effect, acceptance of the original root turn and
+at least one completed compaction item ID. Claude's confirmed native no-op
+remains a valid success. New forks retain the compact submission's proof in
+`tool_input.copied_compact`. A private marker in the result's stored
+`runtime_metadata` identifies the request whose proof must
+survive deletion of the source chat. A fork terminal with either copy field
+must retain both. Earlier fork prefixes without either copy field remain readable.
+Inspection checks their terminal identity, outcome and any saved attempt context.
+When terminal tool input or runtime metadata is present, it must be readable
+by the transcript API.
+Those prefixes carry no proof that the original native attempt was accepted.
+An unknown effect cannot support a successful terminal without proven command
+completion. Imported transcripts retain external result bodies and tool input.
+Only the fork writer creates the private marker, so same-named external tool
+input carries no copy authority. Account transfer excludes these results with
+chats.
 
 Complete-record SELECTs for agents, applications, background tasks, research
 jobs, connector installations, custom connectors and credentials use explicit
@@ -268,17 +289,42 @@ on the batch and, when adopting the separate input, sets `finish_ticket_batch_fo
 on that input. A handoff stores its stable ID, parent request, previous native
 history and confirmed new native ID in its input payload. `handoff_phase`
 records `final_acceptance` when requested. Older handoffs and ticket handoffs
-without that field use the ticket phase. The phase takes effect when the first
-native input is confirmed. Closing records `stopped` in a transaction that
+without that field use the ticket phase. The phase takes effect when the receiving
+ticket starts. Closing records `stopped` in a transaction that
 checks the original input still owns the batch. `handoff_human_scope` records
 exact clauses and their scopes by confirmed input ID. New selections
 store each original Unicode character offset. A hold stores a quote naming the
 operation to defer and uses the same scope. An empty selection closes an update
 with no applicable cross-ticket clause. Later phases inherit these selections
-after the new native input is confirmed. Older entries can omit the offset.
+after the receiving ticket starts. Older entries can omit the offset.
 The Owner checks ownership and exact offsets against the confirmed input and
 applies the selected scope at the receiving boundary. Earlier selections
 without validated offsets are returned for reselection from the full original.
+
+Antigravity stores `handoff_intent`, `handoff_start` and `ticket_instruction_intent`
+in existing `client_submissions.payload` JSON. The intent identifies the source
+request, ACP attempt, session and dependent inputs. The start receipt identifies
+the receiving opening and RPC. The verified prompt response still owns
+`fresh_native_id` and native delivery. The instruction binds the exact human input
+and original scope and settles with the terminal and any `ticket_supplement`
+display status. Startup discards proposals that lost their original execution.
+The offline verifier compares the intent's batch with the saved originating
+request, session and account.
+The verifier requires a result row with an explicit message outcome. It
+checks the terminal key and result request ID against the instruction's
+request, and the terminal attempt context against the settled attempt. Each
+applied deferred limit retains its selected input ID in the
+carrier's `settled_ticket_limit_instruction_id` so it can be checked after a
+later carrier advances the batch's latest limit. A terminal that displays a
+supplement status records its settlement state and attempt in
+`tool_input.ticket_supplement_receipt`. Forks retain the receipt with the
+terminal and copied carrier. The verifier uses the copied carrier and
+attempt context to find a copied result even if its terminal key is missing.
+It applies the same terminal checks and compares the visible status with the
+receipt. An adopted result also requires a copied ACP
+acceptance proof for that attempt with explicit transport and input kind.
+The source session can be deleted independently. An imported result has no
+Owner terminal binding and cannot provide a supplement status.
 Corrections take effect on confirmation of the new handoff. The legacy
 `answered_progress_request_ids` array represents whole-message omissions.
 An optional `presented_request` in `KnowledgeContext` carries the resulting
@@ -321,6 +367,13 @@ SHA-256 after bounded wire decoding; inline base64 is not stored. `savedPath`
 remains the original absolute path. Image-view actions retain a path without a
 snapshot; hook fragments retain hook-run source; dynamic-tool rejection remains
 an observation rather than a second execution or input record.
+
+Antigravity saves newly observed file paths from nonterminal ACP tool updates
+as `tool_progress` messages. The row carries the original tool identity and
+request and attempt in `runtime_metadata`, with the file kind and paths in
+`tool_input._acp`. Rewind uses these paths for disclosure. Browser transcript
+windows retain the sequence and type so paging and chat filtering can keep the
+row hidden. Pairing and replay continue to use tool starts and results.
 
 These facts are additive inside existing JSON and require no schema change or
 backfill. History, fork, transcript export and consistent complete backup retain
@@ -389,21 +442,26 @@ startup recovery, format bump or guarantee across crash/fail-stop is introduced.
 The complete failure and compensation rules belong to the
 [credential contract](harness-credential-reauth.md#codex-device-operation-ownership).
 
-The current main declaration includes `client_submissions.native_inputs`, a checked JSON array with
-default `[]`. Each version-1 entry belongs to the original product input and one
-attempt, retaining separate RPC/thread/turn identities, acceptance proof and
-controller uncertainty. Additive version-1 fields distinguish start from steer,
-retain connection generation and the expected target turn, and identify a steer
-response as an acceptance source. Existing entries without those fields remain
-readable as start evidence. A rejected or unsent steer returned to ordinary
-dispatch retains its old evidence alongside the later attempt; its current
-receipt and execution owner determine whether a steer notice still applies.
-The declaration and `NativeInputEvidence` own its shape;
-the verifier checks typed entries, input association and attempt uniqueness.
-Legacy rows remain `[]`: local write/drain or an old confirmed receipt does not
-become native acceptance or model consumption. Lifecycle and recovery semantics
-are in [the input contract](input-reliability.md#codex-native-input-evidence).
-No additional storage root, execution queue or answer ledger is introduced.
+The current main declaration includes `client_submissions.native_inputs`, a
+checked JSON array with default `[]`. Each version-1 entry belongs to the
+original product input and one attempt. For `codex-app-server`, the entry
+retains actual RPC, native thread and turn identities, acceptance proof and
+controller uncertainty. Version-1 Codex entries without a transport or input
+kind remain readable as Codex start evidence. An `antigravity-acp` entry
+retains the ACP session, connection generation and RPC ID. An accepted ACP
+entry carries its own prompt response stop reason. The ACP variant has no
+Codex turn or controller fields.
+
+The verifier checks typed entries, input association, attempt uniqueness and
+transport ownership against the joined session's backend. A rejected or unsent
+steer returned to ordinary dispatch retains its original proof beside the later
+attempt. Its current receipt and execution owner govern any recovery notice.
+Empty legacy evidence stays empty, and a local write or old receipt still
+provides no new native acceptance proof. See
+[native input reliability](input-reliability.md#saved-inputs).
+
+The [Compact result contract](#retained-compact-results) describes inspection of
+retained native maintenance outcomes.
 
 Passive Monitor records use the existing separate bounded metrics store and its
 JSON detail fields. Native phases, response scope, provider snapshots and Owner
@@ -505,7 +563,10 @@ Candidate publication and complete restore validate every retained Agent using
 the persisted configuration rules shared by Agent writes and reads. The
 verifier checks raw session `backend` and `origin` values before any read
 projection can supply defaults. Registered backend kinds are valid regardless
-of CLI discovery. Configuration errors identify the record and field. The
+of CLI discovery. The verifier rejects stored credential rows and non-null
+Agent or session credential bindings for any host-native backend. Backend
+ownership is checked against registered profiles. Configuration errors identify
+the affected record or table. The
 result applies to the inspected database snapshot, including its committed WAL.
 Ordinary startup retains the format and account baseline checks. It can open
 current-format data that has yet to pass this offline inspection.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator
 
 from server.harness import (
@@ -12,7 +13,7 @@ from server.harness import (
     RunConfig,
     get_harness,
 )
-from server.harness.driver import ActiveTurnRef, ArgvDriver
+from server.harness.driver import ArgvDriver, InputDispatch, InputTarget
 from server.mcp_identity import register_run
 from tests.harness_profiles import process_profile
 
@@ -68,11 +69,15 @@ class FakeRunBase(HarnessRun):
     def _stream(self) -> AsyncIterator[HarnessEvent]:
         raise NotImplementedError
 
-    async def steer(self, text: str, *, input_id: str | None = None, target: ActiveTurnRef | None = None) -> str:
+    async def steer(self, text: str, *, input_id: str | None = None, target: InputTarget | None = None) -> InputDispatch:
         if not self.can_steer:
             raise RuntimeError("This test runtime does not support steering")
         await self.authorize_input()
-        return await self.send_input(text)
+        if input_id is not None:
+            frame_id = await self.send_input(text, input_id=input_id)
+        else:
+            frame_id = await self.send_input(text)
+        return InputDispatch(frame_id or input_id or str(uuid.uuid4()), None, "accepted")
 
     def is_alive(self) -> bool:
         return not self._lease_closed

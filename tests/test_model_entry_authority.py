@@ -12,6 +12,7 @@ from server.harness import Harness, HarnessOneshotError, OneShotContext
 from server.research.leaf import run_reason_leaf, run_web_leaf
 from server.session_manager import session_manager
 from server.users import UserManager
+from tests.harness_profiles import oneshot_with_builder
 from tests.test_agent_credential_bindings import _create_credential
 from tests.test_agent_credential_bindings import bindings as bindings
 from tests.test_harness_core import _oneshot_profile
@@ -87,18 +88,19 @@ async def test_oneshot_checks_current_authority_at_spawn_and_cancellation_is_cle
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
     profile = _oneshot_profile('{"result":"unused"}')
-    original = profile.build_oneshot_argv
+    assert profile.oneshot is not None
+    original = profile.oneshot.build_argv
 
     def render(ctx):
         launched.append("rendered")
-        return original(ctx)
+        return original(ctx, None)
 
     async def authorize():
         entered.set()
         await release.wait()
         raise ValueError("Credential is unavailable")
 
-    harness = Harness(replace(profile, build_oneshot_argv=render))
+    harness = Harness(replace(profile, oneshot=oneshot_with_builder(profile, render)))
     for cancelled in (False, True):
         entered.clear()
         release.clear()

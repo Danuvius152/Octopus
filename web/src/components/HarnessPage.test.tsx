@@ -5,6 +5,7 @@ import { useSessionStore, type CredentialInfo } from "../stores/sessionStore";
 import { deferred } from "../test-support/deferred";
 import { modelCredentials } from "../lib/modelCredentials";
 import { handleWsMessage } from "../hooks/useWebSocket";
+import { backendCatalogFixture } from "../test-support/backendCatalog";
 
 beforeEach(() => {
   useSessionStore.setState(useSessionStore.getInitialState(), true);
@@ -185,7 +186,8 @@ it.each(["before", "during"])("a GET begun %s DELETE cannot restore a removed cr
     release = () => { controller.enqueue(new TextEncoder().encode(JSON.stringify([old]))); controller.close(); };
   } }));
   let reads = 0;
-  vi.stubGlobal("fetch", vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (String(url).endsWith("/api/backends")) return Response.json(backendCatalogFixture());
     if (init?.method === "DELETE") return deletion.promise;
     reads++;
     return reads === 1 ? Response.json([old]) : reads === 2 ? stale : Response.json([added]);
@@ -236,7 +238,10 @@ it("a confirmed service generation retires an older credential body and confirms
 it("shared reads survive page unmount and old-account cleanup cannot retire the new A after A→B→A", async () => {
   const old = deferred<Response>(), latest = deferred<Response>();
   let reads = 0;
-  vi.stubGlobal("fetch", vi.fn(() => ++reads === 1 ? old.promise : latest.promise));
+  vi.stubGlobal("fetch", vi.fn((url: RequestInfo | URL) => {
+    if (String(url).endsWith("/api/backends")) return Promise.resolve(Response.json(backendCatalogFixture()));
+    return ++reads === 1 ? old.promise : latest.promise;
+  }));
   const page = render(<HarnessPage onToggleSidebar={() => {}} />);
   await act(async () => { useSessionStore.getState().setToken("B"); useSessionStore.getState().setToken("account-token"); });
   page.unmount();
@@ -258,7 +263,10 @@ it("a list body deadline preserves known credentials and exposes a read-only ret
     release = () => { controller.enqueue(new TextEncoder().encode("[]")); controller.close(); };
   } }));
   let reads = 0;
-  const fetcher = vi.fn(async () => ++reads === 1 ? delayed : Response.json([row]));
+  const fetcher = vi.fn(async (url: RequestInfo | URL) => {
+    if (String(url).endsWith("/api/backends")) return Response.json(backendCatalogFixture());
+    return ++reads === 1 ? delayed : Response.json([row]);
+  });
   vi.stubGlobal("fetch", fetcher);
   await act(async () => { render(<HarnessPage onToggleSidebar={() => {}} />); });
   await act(async () => vi.advanceTimersByTimeAsync(30_000));
@@ -268,7 +276,7 @@ it("a list body deadline preserves known credentials and exposes a read-only ret
   await act(async () => { release(); });
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(useSessionStore.getState().credentials).toEqual([row]);
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("/api/credentials"))).toHaveLength(2);
 });
 
 it.each(["claude-code", "codex", "already_completed"])("%s keeps completed sign-in on list failure and retries only the list", async (backend) => {

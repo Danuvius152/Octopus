@@ -24,7 +24,7 @@ from server.bg_tasks import BgTaskManager
 from server.config import settings
 from server.database import Database
 from server.delegations import DelegationManager
-from server.harness import Harness, OneShotContext, get_harness
+from server.harness import Harness, OneshotAdapter, OneShotContext, get_harness
 from server.harness.registry import _REGISTRY
 from server.installation_admission import InstallationAdmission
 from server.research.manager import ResearchManager
@@ -35,6 +35,7 @@ from server.wiki import jobs as wiki_jobs
 from server.wiki.registry import WikiRegistry
 from server.wiki.store import WikiError
 from tests.accounts import create_account
+from tests.harness_profiles import oneshot_with_builder
 
 
 @pytest.fixture
@@ -242,7 +243,7 @@ async def test_oneshot_unknown_keeps_original_process_in_handoff_drain(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", late_handle)
     harness = Harness(replace(get_harness("codex").profile, binary=sys.executable,
-        build_oneshot_argv=lambda ctx: ([sys.executable, "-c", "import time; time.sleep(60)"], {"cwd": str(tmp_path)})))
+        oneshot=oneshot_with_builder(get_harness("codex").profile, lambda ctx: ([sys.executable, "-c", "import time; time.sleep(60)"], {"cwd": str(tmp_path)}))))
     monkeypatch.setitem(_REGISTRY, "codex", harness)
     calling = asyncio.create_task(harness.run_oneshot(OneShotContext(prompt="original")))
     process = await asyncio.wait_for(created, 2)
@@ -293,10 +294,10 @@ async def test_failed_oneshot_cleanup_remains_a_handoff_blocker(installation, tm
         monkeypatch.setattr(private, "close", reject_close)
 
     harness = Harness(replace(get_harness("codex").profile, binary=sys.executable,
-        build_oneshot_argv=lambda ctx: (
+        oneshot=OneshotAdapter.strict(lambda ctx: (
             [sys.executable, "-c", "print('finished')", "settings"],
             {"cwd": str(tmp_path), "private_settings": private},
-        ), parse_oneshot_stdout=lambda output: output))
+        ), lambda output: output),))
     monkeypatch.setitem(_REGISTRY, "codex", harness)
     try:
         with pytest.raises(RuntimeError, match="retirement.*unconfirmed"):

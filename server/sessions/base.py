@@ -29,6 +29,7 @@ from ..harness import (
     RunConfig,
     get_harness,
 )
+from ..harness.driver import MAX_PENDING_STEERS
 from ..models import (
     MessageContent,
     SessionDefaultsSource,
@@ -93,9 +94,8 @@ _REAPER_INTERVAL_SECONDS = 30.0
 _HELD_STOP_TIMEOUT = 2.0
 # The complete stdin/TERM/KILL retirement, including late spawn compensation.
 _BACKEND_RETIRE_TIMEOUT = 8.0
-# How many un-written steers a single turn will hold. It's a person typing;
-# beyond this the message queues for the next turn instead of being refused.
-_MAX_PENDING_STEERS = 8
+# Overflow joins the ordinary queue rather than opening more inline writers.
+_MAX_PENDING_STEERS = MAX_PENDING_STEERS
 
 
 class ForkError(Exception):
@@ -231,6 +231,7 @@ class RequestIdentity:
     question_session_id: str | None = None
     question_id: str | None = None
     batch_return: bool = False
+    return_handoff_parent: str | None = None
     ticket_batch_candidate_for: str | None = None
     queued_event: dict[str, Any] | None = field(default=None, repr=False)
 
@@ -817,7 +818,7 @@ class SessionManagerBase:
     _MAX_TRANSIENT_RETRIES = 2
     _TRANSIENT_RETRY_BASE_DELAY = 1.0  # seconds; doubles each attempt
     _OAUTH_REFRESH_LEEWAY_SEC = 300
-    _BACKEND_DISPLAY = {"claude-code": "Claude Code", "codex": "Codex"}
+    _BACKEND_DISPLAY = {"claude-code": "Claude Code", "codex": "Codex", "antigravity-cli": "Antigravity"}
     AUTO_ANSWER_TEXT = (
         "The question expired without a user answer. No choice or new authorization was received. "
         "Continue only where existing facts, authorization and agreed defaults already permit it. "
@@ -860,6 +861,8 @@ class SessionManagerBase:
         self._agent_restore_lock = asyncio.Lock()
         self._wiki_dispatch_locks: dict[str | None, asyncio.Lock] = {}
         self._closed_agents: set[str] = set()
+        # Pending model previews share revocation without delaying Agent lifecycle changes.
+        self._agent_model_admissions: weakref.WeakValueDictionary[str | None, asyncio.Event] = weakref.WeakValueDictionary()
         self._agent_operations: dict[str | None, set[asyncio.Future[None]]] = {}
         self._agent_lifecycle_tasks: dict[str, tuple[Literal["archive", "restore", "delete"],
                                                     asyncio.Task[dict[str, Any]], str | None]] = {}
@@ -970,6 +973,9 @@ class SessionManagerBase:
         self._agent_lifecycle_lock = asyncio.Lock()
         self._agent_restore_lock = asyncio.Lock()
         self._closed_agents.clear()
+        for admission in self._agent_model_admissions.values():
+            admission.set()
+        self._agent_model_admissions.clear()
         self._wiki_dispatch_locks.clear()
         self._agent_operations.clear()
         self._agent_lifecycle_tasks.clear()

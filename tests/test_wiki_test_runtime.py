@@ -151,7 +151,7 @@ async def test_worker_cancelled_during_creation_retires_the_original_late_sessio
     (vault / "note.md").write_text("# Note\nOriginal conditions.\n")
     config = await wiki_api.configure(client, vault)
     manager = wiki_api.session_manager
-    create = manager._create_session
+    create = manager.create_session
     created, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
     sessions = []
 
@@ -167,7 +167,7 @@ async def test_worker_cancelled_during_creation_retires_the_original_late_sessio
         async with active_worker(config, ["note.md"], client=client):
             pytest.fail("Cancelled setup yielded a worker")
 
-    monkeypatch.setattr(manager, "_create_session", delayed_creation)
+    monkeypatch.setattr(manager, "create_session", delayed_creation)
     attempt = asyncio.create_task(setup())
     try:
         await asyncio.wait_for(created.wait(), 5)

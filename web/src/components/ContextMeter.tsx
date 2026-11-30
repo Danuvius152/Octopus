@@ -11,7 +11,7 @@ const reasons = {
   configuration_changed: "Model or credential settings changed.",
   native_context_changed: "The native context or model changed.",
   compacted: "History was compacted; a new reliable sample is pending.",
-  operation_unconfirmed: "An interrupted operation may have changed native history.",
+  operation_unconfirmed: "The effect on native history is unknown.",
 };
 
 export function ContextMeter({ state, historical = false, pending = false }: {

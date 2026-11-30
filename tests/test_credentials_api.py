@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from server import deps
+from server.credential_bindings import (
+    CredentialBindingError,
+    validate_credential_binding,
+)
 from server.crypto import decrypt
 from server.database import Database
+from server.harness import get_harness
 from server.main import app
 from server.routers import credentials as creds_router
 from server.session_manager import session_manager
@@ -34,6 +40,34 @@ async def client(monkeypatch):
     await oauth.shutdown()
     await db.close()
     creds_router.set_db(None)
+
+
+@pytest.mark.asyncio
+async def test_host_native_backend_cannot_write_bind_or_resolve_a_stored_credential(client, monkeypatch):
+    c, db = client
+    body = {"backend": "codex", "label": "Original", "secret": "original"}
+    created = await c.post("/api/credentials", json=body)
+    assert created.status_code == 201
+    credential_id = created.json()["id"]
+    original = await db.get_credential(credential_id)
+    harness = get_harness("codex")
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, credential_style="host_native"))
+
+    catalog = (await c.get("/api/backends")).json()
+    assert catalog["credential_style"]["codex"] == "host_native"
+    assert catalog["display_name"]["codex"] == "Codex"
+    assert catalog["can_oneshot"]["codex"] is True
+    assert catalog["oneshot_isolation"]["codex"] == "strict_tool_free"
+    assert (await c.post("/api/credentials", json=body)).status_code == 400
+    assert (await c.patch(f"/api/credentials/{credential_id}", json={"label": "Replacement"})).status_code == 400
+    assert await db.get_credential(credential_id) == original
+
+    for binding in (credential_id, ""):
+        with pytest.raises(CredentialBindingError, match="host login"):
+            await validate_credential_binding(db, binding, "codex", original["user_id"])
+        with pytest.raises(CredentialBindingError, match="host login"):
+            await session_manager.resolve_credential_by_id(binding, backend="codex", user_id=original["user_id"])
+    assert await session_manager.resolve_credential_by_id(None, backend="codex", user_id=original["user_id"]) is None
 
 
 @pytest.mark.asyncio

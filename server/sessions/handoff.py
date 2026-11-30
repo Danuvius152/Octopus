@@ -7,30 +7,34 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import ValidationError
 
 from ..mcp_identity import McpScope, require_live_scope, scope_is_live
 from ..session_operations import (
     HandoffHumanScope,
+    HandoffIntent,
+    HandoffProposal,
     HandoffScopeClause,
+    HumanScopeSelection,
     SavedHandoffSelection,
-    TicketPhase,
+    TicketExecutionBinding,
+    TicketInstructionIntent,
     handoff_human_scope,
+    ticket_started_native_id,
 )
 from .base import TICKET_BATCH_ORIGINS, QueuedPrompt
 
 if TYPE_CHECKING:
     from ..database import Database
+    from ..db.transaction import Transaction
     from ..knowledge import AdmittedRequest, KnowledgeContext, RequestRef
     from ..models import MessageContent
     from . import SessionManager
     from .base import Session
 
 
-Pointer = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)]
-ProgressQuestion = Annotated[str, StringConstraints(min_length=1)]
 _CLAUDE_FIRST_INPUT_WAIT_SECONDS = 3.0
 TICKET_BATCH_RETURN_STATES = frozenset({"registered", "finishing"})
 FINISH_TICKET_INSTRUCTIONS = (
@@ -45,17 +49,17 @@ TICKET_BATCH_CANDIDATE_INSTRUCTIONS = (
     "with the exact message and progress_only=true, then answer the question. "
     "Use progress_only only for a pure question without instructions, restrictions, commands or attachments. "
     "For a supplement to the authorized batch, call mcp__ask_agent__adopt_ticket_batch_update "
-    "with the exact message and leave progress_only false. "
+    "with the exact message and leave progress_only false. If the tool returns pending_confirmation, "
+    "tell the user 已登记，等待本轮确认 and end the turn. "
     "A separate task is a new request."
 )
 
 
-class HumanScopeSelection(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    message: ProgressQuestion
-    carry: tuple[HandoffScopeClause, ...]
-    request_id: str | None = Field(default=None, min_length=1, description="Confirmed message ID supplied for a scope correction")
+def pending_ticket_instruction(intent: TicketInstructionIntent) -> dict[str, Any]:
+    instructions = ("Answer the progress question in this turn." if intent.kind == "progress" else
+                    "Tell the user 已登记，等待本轮确认 and end this turn. The original scope applies until settlement.")
+    return {"state": "registered", "pending_confirmation": True, "input_id": intent.input_id,
+            "original_request_id": intent.batch_id, "instructions": instructions}
 
 
 class _ScopeCorrection(ValueError):
@@ -70,17 +74,7 @@ _SCOPE_INSTRUCTIONS = {
 }
 
 
-class HandoffPointers(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    spec: Pointer
-    accepted_ticket: Pointer
-    candidate: Pointer
-    next_work: Pointer
-    next_phase: TicketPhase = "ticket"
-    answered_progress_questions: tuple[ProgressQuestion, ...] = ()
-    human_scope: tuple[HumanScopeSelection, ...] = ()
-
+class HandoffPointers(HandoffProposal):
     def prompt(self, handoff_id: str) -> str:
         return (f"[ticket-handoff {handoff_id}] Query the handoff tool once with this ID and no pointers. "
                 "On started, locate this ID in accepted_ticket and record confirmation there. "
@@ -162,14 +156,21 @@ class _ConfirmedBatchInputs:
 async def _confirmed_batch_inputs(db: Database, origin: RequestRef,
                                   carriers: list[str], *, require_terminal: bool = False,
                                   amending: str | None = None,
+                                  proposal: TicketExecutionBinding | None = None,
+                                  transaction: Transaction | None = None,
                                   ) -> _ConfirmedBatchInputs | None:
-    from .client_submissions import confirmed_execution
+    from .client_submissions import confirmed_execution, ticket_proposal_inputs
 
     original = None
     steers: list[tuple[int, AdmittedRequest]] = []
     adopted: set[str] = set()
     for carrier in carriers:
-        confirmed = await confirmed_execution(db, origin.session_id, carrier, require_terminal=require_terminal)
+        if proposal is not None and carrier == proposal.request_id:
+            snapshot = await db.execution_context_inputs(origin.session_id, carrier, transaction=transaction)
+            confirmed = ticket_proposal_inputs(origin.session_id, snapshot, proposal) if snapshot is not None else None
+        else:
+            confirmed = await confirmed_execution(db, origin.session_id, carrier, require_terminal=require_terminal,
+                                                  transaction=transaction)
         if confirmed is None:
             return None
         proposed = carrier == amending and carrier != origin.request_id and confirmed.adopted_for is None
@@ -187,11 +188,22 @@ async def _confirmed_batch_inputs(db: Database, origin: RequestRef,
     return _ConfirmedBatchInputs(original, sorted(steers, key=lambda member: member[0]), adopted)
 
 
+async def confirmed_batch_amendment(db: Database, origin: KnowledgeContext, carrier_id: str,
+                                    transaction: Transaction) -> bool:
+    carriers = await db.handoff_human_executions(origin.origin.session_id, origin.origin.request_id, amending=carrier_id,
+                                                 transaction=transaction)
+    if carriers is None or carrier_id not in carriers:
+        return False
+    inputs = await _confirmed_batch_inputs(db, origin.origin, carriers, amending=carrier_id, transaction=transaction)
+    return inputs is not None and inputs.original.registration == origin.registration
+
+
 async def resolve_handoff_human_scope(manager: SessionManager, chat: Session, parent: AdmittedRequest,
-                                      carriers: list[str], pointers: HandoffPointers) -> HandoffHumanScope:
+                                      carriers: list[str], pointers: HandoffProposal, *,
+                                      proposal: TicketExecutionBinding | None = None) -> HandoffHumanScope:
     db = manager.input_database()
     origin = parent.context.origin
-    confirmed = await _confirmed_batch_inputs(db, origin, carriers)
+    confirmed = await _confirmed_batch_inputs(db, origin, carriers, proposal=proposal)
     if confirmed is None or confirmed.original.registration != parent.context.registration:
         raise ValueError("The ticket batch has unconfirmed human input")
     earlier = await db.saved_handoff_human_scope(chat.id, origin.request_id, advancing=True)
@@ -226,7 +238,12 @@ async def resolve_handoff_human_scope(manager: SessionManager, chat: Session, pa
 
 
 async def continuation_context(manager: SessionManager, chat: Session, request_id: str) -> KnowledgeContext | None:
-    from .client_submissions import confirmed_execution, saved_context
+    from ..knowledge import AdmittedRequest, RequestRef
+    from .client_submissions import (
+        acp_execution_input,
+        confirmed_execution,
+        saved_context,
+    )
 
     db = manager.input_database()
     row = await db.get_submission_for_request(chat.id, request_id)
@@ -239,7 +256,7 @@ async def continuation_context(manager: SessionManager, chat: Session, request_i
     parent = await db.get_submission_for_request(chat.id, payload["handoff_from"])
     if parent is None or (parent["terminal"] or {}).get("status") != "success":
         return None
-    closed = await confirmed_execution(db, chat.id, parent["request_id"])
+    closed = await confirmed_execution(db, chat.id, parent["request_id"], require_terminal=True)
     registered = saved_context(chat.id, row)
     if closed is None or registered is None:
         return None
@@ -248,7 +265,40 @@ async def continuation_context(manager: SessionManager, chat: Session, request_i
         return None
     if await db.ticket_batch_state(chat.id, origin.request_id) != "registered":
         return None
-    return await updated_batch_context(manager, chat, registered, handoff_human_scope(payload))
+    decisions = handoff_human_scope(payload)
+    if raw_intent := payload.get("handoff_intent"):
+        intent = HandoffIntent.model_validate(raw_intent)
+        if intent.batch_id != origin.request_id or intent.state not in {"pending_validation", "validated"} or await db.conflicting_handoff(
+                chat.id, origin.request_id, parent["request_id"], chat.claude_session_id, activating=request_id) is not None:
+            return None
+        for input_id in intent.input_ids:
+            start = input_id == parent["request_id"]
+            member = parent if start else await db.get_submission_for_request(chat.id, input_id)
+            if (member is None or member["execution_owner"] != parent["request_id"]
+                    or member["delivery_state"] != "confirmed"
+                    or not acp_execution_input(member, intent.source, "start" if start else "steer", "accepted")):
+                return None
+        carriers = await db.handoff_human_executions(chat.id, origin.request_id)
+        if carriers is None:
+            return None
+        admitted = AdmittedRequest(RequestRef(chat.id, parent["request_id"], chat.user_id), registered, parent["payload"].get("work_id"))
+        try:
+            decisions = await resolve_handoff_human_scope(manager, chat, admitted, carriers, intent.pointers)
+        except ValueError:
+            return None
+        updated = await updated_batch_context(manager, chat, registered, decisions)
+        if updated is not None and intent.state == "pending_validation":
+            if not await db.validate_handoff_intent(chat.id, request_id, intent, decisions):
+                return None
+        return updated
+    return await updated_batch_context(manager, chat, registered, decisions)
+
+
+def confirmed_handoff_opening(row: dict[str, Any]) -> bool:
+    """Automatic returns need a completed, natively accepted opening."""
+    payload = row["payload"]
+    return (payload.get("source") == "handoff" and bool(payload.get("fresh_native_id"))
+            and row["delivery_state"] == "confirmed" and (row["terminal"] or {}).get("status") == "success")
 
 
 async def updated_batch_context(manager: SessionManager, chat: Session, context: KnowledgeContext,
@@ -380,7 +430,7 @@ def handoff_receipt(row: dict[str, Any], handoff_id: str) -> dict[str, Any]:
     if payload.get("source") != "handoff" or payload.get("delivery_id") != handoff_id:
         raise ValueError("This identifier belongs to a different input")
     state = row["execution_state"]
-    fresh = payload.get("fresh_native_id")
+    fresh = ticket_started_native_id(payload)
     if fresh:
         state = "started"
     elif row["delivery_state"] == "unknown" or state == "unknown":
@@ -393,8 +443,14 @@ def handoff_receipt(row: dict[str, Any], handoff_id: str) -> dict[str, Any]:
         state = "failed"
     elif state == "done":
         state = "failed" if row["delivery_state"] == "none" else "unknown"
-    return {"handoff_id": handoff_id, "request_id": row["request_id"], "state": state,
-            "native_id": fresh, "reason": row["reason_code"]}
+    result = {"handoff_id": handoff_id, "request_id": row["request_id"], "state": state,
+              "native_id": fresh, "reason": row["reason_code"]}
+    if state == "registered" and (payload.get("handoff_intent") or {}).get("state") == "pending_validation":
+        result["pending_validation"] = True
+    if payload.get("handoff_backend") == "antigravity-cli" and fresh:
+        result["native_delivery_state"] = row["delivery_state"]
+        result["outcome_status"] = (row["terminal"] or {}).get("status")
+    return result
 
 
 def _main_chat(manager: SessionManager, scope: McpScope) -> Session:
@@ -419,26 +475,27 @@ async def finish_ticket_batch(manager: SessionManager, scope: McpScope) -> dict[
     return await manager._session_owner(session).call_runtime(FinishTicketBatch(scope))
 
 
-async def limit_ticket_batch(manager: SessionManager, scope: McpScope, message: str) -> dict[str, str]:
+async def limit_ticket_batch(manager: SessionManager, scope: McpScope, message: str, *,
+                             input_id: str | None = None) -> dict[str, Any]:
     from .owner_runtime import ApplyTicketBatchInstruction
 
     session = _main_chat(manager, scope)
-    return await manager._session_owner(session).call_runtime(ApplyTicketBatchInstruction(scope, message, limit=True))
+    return await manager._session_owner(session).call_runtime(ApplyTicketBatchInstruction(scope, message, limit=True, input_id=input_id))
 
 
 async def adopt_ticket_batch_update(manager: SessionManager, scope: McpScope, message: str, *,
-                                    progress_only: bool = False) -> dict[str, str]:
+                                    progress_only: bool = False, input_id: str | None = None) -> dict[str, Any]:
     from .owner_runtime import ApplyTicketBatchInstruction
 
     session = _main_chat(manager, scope)
     return await manager._session_owner(session).call_runtime(
-        ApplyTicketBatchInstruction(scope, message, limit=False, progress_only=progress_only))
+        ApplyTicketBatchInstruction(scope, message, limit=False, progress_only=progress_only, input_id=input_id))
 
 
 async def ticket_handoff(manager: SessionManager, scope: McpScope, handoff_id: str,
                          pointers: HandoffPointers | None = None) -> dict[str, Any]:
     """Passing only the original ID reads its receipt and never schedules work."""
-    from .owner_runtime import Submit
+    from .owner_runtime import StartTicketHandoff, Submit
 
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", handoff_id):
         raise ValueError("A ticket handoff ID must be 1–96 letters, digits, dots, dashes or underscores")
@@ -458,6 +515,10 @@ async def ticket_handoff(manager: SessionManager, scope: McpScope, handoff_id: s
     run = session._run
     backend = run.backend
     settlement = run.settlement
+    if (pointers is None and row and (row["payload"] or {}).get("source") == "handoff"
+            and session.backend == "antigravity-cli" and settlement and settlement.request_id == row["request_id"]
+            and backend and backend.run_lease_id == scope.run_lease_id):
+        row = await manager._session_owner(session).call_runtime(StartTicketHandoff(scope, handoff_id, row["request_id"]))
     if (pointers is None and row and (row["payload"] or {}).get("source") == "handoff"
             and session.backend == "claude-code" and backend
             and settlement and settlement.request_id == row["request_id"]

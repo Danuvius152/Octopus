@@ -41,6 +41,7 @@ from server.file_viewer import (
     UnsupportedType,
     load_safe_file,
 )
+from server.harness import OneshotAdapter
 from server.main import app
 from server.mcp_identity import mint, register_run, revoke_run
 from server.routers import files
@@ -48,6 +49,7 @@ from server.routers.files import router as files_router
 from server.session_manager import session_manager
 from server.workspace import paths_for
 from tests.accounts import create_account
+from tests.harness_profiles import oneshot_with_builder
 
 # ---------------------------------------------------------------------------
 # load_safe_file — security unit tests
@@ -2001,7 +2003,7 @@ async def test_showme_refuses_to_spawn_with_revoked_cwd(client, session_with_fil
         return [sys.executable, "-c", "print('harmless fixture')"], {"cwd": ctx.working_dir}
 
     profile = get_harness(session.backend).profile
-    harness = Harness(replace(profile, build_oneshot_argv=render, parse_oneshot_stdout=lambda _: '{"path":"plan.md"}'))
+    harness = Harness(replace(profile, oneshot=OneshotAdapter.strict(render, lambda _: '{"path":"plan.md"}'),))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
     monkeypatch.setattr(files, "get_harness", lambda _: harness)
 
@@ -2065,7 +2067,7 @@ async def test_showme_child_uses_the_admitted_directory_after_rename(client, ses
         return [sys.executable, "-c", script], {"cwd": ctx.working_dir}
 
     profile = get_harness(session.backend).profile
-    harness = Harness(replace(profile, build_oneshot_argv=render, parse_oneshot_stdout=str.strip))
+    harness = Harness(replace(profile, oneshot=OneshotAdapter.strict(render, str.strip),))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", switch_path_at_launch)
     monkeypatch.setattr(files, "get_harness", lambda _: harness)
     response = await client.post(f"/api/sessions/{sid}/showme/resolve", json={"text": "the requested report"})
@@ -2119,9 +2121,9 @@ async def test_showme_rechecks_the_original_run_at_admission(
         return await real_spawn(*args, **kwargs)
 
     profile = get_harness(session.backend).profile
-    harness = Harness(replace(profile, build_oneshot_argv=lambda ctx: (
+    harness = Harness(replace(profile, oneshot=oneshot_with_builder(profile, lambda ctx: (
         [sys.executable, "-c", "print('harmless fixture')"], {"cwd": str(cwd)},
-    )))
+    ))))
     run_oneshot = harness.run_oneshot
     lifecycle_task = None
     lifecycle_waiting = asyncio.Event()
@@ -2206,6 +2208,27 @@ async def test_showme_clarification_preserves_the_original_description(client, s
     assert captured["calls"] == 1
 
 
+@pytest.mark.parametrize(("code", "detail"), [
+    ("auth_required", "Sign in with agy"),
+    ("auth_probe_unavailable", "Couldn't verify the engine's sign-in status"),
+    ("timeout", "one-shot call timed out"),
+])
+async def test_showme_keeps_parser_failure_reasons_distinct(client, session_with_files, monkeypatch, code, detail):
+    from server.harness import HarnessOneshotError
+
+    async def fail():
+        raise HarnessOneshotError(code, "one-shot call timed out" if code == "timeout" else "probe diagnostic")
+
+    await _patch_showme(monkeypatch, before_reply=fail)
+    sid, _ = session_with_files
+    response = await client.post(f"/api/sessions/{sid}/showme/resolve", json={"text": "the plan"})
+    assert response.status_code == 422
+    failure = response.json()
+    assert failure["description"] == "the plan"
+    assert detail in failure["detail"]
+    assert failure.get("code") == (None if code == "timeout" else code)
+
+
 async def test_showme_exact_path_does_not_require_model_authentication(client, session_with_files, monkeypatch):
     sid, _ = session_with_files
     session = session_manager.get_session(sid)
@@ -2252,7 +2275,9 @@ async def test_showme_inference_reads_last_twelve_total_rows_before_filtering(
         await db.append_message(sid, seq, "user", "text", f"OLD CONTEXT {seq}")
     recent = [
         {"role": "user", "type": "text", "content": "recent user first"},
-        {"role": "system", "type": "notice", "content": "ignored notice"},
+        {"role": "tool", "type": "tool_result", "tool_name": "write_file", "content": "ignored result bytes",
+         "tool_input": {"_acp": {"kind": "edit", "status": "completed", "version": 1, "ambiguous_paths": False,
+                                 "locations": [{"path": "/reports/Antigravity plan.md"}]}}},
         {"role": "assistant", "type": "text", "content": "recent assistant"},
         {"role": "assistant", "type": "tool_use", "tool_name": "Read",
          "tool_input": {"path": "sub/note.txt"}},
@@ -2260,7 +2285,8 @@ async def test_showme_inference_reads_last_twelve_total_rows_before_filtering(
          "tool_input": {"file_path": "/reports/Claude plan.md", "content": "ignored file bytes"}},
         {"role": "assistant", "type": "result", "content": "ignored terminal"},
         {"role": "user", "type": "text", "content": {"value": "ignored object"}},
-        {"role": "system", "type": "text", "content": "ignored system text"},
+        {"role": "tool", "type": "tool_result", "tool_name": "edit_file", "content": "ignored old result bytes",
+         "tool_input": {"kind": "edit", "locations": [{"path": "/reports/older Antigravity plan.md"}]}},
         {"role": "assistant", "type": "tool_result", "tool_name": "fileChange",
          "runtime_metadata": {"native": {"thread_id": "thread", "turn_id": "turn", "item_id": "patch"}},
          "content": json.dumps({"threadId": "thread", "turnId": "turn", "item": {
@@ -2301,6 +2327,8 @@ async def test_showme_inference_reads_last_twelve_total_rows_before_filtering(
     assert prompt.index("Assistant used Read with path='sub/note.txt'") < prompt.index("User: recent user last")
     assert "Assistant used Write with path='/reports/Claude plan.md'" in prompt
     assert "Assistant used fileChange with path='/reports/Codex plan.md'" in prompt
+    assert "Assistant used write_file with path='/reports/Antigravity plan.md'" in prompt
+    assert "Assistant used edit_file with path='/reports/older Antigravity plan.md'" in prompt
     assert prompt.index("User: recent user last") < prompt.index("Assistant: recent assistant last")
     assert [row["seq"] for row in await load_messages(sid)] == list(range(1, 65))
 
@@ -2328,6 +2356,25 @@ async def test_showme_offers_description_only_for_a_missing_ambiguous_filename(c
     invalid = await client.post(endpoint, json={"text": "plan.md", "mode": "invalid"})
     assert invalid.status_code == 422 and invalid.json()["detail"][0]["loc"] == ["body", "mode"]
     assert captured == {}
+
+
+async def test_showme_explicit_missing_file_remains_recoverable_with_an_unregistered_engine(
+    client, session_with_files, monkeypatch,
+):
+    sid, _ = session_with_files
+    # Startup restores the saved engine even if it is no longer registered.
+    monkeypatch.setattr(session_manager.get_session(sid), "backend", "unregistered-engine")
+    endpoint = f"/api/sessions/{sid}/showme/resolve"
+    missing = await client.post(endpoint, json={"text": "missing plan.md"})
+    assert missing.status_code == 404
+    assert missing.json()["target"] == {"path": "missing plan.md"}
+    assert "can_search_description" not in missing.json()
+
+    denied = await client.post(endpoint, json={"text": "the plan", "mode": "description"})
+    assert denied.status_code == 422 and denied.json()["code"] == "unsupported"
+
+    opened = await client.post(endpoint, json={"text": '"plan.md"'})
+    assert opened.status_code == 200 and opened.json()["target"] == {"path": "plan.md"}
 
 
 @pytest.mark.parametrize(("candidate", "revoke", "expected"), [

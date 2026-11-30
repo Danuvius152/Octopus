@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..credential_use import CredentialUse
+from ..harness import get_harness
 from .base import (
     Session,
     SessionManagerBase,
@@ -66,6 +67,9 @@ class OutcomesMixin(SessionManagerBase):
         carries `code`/`credential_id`/`backend` so the client can refresh the
         sidebar and light up the re-auth badge.
         """
+        if get_harness(backend).profile.credential_style == "host_native":
+            return {"type": "error", "session_id": session.id, "backend": backend, "code": "auth_error",
+                    "message": "Sign in to Antigravity by running agy as the account that runs the Octopus service."}
         disposition = "unattributed"
         if (self.db is not None and use is not None and use.credential_id == cred_id
                 and use.user_id == session.user_id and use.backend == backend):

@@ -312,6 +312,36 @@ describe("saved message previews", () => {
   });
 });
 
+it.each(["live", "history"].flatMap<{
+  path: string; status: string; effect: string | undefined; confirmed?: boolean; label: string;
+}>((path) => [
+  { path, status: "success", effect: "applied", label: "Context compacted" },
+  { path, status: "success", effect: "not_applied", label: "No compaction needed" },
+  { path, status: "success", effect: "unknown", confirmed: true, label: "Compaction command completed. Effect not reported." },
+  { path, status: "success", effect: "unknown", confirmed: false, label: "Compaction effect unknown" },
+  { path, status: "success", effect: "unknown", label: "Compaction effect unknown" },
+  { path, status: "success", effect: undefined, label: "Compaction effect unknown" },
+  { path, status: "failed", effect: "unknown", label: "Compaction failed" },
+  { path, status: "interrupted", effect: "unknown", label: "Compaction interrupted" },
+]))("renders $status with effect=$effect and confirmation=$confirmed in $path records", async ({ path, status, effect, confirmed, label }) => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const { normalizeMessage } = await import("../lib/turnOutcome");
+  const compact = effect ? { effect, command_completed: confirmed,
+    command_source: confirmed ? "fixture" : undefined } : undefined;
+  const content = { kind: "outcome", operation: "compact", request_id: "compact-result", status,
+    recovery: {}, compact };
+  const failed = status !== "success";
+  let message = normalizeMessage({ role: "system", type: "result", seq: 2, is_error: failed, content });
+  if (path === "live") {
+    useSessionStore.setState({ messages: {}, lastAppliedSeq: {} });
+    handleWsMessage({ type: "result", session_id: "compact", seq: 2, terminal: true, is_error: failed, content });
+    message = useSessionStore.getState().messages.compact[0];
+  }
+  const view = render(<MessageBubble sessionId="compact" message={message} />);
+  expect(view.getByText(label)).toBeVisible();
+  if (effect !== "applied") expect(view.queryByText("Context compacted")).not.toBeInTheDocument();
+});
+
 it.each(["live", "history"])("keeps compact effect separate from an interrupted business outcome in %s records", async (path) => {
   const { handleWsMessage } = await import("../hooks/useWebSocket");
   const { normalizeMessage } = await import("../lib/turnOutcome");
@@ -325,6 +355,26 @@ it.each(["live", "history"])("keeps compact effect separate from an interrupted 
   expect(view.getByText("Compaction interrupted")).toBeVisible();
   expect(view.getByText("Native history was compacted. Chat messages are preserved.")).toBeVisible();
   expect(view.queryByText("Model output was saved.")).not.toBeInTheDocument();
+});
+
+it.each(["live", "history"].flatMap((path) => [
+  { path, status: "success", supplement: "adopted", label: "已纳入后续批次范围" },
+  { path, status: "success", supplement: "not_applied", label: "补充未纳入" },
+  { path, status: "interrupted", supplement: "not_applied", label: "补充未纳入" },
+  { path, status: "failed", supplement: "adopted", label: null },
+  { path, status: "success", supplement: undefined, label: null },
+]))("uses the committed supplement result for $status $path messages", async ({ path, status, supplement, label }) => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const { normalizeMessage } = await import("../lib/turnOutcome");
+  const content = { kind: "outcome", operation: "message", request_id: "supplement", status, ticket_supplement: supplement };
+  useSessionStore.setState({ messages: {}, lastAppliedSeq: {} });
+  handleWsMessage({ type: "result", session_id: "ticket", seq: 2, terminal: true, content });
+  const message = path === "live" ? useSessionStore.getState().messages.ticket[0] :
+    normalizeMessage({ role: "system", type: "result", seq: 2, content });
+  const view = render(<MessageBubble sessionId="ticket" message={message} />);
+  if (label) expect(view.getByText(label)).toBeVisible();
+  if (label !== "已纳入后续批次范围") expect(view.queryByText("已纳入后续批次范围")).toBeNull();
+  if (label !== "补充未纳入") expect(view.queryByText("补充未纳入")).toBeNull();
 });
 
 it.each(["live", "history"])("keeps native compact diagnostics in %s records without a completion details container", async (path) => {

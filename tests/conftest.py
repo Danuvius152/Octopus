@@ -189,6 +189,11 @@ def _account_state_stays_in_tmp(request, tmp_path_factory, monkeypatch):
 
     root = tmp_path_factory.mktemp("octopus-state")
     real = request.node.get_closest_marker("real") is not None
+    if not real:
+        # Installation and portability also inspect the process's host home.
+        host_home = root / "home"
+        host_home.mkdir()
+        monkeypatch.setenv("HOME", str(host_home))
     credential_root = Path(settings.codex_home_dir).expanduser()
     # Installation discovery includes databases, cwd and default provider homes,
     # not only account files. Child processes must inherit the same isolation.

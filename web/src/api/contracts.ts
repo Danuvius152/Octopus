@@ -3207,6 +3207,51 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AcpNativeInputEvidence
+         * @description Facts about a single input on its original ACP session and connection.
+         */
+        AcpNativeInputEvidence: {
+            /**
+             * Version
+             * @default 1
+             * @constant
+             */
+            version: 1;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            transport: "antigravity-acp";
+            /** Attempt Id */
+            attempt_id: string;
+            /** Input Id */
+            input_id: string;
+            /**
+             * Kind
+             * @default start
+             * @enum {string}
+             */
+            kind: "start" | "steer" | "compact";
+            /** Connection Generation */
+            connection_generation?: string | null;
+            /** Rpc Id */
+            rpc_id?: string | null;
+            /** Thread Id */
+            thread_id?: string | null;
+            /** Owner Request Id */
+            owner_request_id?: string | null;
+            /**
+             * State
+             * @default not_sent
+             * @enum {string}
+             */
+            state: "not_sent" | "unknown" | "accepted" | "rejected";
+            /** Acceptance Source */
+            acceptance_source?: "prompt_response" | null;
+            /** Stop Reason */
+            stop_reason?: string | null;
+        };
         /** Addition */
         Addition: {
             /** Before */
@@ -3781,12 +3826,28 @@ export interface components {
             tool_policy: {
                 [key: string]: components["schemas"]["ToolPolicySupport"];
             };
+            /** Credential Style */
+            credential_style: {
+                [key: string]: "env_secret" | "home_dir" | "host_native";
+            };
+            /** Can Oneshot */
+            can_oneshot: {
+                [key: string]: boolean;
+            };
+            /** Oneshot Isolation */
+            oneshot_isolation: {
+                [key: string]: ("strict_tool_free" | "permission_denied_headless") | null;
+            };
+            /** Display Name */
+            display_name: {
+                [key: string]: string;
+            };
         };
         /**
          * BackendKind
          * @enum {string}
          */
-        BackendKind: "claude-code" | "codex";
+        BackendKind: "claude-code" | "codex" | "antigravity-cli";
         /** BgTaskResponse */
         BgTaskResponse: {
             /** Id */
@@ -4307,6 +4368,62 @@ export interface components {
             message?: string | null;
             credential?: components["schemas"]["CredentialInfo"] | null;
         };
+        /**
+         * CodexNativeInputEvidence
+         * @description Protocol facts for one original input attempt, never proof of consumption.
+         */
+        CodexNativeInputEvidence: {
+            /**
+             * Version
+             * @default 1
+             * @constant
+             */
+            version: 1;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            transport: "codex-app-server";
+            /** Attempt Id */
+            attempt_id: string;
+            /** Input Id */
+            input_id: string;
+            /**
+             * Kind
+             * @default start
+             * @enum {string}
+             */
+            kind: "start" | "steer" | "compact";
+            /** Connection Generation */
+            connection_generation?: string | null;
+            /** Target Turn Id */
+            target_turn_id?: string | null;
+            /** Rpc Id */
+            rpc_id?: string | null;
+            /** Thread Id */
+            thread_id?: string | null;
+            /** Turn Id */
+            turn_id?: string | null;
+            /**
+             * State
+             * @default not_sent
+             * @enum {string}
+             */
+            state: "not_sent" | "unknown" | "accepted" | "rejected";
+            /** Acceptance Source */
+            acceptance_source?: ("start_response" | "user_message" | "steer_response" | "compact_response" | "compact_started") | null;
+            /**
+             * Acknowledged
+             * @default false
+             */
+            acknowledged: boolean;
+            /**
+             * Controller
+             * @default not_needed
+             * @enum {string}
+             */
+            controller: "not_needed" | "unknown" | "confirmed";
+        };
         /** CompactOperation */
         CompactOperation: {
             /**
@@ -4317,7 +4434,7 @@ export interface components {
         };
         /**
          * CompactResult
-         * @description Observed history effects, independent of the request's business status.
+         * @description Native command completion and history effects are independent facts.
          */
         CompactResult: {
             /**
@@ -4336,6 +4453,10 @@ export interface components {
             /** Item Ids */
             item_ids?: string[];
             native_command?: components["schemas"]["NativeCompactCommand"] | null;
+            /** Command Completed */
+            command_completed?: boolean | null;
+            /** Command Source */
+            command_source?: string | null;
         };
         /** CompactSearchItem */
         CompactSearchItem: {
@@ -5612,6 +5733,22 @@ export interface components {
             default_reasoning_effort?: string | null;
             /** Service Tiers */
             service_tiers?: string[];
+            /**
+             * Reasoning Effort Support
+             * @default unknown
+             * @enum {string}
+             */
+            reasoning_effort_support: "unknown" | "supported" | "unsupported";
+            /**
+             * Service Tier Support
+             * @default unknown
+             * @enum {string}
+             */
+            service_tier_support: "unknown" | "supported" | "unsupported";
+            /** Reasoning Effort Labels */
+            reasoning_effort_labels?: {
+                [key: string]: string;
+            };
         };
         /** ModelSettings */
         ModelSettings: {
@@ -5631,6 +5768,12 @@ export interface components {
             catalog_error?: string | null;
             /** Saved Model Options */
             saved_model_options?: components["schemas"]["ModelOption"][];
+            /** Reasoning Effort Support */
+            reasoning_effort_support?: ("unknown" | "supported" | "unsupported") | null;
+            /** Models Verified */
+            models_verified?: boolean | null;
+            /** Selected Model Verified */
+            selected_model_verified?: boolean | null;
         };
         /**
          * NativeCompactCommand
@@ -5673,63 +5816,6 @@ export interface components {
              * @default false
              */
             has_more: boolean;
-        };
-        /**
-         * NativeInputEvidence
-         * @description Protocol facts for one original input attempt, never proof of consumption.
-         */
-        NativeInputEvidence: {
-            /**
-             * Version
-             * @default 1
-             * @constant
-             */
-            version: 1;
-            /**
-             * Transport
-             * @default codex-app-server
-             * @constant
-             */
-            transport: "codex-app-server";
-            /** Attempt Id */
-            attempt_id: string;
-            /** Input Id */
-            input_id: string;
-            /**
-             * Kind
-             * @default start
-             * @enum {string}
-             */
-            kind: "start" | "steer" | "compact";
-            /** Connection Generation */
-            connection_generation?: string | null;
-            /** Target Turn Id */
-            target_turn_id?: string | null;
-            /** Rpc Id */
-            rpc_id?: string | null;
-            /** Thread Id */
-            thread_id?: string | null;
-            /** Turn Id */
-            turn_id?: string | null;
-            /**
-             * State
-             * @default not_sent
-             * @enum {string}
-             */
-            state: "not_sent" | "unknown" | "accepted" | "rejected";
-            /** Acceptance Source */
-            acceptance_source?: ("start_response" | "user_message" | "steer_response" | "compact_response" | "compact_started") | null;
-            /**
-             * Acknowledged
-             * @default false
-             */
-            acknowledged: boolean;
-            /**
-             * Controller
-             * @default not_needed
-             * @enum {string}
-             */
-            controller: "not_needed" | "unknown" | "confirmed";
         };
         /** NativeSource */
         NativeSource: {
@@ -6661,7 +6747,7 @@ export interface components {
             /** Can Search Description */
             can_search_description?: true | null;
             /** Code */
-            code?: ("working_directory_unavailable" | "target_changed" | "source_directory_changed") | null;
+            code?: ("working_directory_unavailable" | "target_changed" | "source_directory_changed" | "unsupported" | "isolation_unavailable" | "auth_required" | "auth_probe_unavailable") | null;
         };
         /** ShowMeFileResponse */
         ShowMeFileResponse: {
@@ -6864,7 +6950,7 @@ export interface components {
             /** Recoverable Input */
             recoverable_input: boolean;
             /** Native Inputs */
-            native_inputs?: components["schemas"]["NativeInputEvidence"][];
+            native_inputs?: (components["schemas"]["CodexNativeInputEvidence"] | components["schemas"]["AcpNativeInputEvidence"])[];
         };
         /** SubmissionInput */
         SubmissionInput: {
@@ -6980,6 +7066,8 @@ export interface components {
             /** Native Status */
             native_status?: ("completed" | "failed" | "interrupted") | null;
             compact?: components["schemas"]["CompactResult"] | null;
+            /** Ticket Supplement */
+            ticket_supplement?: ("adopted" | "not_applied") | null;
         };
         /** UpdateConnectorRequest */
         UpdateConnectorRequest: {
@@ -13787,6 +13875,10 @@ export interface operations {
             query?: {
                 credential_id?: string | null;
                 saved_model?: string[] | null;
+                session_id?: string | null;
+                cwd?: string | null;
+                model?: string | null;
+                refresh?: boolean;
                 token?: string | null;
             };
             header?: never;

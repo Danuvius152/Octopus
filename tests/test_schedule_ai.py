@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from server.harness.profile import PARSER_TEXT
 from server.schedule_ai import (
     ScheduleParseError,
     build_explicit_schedule,
@@ -250,6 +251,7 @@ async def test_parse_schedule_text_ai_cron():
     async def fake_runner(ctx):
         # The prompt should carry the timezone we passed.
         assert "America/Los_Angeles" in ctx.prompt
+        assert ctx.accepted_isolations == PARSER_TEXT
         return (
             '```json\n{"name":"Gmail","prompt":"summarize unread email",'
             '"recurrence":{"kind":"cron","cron":"0 9 * * *"},'
@@ -299,7 +301,7 @@ async def test_harness_run_oneshot_is_the_default_runner():
 
     p = await parse_schedule_text("something useful every 5 minutes", harness=FakeHarness())
     assert p.interval_seconds == 300
-    assert FakeHarness.called_with is not None  # the harness one-shot ran
+    assert FakeHarness.called_with.accepted_isolations == PARSER_TEXT
 
 
 @pytest.mark.asyncio

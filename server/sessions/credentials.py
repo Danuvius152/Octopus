@@ -9,7 +9,11 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
-from ..credential_bindings import CredentialBindingError, validate_credential_binding
+from ..credential_bindings import (
+    CredentialBindingError,
+    require_storable_credential,
+    validate_credential_binding,
+)
 from ..credential_use import CredentialUse
 from ..crypto import decrypt, encrypt
 from ..harness import HarnessCredential, get_harness
@@ -35,6 +39,8 @@ class CredentialsMixin(SessionManagerBase):
         still resolves current credentials and checks authorization at send.
         """
         if not cred_id:
+            if cred_id is not None:
+                require_storable_credential(backend)
             return None
         assert self.db is not None
         await validate_credential_binding(self.db, cred_id, backend, user_id)
@@ -94,6 +100,8 @@ class CredentialsMixin(SessionManagerBase):
         Execution additionally checks current authority here and at actual spawn.
         """
         if not cred_id:
+            if cred_id is not None:
+                require_storable_credential(backend)
             return None
         if self.db is None:
             raise CredentialBindingError("Credential not found")
@@ -109,6 +117,8 @@ class CredentialsMixin(SessionManagerBase):
                 raise CredentialBindingError("Credential has no completed login. Reconnect it before sending new work.")
             return HarnessCredential(backend=backend, auth_type="oauth", home_dir=home)
 
+        if style != "env_secret":
+            raise CredentialBindingError("This backend does not resolve stored secret credentials")
         if not require_auth:
             # Secret-backed (Claude): no per-credential on-disk artifact store to
             # locate, so artifact copy/cleanup needs no credential.

@@ -51,6 +51,37 @@ it("a transient create/delete remains protected until all older reads end", asyn
   });
 });
 
+it("a single Agent read preserves pending pin order and cannot restore a deleted row", async () => {
+  const store = useSessionStore.getState();
+  const saved = { ...agent("a", "Saved"), updated_at: "2026-10-11T00:00:01Z" };
+  await withAgentRequest(async (list) => withAgentRequest(async (read) => withAgentRequest(async (sort) => {
+    store.applyAgentOrder(["b", "a"], sort);
+    store.applyAgentObservation(saved, read);
+    store.applyAgentSnapshot([agent("a", "Before save"), agent("b", "b", 2)], list);
+    expect(pinnedInOrder(useSessionStore.getState().agents).map((row) => row.name)).toEqual(["b", "Saved"]);
+    store.removeAgent("a");
+    store.applyAgentObservation(saved, read);
+    expect(useSessionStore.getState().agents.map((row) => row.id)).toEqual(["b"]);
+  })));
+});
+
+it.each([false, true])("keeps the latest Agent version when single and list reads overlap (list began first: %s)", (listFirst) => {
+  const store = useSessionStore.getState();
+  const earlier = { ...agent("a", "Earlier"), model: "model-a", updated_at: "2026-10-11T00:00:01Z" };
+  const latest = { ...earlier, name: "Latest", model: "model-b", updated_at: "2026-10-11T00:00:02Z" };
+  const first = store.beginAgentRequest();
+  const second = store.beginAgentRequest();
+  try {
+    // Request initiation and the database reads may occur in opposite order.
+    store.applyAgentObservation(listFirst ? earlier : latest, listFirst ? second : first);
+    store.applyAgentSnapshot([listFirst ? latest : earlier, agent("b", "b", 2)], listFirst ? first : second);
+    expect(useSessionStore.getState().agents.find((row) => row.id === "a")).toMatchObject(latest);
+  } finally {
+    store.endAgentRequest(first);
+    store.endAgentRequest(second);
+  }
+});
+
 it("old sorting confirmation and compensation cannot undo the next optimistic sort", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json([agent("a", "a", 1), agent("b", "b", 2), agent("c", "Offline", 3)])));
   await withAgentRequest(async (older) => withAgentRequest(async (newer) => {

@@ -174,6 +174,7 @@ export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[]
     // Snoozing updates the pending question. Its event stays in the history
     // for transcript continuity.
     if (message.type === "question_snoozed") continue;
+    if (message.type === "tool_progress") continue;
     if (message.type === "native_subagent") {
       const key = message.tool_input?.card_id;
       if (typeof key !== "string" || cards.has(key)) continue;
@@ -189,9 +190,7 @@ export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[]
       // reachable without inventing completion or changing persisted rows.
       cards.add(card.card_id);
       visible.push(cardAnchor(card, message));
-    } else if (message.type !== "thinking") {
-      // MessageBubble hides root reasoning. Exclude its list row as well,
-      // otherwise Virtuoso leaves padding for a body that renders nothing.
+    } else if (message.type !== "thinking" || message.tool_input?.provider === "antigravity-cli") {
       visible.push(message);
     }
   }

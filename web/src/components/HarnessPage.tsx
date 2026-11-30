@@ -25,6 +25,7 @@ import {
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { modelCredentials } from "../lib/modelCredentials";
+import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
 
 const API = `${window.location.origin}/api/credentials`;
 
@@ -92,6 +93,8 @@ export function HarnessPage({
   // Which agents a credential is bound to — the design puts "in use by Agent"
   // on every card, because that's what makes an expired token urgent.
   const agents = useSessionStore((s) => s.agents);
+  const engineRead = useBackendCatalog();
+  const engineCatalog = engineRead.status === "ready" ? engineRead.catalog : undefined;
 
   const [open, setOpen] = useState(false);
   const [flow, setFlow] = useState<FlowState>({ kind: "idle" });
@@ -450,6 +453,14 @@ export function HarnessPage({
           <Button variant="outline" size="sm" onClick={() => void modelCredentials.refresh()}>Refresh credential list</Button>
         </div>}
         <div className="credential-list flex flex-col gap-3.5">
+          {engineCatalog?.supported.filter((kind) => usesHostNativeSignIn(kind, engineCatalog)).map((kind) => (
+            <div key={kind} className="card px-5 py-4">
+              <h2 className="text-sm font-semibold">{backendLabel(kind, engineCatalog)}</h2>
+              <p className="text-xs text-muted-foreground">
+                {engineCatalog.available.includes(kind) ? "CLI detected." : "CLI not detected."} {hostNativeSignIn}
+              </p>
+            </div>
+          ))}
           {credentials.map((c) => {
             const broken = c.needs_reconnect;
             const users = agentsUsing(c.id);
@@ -559,8 +570,7 @@ export function HarnessPage({
             <span className="font-semibold text-primary">
               Engines are decoupled from agents.
             </span>{" "}
-            Memory, sessions and history live on the agent — swap an agent from
-            Claude Code to Codex without losing any of it.
+            Change an agent's default engine for new conversations. Existing sessions keep their engine and history.
           </p>
         </div>
       </div>

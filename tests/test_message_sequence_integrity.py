@@ -115,7 +115,7 @@ async def test_reserved_terminal_does_not_advance_snapshot_watermark(history, mo
     async def delayed(**fields):
         entered.set()
         await release.wait()
-        await record(**fields)
+        return await record(**fields)
 
     monkeypatch.setattr(db, "record_terminal", delayed)
     frames = []

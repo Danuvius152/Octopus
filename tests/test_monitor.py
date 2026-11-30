@@ -308,6 +308,11 @@ class TestSampler:
         (["/bin/python", "app-server", "/engines/native-model"], True, 0),
         (["/bin/codex", "-c", "exec"], True, 0),
         (["/bin/claude", "--model", "--print"], True, 0),
+        (["/bin/agy", "acp", "--process-per-session"], True, 1),
+        (["/bin/agy", "--worker"], True, 1),
+        (["/engines/agy-custom", "--worker"], True, 1),
+        (["/bin/agy", "--worker"], False, 0),
+        (["/bin/agy", "--output-format", "json", "models"], True, 0),
     ])
     async def test_resource_report_counts_owned_engine_commands(self, store, conn, tmp_path, monkeypatch,
                                                                 argv, owned, expected):
@@ -317,6 +322,7 @@ class TestSampler:
         from server.monitor import sampler
 
         monkeypatch.setattr(settings, "codex_app_server_binary", "/engines/native-model")
+        monkeypatch.setattr(settings, "antigravity_cli_binary", "/engines/agy-custom")
         proc = tmp_path / "proc"
         child = proc / "123"
         child.mkdir(parents=True)

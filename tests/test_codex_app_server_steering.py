@@ -491,10 +491,10 @@ async def test_wait_return_does_not_close_root_and_connections_have_distinct_ide
     assert len(set(generations)) == 2 and len(starts) == 2
 
 
-async def test_late_ack_survives_reader_cancellation_before_database_transaction(native_runtime, tmp_path, monkeypatch):
+async def test_late_ack_survives_stdout_retirement_before_database_transaction(native_runtime, tmp_path, monkeypatch):
     manager, database, session, mode, starts, events = native_runtime
     mode[0] = "steer_late_accepted"
-    await active_root(native_runtime, tmp_path)
+    root = await active_root(native_runtime, tmp_path)
     entered, release = asyncio.Event(), asyncio.Event()
     record = database.record_native_input
 
@@ -517,10 +517,11 @@ async def test_late_ack_survives_reader_cancellation_before_database_transaction
         await manager.interrupt(session.id)
         await asyncio.wait_for(entered.wait(), 3)
 
-        async def cancelled():
-            return reader.cancelling() > 0
-
-        await wait_until(cancelled)
+        # The ACK has left the reader and owns a separate proof task. Stdout
+        # may reach EOF while that task is still outside the database.
+        await asyncio.wait_for(asyncio.shield(reader), 3)
+        assert backend.retirement_state == "pending"
+        assert await database.get_committed_terminal(session.id, root["request_id"]) is None
     finally:
         release.set()
     await wait_until(lambda: _is_inactive(manager, session.id))

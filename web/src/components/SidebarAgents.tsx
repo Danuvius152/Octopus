@@ -11,7 +11,7 @@ import {
   IconX,
 } from "@tabler/icons-react";
 import { reorderAgentPins, setAgentPinned } from "../api/agents";
-import { backendLabel, useBackendCatalog } from "../hooks/useBackendCatalog";
+import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
 import { connectorInstallations } from "../lib/connectorInstallations";
 import { selectSession } from "../lib/selectSession";
 import { ArchiveDeadline, postArchive } from "../lib/sessionArchive";
@@ -97,7 +97,10 @@ export function SidebarAgents() {
   const creation = useRef<(() => void) | null>(null);
   const credentials = useSessionStore((s) => s.credentials);
   const backendRead = useBackendCatalog();
-  const discoveredBackends = backendRead.status === "ready" ? backendRead.catalog.available : [];
+  const engineCatalog = backendRead.status === "ready" ? backendRead.catalog : undefined;
+  const discoveredBackends = engineCatalog?.available ?? [];
+  const selectableBackends = engineCatalog?.supported.filter((kind) =>
+    discoveredBackends.includes(kind) || usesHostNativeSignIn(kind, engineCatalog)) ?? [];
 
   const headers = { Authorization: `Bearer ${token}` };
 
@@ -440,6 +443,7 @@ export function SidebarAgents() {
     const isExpanded = expanded.has(a.id);
     const isSessionForm = formAgentId === a.id;
     const effectiveEngine = formBackend || a.backend;
+    const hostNative = usesHostNativeSignIn(effectiveEngine, engineCatalog);
     const agentCredentialId = effectiveEngine === a.backend ? a.credential_id : null;
     const selectedCredential = isSessionForm && formCredentialId
       ? credentials.find((credential) => credential.id === formCredentialId) : undefined;
@@ -627,12 +631,15 @@ export function SidebarAgents() {
                     >
                       <option value="">Agent default ({backendLabel(a.backend)}{backendRead.status === "ready"
                         && !discoveredBackends.includes(a.backend) ? ", CLI not detected" : ""})</option>
-                      {discoveredBackends.map((backend) => (
-                        <option key={backend} value={backend}>{backendLabel(backend)}</option>
+                      {selectableBackends.map((backend) => (
+                        <option key={backend} value={backend}>
+                          {backendLabel(backend, engineCatalog)}{discoveredBackends.includes(backend) ? "" : " (CLI not detected)"}
+                        </option>
                       ))}
                     </select>
                     <BackendCatalogStatus read={backendRead} />
-                    {(agentCredentialId || effectiveEngine !== a.backend || formCredentialId || credentialOptions.length > 0) && (
+                    {hostNative && <p className="text-xs text-muted-foreground">{hostNativeSignIn}</p>}
+                    {!hostNative && (agentCredentialId || effectiveEngine !== a.backend || formCredentialId || credentialOptions.length > 0) && (
                       <select
                         className="session-credential-select rounded-md border border-gray-400 bg-card px-2 py-1 text-[11.5px] text-gray-900 outline-none focus:border-primary"
                         value={formCredentialId}

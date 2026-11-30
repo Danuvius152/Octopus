@@ -34,6 +34,10 @@ class CredentialsMixin(DatabaseBase):
         self, tx: Transaction, user_id: str | None, credential_id: str | None, backend: str,
         *, use: CredentialUse | None = None,
     ) -> None:
+        if credential_id is not None:
+            from ..credential_bindings import require_storable_credential
+
+            require_storable_credential(backend)
         if credential_id:
             credential = await self._get_credential(tx, credential_id, user_id)
             if (credential is None or credential.get("user_id") != user_id
@@ -70,6 +74,9 @@ class CredentialsMixin(DatabaseBase):
         self, tx: Transaction, credential_id: str, backend: str, label: str, auth_type: str,
         secret_encrypted: str, created_at: str, user_id: str | None, token_expires_at: str | None = None,
     ) -> None:
+        from ..credential_bindings import require_storable_credential
+
+        require_storable_credential(backend)
         await tx.execute(
             "INSERT INTO backend_credentials "
             "(id, backend, label, auth_type, created_at, "
@@ -148,6 +155,9 @@ class CredentialsMixin(DatabaseBase):
         during that await must not turn a validated target into an unscoped
         write. None here names the install owner, not an unfiltered query.
         """
+        from ..credential_bindings import require_storable_credential
+
+        require_storable_credential(backend)
         async with self.transaction(write=True) as tx:
             if not await owner_is_available(tx, user_id):
                 return None

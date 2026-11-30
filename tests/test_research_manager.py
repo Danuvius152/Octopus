@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from server.database import Database
-from server.harness import Harness, get_harness
+from server.harness import Harness, OneshotAdapter, get_harness
 from server.harness.launch_limits import LaunchConfigurationError
 from server.harness.registry import _REGISTRY
 from server.research import manager as rm_mod
@@ -30,6 +30,7 @@ from server.research.manager import ResearchManager
 from server.research.orchestrator import ResearchProgress, ResearchReport
 from server.session_manager import SessionManager
 from tests.accounts import create_account
+from tests.harness_profiles import oneshot_with_builder
 from tests.submission import accepted_receipt
 
 
@@ -154,7 +155,7 @@ async def test_oversized_configuration_finishes_research_and_releases_owner(rm, 
         validate_launch([sys.executable, "x" * 150000], {})
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
     monkeypatch.setitem(_REGISTRY, session.backend, Harness(replace(profile,
-        build_turn_argv=oversized_turn, build_oneshot_argv=oversized_oneshot, activity_observer=None)))
+        build_turn_argv=oversized_turn, oneshot=oneshot_with_builder(profile, oversized_oneshot), activity_observer=None)))
     job = await rm.start(session.id, "A refused research configuration")
     await rm._task(job["id"])
     row = await db.get_research_job(job["id"])
@@ -1409,18 +1410,20 @@ async def test_start_completes_and_injects_report(rm, mgr, db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_start_rejects_backend_without_web(rm, mgr, db, monkeypatch):
+@pytest.mark.parametrize("missing", ["web", "strict text"])
+async def test_start_requires_web_and_strict_text(rm, mgr, db, monkeypatch, missing):
     session = await _session(mgr, db)
+    profile = get_harness(session.backend).profile
+    if missing == "web":
+        profile = replace(profile, web=None)
+    else:
+        profile = replace(profile, oneshot=OneshotAdapter("permission_denied_headless", lambda *_: ([], {}), str))
 
-    class _NoWeb:
-        class profile:
-            web = None
-            credential_style = "env_secret"
-
-    monkeypatch.setattr(rm_mod, "get_harness", lambda _b: _NoWeb())
+    monkeypatch.setattr(rm_mod, "get_harness", lambda _b: Harness(profile))
     with pytest.raises(rm_mod.ResearchError) as ei:
         await rm.start(session.id, "q")
     assert ei.value.status_code == 409
+    assert await db.list_research_jobs_for_session(session.id) == []
 
 
 @pytest.mark.asyncio
@@ -1684,7 +1687,8 @@ async def test_queued_research_passes_original_choices_to_every_leaf(
         return await spawn(*args, **kwargs)
 
     def reason_argv(context):
-        argv, kwargs = native.build_oneshot_argv(context)
+        assert native.oneshot is not None
+        argv, kwargs = native.oneshot.build_argv(context, None)
         rendered.append(("reason", context, argv, kwargs["env"]))
         return [sys.executable, "-c", 'print(\'["one angle"]\')'], {"cwd": context.working_dir}
 
@@ -1700,8 +1704,9 @@ async def test_queued_research_passes_original_choices_to_every_leaf(
         program = "\n".join(f"print({json.dumps(json.dumps(record))}, flush=True)" for record in records)
         return [sys.executable, "-c", program], {"cwd": context.working_dir}
 
-    profile = process_profile(web_native, binary=sys.executable, build_oneshot_argv=reason_argv, build_turn_argv=web_argv,
-        parse_oneshot_stdout=lambda output: output, activity_observer=None, prepare_resume=None,
+    profile = process_profile(web_native, binary=sys.executable,
+        oneshot=OneshotAdapter.strict(reason_argv, str), build_turn_argv=web_argv,
+        activity_observer=None, prepare_resume=None,
         select_transport=(lambda profile, transport: profile) if backend == "codex" else None)
     monkeypatch.setitem(_REGISTRY, backend, Harness(profile))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
@@ -1769,13 +1774,12 @@ def _blocking_research_cli(monkeypatch, tmp_path: Path, *, stage: str) -> Path:
     profile = replace(
         original,
         binary=sys.executable,
-        build_oneshot_argv=lambda ctx: (
+        oneshot=OneshotAdapter.strict(lambda ctx: (
             [sys.executable, "-c", block, str(pid_file)]
             if stage == "reason"
             else [sys.executable, "-c", 'print(\'["one angle"]\')'],
             {"cwd": ctx.working_dir},
-        ),
-        parse_oneshot_stdout=lambda output: output,
+        ), lambda output: output),
         build_turn_argv=lambda ctx: (
             [sys.executable, "-c", block, str(pid_file)],
             {"cwd": ctx.working_dir},
@@ -1789,10 +1793,9 @@ def _completed_research_cli(monkeypatch) -> None:
     original = get_harness("claude-code").profile
     profile = replace(
         original, binary=sys.executable,
-        build_oneshot_argv=lambda ctx: (
+        oneshot=OneshotAdapter.strict(lambda ctx: (
             [sys.executable, "-c", 'print(\'["one angle"]\')'], {"cwd": ctx.working_dir},
-        ),
-        parse_oneshot_stdout=lambda output: output,
+        ), lambda output: output),
         build_turn_argv=lambda ctx: (
             [sys.executable, "-c", 'print(\'{"type":"result","subtype":"success","result":"[]"}\')'],
             {"cwd": ctx.working_dir},
@@ -1898,7 +1901,7 @@ async def test_unknown_pipeline_failure_after_scratch_keeps_its_original_owner(r
         raise failure
 
     harness = get_harness(session.backend)
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, build_oneshot_argv=refuse_oneshot))
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, oneshot=oneshot_with_builder(harness.profile, refuse_oneshot)))
     job = await rm.start(session.id, "Do not reinterpret an unknown pipeline failure as preparation")
     with pytest.raises(error_type) as error:
         await asyncio.wait_for(rm.wait_for_idle(), 3)
@@ -2246,11 +2249,10 @@ async def test_research_shutdown_joins_every_parallel_web_cli_retirement(
 
     profile = replace(
         original, binary=sys.executable,
-        build_oneshot_argv=lambda context: (
+        oneshot=OneshotAdapter.strict(lambda context: (
             [sys.executable, "-c", 'print(\'["fast", "slow"]\')'],
             {"cwd": context.working_dir},
-        ),
-        parse_oneshot_stdout=lambda output: output,
+        ), lambda output: output),
         build_turn_argv=web_argv,
     )
     monkeypatch.setitem(_REGISTRY, "claude-code", Harness(profile))

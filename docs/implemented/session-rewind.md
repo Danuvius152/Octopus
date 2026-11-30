@@ -5,13 +5,13 @@
 <a id="31-the-harness-contract"></a>
 ## The harness contract
 
-The session saga owns rewind's history-replay policy for both Claude and Codex.
+The session saga owns rewind's history-replay policy for Claude, Codex and Antigravity.
 `can_fork` declares that the backend supports the retained product history in
 the first user input, followed by native resume of the new session. Rewind has
-no provider-specific native-preparation hook: neither supported backend can
-prepare a native prefix at an arbitrary product-message boundary. A full-session
-[/fork](session-fork.md) instead uses Harness to copy existing native history
-when available, retaining its artifact and cleanup collaborators.
+no provider-specific native-preparation hook at an arbitrary product-message
+boundary. A full-session [/fork](session-fork.md) uses Harness to copy existing
+native history where the backend supplies a copy strategy. Antigravity uses
+product replay for both operations.
 
 <a id="35-channel-discipline"></a>
 ## Channel discipline
@@ -128,10 +128,10 @@ shortened, summarized or removed to fit. Claude retains stream-JSON and its
 ordinary spill-file representation; preparation creates no spill file and
 does not apply the Codex frame ceiling to Claude's stdin prompt.
 
-For a backend with a single-frame ceiling, rewind preparation includes at least
-4096 encoded bytes for new input beyond the retained prefix, wrapper and known
-envelope. The editable prefill is not the user's future input. Each independent
-RPC is checked separately. A ready child proves the copy completed and the
+For a backend with a single-frame ceiling, rewind and full-copy forks with a
+known replay strategy reserve at least 4096 encoded bytes for new input beyond
+the retained prefix, wrapper and known envelope. Each independent RPC is
+checked separately. A ready child proves the copy completed and the
 known plan with this reserve passed; unresolved native defaults, including
 cwd-dependent configuration layers, remain conditional. Minimum-width unknown
 fields can rule out a known oversize plan, but cannot certify that resolving
@@ -148,6 +148,18 @@ the model read its full contents. ACK, init, a context sample or a result alone
 does not establish installation. This avoids relying on synthesized native
 transcripts, which failed the original Claude experiments, and does not promise
 the parent's native prefix cache.
+
+Antigravity closes business input and MCP admission when the prompts settle.
+Before publishing the result or retiring the host, it closes and loads the
+same native session through the original run. The private replay collector
+starts at the authorized `session/load` write. It matches each sent opening
+text block in order, including the MCP input challenge where present, and
+requires an assistant-side boundary and a paired response with the same
+session ID. Known replay frames remain subject to structural checks through the
+paired response. The collector publishes no replay events. Stop or an expired
+deadline before SQLite submits the commit preserves the replay marker and the
+already registered native session ID. A failed load preserves its RPC diagnostic
+and leaves subsequent input blocked.
 
 The original-input transaction records the observation and continuation identity,
 clears `fork_needs_replay` and retires ephemeral replay/prefill metadata together.
@@ -258,6 +270,15 @@ is sufficient. Started, failed or declined patches remain disclosure only. An
 MCP result containing similar JSON supplies no attribution. Matching start/result
 observations count once. These checks do not authorize unrelated human edits or
 claim that external effects were rolled back.
+
+Antigravity attributes an explicit ACP file change to a unique start and a
+matching `completed` result from the same attempt. The structured locations
+and diff paths must agree, remain unchanged by redaction, and identify absolute
+paths without parent traversal or NUL. Reused IDs, failed or unfinished calls,
+relative paths and inferred shell writes are disclosed without Git authority.
+New paths from nonterminal ACP updates are saved against the original call for
+disclosure. They remain available even when no tool result arrives.
+ACP read, search and think calls are excluded from side-effect disclosure.
 
 The operation stashes before restoring attributable files and records its outcome
 in `fork_revert_record`. Each snapshot has a unique marker. The operation finds

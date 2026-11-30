@@ -31,17 +31,17 @@ async def test_necessary_handoff_reclaims_only_queued_previews_when_needed(monke
               event("text_delta", "q" * 100, "leaf")]
     try:
         for value in values:
-            await run._emit(value)
+            await run.emit_event(value)
             assert_accounted(run)
         # The necessary event that already fits did not opportunistically
         # erase previews. Incoming preview must never concatenate or fail.
         assert [value for value, _ in run._event_queue] == values
-        await run._emit(event("text_delta", "discard" * 100))
+        await run.emit_event(event("text_delta", "discard" * 100))
         assert [value for value, _ in run._event_queue] == values
         assert run.collection_error is None
         assert_accounted(run)
         required = event("text", "c" * 100, "root")
-        await run._emit(required)
+        await run.emit_event(required)
         assert_accounted(run)
         stream = run.stream()
         observed = [await anext(stream) for _ in range(3)]
@@ -59,11 +59,11 @@ async def test_single_oversized_preview_yields_to_a_legal_oversized_necessary_fa
     monkeypatch.setattr(run_module, "_EVENT_BUFFER_BYTES", 1024)
     run = get_harness("codex").create_run()
     try:
-        await run._emit(event("text_delta", "discard" * 1000))
+        await run.emit_event(event("text_delta", "discard" * 1000))
         assert not run._event_queue and run._event_bytes == 0 and run.collection_error is None
         required = event("text", "complete" * 1000)
         required.raw = {"retained": "诊断😀" * 1000}
-        await run._emit(required)
+        await run.emit_event(required)
         assert_accounted(run)
         assert run._event_bytes > 1024 and run.collection_error is None
         stream = run.stream()
@@ -84,8 +84,8 @@ async def test_reclaiming_previews_cannot_hide_a_genuine_necessary_overflow(monk
     run = get_harness("codex").create_run()
     try:
         for value in (first, preview, second):
-            await run._emit(value)
-        await run._emit(event("text", "necessary" * 1000))
+            await run.emit_event(value)
+        await run.emit_event(event("text", "necessary" * 1000))
         assert run.collection_error.error_code == "native_output_overflow"
         assert [value for value, _ in run._event_queue] == [first, second]
         assert_accounted(run)

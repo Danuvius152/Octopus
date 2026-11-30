@@ -7,7 +7,7 @@ import pytest
 from server.database import Database
 from server.sessions import SessionManager
 from server.sessions.client_submissions import submit_client_message
-from server.submission_models import NativeInputEvidence
+from server.submission_models import CodexNativeInputEvidence
 from tests.accounts import create_account
 from tests.fake_run import capture_model_runs
 from tests.session_runtime import wait_dispatch_idle
@@ -71,7 +71,7 @@ async def test_fork_copy_installs_the_verified_input_projection(tmp_path):
         await db.admit_client_submission(parent.id, "original", "digest", "request",
             payload={"content": "你好", "attachment_ids": [], "order": 1}, receipt={"accepted": True})
         await db.claim_client_submission(parent.id, "request", "request", "generation")
-        await db.record_native_input(parent.id, "request", NativeInputEvidence(
+        await db.record_native_input(parent.id, "request", CodexNativeInputEvidence(
             input_id="request", attempt_id="attempt"))
         await db.append_message(session_id=parent.id, seq=0, role="user", type="text", content="你好",
             tool_input={"request_context": {"request_id": "request"}})
@@ -81,7 +81,7 @@ async def test_fork_copy_installs_the_verified_input_projection(tmp_path):
         assert projected["native_inputs"][0]["state"] == "not_sent"
 
         # Late original evidence must not change an already verified payload.
-        await db.record_native_input(parent.id, "request", NativeInputEvidence(
+        await db.record_native_input(parent.id, "request", CodexNativeInputEvidence(
             input_id="request", attempt_id="attempt", thread_id="native", rpc_id="rpc", state="unknown"))
         await db.create_fork_session(fork_id="fork", name="Fork", working_dir=str(tmp_path),
             created_at="2026-11-10T00:00:00Z", parent_id=parent.id, backend="codex",

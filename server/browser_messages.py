@@ -163,6 +163,10 @@ def record_view(message: MessageContent) -> MessageContent:
 
 
 def message_view(session_id: str, message: MessageContent) -> BrowserMessageContent:
+    if message.type == "tool_progress":
+        # Keep the sequence for paging and the type for chat filtering. The
+        # browser has no display or detail entry point for this observation.
+        return BrowserMessageContent(role=message.role, type=message.type, seq=message.seq, body_state="inline")
     message = record_view(message)
     source = message.model_dump(mode="json")
     values = dict(source)
@@ -302,6 +306,7 @@ def _event_view(event: dict[str, Any]) -> dict[str, Any]:
         return result
     shapes = {
         "assistant_text": (MessageRole.assistant, "text", "content", "tool_input"),
+        "assistant_thinking": (MessageRole.assistant, "thinking", "content", "tool_input"),
         "user_message": (MessageRole.user, "text", "content", "tool_input"),
         "steered": (MessageRole.user, "text", "content", "tool_input"),
         "tool_use": (MessageRole.assistant, "tool_use", "content", "input"),

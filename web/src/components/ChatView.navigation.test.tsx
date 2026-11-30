@@ -35,6 +35,19 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); useSessionStore.getState().setToken(""); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+it.each([
+  { backend: "antigravity-cli", archived: false, canObserve: false },
+  { backend: "antigravity-cli", archived: true, canObserve: false },
+  { backend: "codex", archived: false, canObserve: true },
+  { backend: "claude-code", archived: true, canObserve: true },
+] as const)("uses the context capability for $backend with archived=$archived", async ({ backend, archived, canObserve }) => {
+  const session = { ...a, backend, archived, can_observe_context: canObserve };
+  server().setRows([session]);
+  useSessionStore.setState({ sessions: archived ? [] : [session], archivedSessions: archived ? [session] : [] });
+  await act(async () => { mount(); });
+  expect(!!screen.queryByRole("button", { name: /context remaining/i })).toBe(canObserve);
+});
+
 it.each(["application", "schedules"] as const)("archive broadcasts preserve %s foreground and existing successor content", async (mainView) => {
   const api = server();
   api.setRows([b, child, { ...a, archived: true }]);

@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import aiosqlite
 
@@ -36,11 +36,16 @@ from .applications import (
 )
 from .base import DatabaseBase
 from .client_submissions import (
+    _BATCH_NOT_REPLACED,
+    ACP_INLINE_STEER,
+    ACP_INLINE_TERMINAL_STATE,
     INDEPENDENT_HUMAN_INPUT,
+    ClientSubmissionsMixin,
     _withdraw_unsent_handoff,
     ticket_review_stage,
 )
 from .transaction import Transaction
+from .users import owner_is_available
 
 if TYPE_CHECKING:
     from ..knowledge import AdmittedRequest
@@ -48,6 +53,10 @@ if TYPE_CHECKING:
 
 class TicketReviewAdmissionClosed(ValueError):
     """The formal review's ticket has changed or no longer accepts reviews."""
+
+
+class TicketHandoffActivationClosed(ValueError):
+    """The validated proposal lost its authorization before the native detach."""
 
 
 class MessageExportError(ValueError):
@@ -58,6 +67,13 @@ class SessionImportContentError(ValueError):
     """A prepared transcript cannot be represented as stored JSON and numbers."""
 
 
+@dataclass(frozen=True)
+class TerminalCommit:
+    restored_history: str | None
+    content: Any
+    ticket_batch_id: str | None
+
+
 _HANDOFF_INPUT = ("role='user' AND type='text' AND CASE WHEN json_valid(tool_input) "
                   "THEN json_extract(tool_input,'$.request_context.source')='handoff' "
                   "AND json_extract(tool_input,'$.handoff_withdrawn') IS NOT 1 ELSE 0 END "
@@ -66,12 +82,13 @@ _HANDOFF_INPUT = ("role='user' AND type='text' AND CASE WHEN json_valid(tool_inp
                   "AND h.request_id=CASE WHEN json_valid(messages.tool_input) "
                   "THEN json_extract(messages.tool_input,'$.request_context.request_id') END "
                   "AND h.execution_state='running' AND h.delivery_state='none' "
-                  "AND json_extract(h.payload,'$.fresh_native_id') IS NULL)")
+                  "AND json_extract(h.payload,'$.fresh_native_id') IS NULL "
+                  "AND json_extract(h.payload,'$.handoff_start') IS NULL)")
 
 _MESSAGE_COLUMNS = (
     "seq, role, type, content, tool_name, tool_input, tool_use_id, "
     "is_error, session_id_ref, cost, attachments, git_head, "
-    "git_status_clean, created_at, runtime_metadata, git_ignored_baseline"
+    "git_status_clean, created_at, runtime_metadata, git_ignored_baseline, terminal_request_id"
 )
 
 _INSERT_MESSAGE = (
@@ -175,10 +192,22 @@ def _decode_session(row: Any) -> dict[str, Any]:
     return result
 
 
+def transcript_result_content(message_type: str, content: Any, terminal_request_id: str | None = None) -> Any:
+    """Expose a ticket supplement only from an Owner-bound terminal."""
+    if (message_type == "result" and isinstance(content, dict) and "ticket_supplement" in content
+            and (terminal_request_id is None or content.get("request_id") != terminal_request_id)):
+        return {key: value for key, value in content.items() if key != "ticket_supplement"}
+    return content
+
+
 def _decode_message(row: Any) -> dict[str, Any]:
+    runtime_metadata = json.loads(row[14]) if row[14] else None
+    if isinstance(runtime_metadata, dict) and "compact_copy_request_id" in runtime_metadata:
+        runtime_metadata.pop("compact_copy_request_id")
+        runtime_metadata = runtime_metadata or None
     return {
         "seq": row[0], "role": row[1], "type": row[2],
-        "content": json.loads(row[3]) if row[3] is not None else None,
+        "content": transcript_result_content(row[2], json.loads(row[3]) if row[3] is not None else None, row[16]),
         "tool_name": row[4],
         "tool_input": json.loads(row[5]) if row[5] is not None else None,
         "tool_use_id": row[6],
@@ -188,7 +217,7 @@ def _decode_message(row: Any) -> dict[str, Any]:
         "git_head": row[11],
         "git_status_clean": bool(row[12]) if row[12] is not None else None,
         "created_at": row[13],
-        "runtime_metadata": json.loads(row[14]) if row[14] else None,
+        "runtime_metadata": runtime_metadata,
         "git_ignored_baseline": row[15],
     }
 
@@ -212,15 +241,22 @@ class ForkMessageSnapshot:
 
 async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int) -> ForkMessageSnapshot:
     # Keep chain-copy provenance when this parent has no original submission.
+    # Record which Compact terminals require proof independently of the tool input.
     rows = await tx.fetch_all(
         "SELECT m.seq,m.role,m.type,m.content,m.tool_name,CASE WHEN i.request_id IS NULL THEN m.tool_input "
+        "WHEN m.type='result' THEN json_set(COALESCE(m.tool_input,'{}'),'$.copied_compact',json_object("
+        "'request_id',i.request_id,'source_session_id',m.session_id,'native_inputs',json(i.native_inputs))) "
         "ELSE json_set(COALESCE(m.tool_input,'{}'),'$.copied_input',json_object("
         "'request_id',i.request_id,'source_session_id',m.session_id,'execution_owner',i.execution_owner,"
         "'delivery_state',i.delivery_state,'native_inputs',json(i.native_inputs))) END,"
         "m.tool_use_id,m.is_error,m.session_id_ref,m.cost,m.attachments,m.git_head,m.git_status_clean,"
-        "m.created_at,m.runtime_metadata,m.git_ignored_baseline,m.terminal_request_id FROM messages m "
-        "LEFT JOIN client_submissions i ON i.session_id=m.session_id AND m.role='user' AND m.type='text' "
-        "AND i.request_id=json_extract(m.tool_input,'$.request_context.request_id') "
+        "m.created_at,CASE WHEN m.type='result' AND i.request_id IS NOT NULL "
+        "THEN json_set(COALESCE(m.runtime_metadata,'{}'),'$.compact_copy_request_id',i.request_id) "
+        "ELSE m.runtime_metadata END,m.git_ignored_baseline,m.terminal_request_id FROM messages m "
+        "LEFT JOIN client_submissions i ON i.session_id=m.session_id AND i.request_id=CASE "
+        "WHEN m.role='user' AND m.type='text' THEN json_extract(m.tool_input,'$.request_context.request_id') "
+        "WHEN m.role='system' AND m.type='result' THEN m.terminal_request_id END "
+        "AND (m.type='text' OR json_extract(i.payload,'$.operation.kind')='compact') "
         "WHERE m.session_id=? AND m.seq<=? ORDER BY m.seq", (parent_id, after_seq))
     return ForkMessageSnapshot(parent_id, after_seq, tuple(tuple(row) for row in rows))
 
@@ -371,6 +407,27 @@ class SessionsMixin(DatabaseBase):
             if row is None:
                 raise ValueError("Session no longer exists")
             return row[0]
+
+    async def get_acp_resume(self, session_id: str) -> tuple[str | None, bool]:
+        """Check the same committed ACP history for earlier possibly active input."""
+        async with self.transaction(write=False) as tx:
+            row = await tx.fetch_one("SELECT claude_session_id FROM sessions WHERE id=?", (session_id,))
+            if row is None:
+                raise ValueError("Session no longer exists")
+            native_id = row[0]
+            unsafe = native_id is not None and await tx.fetch_one(
+                "SELECT 1 FROM client_submissions AS i, json_each(i.native_inputs) AS n "
+                "LEFT JOIN messages AS m ON m.session_id=i.session_id "
+                "AND m.terminal_request_id=COALESCE(i.execution_owner,i.request_id) "
+                "WHERE i.session_id=? AND json_extract(n.value,'$.transport')='antigravity-acp' "
+                "AND json_extract(n.value,'$.thread_id')=? "
+                "AND (json_extract(n.value,'$.state')='unknown' "
+                "OR (json_extract(n.value,'$.state')='accepted' "
+                "AND (json_extract(n.value,'$.stop_reason') IS NOT 'end_turn' "
+                "OR json_extract(m.content,'$.status') IS NOT 'success'))) "
+                "LIMIT 1", (session_id, native_id),
+            ) is not None
+            return native_id, not unsafe
 
     async def get_session_binding(self, session_id: str) -> dict[str, Any] | None:
         """Relationship lookup for installed sessions; compare the exact owner."""
@@ -948,11 +1005,22 @@ class SessionsMixin(DatabaseBase):
     async def _begin_handoff_history(tx: Transaction, session_id: str, request_id: str) -> None:
         """The first input and its replay boundary become visible with the native detach."""
         row = await tx.fetch_one(
-            "SELECT json_extract(payload,'$.previous_native_id'),json_extract(payload,'$.handoff_backend') "
+            "SELECT json_extract(payload,'$.previous_native_id'),json_extract(payload,'$.handoff_backend'),"
+            "json_extract(payload,'$.handoff_intent.state'),json_extract(payload,'$.handoff_intent.batch_id') "
             "FROM client_submissions WHERE session_id=? AND request_id=? AND execution_state='running' "
             "AND execution_owner=request_id AND json_extract(payload,'$.source')='handoff'", (session_id, request_id))
         if row is None or not row[0]:
             raise ValueError("The handoff has no original native binding")
+        if row[2] is not None:
+            batch = await tx.fetch_one(
+                "SELECT s.user_id FROM client_submissions JOIN sessions s ON s.id=client_submissions.session_id "
+                "WHERE client_submissions.session_id=? AND request_id=? "
+                f"AND json_extract(payload,'$.ticket_batch')='registered' AND {_BATCH_NOT_REPLACED}", (session_id, row[3]),
+            )
+            if row[2] != "validated" or batch is None or not await owner_is_available(tx, batch[0]):
+                raise TicketHandoffActivationClosed("The original ticket authorization changed before handoff")
+            await tx.execute("UPDATE client_submissions SET payload=json_set(payload,'$.handoff_intent.state','activated') "
+                             "WHERE session_id=? AND request_id=?", (session_id, request_id))
         updated = await tx.execute("UPDATE sessions SET claude_session_id=NULL,context_state=NULL "
                                    "WHERE id=? AND claude_session_id=? AND backend=? AND fork_needs_replay=0",
                                    (session_id, row[0], row[1]))
@@ -991,7 +1059,9 @@ class SessionsMixin(DatabaseBase):
                 (session_id, request_id))
             return original is not None and original[0] >= boundary[0]
 
-    async def record_terminal(self, *, request_id: str, restore_unsent_handoff: bool = False, **message: Any) -> str | None:
+    async def record_terminal(self, *, request_id: str, restore_unsent_handoff: bool = False,
+                              attempt_id: str | None = None, execution_generation: str | None = None,
+                              **message: Any) -> TerminalCommit:
         """Record one chosen outcome under its unique request identity."""
         async with self.transaction(write=True) as tx:
             session_id = message["session_id"]
@@ -1002,6 +1072,22 @@ class SessionsMixin(DatabaseBase):
                 (session_id, request_id),
             )
             row = await cursor.fetchone()
+            content = message.get("content")
+            instruction = await cast(ClientSubmissionsMixin, self).settle_ticket_instruction(
+                tx, session_id, request_id, status=content.get("status") if isinstance(content, dict) else None,
+                attempt_id=attempt_id, generation=execution_generation, committed=row is not None,
+            )
+            if instruction is not None and instruction.supplement is not None:
+                status = instruction.supplement.status
+                if not isinstance(content, dict) or content.get("ticket_supplement") not in (None, status):
+                    raise ValueError("terminal record conflict")
+                content = message["content"] = {**content, "ticket_supplement": status}
+                message["tool_input"] = {
+                    **(message.get("tool_input") or {}),
+                    "ticket_supplement_receipt": instruction.supplement.model_dump(),
+                }
+            elif isinstance(content, dict) and content.get("ticket_supplement") is not None:
+                raise ValueError("terminal record conflict")
             expected = (
                 message["seq"], message["role"], message["type"],
                 message.get("content"), message["created_at"],
@@ -1030,7 +1116,15 @@ class SessionsMixin(DatabaseBase):
                 "AND (execution_owner IS NULL OR execution_owner=?)",
                 (request_id, message["created_at"], session_id, request_id, request_id),
             )
-            return restored_history
+            await tx.execute(
+                f"UPDATE client_submissions AS i SET execution_state={ACP_INLINE_TERMINAL_STATE},"
+                "reason_code=CASE WHEN delivery_state='unknown' THEN reason_code ELSE NULL END,"
+                "state_version=state_version+1,updated_at=? WHERE session_id=? AND execution_owner=? "
+                f"AND execution_state IN ('running','unknown') AND {ACP_INLINE_STEER} "
+                f"AND execution_state!={ACP_INLINE_TERMINAL_STATE}",
+                (message["created_at"], session_id, request_id),
+            )
+            return TerminalCommit(restored_history, content, instruction.batch_id if instruction is not None else None)
 
     async def get_session_owner(self, session_id: str) -> str | None:
         """Resolve an event's owner even after its session leaves the live map."""

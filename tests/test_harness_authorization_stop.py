@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -18,12 +20,15 @@ from server.harness import (
     EventParser,
     Harness,
     HarnessEvent,
+    OneshotAdapter,
     ParseOutput,
     RunConfig,
     RuntimeProfile,
     get_harness,
 )
 from server.harness.driver import ArgvDriver
+from server.harness.events import HarnessDeadlineExceeded
+from server.mcp_identity import close_work
 from server.session_manager import session_manager
 from server.workspace import paths_for
 from tests import test_live_account_authorization as live_authorization
@@ -83,10 +88,99 @@ def _profile(model: Path, marker: Path, observer: _Observer) -> RuntimeProfile:
             {"cwd": context.working_dir},
         ),
         new_event_parser=_Parser,
-        build_oneshot_argv=lambda context: ([sys.executable], {}),
-        parse_oneshot_stdout=lambda stdout: stdout,
+        oneshot=OneshotAdapter.strict(lambda context: ([sys.executable], {}), lambda stdout: stdout),
         activity_observer=lambda *args, **kwargs: observer,
     )
+
+
+@pytest.mark.parametrize("invalidated_by", ["revocation", "deadline", "work", "stop"])
+async def test_waiting_work_control_cannot_write_after_authority_expires(tmp_path, invalidated_by):
+    class ControlDriver(ArgvDriver):
+        input_in_argv = False
+
+        async def start_input(self, io, context):
+            pass
+
+        async def interrupt(self, io):
+            await io.write_control(b"cleanup\n")
+
+    marker = tmp_path / "frames"
+    model = tmp_path / "model.py"
+    model.write_text(
+        "import sys\n"
+        "with open(sys.argv[1], 'w') as frames:\n"
+        "    for frame in sys.stdin:\n"
+        "        frames.write(frame)\n"
+        "        frames.flush()\n"
+        "        if frame == 'cleanup\\n':\n"
+        "            print('{\"type\":\"result\"}', flush=True)\n"
+        "            break\n"
+    )
+    entered, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    running = revoked = False
+    authorizations = 0
+
+    async def authorize():
+        nonlocal authorizations
+        if not running:
+            return
+        authorizations += 1
+        if authorizations == 1:
+            entered.set()
+            await release.wait()
+        if revoked:
+            raise ValueError("Authorization revoked")
+
+    work_id = uuid4().hex
+    run = Harness(replace(_profile(model, marker, _Observer()), new_driver=ControlDriver)).create_run(
+        RunConfig(authorize_spawn=authorize, work_id=work_id),
+    )
+    history = []
+
+    async def record_history(identity, may_have_run):
+        history.append((identity, may_have_run))
+
+    async def queue_work():
+        queued.set()
+        await run.write_authorized_control(b"queued work\n")
+
+    run.bind_input_history_recorder(record_history)
+    tasks = []
+    try:
+        await run.start("prompt", str(tmp_path))
+        running = True
+        write_work_control = run.write_authorized_control
+        tasks.append(asyncio.create_task(write_work_control(b"first work\n")))
+        await asyncio.wait_for(entered.wait(), 2)
+        tasks.append(asyncio.create_task(queue_work()))
+        await asyncio.wait_for(queued.wait(), 2)
+        assert authorizations == 1
+        if invalidated_by == "revocation":
+            revoked = True
+            expected_error = ValueError
+        elif invalidated_by == "deadline":
+            run.bind_turn_deadline(time.monotonic() - 1)
+            expected_error = HarnessDeadlineExceeded
+        else:
+            if invalidated_by == "work":
+                close_work(work_id)
+            else:
+                run.retire("user_stop")
+            expected_error = RuntimeError
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+        assert all(isinstance(result, expected_error) for result in results)
+
+        if invalidated_by != "stop":
+            await run.write_control(b"cleanup\n")
+        await run.stop()
+        assert marker.read_text() == "cleanup\n"
+        assert not run.input_may_have_run
+        assert all(not may_have_run for _, may_have_run in history)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await run.stop()
 
 
 @pytest.mark.parametrize("cancellation", ["stop", "start-waiter", "authorization"])
@@ -217,10 +311,10 @@ async def test_spawn_authorization_reads_account_and_credential_as_one_view(acco
         return row
 
     @asynccontextmanager
-    async def observe_transaction(*, write):
+    async def observe_transaction(*, write, **kwargs):
         if write and asyncio.current_task() is disable_task:
             write_requested.set()
-        async with transaction(write=write) as tx:
+        async with transaction(write=write, **kwargs) as tx:
             yield tx
 
     async def observe_spawn(*argv, **kwargs):

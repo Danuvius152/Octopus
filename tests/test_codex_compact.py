@@ -7,15 +7,25 @@ from contextlib import closing
 
 import pytest
 
+from server.config import settings
 from server.db.schema import CURRENT_VERSION
+from server.harness.codex_app_server import AppServerDriver
 from server.routers.sessions import get_session, get_submission_status, submit_input
 from server.sessions import SessionManager
 from server.sessions.client_submissions import submit_client_message
-from server.storage_verification import verify_main
+from server.storage_verification import verify_main, verify_main_layout_and_facts
 from server.submission_models import ClientSubmissionRequest
-from tests.native_app_server import ROOT, inject, until, wire_frames
+from tests.native_app_server import (
+    ROOT,
+    inject,
+    item,
+    start_output,
+    terminal,
+    until,
+    wire_frames,
+)
 from tests.native_app_server import native_runtime as native_runtime
-from tests.session_api import session_client, session_socket
+from tests.session_api import session_client, session_socket, session_socket_events
 from tests.session_runtime import wait_dispatch_idle
 
 
@@ -87,6 +97,17 @@ async def test_ack_is_not_completion_and_second_identity_is_not_accepted(native_
     assert status["outcome"]["status"] == "interrupted"
     assert status["outcome"]["compact"]["effect"] == "unknown"
     assert not status["execution"]["recoverable_input"]
+    with closing(sqlite3.connect(tmp_path / "product.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+        for status, effect, item_ids in (("interrupted", "applied", []),
+                                         ("interrupted", "applied", ["invented-item"]),
+                                         ("success", "not_applied", [])):
+            reader.execute("UPDATE messages SET content=json_set(content, '$.status', ?, '$.compact.effect', ?, "
+                           "'$.compact.item_ids', json(?)) WHERE terminal_request_id=?",
+                           (status, effect, json.dumps(item_ids), accepted["request_id"]))
+            with pytest.raises(RuntimeError, match="invalid current compact result"):
+                verify_main(reader)
+            reader.rollback()
 
 
 async def test_archive_after_compact_ack_preserves_original_unknown_effect(native_runtime, tmp_path):
@@ -128,11 +149,88 @@ async def test_native_compact_failure_never_replays_or_claims_noop(native_runtim
     status = await get_submission_status(manager, session.id, "original", user_id=session.user_id)
     assert status["outcome"]["status"] == "failed"
     assert status["outcome"]["compact"]["effect"] == "unknown"
+    if failure == "no_effect":
+        assert status["outcome"]["code"] == "compact_unconfirmed"
     assert status["execution"]["state"] in {"done", "unknown"}
     assert len(starts) == 2 and len((tmp_path / "native-compacts.jsonl").read_text().splitlines()) == 1
     assert not any(status["outcome"]["recovery"].values())
     state = (await get_session(manager, session.id, user_id=session.user_id)).context_state
     assert state.validity == "stale"
+
+
+@pytest.mark.parametrize(("mode_name", "expected_status"), [
+    ("no_effect", "success"), ("native_failed", "failed"), ("disconnect", "failed"),
+    ("stop", "interrupted"), ("timeout", "failed"),
+])
+async def test_confirmed_command_does_not_determine_effect_or_override_terminal(
+    native_runtime, tmp_path, monkeypatch, mode_name, expected_status,
+):
+    manager, _, session, mode, _, _ = native_runtime
+    await start_output(native_runtime)
+    inject(tmp_path, {"method": "thread/tokenUsage/updated", "params": {
+        "threadId": ROOT, "turnId": "turn-1",
+        "tokenUsage": {"last": {"totalTokens": 250}, "modelContextWindow": 1000},
+    }}, item(ROOT, "turn-1", "final", "Done"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    before = (await get_session(manager, session.id, user_id=session.user_id)).context_state
+    assert before.validity == "valid"
+    observe_compact = AppServerDriver.compact_result.fget
+
+    def observe_completed_command(driver):
+        original = observe_compact(driver)
+        if original.effect != "unknown":
+            return original
+        return original.model_copy(update={"command_completed": True, "command_source": "fixture"})
+
+    # Test the shared consumer at the adapter's typed evidence boundary.
+    # The existing Codex peer supplies transport, terminal and deadline behavior.
+    monkeypatch.setattr(AppServerDriver, "compact_result", property(observe_completed_command))
+    mode[0] = "compact_control" if mode_name in {"stop", "timeout"} else "compact_" + mode_name
+    if mode_name == "timeout":
+        monkeypatch.setattr(settings, "turn_max_seconds", 1)
+    async with session_socket_events(manager, session) as (_, receive):
+        receipt = await manager.start_compact(session.id, client_request_id="confirmed-command")
+        if mode_name == "stop":
+            await until(lambda: (tmp_path / "native-compacts.jsonl").exists())
+            await manager.interrupt(session.id)
+        completion = await asyncio.wait_for(receipt.wait(), 5)
+        invalidated = None
+        async with asyncio.timeout(3):
+            while True:
+                event = await receive()
+                if event.get("session_id") != session.id:
+                    continue
+                context = event.get("context_state") or {}
+                if (context.get("invalidation") or {}).get("reason") == "operation_unconfirmed":
+                    invalidated = context
+                if event["type"] == "result" and event.get("request_id") == receipt.request_id and event.get("terminal"):
+                    break
+        assert invalidated is not None, "The browser received the terminal before the context invalidation"
+        assert invalidated["validity"] == "stale" and invalidated["sample"] == before.sample.model_dump()
+    await wait_dispatch_idle(manager, session.id)
+
+    async with session_client(manager, session) as client:
+        response = await client.get(f"/api/sessions/{session.id}/submissions/confirmed-command")
+    assert response.status_code == 200, response.text
+    stored = response.json()["outcome"]
+    assert stored == event["content"] == completion.outcome.model_dump()
+    assert stored["status"] == expected_status
+    assert stored["code"] != "compact_unconfirmed"
+    if mode_name == "timeout":
+        assert stored["code"] == "turn_timeout"
+    assert stored["compact"]["effect"] == "unknown"
+    assert stored["compact"]["command_completed"] is True
+    assert stored["compact"]["command_source"] == "fixture"
+    assert stored["final_answer"] is None and not any(stored["recovery"].values())
+    assert sum(frame.get("method") == "thread/compact/start" for frame in wire_frames(tmp_path, finished=True)) == 1
+    after = (await get_session(manager, session.id, user_id=session.user_id)).context_state
+    assert after.validity == "stale" and after.invalidation.reason == "operation_unconfirmed"
+    assert after.sample == before.sample
+    if mode_name == "no_effect":
+        with closing(sqlite3.connect(tmp_path / "product.db")) as reader:
+            assert verify_main_layout_and_facts(reader) == CURRENT_VERSION
+            with pytest.raises(RuntimeError, match="invalid current compact result"):
+                verify_main(reader)
 
 
 async def test_http_and_ws_share_typed_durable_compact_without_alias_or_recovery(native_runtime, tmp_path):
@@ -341,6 +439,131 @@ async def test_effect_survives_failure_or_stop_and_app_only_observes_business_wo
         assert await database.get_application("original-app") == original_app
     finally:
         apps.shutdown()
+
+
+@pytest.mark.parametrize(("field", "malformed"), [("command_completed", '"true"'), ("command_source", "42")])
+async def test_storage_verifier_rejects_malformed_compact_command_evidence(native_runtime, tmp_path, field, malformed):
+    manager, _, session, mode, _, _ = native_runtime
+    await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    mode[0] = "compact_ack_first"
+    receipt = await manager.start_compact(session.id, client_request_id="original")
+    assert (await receipt.wait()).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+
+    with closing(sqlite3.connect(tmp_path / "product.db")) as reader:
+        raw, = reader.execute("SELECT content FROM messages WHERE terminal_request_id=?", (receipt.request_id,)).fetchone()
+        assert field not in json.loads(raw)["compact"]
+        reader.execute("UPDATE messages SET content=json_set(content, ?, json(?)) WHERE terminal_request_id=?",
+                       ("$.compact." + field, malformed, receipt.request_id))
+        assert verify_main_layout_and_facts(reader) == CURRENT_VERSION
+        with pytest.raises(RuntimeError, match="invalid current compact result"):
+            verify_main(reader)
+
+
+@pytest.mark.parametrize("assignment", [
+    "content=json_set(content,'$.operation','message')",
+    "content=json_set(content,'$.request_id','unrelated')",
+    "terminal_request_id=NULL",
+    "content=json_set(content,'$.compact.effect','unknown')",
+    "content=json_set(content,'$.compact.effect','not_applied')",
+    "tool_input=json_set(tool_input,'$.attempt_context.request_id','other-request')",
+    "tool_input=json_set(tool_input,'$.attempt_context.attempt_id','other-attempt')",
+    pytest.param("tool_input=json_set(tool_input,'$.attempt_context',printf('%s',tool_input -> '$.attempt_context'))",
+                 id="stringified-attempt-context"),
+    "content=json_set(content,'$.compact.connection_generation','other-connection')",
+    "content=json_set(content,'$.compact.thread_id','other-thread')",
+    "content=json_remove(content,'$.compact.thread_id')",
+    "content=json_set(content,'$.compact.turn_id','other-turn')",
+    "content=json_set(content,'$.compact.item_ids',json('[]'))",
+    "content=json_set(content,'$.compact.item_ids',json('[\"\"]'))",
+    "content=json_set(content,'$.compact.effect','unknown','$.compact.command_completed',json('true'))",
+    "content=json_set(content,'$.compact.command_completed',json('true'),'$.compact.command_source','invented')",
+])
+async def test_storage_verifier_checks_compact_outcome_ownership(native_runtime, tmp_path, assignment):
+    manager, _, session, mode, _, _ = native_runtime
+    await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    mode[0] = "compact_ack_first"
+    receipt = await manager.start_compact(session.id, client_request_id="original")
+    assert (await receipt.wait()).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+
+    with closing(sqlite3.connect(tmp_path / "product.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+        reader.execute(f"UPDATE messages SET {assignment} WHERE terminal_request_id=?", (receipt.request_id,))
+        with pytest.raises(RuntimeError, match="invalid current compact result"):
+            verify_main(reader)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+async def test_copied_compact_result_keeps_its_original_binding_after_source_deletion(native_runtime, tmp_path, depth):
+    manager, database, session, mode, _, _ = native_runtime
+    await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
+    await wait_dispatch_idle(manager, session.id)
+    mode[0] = "compact_ack_first"
+    receipt = await manager.start_compact(session.id, client_request_id="original")
+    assert (await receipt.wait()).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    last_seq = max(message["seq"] for message in await database.load_messages(session.id))
+    parent_id = session.id
+    for generation in range(depth):
+        fork_id = f"compact-fork-{generation}"
+        await database.create_fork_session(fork_id=fork_id, name="Compact fork", working_dir=str(tmp_path),
+            created_at=session.created_at, parent_id=parent_id, backend=session.backend, user_id=session.user_id,
+            agent_id=session.agent_id, credential_id=None, resume_id=None, fork_after_seq=last_seq)
+        if parent_id != session.id:
+            await database.delete_session(parent_id)
+        parent_id = fork_id
+    async with session_client(manager, session) as client:
+        assert (await client.delete(f"/api/sessions/{session.id}")).status_code == 204
+    assert await database.get_submission_for_request(parent_id, receipt.request_id) is None
+    with closing(sqlite3.connect(tmp_path / "product.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+        for assignment in (
+            "terminal_request_id=NULL", "content=json_set(content,'$.compact.thread_id','other-thread')",
+            "tool_input=json_set(tool_input,'$.copied_compact.native_inputs',json('[]'))",
+            "tool_input=json_remove(tool_input,'$.copied_compact')",
+            "runtime_metadata=json_remove(runtime_metadata,'$.compact_copy_request_id')",
+            "content=json_set(content,'$.compact.effect','not_applied')",
+            "terminal_request_id=NULL, tool_input=json_remove(tool_input,'$.copied_compact')",
+        ):
+            rows = reader.execute(f"UPDATE messages SET {assignment} WHERE session_id=? AND terminal_request_id=?",
+                                  (parent_id, receipt.request_id))
+            assert rows.rowcount == 1
+            with pytest.raises(RuntimeError, match="invalid current compact result"):
+                verify_main(reader)
+            reader.rollback()
+        # A prefix written before the copy proof was introduced still has its Owner terminal identity.
+        reader.execute("UPDATE messages SET runtime_metadata=NULL, tool_input=json_remove(tool_input,'$.copied_compact') "
+                       "WHERE session_id=? AND terminal_request_id=?", (parent_id, receipt.request_id))
+        assert verify_main(reader) == CURRENT_VERSION
+        reader.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.attempt_context') "
+                       "WHERE session_id=? AND terminal_request_id=?", (parent_id, receipt.request_id))
+        assert verify_main(reader) == CURRENT_VERSION
+        reader.execute("UPDATE messages SET tool_input=NULL WHERE session_id=? AND terminal_request_id=?",
+                       (parent_id, receipt.request_id))
+        assert verify_main(reader) == CURRENT_VERSION
+        reader.commit()
+        for assignment in (
+            "tool_input=json_set('{}','$.attempt_context',NULL)",
+            "tool_input=json_quote('stored tool input')",
+            "tool_input=json('[]')",
+            "runtime_metadata=json_quote('stored runtime metadata')",
+            "runtime_metadata=json('[]')",
+            "runtime_metadata=json_object('request_id',terminal_request_id)",
+        ):
+            rows = reader.execute(f"UPDATE messages SET {assignment} WHERE session_id=? AND terminal_request_id=?",
+                                  (parent_id, receipt.request_id))
+            assert rows.rowcount == 1
+            with pytest.raises(RuntimeError, match="invalid current compact result"):
+                verify_main(reader)
+            reader.rollback()
+    async with session_client(manager, session) as client:
+        history = await client.get(f"/api/sessions/{parent_id}/messages", params={"before_seq": last_seq + 1})
+        assert history.status_code == 200, history.text
+        assert any(message["type"] == "result" and message["content"].get("request_id") == receipt.request_id
+                   for message in history.json()["messages"])
 
 
 async def test_storage_verifier_rejects_withdrawn_compact_that_already_executed(native_runtime, tmp_path):

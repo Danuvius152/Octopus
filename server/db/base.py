@@ -149,11 +149,13 @@ class DatabaseBase:
         return ()
 
     @asynccontextmanager
-    async def transaction(self, *, write: bool = True, timeout: float = 5.0) -> AsyncIterator[Transaction]:
+    async def transaction(self, *, write: bool = True, timeout: float = 5.0,
+                          before_commit: Callable[[], None] | None = None) -> AsyncIterator[Transaction]:
         """Own BEGIN, SQL, cursors and commit/rollback under one total deadline.
 
         Helpers receive this transaction explicitly. A public operation cannot
         recursively enter another public operation on the same connection.
+        A before_commit guard can refuse the commit without failing storage.
         """
         self.health.require_healthy()
         if self._write_owner is asyncio.current_task():
@@ -193,9 +195,11 @@ class DatabaseBase:
                 else:
                     try:
                         await tx.finish()
-                        await tx._wait(self.conn.commit())
+                        refusal = await tx.commit(before_commit)
                     except BaseException as failure:
                         self.health.fail(failure)
+                    if refusal is not None:
+                        raise refusal
                     if tx.cancelled is not None:
                         raise tx.cancelled
         finally:

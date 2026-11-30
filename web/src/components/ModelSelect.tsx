@@ -13,6 +13,7 @@ export function ModelSelect({
   allowClear?: boolean;
 }) {
   const models = catalog?.models ?? [];
+  const candidates = catalog?.models_verified === false;
   const outsideCatalog = value && !models.some((model) => model.id === value);
   return (
     <div className="space-y-2">
@@ -25,8 +26,12 @@ export function ModelSelect({
         className="h-9 w-full rounded-lg border border-border bg-card px-3 text-sm"
       >
         <option value="">{inherited}</option>
-        {models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
-        {outsideCatalog && <option value={value}>{value}{catalog && " · outside catalog"}</option>}
+        {models.map((model) => <option key={model.id} value={model.id} disabled={candidates}>
+          {model.name}{candidates && " · verification pending"}
+        </option>)}
+        {outsideCatalog && <option value={value}>
+          {value}{candidates ? " · verification pending" : catalog && " · outside catalog"}
+        </option>}
       </select>
     </div>
   );

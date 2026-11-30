@@ -1,10 +1,11 @@
 # Octopus Architecture
 
-**Octopus is a personal agent platform.** It turns the local **Claude Code**
-and **Codex** CLIs into durable, always-on agents you reach from a browser,
-or your phone. Ordinary Claude turns use the CLI's stream-JSON protocol;
-ordinary Codex turns use `codex app-server` RPC. Authentication and provider
-billing follow the selected credential; there is no `claude-code-sdk` dependency.
+**Octopus is a personal agent platform.** It turns the local **Claude Code**,
+**Codex**, and **Antigravity** CLIs into durable, always-on agents you can reach
+from a browser or your phone. Ordinary turns use Claude's stream-JSON protocol,
+`codex app-server` RPC, or Antigravity's Agent Client Protocol (ACP). Claude and
+Codex use the selected credential for authentication and provider billing.
+Antigravity uses the CLI sign-in of the service's OS account.
 
 One install can host **multiple accounts** with account-scoped state and
 credentials for trusted same-host execution. This is not OS isolation from
@@ -49,8 +50,8 @@ and publication handoff belong to [storage](implemented/current-storage-format.m
         └───────────────┼────────────────────┘
                         │ checked process I/O and retirement
             ┌───────────┴────────────┐
-            │  claude --print …      │   or   codex app-server (RPC)
-            │  + scoped MCP tools    │        + scoped MCP tools
+            │ Claude Code stream-JSON│   Codex App Server RPC   Antigravity ACP
+            │ + scoped MCP tools     │   + scoped MCP tools    + scoped MCP tools
             └────────────────────────┘
 ```
 
@@ -129,8 +130,10 @@ Source: `session_manager.py`, `sessions/owner_runtime.py`, `sessions/turns.py`.
 `Harness` is the model-runtime boundary. `RuntimeProfile` declares capabilities
 and supplies a per-run driver; drivers interpret wire facts while `HarnessRun`
 owns processes, leases, readers, backpressure and retirement. Claude stream-JSON
-can retain a compatible host; ordinary Codex has one App Server host/root per
-attempt. The constrained Research exec leaf and tool-free text worker retain
+can retain a compatible host. Ordinary Codex has one App Server host/root per
+attempt. Antigravity runs a managed ACP process for each attempt and records
+native input delivery through the shared lifecycle. The constrained Research
+exec leaf and tool-free text worker retain
 their narrower entry points. Contract: [Harness](implemented/harness-layer.md).
 Source: `harness/harness.py`, `harness/run.py`, `harness/profile.py`.
 

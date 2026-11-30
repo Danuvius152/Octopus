@@ -27,6 +27,18 @@ test("hidden root reasoning has no chat rows while transcript sequences and chil
   expect(useSessionStore.getState().lastAppliedSeq.s).toBe(11);
 });
 
+test("tool progress stays in the saved transcript without creating a chat row", () => {
+  const messages: Message[] = [
+    { role: "assistant", type: "tool_use", seq: 1, tool_use_id: "edit" },
+    { role: "tool", type: "tool_progress", seq: 2, tool_use_id: "edit" },
+    { role: "assistant", type: "text", seq: 3, content: "Finished the turn" },
+  ];
+  applyTranscript("s", { messages, next_message_seq: 4 });
+  const stored = useSessionStore.getState().messages.s;
+  expect(stored).toEqual(messages);
+  expect(nativeChatMessages(stored).map(({ seq }) => seq)).toEqual([1, 3]);
+});
+
 test("snooze events retain their history identities across paging and replay without taking up chat rows", () => {
   const sessionId = "question-history";
   const snoozed = (seq: number, id: string): Message => ({ role: "system", type: "question_snoozed",

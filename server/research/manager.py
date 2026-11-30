@@ -35,6 +35,7 @@ from ..aio import complete_cleanup
 from ..config import settings
 from ..diagnostics import safe_diagnostic
 from ..harness import get_harness, has_backend, model_settings
+from ..harness.profile import STRICT_TEXT
 from ..knowledge import (
     OwnedTaskContext,
     capture,
@@ -307,10 +308,11 @@ class ResearchManager:
         harness = get_harness(configured.backend)
         if harness.profile.web is None:
             raise ResearchError(
-                f"the {session.backend} backend has no web tools, so deep "
-                "research isn't available on it",
+                f"Deep research has no web-search adapter for {configured.backend}",
                 status_code=409,
             )
+        if harness.oneshot_isolation not in STRICT_TEXT:
+            raise ResearchError("Deep research requires a tool-free reasoning call", status_code=409)
 
         job_id = uuid.uuid4().hex[:12]
         ready: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()

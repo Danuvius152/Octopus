@@ -18,7 +18,11 @@ from typing import Any
 from ..aio import complete_cleanup
 from ..config import settings
 from ..service_health import ServiceHealth
-from ..service_installation import InstallationError, guard_vault
+from ..service_installation import (
+    InstallationError,
+    check_wiki_installation_paths,
+    guard_vault,
+)
 from ..workspace import user_root
 from . import job_events, protocols, storage
 from .store import WikiError, WikiStore
@@ -213,7 +217,15 @@ class WikiRegistry:
         )
 
     def config(self, user_id: str | None, *, require_root=True) -> dict[str, Any]:
-        return protocols.read_registration(self.state(user_id), require_root=require_root)
+        return protocols.read_registration(self._checked_state(user_id), require_root=require_root)
+
+    def _checked_state(self, user_id: str | None, *, root: Path | None = None, status_code: int = 503) -> Path:
+        state = self.state(user_id).resolve()
+        try:
+            check_wiki_installation_paths(state, root=root, config=settings)
+        except InstallationError as error:
+            raise WikiError(str(error), status_code) from error
+        return state
 
     def configure(
         self,
@@ -224,7 +236,8 @@ class WikiRegistry:
     ) -> dict[str, Any]:
         self.health.require_healthy()
         account = self._account_lock(user_id)
-        state = self.state(user_id).resolve()
+        root = root.expanduser().resolve()
+        state = self._checked_state(user_id, root=root, status_code=409)
         with account, self._lock:
             if not self._allowed(user_id):
                 raise WikiError("Wiki registration is unavailable during account transition", 503)
@@ -235,8 +248,8 @@ class WikiRegistry:
                 if permit.revoked:
                     raise WikiError("Wiki registration was revoked before commit", 503)
                 state.mkdir(parents=True, exist_ok=True, mode=0o700)
-                with self.registration_lock(user_id, shared=False):
-                    config = self._configure(user_id, root, curator_agent_id, app_id)
+                with self._registration_lock(state, shared=False):
+                    config = self._configure(state, root, curator_agent_id, app_id)
         finally:
             try:
                 self._dispose(permit)
@@ -248,22 +261,20 @@ class WikiRegistry:
             raise WikiError("Wiki registration committed, but Store initialization failed; retry the same registration", 503) from exc
         return config
 
-    def _configure(self, user_id, root, curator_agent_id, app_id):
+    def _configure(self, state, root, curator_agent_id, app_id):
         if not root.is_dir():
             raise WikiError("Vault root must be an existing directory")
-        state = self.state(user_id)
-        state.mkdir(parents=True, exist_ok=True, mode=0o700)
         config_path = state / "config.json"
-        old = self.config(user_id) if config_path.exists() or config_path.is_symlink() else None
-        if old and Path(old["root"]).resolve() != root.resolve():
+        old = protocols.read_registration(state) if config_path.exists() or config_path.is_symlink() else None
+        if old and Path(old["root"]).resolve() != root:
             raise WikiError(
                 "Changing the authoritative vault requires a separate migration", 409
             )
         database = state / "index.sqlite3"
         binding = None
         if old or database.exists() or database.is_symlink():
-            binding = protocols.registration_preflight(state.resolve(), complete=old is None, health=self.health)
-        if binding is not None and (binding["root"] != str(root.resolve()) or old and binding["vault_id"] != old["vault_id"]):
+            binding = protocols.registration_preflight(state, complete=old is None, health=self.health)
+        if binding is not None and (binding["root"] != str(root) or old and binding["vault_id"] != old["vault_id"]):
             raise WikiError("Wiki ledger belongs to another root or vault binding; durable state retained", 409)
         vault_id = old["vault_id"] if old else binding["vault_id"] if binding else str(uuid.uuid4())
         try:
@@ -284,7 +295,7 @@ class WikiRegistry:
                     os.fsync(handle.fileno())
                 self._sync_parents(state)
         config = {
-            "root": str(root.resolve()),
+            "root": str(root),
             "curator_agent_id": curator_agent_id,
             "app_id": app_id,
             "vault_id": vault_id,
@@ -599,23 +610,30 @@ class WikiRegistry:
     @contextlib.contextmanager
     def registration_lock(self, user_id, *, shared=True):
         """Does not acquire account/history locks or construct a Store."""
-        path = self.state(user_id) / "config.lock"
+        with self._registration_lock(self._checked_state(user_id), shared=shared):
+            yield
+
+    @contextlib.contextmanager
+    def _registration_lock(self, state: Path, *, shared: bool):
+        path = state / "config.lock"
         try:
-            handle = path.open("a+b")
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
         except OSError as exc:
             raise WikiError("Wiki registration lock unavailable; state retained", 503) from exc
-        with handle:
+        try:
             try:
-                fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+                fcntl.flock(descriptor, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             except OSError as exc:
                 raise WikiError("Wiki registration lock unavailable; state retained", 503) from exc
             try:
                 yield
             finally:
                 try:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
                 except OSError as exc:
                     raise WikiError("Wiki registration unlock failed; state retained", 503) from exc
+        finally:
+            os.close(descriptor)
 
 
     def close(self) -> None:

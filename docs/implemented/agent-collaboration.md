@@ -48,13 +48,18 @@ The two modes share one tool to avoid a redundant model-facing interface.
 Formal review belongs to an active, confirmed implementation ticket. The
 binding is the original human request ID for the first ticket and the accepted
 handoff's opening request ID for subsequent tickets. Registration leaves the
-old ticket in effect. A handoff opener must present its own confirmed input
-evidence. A possible but unconfirmed write pauses formal review, and a confirmed
-unsent handoff keeps the original ticket. Both creation and continuation check
-the binding in the transaction that commits the review round, before any child
-model turn begins. A batch closure that commits first blocks that admission.
-Each accepted review round keeps the caller's return binding and follows the
-existing rules for late replies.
+old ticket in effect. The receiving ticket uses the verified opening receipt
+described in [Ticket handoffs](input-reliability.md#ticket-handoffs). For
+Antigravity, the Owner's start receipt can establish that phase while ACP
+delivery is still unconfirmed. A possibly sent opening without a start receipt
+or native proof pauses formal review. A confirmed unsent handoff keeps the
+original ticket. In an ACP turn, a claimed steer pauses formal review until its
+delivery is confirmed or the input returns to the queue. This includes the
+interval before the steer is marked for sending. Review checks the binding at
+admission and again in the transaction that commits the round, before any child model turn begins.
+A batch closure that commits first blocks that admission. Each accepted review
+keeps the caller's return binding. Automatic returns from the opening require
+its native acceptance and successful completion.
 
 The MCP tool captures the logical request ID before calling REST. Both formal
 review operations require that ID to match the verified caller's active request,

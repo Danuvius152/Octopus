@@ -9,11 +9,16 @@ by the profile's `credential_style`.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..context_models import ContextObservation
 from ..credential_use import CredentialUse
+
+# Bound both retained object overhead and serialized output payload.
+EVENT_BUFFER_COUNT = 256
+EVENT_BUFFER_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -35,9 +40,11 @@ class NativeQuestionRef:
 class HarnessPreparationError(RuntimeError):
     """Preparation failed before model execution; no prompt was dispatched."""
 
-    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+    def __init__(self, message: str, *, error_code: str | None = None,
+                 error_details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.error_details = error_details
 
 
 class HarnessDeadlineExceeded(RuntimeError):
@@ -198,6 +205,10 @@ class HarnessEvent:
     # Provider error payload, interpreted by the driver and retained as a
     # diagnostic even when the business outcome was selected before it arrived.
     error_details: dict[str, Any] | None = field(default=None, repr=False)
+
+
+def event_payload_size(event: HarnessEvent) -> int:
+    return sum(len(part) for part in json.JSONEncoder(ensure_ascii=True, default=vars).iterencode(event))
 
 
 class HarnessOneshotError(Exception):

@@ -302,6 +302,72 @@ def test_setup_cannot_replace_the_active_token_with_stale_inputs(tmp_path):
     assert dotenv_values(environment_path(config), interpolate=False)["OCTOPUS_AUTH_TOKEN"] == "current-service-token"
 
 
+def test_setup_does_not_publish_a_unit_at_the_future_antigravity_home(tmp_path, monkeypatch, capsys):
+    from server.config import settings
+    from server.service_installation import main
+
+    config, _ = installation_settings(tmp_path / "installation")
+    for name, value in config.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    unit = "octopus-isolated-test.service"
+    host = tmp_path / "host"
+    host.mkdir()
+    unit_path = host / ".config/systemd/user" / unit
+    host_alias = host / ".gemini"
+    host_alias.symlink_to(unit_path, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(host))
+    monkeypatch.setattr(sys, "argv", ["service_installation", "--apply", "--unit", unit])
+    # The fixture never consults or changes the user's service manager.
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0, stdout="ActiveState=inactive\nDropInPaths=\n"))
+
+    assert main() == 78
+    assert "overlaps the host Antigravity home" in capsys.readouterr().err
+    assert host_alias.readlink() == unit_path
+    assert not unit_path.exists()
+    assert not Path(config.db_path + ".owner").exists()
+
+
+@pytest.mark.parametrize(("component_kind", "suffix"), [
+    pytest.param("directory", "/../login", id="directory"),
+    pytest.param("missing", "/../login", id="missing"),
+    pytest.param("file", "/../login", id="file-parent"),
+    pytest.param("file", "/.", id="file-dot"),
+    pytest.param("file", "/", id="file-trailing-slash"),
+])
+def test_setup_validates_antigravity_home_components_before_claiming(tmp_path, monkeypatch, component_kind, suffix):
+    from server.service_installation import (
+        InstallationError,
+        configure_service,
+        profile_path,
+    )
+
+    config, _ = installation_settings(tmp_path / "installation")
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.setenv("HOME", str(host))
+    component = host / "component"
+    if component_kind == "directory":
+        component.mkdir()
+    elif component_kind == "file":
+        component.write_text("ordinary file")
+    target = str(component) + suffix
+    alias = host / ".gemini"
+    alias.symlink_to(target, target_is_directory=True)
+
+    if component_kind == "file":
+        with pytest.raises(InstallationError, match="Cannot resolve the host Antigravity home"):
+            configure_service(config, unit="octopus-isolated-test.service", manager="user")
+        assert not profile_path(config).exists()
+        assert not Path(config.db_path + ".owner").exists()
+        assert component.read_text() == "ordinary file"
+    else:
+        configure_service(config, unit="octopus-isolated-test.service", manager="user")
+        assert profile_path(config).is_file()
+    assert os.readlink(alias) == target
+    assert not (host / "login").exists()
+
+
 def test_cleared_optional_configuration_is_owned_by_the_active_file(tmp_path):
     from dotenv import dotenv_values
 

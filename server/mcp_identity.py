@@ -20,10 +20,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .crypto import is_sha256_hexdigest
+
+if TYPE_CHECKING:
+    from .models import ToolReceipt
 
 # Set per request by the ASGI middleware below and read by the tool bodies.
 # A ContextVar rather than a parameter because the MCP SDK owns the call path
@@ -33,6 +39,47 @@ from .crypto import is_sha256_hexdigest
 _current: ContextVar[McpScope | None] = ContextVar("octopus_mcp_scope", default=None)
 _closed_works: set[str] = set()
 _run_leases: dict[str, tuple[str, str | None, str | None]] = {}
+_acp_inputs: dict[str, AcpMcpInput] = {}
+ACP_INPUT_FIELD = "octopus_input_token"
+
+
+class AcpMcpInput:
+    """The exact run's HTTP tool gate and already returned business receipts."""
+
+    def __init__(self, authorize: Callable[[], Awaitable[None]]) -> None:
+        self.challenge = secrets.token_hex(24)
+        self.authorize = authorize
+        self.open = False
+        self.opening_input_seen = False
+        self._receipts: set[tuple[str, str]] = set()
+
+    async def permits(self, scope: McpScope, challenge: object) -> bool:
+        if (not self.open or not isinstance(challenge, str) or not challenge.isascii()
+                or not hmac.compare_digest(challenge, self.challenge)):
+            return False
+        try:
+            await self.authorize()
+        except (RuntimeError, ValueError, PermissionError):
+            return False
+        if not self.open or not scope_is_live(scope):
+            return False
+        self.opening_input_seen = True
+        return True
+
+    def remember_receipt(self, tool: str, receipt: ToolReceipt) -> None:
+        if len(self._receipts) < 256:
+            self._receipts.add((tool, receipt.model_dump_json()))
+
+    def take_receipt(self, tool: str, receipt: ToolReceipt) -> bool:
+        identity = (tool, receipt.model_dump_json())
+        if identity not in self._receipts:
+            return False
+        self._receipts.remove(identity)
+        return True
+
+
+def acp_mcp_input(scope: McpScope | None) -> AcpMcpInput | None:
+    return _acp_inputs.get(scope.run_lease_id) if scope is not None and scope.run_lease_id else None
 
 
 def work_is_open(work_id: str | None) -> bool:
@@ -44,17 +91,23 @@ def close_work(work_id: str) -> None:
     _closed_works.add(work_id)
     for lease, (_, _, owner) in list(_run_leases.items()):
         if owner == work_id:
-            _run_leases.pop(lease, None)
+            revoke_run(lease)
 
 
-def register_run(run_lease_id: str, session_id: str, user_id: str | None, work_id: str | None) -> None:
+def register_run(run_lease_id: str, session_id: str, user_id: str | None, work_id: str | None, *,
+                 acp_input: AcpMcpInput | None = None) -> None:
     if work_is_open(work_id):
         _run_leases[run_lease_id] = (session_id, user_id, work_id)
+        if acp_input is not None:
+            _acp_inputs[run_lease_id] = acp_input
 
 
 def revoke_run(run_lease_id: str | None) -> None:
     if run_lease_id:
         _run_leases.pop(run_lease_id, None)
+        acp = _acp_inputs.pop(run_lease_id, None)
+        if acp is not None:
+            acp.open = False
 
 
 

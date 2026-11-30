@@ -1,0 +1,175 @@
+import { rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { test, expect, type Page } from "./test";
+import { accountToken, enterAccountCredentials } from "./current-account";
+
+const hostSignIn = "Run agy as the account that runs the Octopus service to sign in.";
+
+async function createAntigravitySession(page: Page, name: string, agentName = "Octo") {
+  await page.getByRole("button", { name: `New session for ${agentName}`, exact: true }).click();
+  await page.locator(".btn-session-advanced").click();
+  const engine = page.locator(".session-backend-select");
+  await expect(engine.getByRole("option")).toContainText(["Claude Code", "Codex", "Antigravity"]);
+  await engine.selectOption("antigravity-cli");
+  await expect(page.getByText(hostSignIn, { exact: true })).toBeVisible();
+  await expect(page.locator(".session-credential-select")).toHaveCount(0);
+  await page.locator('.session-create input[placeholder="Session name"]').fill(name);
+  const [created] = await Promise.all([
+    page.waitForResponse((response) => /\/api\/agents\/[^/]+\/sessions$/.test(response.url())
+      && response.request().method() === "POST"),
+    page.locator("button.btn-create").click(),
+  ]);
+  expect(created.status()).toBe(201);
+  const session: { backend: string; working_dir: string } = await created.json();
+  expect(session.backend).toBe("antigravity-cli");
+  await expect(page.locator(".chat-header .crumb-current")).toHaveText(name);
+  return session;
+}
+
+test("Antigravity uses model-specific controls and restores defaults on resume", async ({ page }) => {
+  await page.goto("/");
+  await enterAccountCredentials(page);
+  const session = await createAntigravitySession(page, "Antigravity settings");
+  const unavailable = path.join(session.working_dir, "auth-required");
+  const settings = page.getByRole("button", { name: /Conversation settings: Antigravity/ });
+  const picker = page.getByRole("dialog", { name: "Conversation settings" });
+  const model = picker.getByLabel("Model", { exact: true });
+  await writeFile(unavailable, "");
+  try {
+    await settings.click();
+    await expect(model.getByRole("option", { name: /Fixture \(Light\).*verification pending/ })).toBeDisabled();
+    await expect(picker.getByRole("button", { name: "Apply" })).toBeDisabled();
+  } finally {
+    await rm(unavailable, { force: true });
+  }
+  await picker.getByRole("button", { name: "Retry catalog" }).click();
+  await model.selectOption("fixture-next");
+  const effort = picker.getByLabel("Reasoning effort");
+  await expect(effort.getByRole("option", { name: "Deep" })).toBeAttached();
+  await effort.selectOption({ label: "Deep" });
+  await picker.getByRole("button", { name: "Apply" }).click();
+  await expect(settings).toHaveAccessibleName(/fixture-next.*Deep/);
+
+  const composer = page.locator(".chat-input-bar textarea");
+  await composer.fill("Use my override");
+  await page.locator("button.btn-send").click();
+  await expect(page.getByText("Fixture applied fixture-next / high.")).toBeVisible();
+  await expect(page.locator(".chat-header .status-idle")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Context remaining:/ })).toHaveCount(0);
+
+  await settings.click();
+  await model.selectOption("fixture-alt");
+  await expect(effort.getByRole("option", { name: /high.*unavailable for this model/i })).toBeAttached();
+  await model.selectOption("");
+  await expect(effort.getByRole("option", { name: "Engine default (Light)", exact: true })).toBeAttached();
+  await effort.selectOption("");
+  await picker.getByRole("button", { name: "Apply" }).click();
+  await expect(settings).toHaveAccessibleName(/Fixture.*Light/);
+  await composer.fill("Restore the default");
+  await page.locator("button.btn-send").click();
+  await expect(page.getByText("Fixture applied fixture / low.")).toBeVisible();
+});
+
+test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable", async ({ page }) => {
+  await page.goto("/");
+  await enterAccountCredentials(page);
+  await page.locator(".btn-agent-add").click();
+  await page.locator("#agent-name").fill("Host sign-in agent");
+  const engines = page.getByRole("radiogroup", { name: "Default engine" });
+  for (const engine of ["Claude Code", "Codex", "Antigravity"]) {
+    await expect(engines.getByRole("radio", { name: new RegExp(engine) })).toBeEnabled();
+  }
+  await engines.getByRole("radio", { name: /Antigravity/ }).click();
+  await expect(page.getByText(hostSignIn, { exact: true })).toBeVisible();
+  await expect(page.locator("#agent-credential")).toHaveCount(0);
+  await page.locator(".btn-agent-save").click();
+
+  const session = await createAntigravitySession(page, "Antigravity input recovery", "Host sign-in agent");
+
+  const composer = page.locator(".chat-input-bar textarea");
+  const unavailable = path.join(session.working_dir, "auth-required");
+  const send = async (content: string) => {
+    await composer.fill(content);
+    await page.getByRole("button", { name: "Send message", exact: true }).click();
+  };
+  await writeFile(unavailable, "");
+  try {
+    await send("Open a host conversation");
+    await expect(page.getByText(/Sign in to Antigravity by running agy as the account/)).toBeVisible();
+    await expect(page.locator(".chat-header .status-idle")).toBeVisible();
+  } finally {
+    await rm(unavailable, { force: true });
+  }
+  const originalInput = `fixture hold browser turn\n\n  ${"Keep this line exactly. ".repeat(12)}\nFinal line of the saved input.`;
+  await send(originalInput);
+  await expect(page.getByText("Waiting for browser Stop", { exact: true })).toBeVisible();
+  await composer.fill("A follow-up");
+  await expect(page.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send to running turn" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Queue message" }).click();
+  const queue = page.getByLabel("Queued messages", { exact: true });
+  await expect(queue).toContainText("A follow-up");
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(queue).toContainText("Paused · 1 pending");
+
+  const saved = page.getByRole("article").filter({ hasText: "fixture hold browser turn" });
+  await expect(saved.getByText("Native input acceptance is unconfirmed.", { exact: false })).toBeVisible();
+  await expect(saved).not.toContainText("Final line of the saved input.");
+  await saved.getByRole("button", { name: "Review saved input" }).click();
+  const detail = saved.locator("pre");
+  await expect(detail).toBeVisible();
+  await expect.poll(() => detail.textContent()).toBe(originalInput);
+
+  await send("/compact");
+  await expect(page.getByText("This runtime does not support native compaction.", { exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("/compact");
+});
+
+test("Antigravity text helpers report unavailable isolation and keep explicit inputs", async ({ page, request }) => {
+  const agentName = "Antigravity parser owner";
+  const agent = await request.post("http://localhost:8765/api/agents", {
+    headers: { Authorization: `Bearer ${accountToken()}` },
+    data: { name: agentName, backend: "antigravity-cli" },
+  });
+  expect(agent.status()).toBe(201);
+  await page.goto("/");
+  await enterAccountCredentials(page);
+  const session = await createAntigravitySession(page, "Antigravity file viewer", agentName);
+  const filename = "antigravity-viewer-report.md";
+  const file = path.join(session.working_dir, filename);
+  await writeFile(file, "# Manual report\n");
+  const composer = page.locator(".chat-input-bar textarea");
+  const viewer = page.getByRole("dialog");
+  try {
+    await composer.fill("/showme missing plan.md");
+    await page.locator("button.btn-send").click();
+    await expect(viewer.getByRole("alert")).toContainText("not found");
+    await expect(viewer.getByRole("button", { name: "Search by description" })).toHaveCount(0);
+    await viewer.getByRole("button", { name: "Close", exact: true }).click();
+
+    await composer.fill("/showme the report");
+    await page.locator("button.btn-send").click();
+    await expect(viewer.getByRole("alert")).toContainText("no verified launch isolation");
+    await expect(viewer.getByRole("textbox", { name: "File description" })).toHaveCount(0);
+    await viewer.getByRole("button", { name: "Edit path" }).click();
+    await viewer.getByRole("textbox", { name: "File path" }).fill("wrong.md");
+    await viewer.getByRole("button", { name: "Open file", exact: true }).click();
+    await expect(viewer.getByRole("alert")).toContainText("not found");
+    await expect(viewer.getByRole("textbox", { name: "File description" })).toHaveCount(0);
+    await expect(viewer.getByRole("button", { name: /Search conversation|Search by description/ })).toHaveCount(0);
+    await viewer.getByRole("button", { name: "Edit path" }).click();
+    await viewer.getByRole("textbox", { name: "File path" }).fill(filename);
+    await viewer.getByRole("button", { name: "Open file", exact: true }).click();
+    await expect(viewer.getByRole("heading", { name: "Manual report" })).toBeVisible();
+  } finally {
+    await rm(file, { force: true });
+  }
+
+  await viewer.getByRole("button", { name: "Close", exact: true }).click();
+  await composer.fill("/schedule check the build every weekday");
+  await page.locator("button.btn-send").click();
+  await expect(page.getByText(/Natural-language scheduling is unavailable.*no verified launch isolation/)).toBeVisible();
+  await composer.fill("/schedule 30m check the build");
+  await page.locator("button.btn-send").click();
+  await expect(page.getByText(/Scheduled "check the build"/)).toBeVisible();
+});

@@ -61,11 +61,9 @@ test("App Server preserves native history and original submissions across reload
     expect(final.outcome?.status).toBe("success");
     const nativeInputs = final.execution.native_inputs;
     expect(nativeInputs).toHaveLength(1);
-    if (!nativeInputs || nativeInputs.length !== 1) throw new Error("Missing original native input evidence");
-    const nativeInput = nativeInputs[0];
-    expect(nativeInput).toMatchObject({
-      transport: "codex-app-server", state: "accepted",
-    });
+    const nativeInput = nativeInputs?.find((proof) => proof.transport === "codex-app-server");
+    if (!nativeInput) throw new Error("Missing original Codex input evidence");
+    expect(nativeInput.state).toBe("accepted");
     return { body, final, nativeInput };
   }
 
@@ -136,7 +134,7 @@ test("App Server preserves native history and original submissions across reload
   // POST omits nulls; the typed GET materializes the optional start target.
   expect(repeated.execution.native_inputs).toHaveLength(1);
   if (!repeated.execution.native_inputs) throw new Error("Retry lost original native input evidence");
-  expect(repeated.execution.native_inputs.map((input) => ({
+  expect(repeated.execution.native_inputs.filter((input) => input.transport === "codex-app-server").map((input) => ({
     ...input, target_turn_id: input.target_turn_id ?? null,
   }))).toEqual(first.final.execution.native_inputs);
 

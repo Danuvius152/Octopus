@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 import aiosqlite
@@ -83,6 +83,26 @@ class Transaction:
     async def fetch_all(self, sql: str, parameters: Iterable[Any] = ()):
         cursor = await self.execute(sql, parameters)
         return await cursor.fetchall()
+
+    async def commit(self, before_commit: Callable[[], None] | None) -> Exception | None:
+        if before_commit is None:
+            await self._wait(self._connection.commit())
+            return None
+
+        async def guarded_commit() -> Exception | None:
+            try:
+                before_commit()
+            except Exception as error:
+                return error
+            # aiosqlite queues COMMIT before its first suspension. Check in
+            # this same task, since _wait schedules the operation separately.
+            await self._connection.commit()
+            return None
+
+        refusal = await self._wait(guarded_commit())
+        if refusal is not None:
+            await self._wait(self._connection.rollback())
+        return refusal
 
     async def finish(self) -> None:
         # In particular, RETURNING must be exhausted and closed before COMMIT.

@@ -18,7 +18,7 @@ from pydantic import (
 from .config import settings
 from .context_models import ContextState
 from .file_viewer import FileKind, ResourceDirectory
-from .session_operations import CompactResult, OperationKind
+from .session_operations import CompactResult, OperationKind, TicketSupplementStatus
 
 
 class SessionStatus(str, Enum):
@@ -58,6 +58,7 @@ class SessionRestoreStatus(BaseModel):
 class BackendKind(str, Enum):
     claude_code = "claude-code"
     codex = "codex"
+    antigravity_cli = "antigravity-cli"
 
 
 SessionDefaultsSource = Literal["agent", "backend"]
@@ -271,6 +272,7 @@ class TurnOutcome(BaseModel):
     final_answer: FinalAnswerRef | None = None
     native_status: Literal["completed", "failed", "interrupted"] | None = None
     compact: CompactResult | None = None
+    ticket_supplement: TicketSupplementStatus | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ToolReceipt(BaseModel):
@@ -631,7 +633,10 @@ class ShowMeFileErrorResponse(BaseModel):
     target: ShowMeEditTarget | None = None
     description: str | None = None
     can_search_description: Literal[True] | None = None
-    code: Literal["working_directory_unavailable", "target_changed", "source_directory_changed"] | None = None
+    code: Literal[
+        "working_directory_unavailable", "target_changed", "source_directory_changed",
+        "unsupported", "isolation_unavailable", "auth_required", "auth_probe_unavailable",
+    ] | None = None
 
 
 class AgentScheduleRequest(BaseModel):
