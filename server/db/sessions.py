@@ -8,25 +8,82 @@ changed.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import aiosqlite
+from pydantic import ValidationError
 
 from ..models import (
     BackendKind,
+    FinalAnswerRef,
     MessageContent,
     MessageExportPage,
     MessageExportSnapshot,
     NativeDetailPage,
+    TurnOutcome,
 )
-from ..session_results import SessionResult, committed_result
+from ..runtime_record_reads import (
+    FACT_COLUMNS,
+    AcpExitOpeningMissing,
+    RuntimeFact,
+    RuntimeHistory,
+    RuntimeRecordError,
+    RuntimeRecordReadBudgetExceeded,
+    SavedToolContext,
+    VersionedTerminal,
+    acp_invocation_tools_query,
+    acp_resume_audit_query,
+    acp_resume_exits_query,
+    acp_resume_inputs_query,
+    answer_bodies_query,
+    answer_fragments,
+    claims_acp_resume_exit,
+    command_launch_facts_query,
+    decode_message_runtime_fields,
+    has_native_response_evidence,
+    history_message,
+    inspect_runtime_fact,
+    inspect_runtime_relation,
+    inspect_runtime_terminal,
+    is_versioned_runtime_fields,
+    previous_acp_delegation_query,
+    proved_acp_invocation_cards,
+    read_saved_terminal,
+    related_facts_query,
+    runtime_fact_row,
+    saved_terminal_outcome,
+    unbound_invocation_scope,
+    validate_acp_exit_group,
+    validate_acp_resume_exit_terminal,
+    validate_native_response_terminal,
+)
+from ..runtime_records import (
+    AcpResumeExit,
+    VersionedFinalAnswerRef,
+    has_versioned_record,
+)
+from ..session_operations import ResumeAssessment, validate_compact_effect
+from ..session_results import (
+    SessionResult,
+    committed_versioned_result,
+    legacy_terminal_result,
+    project_legacy_result,
+    validate_imported_legacy_answers,
+)
+from ..submission_models import (
+    AcpNativeInputEvidence,
+    ResumeAuditScope,
+    ResumeInputProof,
+    SavedResumeInput,
+)
 from .agents import require_agent_not_deleting
 from .applications import (
     ApplicationDeleting,
@@ -35,6 +92,7 @@ from .applications import (
     retain_application_session_owner,
 )
 from .base import DatabaseBase
+from .bg_tasks import read_resume_bg_starts
 from .client_submissions import (
     _BATCH_NOT_REPLACED,
     ACP_INLINE_STEER,
@@ -44,7 +102,14 @@ from .client_submissions import (
     _withdraw_unsent_handoff,
     ticket_review_stage,
 )
-from .transaction import Transaction
+from .delegation_evidence import (
+    DelegationAdmission,
+    check_delegation_deletion,
+    preserve_deleted_delegation_admissions,
+    preserve_superseded_delegation_conflicts,
+    read_delegation_admissions,
+)
+from .transaction import OptionalReadBudgetExceeded, Transaction
 from .users import owner_is_available
 
 if TYPE_CHECKING:
@@ -72,6 +137,7 @@ class TerminalCommit:
     restored_history: str | None
     content: Any
     ticket_batch_id: str | None
+    answer_promotions: tuple[int, ...] = ()
 
 
 _HANDOFF_INPUT = ("role='user' AND type='text' AND CASE WHEN json_valid(tool_input) "
@@ -137,18 +203,53 @@ def _message_values(
     )
 
 
-def prepare_imported_message_rows(session_id: str, history: list[MessageContent]) -> list[tuple[Any, ...]]:
+def prepare_imported_message_rows(
+    session_id: str, history: list[MessageContent], *, typed_backend: str | None = None,
+) -> list[tuple[Any, ...]]:
     """Encode the transcript before taking the configuration or SQLite write lock."""
+    from ..acp_form import SavedAcpFormBindings, has_versioned_form_record
+
+    if typed_backend is not None:
+        questions: dict[str, dict[str, Any]] = {}
+        forms = SavedAcpFormBindings(typed_backend)
+        last = -1
+        terminals: set[str] = set()
+        rows: dict[int, dict[str, Any]] = {}
+        for message in history:
+            seq, terminal = message.seq, message.terminal_request_id
+            if type(seq) is not int or not last < seq < 9007199254740991:
+                raise RuntimeRecordError("invalid_transcript_sequence")
+            last = seq
+            body = message.content
+            if terminal is not None:
+                if (terminal in terminals or not terminal or message.role.value != "system" or message.type != "result"
+                        or not isinstance(body, dict) or body.get("request_id") != terminal):
+                    raise RuntimeRecordError("invalid_transcript_terminal")
+                terminals.add(terminal)
+            question_id = message.tool_use_id
+            original = questions.get(question_id) if question_id is not None else None
+            forms.observe(message.type, question_id, message.tool_input or {}, request_id=terminal, original=original)
+            if message.type == "question_request" and question_id is not None and message.tool_input is not None:
+                questions[question_id] = message.tool_input
+            rows[seq] = message.model_dump()
+        _validate_runtime_transcript(rows.values(), typed_backend)
+        validate_imported_legacy_answers(rows, typed_backend)
+    elif any(has_versioned_record(message.type, message.content, message.runtime_metadata.model_dump()
+                                  if message.runtime_metadata is not None else None)
+             or claims_acp_resume_exit(message.type, message.terminal_request_id, message.tool_input)
+             or has_versioned_form_record(message.type, message.tool_input)
+             or message.type == "result" and has_native_response_evidence(message.tool_input) for message in history):
+        raise RuntimeRecordError("versioned_history_requires_typed_transcript")
     try:
         return [
             _message_values(
                 session_id=session_id,
-                seq=seq,
+                seq=message.seq if typed_backend is not None and message.seq is not None else seq,
                 role=message.role.value,
                 type=message.type,
-                content=message.content,
+                content=message.model_dump(include={"content"})["content"] if message.type == "tool_patch" else message.content,
                 tool_name=message.tool_name,
-                tool_input=message.tool_input,
+                tool_input=_typed_import_tool_input(message) if typed_backend is not None else message.tool_input,
                 tool_use_id=message.tool_use_id,
                 is_error=message.is_error,
                 session_id_ref=message.session_id,
@@ -156,12 +257,37 @@ def prepare_imported_message_rows(session_id: str, history: list[MessageContent]
                 attachments=[attachment.model_dump() for attachment in message.attachments],
                 created_at=message.created_at,
                 runtime_metadata=message.runtime_metadata.model_dump() if message.runtime_metadata else None,
+                terminal_request_id=message.terminal_request_id if typed_backend is not None else None,
                 allow_nan=False,
             )
             for seq, message in enumerate(history)
         ]
+    except RuntimeRecordError:
+        raise
     except ValueError as error:
         raise SessionImportContentError("Cannot encode imported message rows") from error
+
+
+def _typed_import_tool_input(message: MessageContent) -> dict[str, Any] | None:
+    inputs, content = message.tool_input, message.content
+    if message.terminal_request_id is None or not isinstance(content, dict) or (
+        content.get("operation") != "compact" and content.get("compact") is None
+    ):
+        return inputs
+    try:
+        outcome = TurnOutcome.model_validate(content)
+        context = (inputs or {}).get("attempt_context")
+        if (content.get("kind") != "outcome" or outcome.operation != "compact" or outcome.final_answer is not None
+                or "attempt_context" in (inputs or {}) and (
+                    not isinstance(context, dict) or context.get("request_id") != message.terminal_request_id
+                    or not isinstance(context.get("attempt_id"), str) or not context["attempt_id"])):
+            raise ValueError("Compact history is inconsistent")
+        validate_compact_effect(outcome.compact, outcome.status)
+    except ValueError:
+        raise RuntimeRecordError("invalid_transcript_compact") from None
+    # The import owns this provenance tag. It creates no original submission
+    # or copy evidence that could establish native acceptance.
+    return {**(inputs or {}), "imported_compact": True}
 
 
 _SESSION_COLUMNS = (
@@ -201,15 +327,19 @@ def transcript_result_content(message_type: str, content: Any, terminal_request_
 
 
 def _decode_message(row: Any) -> dict[str, Any]:
-    runtime_metadata = json.loads(row[14]) if row[14] else None
-    if isinstance(runtime_metadata, dict) and "compact_copy_request_id" in runtime_metadata:
+    content, runtime_metadata, tool_input = decode_message_runtime_fields(row[2], row[3], row[14], row[5], terminal_request_id=row[16])
+    if row[2] == "result" and row[16] is not None and isinstance(tool_input, dict) and "imported_compact" in tool_input:
+        tool_input.pop("imported_compact")
+        tool_input = tool_input or None
+    if (isinstance(runtime_metadata, dict) and runtime_metadata.get("record") is None
+            and "compact_copy_request_id" in runtime_metadata):
         runtime_metadata.pop("compact_copy_request_id")
         runtime_metadata = runtime_metadata or None
     return {
         "seq": row[0], "role": row[1], "type": row[2],
-        "content": transcript_result_content(row[2], json.loads(row[3]) if row[3] is not None else None, row[16]),
+        "content": transcript_result_content(row[2], content, row[16]),
         "tool_name": row[4],
-        "tool_input": json.loads(row[5]) if row[5] is not None else None,
+        "tool_input": tool_input,
         "tool_use_id": row[6],
         "is_error": bool(row[7]) if row[7] is not None else None,
         "session_id": row[8], "cost": row[9],
@@ -219,7 +349,297 @@ def _decode_message(row: Any) -> dict[str, Any]:
         "created_at": row[13],
         "runtime_metadata": runtime_metadata,
         "git_ignored_baseline": row[15],
+        "terminal_request_id": row[16],
     }
+
+
+def _validate_runtime_transcript(messages: Iterable[dict[str, Any]], backend: str) -> None:
+    history = RuntimeHistory()
+    for row in messages:
+        if has_versioned_record(row["type"], row["content"], row.get("runtime_metadata")):
+            history.add(inspect_runtime_fact(row, backend, validate_resume_exit=True))
+            continue
+        validate_acp_resume_exit_terminal(row, backend)
+        if row["type"] == "result":
+            validate_native_response_terminal(row, backend)
+    history.check(history.facts.values())
+
+
+async def _read_resume_command_audits(
+    tx: Transaction, session_id: str, attempts: list[ResumeAuditScope], expired: Callable[[], int],
+) -> list[RuntimeHistory | None]:
+    """Index saved tool and child facts for the selected older inputs."""
+    if not attempts:
+        return []
+    histories: list[RuntimeHistory | None] = [RuntimeHistory() for _ in attempts]
+    rows = await tx.execute(*acp_resume_audit_query(session_id, attempts))
+    try:
+        while batch := await rows.fetchmany(64):
+            for slot, *row in batch:
+                if slot is None or expired():
+                    raise OptionalReadBudgetExceeded()
+                history = histories[slot]
+                if history is not None:
+                    try:
+                        history.add(inspect_runtime_relation(row, "antigravity-cli"))
+                    except RuntimeRecordError:
+                        histories[slot] = None
+    finally:
+        await rows.close()
+    return histories
+
+
+async def _previous_delegation_receipts(
+    tx: Transaction, session_id: str, native_id: str, work: set[DelegationAdmission], expired: Callable[[], int],
+) -> set[DelegationAdmission]:
+    """Resolve old work against its original source before the installed handoff."""
+    rows = await tx.fetch_all(*previous_acp_delegation_query(session_id, native_id, work, handoff_input=_HANDOFF_INPUT))
+    if len(rows) > 1024:
+        raise OptionalReadBudgetExceeded()
+    scopes: list[ResumeAuditScope] = []
+    for request, terminal_seq, raw in rows:
+        if expired() or raw is None:
+            raise OptionalReadBudgetExceeded()
+        try:
+            item = AcpNativeInputEvidence.model_validate_json(raw)
+        except ValidationError:
+            continue
+        if (item.input_id == request and item.state == "accepted" and item.thread_id
+                and item.rpc_id and item.connection_generation):
+            scopes.append(ResumeAuditScope(request, item.attempt_id, terminal_seq, item.thread_id,
+                                           item.rpc_id, item.connection_generation))
+    histories = await _read_resume_command_audits(tx, session_id, scopes, expired)
+    proved: set[DelegationAdmission] = set()
+    for scope, audit in zip(scopes, histories, strict=True):
+        if expired():
+            raise OptionalReadBudgetExceeded()
+        if audit is not None:
+            proved.update(audit.acp_delegation_receipts(scope.root, scope.rpc, scope.connection))
+    return work & proved
+
+
+async def _read_acp_resume_exits(
+    tx: Transaction, session_id: str, native_id: str, expired: Callable[[], int],
+) -> dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None]]:
+    """Read each current terminal and its original group once, even with missing inputs."""
+    exits = await tx.execute(*acp_resume_exits_query(session_id, native_id))
+    terminals: dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None]] = {}
+    try:
+        while batch := await exits.fetchmany(64):
+            for within_budget, opening, steers, *saved_terminal in batch:
+                if not within_budget or expired():
+                    raise OptionalReadBudgetExceeded()
+                terminal = None
+                try:
+                    terminal = runtime_fact_row(saved_terminal)
+                    exit = validate_acp_resume_exit_terminal(terminal, "antigravity-cli")
+                    if exit is not None:
+                        validate_acp_exit_group(exit, terminal, session_id, opening, steers)
+                except AcpExitOpeningMissing:
+                    raise
+                except (ValueError, TypeError, RecursionError):
+                    exit = None
+                terminals[saved_terminal[-1]] = terminal, exit
+    finally:
+        await exits.close()
+    return terminals
+
+
+async def _assess_resume_snapshot(
+    tx: Transaction, session_id: str, native_id: str, proof: ResumeInputProof, expired: Callable[[], int],
+) -> ResumeAssessment:
+    try:
+        terminals = await _read_acp_resume_exits(tx, session_id, native_id, expired)
+    except AcpExitOpeningMissing:
+        return ResumeAssessment(native_id, "input_unconfirmed")
+    invalid_exits = any(exit is None for _, exit in terminals.values())
+    entries = await tx.execute(*acp_resume_inputs_query(session_id, native_id, proof.transport, terminals))
+    legacy_attempts: list[ResumeAuditScope] = []
+    ordered_inputs: set[tuple[str, str, int]] = set()
+    try:
+        while batch := await entries.fetchmany(64):
+            for value, request, operation, delivery, installation, *saved_terminal in batch:
+                if value is None or expired():
+                    raise OptionalReadBudgetExceeded()
+                terminal_owner = saved_terminal[-1]
+                try:
+                    input_fact = AcpNativeInputEvidence.model_validate_json(value)
+                except (ValueError, TypeError, RecursionError):
+                    return ResumeAssessment(native_id, "input_unconfirmed")
+                slot = input_fact.ordered_slot
+                if slot is not None:
+                    if slot in ordered_inputs:
+                        return ResumeAssessment(native_id, "input_unconfirmed")
+                    ordered_inputs.add(slot)
+                if terminal_owner is not None and terminal_owner not in terminals:
+                    try:
+                        terminal = runtime_fact_row(saved_terminal)
+                    except (ValueError, TypeError, RecursionError):
+                        terminal = None
+                    terminals[terminal_owner] = terminal, None
+                terminal, exit = terminals.get(terminal_owner, (None, None))
+                candidate = proof.assess(native_id, SavedResumeInput(
+                    request_id=request, operation=operation, delivery_state=delivery, installation_required=bool(installation),
+                    input=input_fact, terminal=terminal, resume_exit=exit,
+                ))
+                if isinstance(candidate, ResumeAuditScope):
+                    legacy_attempts.append(candidate)
+                    if len(legacy_attempts) > 1024:
+                        raise OptionalReadBudgetExceeded()
+                elif candidate.risk is not None:
+                    return candidate
+    finally:
+        await entries.close()
+    if expired():
+        raise OptionalReadBudgetExceeded()
+    if invalid_exits:
+        return ResumeAssessment(native_id, "input_unconfirmed")
+    audits = await _read_resume_command_audits(tx, session_id, legacy_attempts, expired)
+    if not legacy_attempts:
+        return ResumeAssessment(native_id)
+    requests = {item.request_id for item in legacy_attempts}
+    bg_starts = await read_resume_bg_starts(tx, session_id, requests)
+    try:
+        delegation_starts, unattributed = await read_delegation_admissions(tx, session_id, requests)
+    except (ValueError, RecursionError):
+        return ResumeAssessment(native_id, "effects_unconfirmed")
+    for scope, audit in zip(legacy_attempts, audits, strict=True):
+        if expired():
+            raise OptionalReadBudgetExceeded()
+        checked, receipts = proof.assess_audit(scope, audit, bg_starts.get(scope.request_id, set()),
+                                               delegation_starts.get(scope.request_id, set()))
+        if checked.risk is not None:
+            return checked
+        unattributed.difference_update(receipts)
+    if unattributed:
+        unattributed.difference_update(await _previous_delegation_receipts(tx, session_id, native_id, unattributed, expired))
+    if expired():
+        raise OptionalReadBudgetExceeded()
+    return ResumeAssessment(native_id, "effects_unconfirmed" if unattributed else None)
+
+
+async def _read_history_rows(
+    tx: Transaction, session_id: str, rows: list[Any], *, through_id: int | None = None,
+    include_terminal_identity: bool = False,
+    tool_context: SavedToolContext | None = None,
+    context_before_seq: int | None = None,
+    acp_invocations: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        messages = [_decode_message(row) for row in rows]
+    except (ValueError, TypeError, RecursionError):
+        raise RuntimeRecordError() from None
+    versioned = []
+    response_terminals = []
+    for message in messages:
+        if has_versioned_record(message["type"], message["content"], message["runtime_metadata"]):
+            versioned.append(message)
+        elif message["type"] == "result" and has_native_response_evidence(message["tool_input"]):
+            response_terminals.append(message)
+    invocation_cards: dict[tuple[str, str, str], list[int]] = {}
+    if acp_invocations is not None:
+        for message in messages:
+            if message["type"] == "native_subagent" and not has_versioned_record(
+                message["type"], message["content"], message["runtime_metadata"],
+            ):
+                scope = unbound_invocation_scope(history_message(message))
+                if scope is not None:
+                    invocation_cards.setdefault(scope, []).append(message["seq"])
+    if versioned or response_terminals or invocation_cards:
+        binding = await tx.fetch_one("SELECT backend FROM sessions WHERE id=?", (session_id,))
+        backend = binding[0] if binding is not None else ""
+        for message in response_terminals:
+            validate_native_response_terminal(message, backend)
+    if versioned:
+        history = RuntimeHistory()
+        page = [inspect_runtime_fact(message, backend) for message in versioned]
+        for fact in page:
+            history.add(fact)
+        body_seqs = {seq for fact in page if fact.answer is not None
+                     for seq in fact.answer.message_seqs if seq not in history.facts}
+        if body_seqs:
+            for raw in await tx.fetch_all(*answer_bodies_query(session_id, body_seqs, through_id)):
+                history.add(inspect_runtime_fact(runtime_fact_row(raw), backend))
+        if (relations := related_facts_query(session_id, page, through_id)) is not None:
+            for raw in await tx.fetch_all(*relations):
+                if raw[0] is None:
+                    raise RuntimeRecordReadBudgetExceeded()
+                if raw[0] not in history.facts:
+                    history.add(inspect_runtime_relation(raw, backend))
+        command_queries = history.check_relations(page)
+        if (launch_query := command_launch_facts_query(session_id, command_queries, through_id)) is not None:
+            launches = RuntimeHistory()
+            for raw in await tx.fetch_all(*launch_query):
+                if raw[0] is None:
+                    raise RuntimeRecordReadBudgetExceeded()
+                launches.add(inspect_runtime_relation(raw, backend))
+            launches.check_command_queries(command_queries)
+        if tool_context is not None and backend == BackendKind.antigravity_cli:
+            await _read_tool_context(tx, session_id, history, page, messages, tool_context,
+                                     through_id=through_id, before_seq=context_before_seq)
+    if acp_invocations is not None and invocation_cards and backend == BackendKind.antigravity_cli:
+        evidence = await tx.fetch_all(*acp_invocation_tools_query(session_id, invocation_cards, through_id))
+        acp_invocations.update(proved_acp_invocation_cards(evidence, invocation_cards))
+    if not include_terminal_identity:
+        for message in messages:
+            message.pop("terminal_request_id")
+    return messages
+
+
+async def _read_tool_context(
+    tx: Transaction, session_id: str, history: RuntimeHistory, page: list[RuntimeFact],
+    messages: list[dict[str, Any]], context: SavedToolContext, *,
+    through_id: int | None, before_seq: int | None,
+) -> None:
+    """Select the opening, settlement and last writer of each field at the page boundary."""
+    tool_kinds = {"tool_use", "tool_result", "tool_patch"}
+    cutoff = max(fact.seq for fact in page) + 1 if before_seq is None else before_seq
+    calls = {fact.scope(call) for fact in page if fact.kind in tool_kinds and (call := fact.metadata.tool_call_id) is not None}
+    patches: dict[int, tuple[str, str, str]] = {}
+    anchors: dict[tuple[str, str, str], dict[str, int]] = {}
+    for fact in history.facts.values():
+        if (fact.seq >= cutoff or fact.kind not in tool_kinds or (call := fact.metadata.tool_call_id) is None
+                or (scope := fact.scope(call)) not in calls):
+            continue
+        if fact.kind != "tool_patch" or fact.patch_mode == "snapshot":
+            kind = "tool_result" if fact.kind == "tool_result" else "opening"
+            anchors.setdefault(scope, {})[kind] = fact.seq
+        if fact.kind == "tool_patch":
+            patches[fact.seq] = scope
+    latest: dict[tuple[str, str, str], dict[str, int]] = {
+        fact.scope(call): {} for fact in page
+        if fact.kind in {"tool_patch", "tool_result"} and (call := fact.metadata.tool_call_id) is not None
+    }
+    if not patches and not latest:
+        return
+    if patches:
+        fields = await tx.fetch_all(
+            "SELECT m.seq,j.key FROM messages m JOIN json_each(?) p ON m.seq=p.value "
+            "JOIN json_each(CASE WHEN json_valid(m.content) THEN m.content ELSE '{}' END) j "
+            "WHERE m.session_id=? AND (? IS NULL OR m.id<=?) "
+            "AND j.key IN ('name','raw_input','raw_output','content') ORDER BY m.seq",
+            (json.dumps(sorted(patches)), session_id, through_id, through_id),
+        )
+        for seq, field in fields:
+            latest.setdefault(patches[seq], {})[field] = seq
+    dependencies = {scope: sorted(set(anchors.get(scope, {}).values()) | set(owners.values()))
+                    for scope, owners in latest.items()}
+    selected = {seq for seqs in dependencies.values() for seq in seqs}
+    bodies = {message["seq"]: message for message in messages if message["seq"] in selected}
+    missing = selected - bodies.keys()
+    if missing:
+        rows = await tx.fetch_all(
+            f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id=? AND (? IS NULL OR id<=?) "
+            "AND seq IN (SELECT value FROM json_each(?))",
+            (session_id, through_id, through_id, json.dumps(sorted(missing))),
+        )
+        if len(rows) != len(missing) or {row[0] for row in rows} != missing:
+            raise RuntimeRecordError()
+        bodies.update((row[0], _decode_message(row)) for row in rows)
+    for key, seqs in dependencies.items():
+        loaded = [bodies[seq] for seq in seqs]
+        history.check(inspect_runtime_fact(message, BackendKind.antigravity_cli) for message in loaded)
+        context[key] = [history_message(message) for message in loaded]
 
 
 @dataclass(frozen=True)
@@ -238,17 +658,26 @@ class ForkMessageSnapshot:
     def messages(self) -> list[dict[str, Any]]:
         return [_decode_message(row) for row in self.rows]
 
+    def validate(self, backend: str) -> None:
+        _validate_runtime_transcript((_decode_message(row) for row in self.rows
+                                      if is_versioned_runtime_fields(row[2], row[3], row[14])), backend)
+
 
 async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int) -> ForkMessageSnapshot:
-    # Keep chain-copy provenance when this parent has no original submission.
+    # Keep chain-copy provenance, but require the carrier terminal at this cutoff.
     # Record which Compact terminals require proof independently of the tool input.
     rows = await tx.fetch_all(
-        "SELECT m.seq,m.role,m.type,m.content,m.tool_name,CASE WHEN i.request_id IS NULL THEN m.tool_input "
+        "SELECT m.seq,m.role,m.type,m.content,m.tool_name,CASE WHEN i.request_id IS NULL THEN CASE "
+        "WHEN m.role='user' AND m.type='text' AND json_extract(m.tool_input,'$.copied_input.execution_state')='done' "
+        "AND t.seq IS NULL THEN json_set(m.tool_input,'$.copied_input.execution_state','unknown') "
+        "ELSE m.tool_input END "
         "WHEN m.type='result' THEN json_set(COALESCE(m.tool_input,'{}'),'$.copied_compact',json_object("
         "'request_id',i.request_id,'source_session_id',m.session_id,'native_inputs',json(i.native_inputs))) "
         "ELSE json_set(COALESCE(m.tool_input,'{}'),'$.copied_input',json_object("
         "'request_id',i.request_id,'source_session_id',m.session_id,'execution_owner',i.execution_owner,"
-        "'delivery_state',i.delivery_state,'native_inputs',json(i.native_inputs))) END,"
+        "'delivery_state',i.delivery_state,'native_inputs',json(i.native_inputs),"
+        "'execution_state',CASE WHEN t.seq IS NOT NULL AND i.delivery_state<>'unknown' THEN 'done' "
+        "WHEN i.execution_state='done' THEN 'unknown' ELSE i.execution_state END)) END,"
         "m.tool_use_id,m.is_error,m.session_id_ref,m.cost,m.attachments,m.git_head,m.git_status_clean,"
         "m.created_at,CASE WHEN m.type='result' AND i.request_id IS NOT NULL "
         "THEN json_set(COALESCE(m.runtime_metadata,'{}'),'$.compact_copy_request_id',i.request_id) "
@@ -257,7 +686,13 @@ async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int
         "WHEN m.role='user' AND m.type='text' THEN json_extract(m.tool_input,'$.request_context.request_id') "
         "WHEN m.role='system' AND m.type='result' THEN m.terminal_request_id END "
         "AND (m.type='text' OR json_extract(i.payload,'$.operation.kind')='compact') "
-        "WHERE m.session_id=? AND m.seq<=? ORDER BY m.seq", (parent_id, after_seq))
+        "LEFT JOIN messages t ON t.session_id=m.session_id AND t.type='result' "
+        "AND t.terminal_request_id=CASE WHEN i.request_id IS NOT NULL THEN COALESCE(i.execution_owner,i.request_id) "
+        "WHEN m.role='user' AND m.type='text' AND json_extract(m.tool_input,'$.copied_input.execution_state')='done' "
+        "THEN COALESCE(json_extract(m.tool_input,'$.copied_input.execution_owner'),"
+        "json_extract(m.tool_input,'$.copied_input.request_id')) END AND t.seq<=? "
+        "AND (i.execution_owner IS NULL OR i.execution_owner=i.request_id OR i.delivery_state='confirmed') "
+        "WHERE m.session_id=? AND m.seq<=? ORDER BY m.seq", (after_seq, parent_id, after_seq))
     return ForkMessageSnapshot(parent_id, after_seq, tuple(tuple(row) for row in rows))
 
 # A persisted round is usable only through its actual surviving relationship.
@@ -325,7 +760,9 @@ async def insert_session(tx: Transaction, record: dict[str, Any]) -> None:
 
 
 class SessionsMixin(DatabaseBase):
-    async def read_message_detail(self, session_id: str, user_id: str | None, seq: int) -> MessageContent:
+    async def read_message_detail(
+        self, session_id: str, user_id: str | None, seq: int, *, tool_context: SavedToolContext | None = None,
+    ) -> MessageContent:
         """Authorize and resolve the original sequence within one read snapshot."""
         async with self.transaction(write=False) as tx:
             if await tx.fetch_one("SELECT id FROM sessions WHERE id=? AND user_id IS ?", (session_id, user_id)) is None:
@@ -338,7 +775,7 @@ class SessionsMixin(DatabaseBase):
                 raise MessageExportError("not_found")
             if len(rows) != 1:
                 raise MessageExportError("duplicate_message_sequences")
-            return MessageContent.model_validate(_decode_message(rows[0]))
+            return history_message((await _read_history_rows(tx, session_id, list(rows), tool_context=tool_context))[0])
 
     async def get_request_missing_decisions(self, session_id: str, request_id: str) -> list[str]:
         """Original question resolutions, without inventing a new request outcome."""
@@ -393,12 +830,14 @@ class SessionsMixin(DatabaseBase):
 
     async def read_native_details(
         self, session_id: str, user_id: str | None, anchor_seq: int,
-        *, after_seq: int | None = None, limit: int = 50,
+        *, after_seq: int | None = None, limit: int = 50, tool_context: SavedToolContext | None = None,
+        audit_through_seq: int | None = None,
     ) -> NativeDetailPage:
         from .native_details import read_native_details
 
         async with self.transaction(write=False) as tx:
-            return await read_native_details(tx, session_id, user_id, anchor_seq, after_seq=after_seq, limit=limit)
+            return await read_native_details(tx, session_id, user_id, anchor_seq, after_seq=after_seq,
+                                             limit=limit, tool_context=tool_context, audit_through_seq=audit_through_seq)
 
     async def get_session_resume_id(self, session_id: str) -> str | None:
         """Read the committed history after the preceding writer has retired."""
@@ -408,26 +847,24 @@ class SessionsMixin(DatabaseBase):
                 raise ValueError("Session no longer exists")
             return row[0]
 
-    async def get_acp_resume(self, session_id: str) -> tuple[str | None, bool]:
-        """Check the same committed ACP history for earlier possibly active input."""
+    async def read_resume_facts(
+        self, session_id: str, *, proof: ResumeInputProof | None,
+    ) -> ResumeAssessment:
+        """Read committed history and any required input safety evidence in one snapshot."""
+        if proof is None:
+            return ResumeAssessment(await self.get_session_resume_id(session_id))
         async with self.transaction(write=False) as tx:
             row = await tx.fetch_one("SELECT claude_session_id FROM sessions WHERE id=?", (session_id,))
             if row is None:
                 raise ValueError("Session no longer exists")
             native_id = row[0]
-            unsafe = native_id is not None and await tx.fetch_one(
-                "SELECT 1 FROM client_submissions AS i, json_each(i.native_inputs) AS n "
-                "LEFT JOIN messages AS m ON m.session_id=i.session_id "
-                "AND m.terminal_request_id=COALESCE(i.execution_owner,i.request_id) "
-                "WHERE i.session_id=? AND json_extract(n.value,'$.transport')='antigravity-acp' "
-                "AND json_extract(n.value,'$.thread_id')=? "
-                "AND (json_extract(n.value,'$.state')='unknown' "
-                "OR (json_extract(n.value,'$.state')='accepted' "
-                "AND (json_extract(n.value,'$.stop_reason') IS NOT 'end_turn' "
-                "OR json_extract(m.content,'$.status') IS NOT 'success'))) "
-                "LIMIT 1", (session_id, native_id),
-            ) is not None
-            return native_id, not unsafe
+            if native_id is None:
+                return ResumeAssessment(None)
+            try:
+                async with tx.optional_read(0.75) as expired:
+                    return await _assess_resume_snapshot(tx, session_id, native_id, proof, expired)
+            except OptionalReadBudgetExceeded:
+                return ResumeAssessment(native_id, "effects_unconfirmed")
 
     async def get_session_binding(self, session_id: str) -> dict[str, Any] | None:
         """Relationship lookup for installed sessions; compare the exact owner."""
@@ -500,6 +937,7 @@ class SessionsMixin(DatabaseBase):
         parent_expected_state: str | None = None, parent_new_state: str | None = None,
         seal_request_id: str | None = None,
         review_binding: tuple[AdmittedRequest, str] | None = None,
+        replace_round: bool = False,
     ) -> bool:
         """Commit a round only through its captured target and previous snapshot."""
         async with self.transaction(write=True) as tx:
@@ -539,6 +977,8 @@ class SessionsMixin(DatabaseBase):
                 (new_json, child_id, parent_session_id, user_id, target_agent_id, expected_json),
             )
             saved = cursor.rowcount == 1
+            if saved and replace_round and expected_json is not None:
+                await preserve_superseded_delegation_conflicts(tx, parent_session_id, user_id, child_id, expected_json)
             if saved and parent_expected_state is not None:
                 await tx.execute("UPDATE sessions SET delegation_state = ? WHERE id = ?", (parent_new_state, parent_session_id))
             return saved
@@ -569,8 +1009,9 @@ class SessionsMixin(DatabaseBase):
         model: str | None = None,
         reasoning_effort: str | None = None,
         service_tier: str | None = None,
+        verify_configuration: Callable[[], None] | None = None,
     ) -> None:
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
             if app_id is not None:
                 app = await tx.fetch_one("SELECT deletion FROM applications WHERE id=? AND user_id IS ?", (app_id, user_id))
                 if app is not None and app[0] is not None:
@@ -602,8 +1043,13 @@ class SessionsMixin(DatabaseBase):
         if hook not in self._session_delete_hooks:
             self._session_delete_hooks.append(hook)
 
+    async def check_session_deletion(self, session_id: str) -> None:
+        async with self.transaction(write=False) as tx:
+            await check_delegation_deletion(tx, session_id)
+
     async def delete_session(self, session_id: str) -> None:
         async with self.transaction(write=True) as tx:
+            await preserve_deleted_delegation_admissions(tx, session_id)
             deleted = await tx.execute(
                 "DELETE FROM sessions WHERE id=? AND fork_status IS NOT 'reverting'", (session_id,),
             )
@@ -615,7 +1061,11 @@ class SessionsMixin(DatabaseBase):
     async def snapshot_fork_messages(self, parent_id: str, after_seq: int) -> ForkMessageSnapshot:
         """Materialize the actual copy projection once for capacity validation."""
         async with self.transaction(write=False) as tx:
-            return await _fork_message_snapshot(tx, parent_id, after_seq)
+            snapshot = await _fork_message_snapshot(tx, parent_id, after_seq)
+            binding = await tx.fetch_one("SELECT backend FROM sessions WHERE id=?", (parent_id,))
+        if binding is not None:
+            await asyncio.to_thread(snapshot.validate, binding[0])
+        return snapshot
 
     async def session_input_history(self, session_id: str, request_id: str) -> tuple[str | None, bool, str | None]:
         """Read continuation and replay together before constructing another input."""
@@ -677,11 +1127,12 @@ class SessionsMixin(DatabaseBase):
             # A full copy reads the original files but owns independent resources.
             await require_application_writable(tx, parent_id)
             app_id = await retain_application_session_owner(tx, parent_id) if inherit_application else None
-            if app_id is not None:
-                parent = await tx.fetch_one("SELECT user_id FROM sessions WHERE id=?", (parent_id,))
-                if parent is None or parent[0] != user_id:
-                    raise ValueError("Application session ownership cannot cross accounts")
+            parent = await tx.fetch_one("SELECT user_id,backend FROM sessions WHERE id=?", (parent_id,))
+            if parent is None or parent[0] != user_id:
+                raise ValueError("Session history ownership cannot cross accounts")
             snapshot = message_snapshot or await _fork_message_snapshot(tx, parent_id, fork_after_seq)
+            if message_snapshot is None:
+                snapshot.validate(parent[1])
             await require_agent_not_deleting(tx, agent_id)
             if credential_id is not None:
                 binding = await tx.fetch_one(
@@ -1061,18 +1512,32 @@ class SessionsMixin(DatabaseBase):
 
     async def record_terminal(self, *, request_id: str, restore_unsent_handoff: bool = False,
                               attempt_id: str | None = None, execution_generation: str | None = None,
+                              answer_promotions: dict[int, dict[str, Any]] | None = None,
                               **message: Any) -> TerminalCommit:
         """Record one chosen outcome under its unique request identity."""
         async with self.transaction(write=True) as tx:
             session_id = message["session_id"]
             restored_history = None
             cursor = await tx.execute(
-                "SELECT seq, role, type, content, created_at, is_error, session_id_ref, cost, tool_input "
+                "SELECT seq, role, type, content, created_at, is_error, session_id_ref, cost, tool_input, runtime_metadata "
                 "FROM messages WHERE session_id = ? AND terminal_request_id = ?",
                 (session_id, request_id),
             )
             row = await cursor.fetchone()
             content = message.get("content")
+            promotions = answer_promotions or {}
+            promoted_seqs: tuple[int, ...] = ()
+            raw_answer = content.get("final_answer") if isinstance(content, dict) else None
+            if isinstance(raw_answer, dict) and "version" in raw_answer:
+                answer = VersionedFinalAnswerRef.model_validate(raw_answer)
+                if answer.source.kind in {"claude", "acp"}:
+                    # These drivers publish their bodies as progress until
+                    # the original terminal certifies the complete group.
+                    promoted_seqs = tuple(answer.message_seqs)
+            if set(promotions) != set(promoted_seqs):
+                raise ValueError("terminal record conflict")
+            if any(original.get("record", {}).get("text_purpose") != "progress" for original in promotions.values()):
+                raise ValueError("terminal record conflict")
             instruction = await cast(ClientSubmissionsMixin, self).settle_ticket_instruction(
                 tx, session_id, request_id, status=content.get("status") if isinstance(content, dict) else None,
                 attempt_id=attempt_id, generation=execution_generation, committed=row is not None,
@@ -1092,11 +1557,13 @@ class SessionsMixin(DatabaseBase):
                 message["seq"], message["role"], message["type"],
                 message.get("content"), message["created_at"],
                 message.get("is_error"), message.get("session_id_ref"), message.get("cost"), message.get("tool_input"),
+                message.get("runtime_metadata"),
             )
             def matches(record: Any) -> bool:
                 actual = (*record[:3], json.loads(record[3]) if record[3] else None,
                           record[4], bool(record[5]) if record[5] is not None else None,
-                          record[6], record[7], json.loads(record[8]) if record[8] else None)
+                          record[6], record[7], json.loads(record[8]) if record[8] else None,
+                          json.loads(record[9]) if record[9] else None)
                 return actual == expected
             if row is not None:
                 if not matches(row):
@@ -1106,6 +1573,31 @@ class SessionsMixin(DatabaseBase):
                     reason = message["content"].get("code") or "withdrawn"
                     restored_history = await _withdraw_unsent_handoff(tx, session_id, request_id, reason)
                 await self._append_message(tx, **message, terminal_request_id=request_id)
+                for seq, original in promotions.items():
+                    promoted = await tx.execute(
+                        "UPDATE messages SET runtime_metadata=json_set(runtime_metadata, '$.record.text_purpose', 'final_answer') "
+                        "WHERE session_id=? AND seq=? AND role='assistant' AND type='text' AND runtime_metadata=?",
+                        (session_id, seq, json.dumps(original)),
+                    )
+                    if promoted.rowcount != 1:
+                        raise ValueError("terminal record conflict")
+            if promoted_seqs:
+                # Verify the prefix from the same transaction that owns the
+                # acknowledgment, including on a retry after the commit.
+                backend = await tx.fetch_one("SELECT backend FROM sessions WHERE id=?", (session_id,))
+                assert backend is not None
+                try:
+                    selected = inspect_runtime_terminal({**message, "terminal_request_id": request_id}, backend[0])
+                    bodies = [runtime_fact_row(raw) for raw in await tx.fetch_all(*answer_bodies_query(session_id, promoted_seqs))]
+                    answer_fragments(selected.fact, bodies)
+                except RuntimeRecordError:
+                    raise ValueError("terminal record conflict") from None
+                if row is not None:
+                    for body in bodies:
+                        metadata = body["runtime_metadata"]
+                        original = promotions[body["seq"]]
+                        if {**metadata, "record": {**metadata["record"], "text_purpose": "progress"}} != original:
+                            raise ValueError("terminal record conflict")
             # This request's ordinary input and terminal are one committed
             # fact. Notification and resource retirement cannot split them.
             await tx.execute(
@@ -1124,7 +1616,8 @@ class SessionsMixin(DatabaseBase):
                 f"AND execution_state!={ACP_INLINE_TERMINAL_STATE}",
                 (message["created_at"], session_id, request_id),
             )
-            return TerminalCommit(restored_history, content, instruction.batch_id if instruction is not None else None)
+            return TerminalCommit(restored_history, content, instruction.batch_id if instruction is not None else None,
+                                  promoted_seqs)
 
     async def get_session_owner(self, session_id: str) -> str | None:
         """Resolve an event's owner even after its session leaves the live map."""
@@ -1133,64 +1626,141 @@ class SessionsMixin(DatabaseBase):
             row = await cursor.fetchone()
             return row[0] if row else None
 
-    async def get_committed_terminal(self, session_id: str, request_id: str) -> dict[str, Any] | None:
+    async def get_committed_terminal(
+        self, session_id: str, request_id: str, *, lock_timeout: float | None = None,
+    ) -> dict[str, Any] | None:
         """Read the outcome after earlier operations have committed or rolled back."""
-        async with self.transaction(write=False) as tx:
-            cursor = await tx.execute(
-                "SELECT content FROM messages WHERE session_id = ? AND terminal_request_id = ?",
+        async with self.transaction(write=False, lock_timeout=lock_timeout) as tx:
+            row = await tx.fetch_one(
+                f"SELECT {FACT_COLUMNS},m.cost,s.backend FROM messages m JOIN sessions s ON s.id=m.session_id "
+                "WHERE m.session_id=? AND m.terminal_request_id=? AND m.type='result'",
                 (session_id, request_id),
             )
-            row = await cursor.fetchone()
-            return json.loads(row[0]) if row and row[0] else None
+        return await asyncio.to_thread(saved_terminal_outcome, row[:-1], row[-1]) if row is not None else None
 
     async def load_committed_request_messages(self, session_id: str, request_id: str) -> list[dict[str, Any]]:
         """Read one request's outcome and text in one committed snapshot."""
         async with self.transaction(write=False) as tx:
             return await self._request_messages(tx, session_id, request_id)
 
-    @staticmethod
-    async def _request_messages(tx: Transaction, session_id: str, request_id: str) -> list[dict[str, Any]]:
-        cursor = await tx.execute(
-            "SELECT role,type,content,tool_input,cost,seq,runtime_metadata FROM messages WHERE session_id=? AND "
-            "(terminal_request_id=? OR (role='assistant' AND type='text' "
-            "AND (json_extract(tool_input,'$.attempt_context.request_id')=? "
-            "OR json_extract(runtime_metadata,'$.request_id')=?))) ORDER BY seq",
-            (session_id, request_id, request_id, request_id),
-        )
-        return [{"role": row[0], "type": row[1], "content": json.loads(row[2]) if row[2] else None,
-                 "tool_input": json.loads(row[3]) if row[3] else None, "cost": row[4], "seq": row[5],
-                 "runtime_metadata": json.loads(row[6]) if row[6] else None}
-                for row in await cursor.fetchall()]
+    @classmethod
+    async def _request_messages(cls, tx: Transaction, session_id: str, request_id: str) -> list[dict[str, Any]]:
+        return [cls._decode_result_row(row) for row in await cls._request_message_rows(tx, session_id, request_id)]
 
-    async def read_session_result(self, session_id: str, input_request_id: str) -> SessionResult:
-        """Input/carrier, outcome, attempt and body share one committed snapshot."""
-        async with self.transaction(write=False) as tx:
-            if await tx.fetch_one("SELECT id FROM sessions WHERE id=?", (session_id,)) is None:
-                return SessionResult(input_request_id, input_request_id, missing="session_missing")
-            original = await tx.fetch_one(
-                "SELECT execution_owner,delivery_state FROM client_submissions WHERE session_id=? AND request_id=?",
+    @staticmethod
+    async def _request_message_rows(
+        tx: Transaction, session_id: str, request_id: str, *, include_terminal: bool = True,
+    ) -> list[Any]:
+        terminal_scope = "terminal_request_id=? OR " if include_terminal else ""
+        terminal_params = (request_id,) if include_terminal else ()
+        return await tx.fetch_all(
+            f"SELECT {FACT_COLUMNS},m.cost FROM messages m WHERE session_id=? AND "
+            f"({terminal_scope}(role='assistant' AND type='text' "
+            "AND (CASE WHEN json_valid(tool_input) THEN json_extract(tool_input,'$.attempt_context.request_id') END=? "
+            "OR CASE WHEN json_valid(runtime_metadata) THEN json_extract(runtime_metadata,'$.request_id') END=?))) ORDER BY seq",
+            (session_id, *terminal_params, request_id, request_id),
+        )
+
+    @staticmethod
+    def _decode_result_row(row: Any, *, exact: bool = False) -> dict[str, Any]:
+        seq, role, kind, content, metadata, inputs, terminal = row[:7]
+        content, metadata, inputs = decode_message_runtime_fields(
+            kind, content if exact else content or None, metadata, inputs if exact else inputs or None, terminal_request_id=terminal,
+        )
+        return {"seq": seq, "role": role, "type": kind, "content": content, "tool_input": inputs,
+                "runtime_metadata": metadata, "terminal_request_id": terminal, "cost": row[7] if len(row) > 7 else None}
+
+    @staticmethod
+    async def _saved_result_head(
+        tx: Transaction, session_id: str, input_request_id: str,
+    ) -> SessionResult | tuple[str, str, Any]:
+        binding = await tx.fetch_one("SELECT backend FROM sessions WHERE id=?", (session_id,))
+        if binding is None:
+            return SessionResult(input_request_id, input_request_id, missing="session_missing")
+        original = await tx.fetch_one(
+            "SELECT execution_owner,delivery_state FROM client_submissions WHERE session_id=? AND request_id=?",
+            (session_id, input_request_id),
+        )
+        if original is None:
+            copied = await tx.fetch_one(
+                "SELECT json_extract(tool_input,'$.copied_input') FROM messages "
+                "WHERE session_id=? AND role='user' AND type='text' "
+                "AND json_extract(tool_input,'$.request_context.request_id')=?",
                 (session_id, input_request_id),
             )
-            if original is None:
-                copied = await tx.fetch_one(
-                    "SELECT json_extract(tool_input,'$.copied_input') FROM messages "
-                    "WHERE session_id=? AND role='user' AND type='text' "
-                    "AND json_extract(tool_input,'$.request_context.request_id')=?",
-                    (session_id, input_request_id),
-                )
-                if copied and copied[0] is not None:
-                    evidence = json.loads(copied[0])
-                    if (not isinstance(evidence, dict) or evidence.get("request_id") != input_request_id
-                            or evidence.get("delivery_state") not in {"none", "confirmed", "unknown"}):
-                        return SessionResult(input_request_id, input_request_id, missing="input_unconfirmed")
-                    original = (evidence.get("execution_owner"), evidence["delivery_state"])
-            request_id = input_request_id
-            if original is not None:
-                if original[1] == "unknown" or original[0] not in (None, input_request_id) and original[1] != "confirmed":
-                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
-                request_id = original[0] or input_request_id
-            rows = await self._request_messages(tx, session_id, request_id)
-            return committed_result(input_request_id, request_id, rows)
+            if copied and copied[0] is not None:
+                evidence = json.loads(copied[0])
+                if (not isinstance(evidence, dict) or evidence.get("request_id") != input_request_id
+                        or evidence.get("delivery_state") not in {"none", "confirmed", "unknown"}):
+                    return SessionResult(input_request_id, input_request_id, missing="input_unconfirmed")
+                original = (evidence.get("execution_owner"), evidence["delivery_state"])
+        request_id = input_request_id
+        if original is not None:
+            if original[1] == "unknown" or original[0] not in (None, input_request_id) and original[1] != "confirmed":
+                return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
+            request_id = original[0] or input_request_id
+        raw = await tx.fetch_one(
+            f"SELECT {FACT_COLUMNS},m.cost FROM messages m "
+            "WHERE m.session_id=? AND m.terminal_request_id=? AND m.type='result'",
+            (session_id, request_id),
+        )
+        if raw is None:
+            return SessionResult(input_request_id, request_id, missing="terminal_missing")
+        return binding[0], request_id, raw
+
+    @staticmethod
+    def _decode_result_head(
+        input_request_id: str, backend: str, request_id: str, raw: Any,
+    ) -> SessionResult | VersionedTerminal:
+        try:
+            terminal = read_saved_terminal(raw, backend)
+            if isinstance(terminal, VersionedTerminal):
+                return terminal
+            return legacy_terminal_result(input_request_id, request_id, terminal)
+        except (ValueError, TypeError, RecursionError):
+            return SessionResult(input_request_id, request_id, missing="answer_reference_invalid")
+
+    async def read_session_result(self, session_id: str, input_request_id: str) -> SessionResult:
+        """Decode outside SQLite, then prove the same terminal in the body snapshot."""
+        async with self.transaction(write=False) as tx:
+            head = await self._saved_result_head(tx, session_id, input_request_id)
+        if isinstance(head, SessionResult):
+            return head
+        _, request_id, raw = head
+        terminal = await asyncio.to_thread(self._decode_result_head, input_request_id, *head)
+        seqs: list[int] | None
+        if isinstance(terminal, VersionedTerminal):
+            answer = terminal.fact.answer
+            if answer is None or not answer.message_seqs:
+                return committed_versioned_result(input_request_id, terminal, raw[7], ())
+            seqs = answer.message_seqs
+        else:
+            if terminal.outcome is None or terminal.missing:
+                return terminal
+            legacy_answer = terminal.outcome.final_answer
+            seqs = legacy_answer.message_seqs if isinstance(legacy_answer, FinalAnswerRef) else None
+            if seqs == []:
+                return project_legacy_result(terminal, raw[0], [])
+        query = await asyncio.to_thread(answer_bodies_query, session_id, seqs) if seqs is not None else None
+        async with self.transaction(write=False) as tx:
+            current = await self._saved_result_head(tx, session_id, input_request_id)
+            if current != head:
+                if isinstance(current, SessionResult):
+                    return current
+                return SessionResult(input_request_id, request_id, missing="terminal_changed")
+            rows = (await tx.fetch_all(*query) if query is not None
+                    else await self._request_message_rows(tx, session_id, request_id, include_terminal=False))
+        if isinstance(terminal, VersionedTerminal):
+            return await asyncio.to_thread(committed_versioned_result, input_request_id, terminal, raw[7], rows)
+        return await asyncio.to_thread(self._project_saved_legacy, terminal, raw[0], rows, query is not None)
+
+    @classmethod
+    def _project_saved_legacy(cls, terminal: SessionResult, seq: int, rows: list[Any], exact: bool) -> SessionResult:
+        try:
+            messages = [cls._decode_result_row(row, exact=exact) for row in rows]
+            return project_legacy_result(terminal, seq, messages)
+        except (ValueError, TypeError, RecursionError):
+            return replace(terminal, missing="answer_reference_invalid")
 
     async def load_messages(
         self,
@@ -1200,6 +1770,9 @@ class SessionsMixin(DatabaseBase):
         *,
         max_seq: int | None = None,
         newest_first: bool = False,
+        include_terminal_identity: bool = False,
+        tool_context: SavedToolContext | None = None,
+        acp_invocations: set[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Messages for a session, oldest first by default.
 
@@ -1228,7 +1801,8 @@ class SessionsMixin(DatabaseBase):
             rows = list(await cursor.fetchall())
             if newest_first:
                 rows.reverse()  # fetched newest-first for the LIMIT; hand back in order
-            return [_decode_message(row) for row in rows]
+            return await _read_history_rows(tx, session_id, rows, include_terminal_identity=include_terminal_identity,
+                                            tool_context=tool_context, acp_invocations=acp_invocations)
 
     async def read_message_export(
         self, session_id: str, user_id: str | None, *,
@@ -1266,7 +1840,8 @@ class SessionsMixin(DatabaseBase):
                 query += " AND seq>?"
                 parameters.append(after_seq)
             rows = await tx.fetch_all(query + " ORDER BY seq, id LIMIT ?", (*parameters, limit + 1))
-            messages = [MessageContent(**_decode_message(row)) for row in rows[:limit]]
+            messages = [history_message(row) for row in await _read_history_rows(
+                tx, session_id, list(rows[:limit]), through_id=snapshot.through_id, include_terminal_identity=True)]
             more = len(rows) > limit
             return MessageExportPage(
                 snapshot=snapshot, messages=messages, has_more=more,
@@ -1334,9 +1909,10 @@ class SessionsMixin(DatabaseBase):
 
     async def update_session_field(
         self, session_id: str, *, require_current_directory: Callable[[], None] | None = None,
-        configuration_precondition: tuple[str, int] | None = None, **fields: Any,
+        configuration_precondition: tuple[str, int] | None = None,
+        verify_configuration: Callable[[], None] | None = None, **fields: Any,
     ) -> int | None:
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
             allowed = {
                 "name",
                 "working_dir",
@@ -1556,18 +2132,3 @@ class SessionsMixin(DatabaseBase):
             )
             rows = await cursor.fetchall()
             return [self._row_to_research_job(r) for r in rows]
-
-    async def get_applications_for_session(
-        self, session_id: str
-    ) -> list[dict[str, Any]]:
-        """Every application whose build session is `session_id`. A list (not a
-        single row) because nothing stops two applications from being built in
-        the same conversation if a future flow wires it that way."""
-        async with self.transaction(write=False) as tx:
-            cursor = await tx.execute(
-                f"SELECT {self._APPLICATION_COLS} FROM applications "
-                "WHERE session_id = ?",
-                (session_id,),
-            )
-            rows = await cursor.fetchall()
-            return [self._row_to_application(r) for r in rows]

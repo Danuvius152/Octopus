@@ -49,12 +49,28 @@ passive usage and post-closure observations do not renew activity. One retry
 notice does not disable the watchdog, and no activity resets the overall start.
 
 - Idle expiry compares the last validated activity with
-  `turn_idle_timeout_seconds`; the overall deadline compares the logical turn
-  start with `turn_max_seconds`. The Owner records the cause, closes steering
-  and retires the original backend and in-flight I/O.
-- For a native run, the actual admission closure time determines whether
-  execution ended within the deadline. Collecting and persisting its output
-  can continue under the existing retirement limits.
+  attempt's captured idle limit. Activity uses a validated source time when
+  available and the local monotonic receive time for live protocol progress.
+  Times older than the current idle baseline, future times and first progress
+  at or after hard expiry cannot renew the window. ACP accepts current root
+  and associated child progress independently of whether details are shown.
+  Repeated metadata, empty output, history playback and retirement facts leave
+  the baseline intact. Codex can report new reasoning with an empty body.
+- Closing admission freezes the native attempt's idle baseline and question
+  suspension before the Owner cleans up questions. The captured closing time
+  determines whether it ended within the limit. ACP keeps the root scope open
+  while foreground child work remains. Collecting and saving the original
+  output remain subject to the existing retirement limits.
+- For Claude stream-JSON, the validated root end establishes the native
+  arrival time. A pending stdin write or history installation still has to
+  finish by the overall deadline, when enabled, and within two seconds of
+  the native end. The original I/O tasks capture their completion times so a
+  delayed Owner applies the same deadlines. A timeout cancels the original
+  inline task and joins it before execution retirement. When the root ends
+  during inline preparation, the Owner returns the retained input's claim to
+  pending in storage so it can be withdrawn or started as a separate request.
+  The Owner can save collected output and confirm execution retirement while
+  its notification is waiting for delivery.
 - After an idle stop, recover automatically up to `turn_idle_max_retries`
   times only when the [recovery evidence](harness-transient-retry.md#recovery-evidence-in-the-original-owner)
   permits preparation or native continuation. Missing output never authorizes
@@ -70,21 +86,78 @@ notice does not disable the watchdog, and no activity resets the overall start.
   native nonrecoverable facts, including auth/quota received during idle-close
   collection, veto retry without erasing an earlier timeout cause.
 
-Config (settings, 0 = disabled): `turn_idle_timeout_seconds` (default 300 —
-generous: a single web sub-turn can legitimately take tens of seconds) and
-`turn_max_seconds` (default 0, disabled). A task that keeps making progress has
-no total duration limit by default. When an administrator explicitly enables
-the cap, it counts the entire logical turn, including every retry, and takes
-precedence when both limits are exceeded.
-`turn_idle_max_retries` defaults to 2; 0 disables automatic idle recovery.
-Environment overrides are `OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS`,
-`OCTOPUS_TURN_MAX_SECONDS`, and `OCTOPUS_TURN_IDLE_MAX_RETRIES`.
-These bounds apply to both backends and delegation children.
+Idle limit precedence is an explicit backend setting
+(`OCTOPUS_TURN_IDLE_TIMEOUT_BY_BACKEND`, a JSON object such as
+`{"antigravity-cli":1200}`), an explicit global
+`OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS`, the runtime profile, then the code default
+of 300 seconds. An omitted global setting inherits the profile. An explicit
+300 overrides the profile. The Antigravity profile uses a 900-second hard
+limit and a fixed 300-second soft threshold. A hard limit of 0 disables both
+idle checks. A positive hard limit at or below the soft threshold only stops
+the attempt at the hard limit. The Owner checks the original close time before
+holding a reusable process. A late terminal that crossed the idle deadline
+requires retirement before any retry or subsequent input.
+
+Antigravity shows the soft warning once per quiet interval in the running
+status, with a bounded label for known in-flight work. Valid progress, human
+blocking or closure clears the warning at admission. Warning changes revise
+the last committed dispatch snapshot and go through the session publisher
+during an Owner storage wait. Reconnecting clients read the same projection.
+The publisher retains the latest clearance alongside the latest observation.
+The clearance reaches the browser before a newer warning, including when a
+reconnect read the prior warning over HTTP. After authorization the socket
+writer replaces a buffered warning's snapshot with the original publisher's
+committed clearance when that warning has already expired. The frame retains
+that source across archive and restore, and carries its original input or
+transition identity.
+Each queued withdrawal revises the snapshot after that input's settlement.
+Owner failure publishes a paused snapshot at admission closure.
+Antigravity Monitor records the
+captured limits, activity and observation evidence with the attempt's selected
+end reason, including attempts without a native result or confirmed retirement.
+The operator report `octopus monitor antigravity_attempts` distinguishes
+protocol issues, capacity limits on activity evidence, and Owner failure.
+It records whether resource retirement was proven, failed, or unconfirmed at
+the cleanup deadline. The native stop reason is recorded
+alongside the Owner's selected end reason when available. If the input group
+has no selected native stop reason, the report can still use the matched
+opening RPC's stop reason. If retirement forces
+the service to exit, the existing nonblocking systemd journal diagnostic
+carries the attempt identity and both reasons with the retirement status.
+The Owner and Manager failure handoff classify deadlines from the original
+admission seal. When both limits have expired by that seal, the overall cap
+determines the recorded reason. Time spent retiring the process affects the
+budget for a retry.
+Revoking progress leaves the first close notification attached until the
+backend seals. A Stop that seals first preserves any watchdog decision already
+selected. An earlier backend seal still supplies the deadline evidence when
+Stop follows it.
+The stdout reader records the seal when it revokes the original connection,
+before it drains the final observations and joins process retirement.
+The seal ends the live watchdog window and supplies the deadline evidence
+when the Owner settles the attempt. Native terminal collection still uses
+its existing I/O budget.
+When the disconnected reader finishes its prefix with input still pending,
+the Owner retires the process and cancels the original I/O. Settlement
+retains the deadline evidence from the disconnect and joins that I/O
+before releasing or reusing the execution slot.
+An overlong field is reported as `oversized` within the same record.
+Operators can query this record with `journalctl -o json SYSLOG_IDENTIFIER=octopus`
+and read `OCTOPUS_AGY_ATTEMPT`. This record depends on the journal receiver.
+Provider result events continue to supply the turn-latency aggregates. Schedules use the
+original completion and saved result with its timeout reason.
+
+The overall limit is `turn_max_seconds` (`OCTOPUS_TURN_MAX_SECONDS`). It defaults
+to 0, which disables it. An enabled cap includes retry, steering and human
+waiting, and takes precedence when both limits expire. Settings changes apply
+at the next capture boundary.
+`turn_idle_max_retries` defaults to 2. Set it to 0 to disable automatic idle recovery.
+The environment override is `OCTOPUS_TURN_IDLE_MAX_RETRIES`.
 
 Human native blocking questions have no question-expiry deadline. The original
-QuestionOwner's `waiting_questions` pauses idle while that answer is pending;
-ending the wait resumes the original watchdog. The logical turn start is never
-reset, so an enabled overall cap includes human thinking time. Stop, native
+QuestionOwner pauses idle from the first admitted human blocking question
+through the last. Closing the last wait gives the current attempt a fresh idle
+window. Stop, native
 resolved/terminal, attempt retirement and real failure can still end the wait.
 The UI and history explain this distinction using the captured policy/mode.
 MCP questions retain their default 1800-second question limit and 0-disabled

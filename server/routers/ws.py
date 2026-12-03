@@ -12,6 +12,7 @@ from ..deps import SessionMgr
 from ..session_operations import is_utf8_text
 from ..sessions import SessionManager
 from ..sessions.client_submissions import submit_client_operation
+from ..sessions.publication import DispatchClearance
 from ..sessions.runtime_types import QuotaExceeded
 from ..submission_models import ClientSubmissionRequest
 from ..ws_delivery import SocketDelivery
@@ -92,7 +93,7 @@ async def websocket_endpoint(session_manager: SessionMgr, ws: WebSocket, token: 
     conn_id = uuid.uuid4().hex
     delivery = SocketDelivery(ws, session_manager, conn_id, token, principal)
 
-    async def broadcast(msg: dict):
+    async def broadcast(msg: dict, *, warning_source: DispatchClearance | None):
         if msg.get("type") == "question_request" and msg.get("answer_target", "human") != "human":
             return
         # The deletion owner captures the trusted account audience before
@@ -102,9 +103,9 @@ async def websocket_endpoint(session_manager: SessionMgr, ws: WebSocket, token: 
         except Exception:
             logger.exception("Browser event projection failed type=%s", msg.get("type"))
             projected = unavailable_event(msg)
-        delivery.offer(projected, session_scoped=msg.get("type") != "session_deleted")
+        delivery.offer(projected, session_scoped=msg.get("type") != "session_deleted", warning_source=warning_source)
 
-    session_manager.on_broadcast(conn_id, broadcast, user_id, required=False)
+    session_manager.on_broadcast(conn_id, broadcast, user_id, browser=True)
     delivery.start()
 
     try:
@@ -135,7 +136,8 @@ async def websocket_endpoint(session_manager: SessionMgr, ws: WebSocket, token: 
                     continue
             if "client_command_id" in data:
                 from ..sessions.commands import process_command
-                delivery.offer(await process_command(session_manager, data, user_id, source=principal.answer_source()), session_scoped=False)
+                receipt = await process_command(session_manager, data, user_id, source=principal.answer_source(), wire=raw)
+                delivery.offer(receipt, session_scoped=False)
                 continue
 
             if msg_type == "resume_dispatch":

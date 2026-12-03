@@ -1,18 +1,24 @@
 """Backend catalog and account-scoped discovery of model controls."""
 
 from dataclasses import replace
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ..auth import verify_token
 from ..credential_bindings import CredentialBindingError
 from ..deps import ScopeUser, SessionMgr
 from ..harness.events import HarnessOneshotError
-from ..harness.model_settings import ModelSettings, model_settings_for
+from ..harness.model_settings import (
+    ModelSettings,
+    model_settings_for,
+)
 from ..harness.profile import CredentialStyle, OneshotIsolation, ToolPolicySupport
-from ..models import BackendKind
+from ..models import BackendKind, SessionUpdate
+from ..sessions.configuration import (
+    SessionConfigurationError,
+)
 from ..workspace import WorkspaceError, confine
 
 router = APIRouter(prefix="/api/backends", tags=["backends"])
@@ -30,6 +36,11 @@ class BackendCatalog(BaseModel):
     display_name: dict[str, str]
 
 
+class ConversationModelPreview(BaseModel):
+    mode: Literal["saved", "update", "create"]
+    settings: SessionUpdate
+
+
 @router.get("/{backend}/models", response_model=ModelSettings)
 async def model_settings(
     session_manager: SessionMgr, backend: BackendKind,
@@ -38,6 +49,7 @@ async def model_settings(
     session_id: Annotated[str | None, Query(min_length=1)] = None,
     cwd: Annotated[str | None, Query(max_length=4096, pattern=r"^[^\x00]*$")] = None,
     model: Annotated[str | None, Query(max_length=512)] = None, refresh: bool = False,
+    preview: Annotated[str | None, Query(max_length=4096)] = None,
     bearer: str = Depends(verify_token),
 ):
     try:
@@ -58,13 +70,27 @@ async def model_settings(
                 raise HTTPException(409, "The conversation's working directory changed")
             directory = session_directory
 
-        catalog = await model_settings_for(
-            session_manager.db, backend.value, credential_id, user_id, working_dir=directory,
-            model=model, refresh=refresh, account_bearer=bearer,
-        )
-        if saved_model:
-            return replace(catalog, saved_model_options=catalog.options_for_saved_models(saved_model))
-        return catalog
+        if preview is not None:
+            if backend != BackendKind.antigravity_cli or session is None:
+                raise HTTPException(400, "Configuration preview requires an Antigravity conversation or draft.")
+            if credential_id is not None or model is not None:
+                raise HTTPException(400, "Provide model and sign-in in the configuration preview.")
+            try:
+                requested = ConversationModelPreview.model_validate_json(preview)
+            except ValidationError as error:
+                raise HTTPException(422, "Invalid configuration preview.") from error
+            catalog = await session_manager.preview_model_settings(
+                session, backend.value, requested.mode, requested.settings, bearer=bearer, refresh=refresh,
+            )
+        else:
+            catalog = await model_settings_for(
+                session_manager.db, backend.value, credential_id, user_id, working_dir=directory,
+                model=model, refresh=refresh, account_bearer=bearer,
+            )
+        return replace(catalog, saved_model_options=catalog.options_for_saved_models(saved_model or []))
+    except SessionConfigurationError as error:
+        detail = {"code": error.code, "message": str(error)} if error.code else str(error)
+        raise HTTPException(error.status_code, detail) from error
     except CredentialBindingError as error:
         raise HTTPException(404 if str(error) == "Credential not found" else 400, str(error)) from error
     except WorkspaceError as error:

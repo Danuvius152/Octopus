@@ -1,13 +1,46 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { NativeDetailPage } from "../api";
+import type { NativeDetailPage, RuntimeMetadata } from "../api";
 import { accountFetch } from "../lib/accountFetch";
 import { useSessionStore } from "../stores/sessionStore";
 import { MessageDetails, SAVED_DETAIL_TIMEOUT_MS, SavedMessageRecord } from "./MessageDetails";
+import { AcpCompactionSummary } from "./AcpCompactionSummary";
 import { displayToolInput } from "../lib/messagePresentation";
 import { ToolInputDetails } from "./ToolInputDetails";
+import { acpSessionPatch, nativeWorkKey, projectAcpSessionMessages } from "../lib/nativeOutput";
+import { normalizeMessage } from "../lib/turnOutcome";
+import { consistentVersionedTools, mergeSavedToolRows, projectVersionedToolRows, validVersionedTool, versionedToolOrigin, withFullToolRecord } from "../lib/versionedTool";
+import { toolResultPresentation } from "./toolResultPresentation";
+import { SavedToolUpdates } from "./SavedToolUpdates";
+import { sameAttempt } from "../lib/toolIdentity";
+
+const detailTypes = new Set(["text", "thinking", "tool_use", "tool_result", "tool_patch", "native_compaction"]);
+
+function commandAuditSource(row: RuntimeMetadata | null | undefined, card: RuntimeMetadata): boolean {
+  const source = row?.record?.source;
+  const subject = card.record?.source;
+  return Boolean(row?.tool_call_id && sameAttempt(row, card) && source?.kind === "acp" && subject?.kind === "acp" &&
+    source.session_id === subject.session_id && source.root_session_id === subject.root_session_id &&
+    (source.input_group_id ?? null) === (subject.input_group_id ?? null) &&
+    (source.connection_generation ?? null) === (subject.connection_generation ?? null) &&
+    (source.child_work_segment ?? null) === (subject.child_work_segment ?? null) &&
+    (row?.record?.work?.card_id ?? null) === (card.record?.work?.parent_card_id ?? null));
+}
+
+function detailRows(page: NativeDetailPage["messages"]) {
+  return page.map((row) => ({
+    ...row, seq: row.seq ?? undefined, created_at: row.created_at ?? undefined,
+    session_id: row.session_id ?? undefined, tool_input: row.tool_input ?? undefined, tool_name: row.tool_name ?? undefined,
+    tool_use_id: row.tool_use_id ?? undefined, is_error: row.is_error ?? undefined, cost: row.cost ?? undefined,
+  }));
+}
 
 /** A separate read view: it never merges detail pages into chat or usage. */
-export function NativeSubagentDetails({ sessionId, anchorSeq }: { sessionId: string; anchorSeq?: number }) {
+export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, owner }: {
+  sessionId: string;
+  anchorSeq?: number;
+  command?: boolean;
+  owner?: string;
+}) {
   const [refresh, setRefresh] = useState(0);
   // The existing synchronous subscription wakes a new reader on scope changes,
   // including disconnect/reconnect in one React batch. Capture that scope in
@@ -15,7 +48,8 @@ export function NativeSubagentDetails({ sessionId, anchorSeq }: { sessionId: str
   const identity = useMemo(() => {
     const state = useSessionStore.getState();
     return { sessionId, anchorSeq, refresh, retired: false, account: state.accountGeneration, connected: state.connected,
-      service: state.dispatchGeneration, window: state.messageWindows[sessionId] };
+      service: state.dispatchGeneration, window: state.messageWindows[sessionId],
+      lastSavedSeq: state.lastAppliedSeq[sessionId] ?? -1 };
   }, [sessionId, anchorSeq, refresh]);
   const currentIdentity = useRef(identity);
   currentIdentity.current = identity;
@@ -30,6 +64,46 @@ export function NativeSubagentDetails({ sessionId, anchorSeq }: { sessionId: str
   }, [identity, sessionId]);
   const visible = detail.owner === identity && currentResource();
   const page = visible ? detail.page : null;
+  const live = useSessionStore((state) => state.messages[sessionId]);
+  const savedCard = page?.child.runtime_metadata;
+  const cardId = savedCard?.record?.work?.card_id;
+  const liveCard = useSessionStore((state) => cardId ? state.subagents[sessionId]?.[cardId]?.runtime_metadata : undefined);
+  const workKey = nativeWorkKey(savedCard);
+  const savedObservation = savedCard?.record?.observation;
+  const liveObservation = workKey !== undefined && nativeWorkKey(liveCard) === workKey
+    ? liveCard?.record?.observation : undefined;
+  // The detail snapshot may have committed before its corresponding WS event.
+  // Closing the same work advances the collection phase even without a new page.
+  const observation = savedObservation?.observation_status === "open" && liveObservation?.observation_status === "closed"
+    ? liveObservation : savedObservation ?? liveObservation;
+  const truncated = savedObservation?.truncated === true || liveObservation?.truncated === true;
+  const partialHistory = observation?.observation_status === "closed" && observation.coverage === "partial";
+  const status = observation?.status ?? page?.child.status;
+  const stopReason = observation ? observation.stop_reason : page?.child.stop_reason;
+  const rows = useMemo(() => {
+    if (!page) return [];
+    const saved = detailRows(page.messages).map(normalizeMessage);
+    const card = page.child.runtime_metadata;
+    if (!card?.record?.work) return projectAcpSessionMessages(saved);
+    const work = nativeWorkKey(card);
+    const calls = new Set(saved.filter((row) => row.type === "tool_use" || row.type === "tool_result" || row.type === "tool_patch")
+      .map((row) => versionedToolOrigin(row.runtime_metadata)).filter((call) => call !== undefined));
+    const known = (live ?? []).filter((row) => detailTypes.has(row.type) && row.seq !== undefined &&
+      (command ? calls.has(versionedToolOrigin(row.runtime_metadata)!) :
+        nativeWorkKey(row.runtime_metadata) === work));
+    const sequences = new Set(saved.map((row) => row.seq));
+    // An unread saved page may contain a newer replacement of this message.
+    const updates = known.filter((row) => !sequences.has(row.seq) &&
+      !(page.has_more && (acpSessionPatch(row)?.mode === "append" || row.compaction?.mode === "append")) &&
+      (row.seq! > identity.lastSavedSeq || row.seq! > (page.next_after_seq ?? -1) &&
+        (row.type === "tool_result" || row.type === "tool_patch") && calls.has(versionedToolOrigin(row.runtime_metadata)!)));
+    const merged = [...mergeSavedToolRows(known, saved).map(normalizeMessage), ...updates]
+      .sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1));
+    return projectAcpSessionMessages(projectVersionedToolRows(consistentVersionedTools(merged) ? merged : saved));
+  }, [page, live, identity, command]);
+  const incompleteAcpHistory = !command && savedCard?.record?.source.kind === "acp" &&
+    (partialHistory || truncated || observation?.observation_status === "closed" && page?.availability === "not_collected");
+  const partialAcpHistory = incompleteAcpHistory && rows.length > 0;
   const error = visible ? detail.error : "";
   const busy = visible && detail.busy;
 
@@ -67,26 +141,66 @@ export function NativeSubagentDetails({ sessionId, anchorSeq }: { sessionId: str
     let deadline: AbortSignal | undefined;
     let nextPage = previous ?? null;
     let failureMessage = "";
+    const rebase = command && afterSeq === undefined && previous !== undefined;
     try {
-      const query = new URLSearchParams();
-      query.set("view", "browser");
-      if (afterSeq !== undefined) query.set("after_seq", String(afterSeq));
       deadline = AbortSignal.timeout(SAVED_DETAIL_TIMEOUT_MS);
-      const response = await accountFetch(`/api/sessions/${encodeURIComponent(sessionId)}/native-details/${anchorSeq}?${query}`, {
-        headers: { Authorization: `Bearer ${context.token}` },
-        signal: AbortSignal.any([controller.signal, deadline]),
-      });
-      if (!current()) return;
-      if (!response.ok) {
-        // Release an unread body without delaying the HTTP error.
-        void response.body?.cancel().catch(() => {});
-        throw new Error(`Could not load saved details (HTTP ${response.status}).`);
+      const signal = AbortSignal.any([controller.signal, deadline]);
+      const loadPage = async (cursor: number | undefined, cutoff: number | null | undefined) => {
+        const query = new URLSearchParams({ view: "browser" });
+        if (cursor !== undefined) {
+          query.set("after_seq", String(cursor));
+          if (command && cutoff != null) query.set("audit_through_seq", String(cutoff));
+        }
+        const response = await accountFetch(`/api/sessions/${encodeURIComponent(sessionId)}/native-details/${anchorSeq}?${query}`, {
+          headers: { Authorization: `Bearer ${context.token}` }, signal,
+        });
+        if (!current()) return;
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => {});
+          throw new Error(`Could not load saved details (HTTP ${response.status}).`);
+        }
+        const value: NativeDetailPage = await response.json();
+        if (!current()) return;
+        if (value.anchor_seq !== anchorSeq) throw new Error("Details belong to a different task.");
+        const metadata = value.child?.runtime_metadata;
+        if (command && (metadata?.record?.work?.kind !== "command" || nativeWorkKey(metadata) !== owner)) {
+          throw new Error("Details belong to a different command.");
+        }
+        if (command && (value.audit_through_seq == null || !Number.isSafeInteger(value.audit_through_seq) ||
+            (cutoff != null && value.audit_through_seq !== cutoff) ||
+            (value.has_more && (value.next_after_seq == null || value.next_after_seq <= (cursor ?? -1))))) {
+          throw new Error("Invalid saved command cursor.");
+        }
+        if (metadata?.record?.work) {
+          const work = nativeWorkKey(metadata);
+          const parent = previous?.child.runtime_metadata;
+          if (!work || (parent && nativeWorkKey(parent) !== work) || !Array.isArray(value.messages) ||
+              !detailRows(value.messages).every((row, index, all) => row.seq !== undefined &&
+                row.seq > (index === 0 ? cursor ?? -1 : all[index - 1].seq ?? -1) &&
+                ((command ? commandAuditSource(row.runtime_metadata, metadata) :
+                  nativeWorkKey(row.runtime_metadata) === work) ||
+                  ("identity_unavailable" in row && row.identity_unavailable === true)) && validVersionedTool(row))) {
+            throw new Error("Invalid saved details page.");
+          }
+        }
+        return value;
+      };
+      let value = await loadPage(afterSeq, rebase ? undefined : previous?.audit_through_seq);
+      if (!value) return;
+      const bySeq = new Map(previous?.messages.map((row) => [row.seq, row]));
+      const seenThrough = rebase ? previous?.next_after_seq ?? -1 : -1;
+      while (true) {
+        for (const row of value.messages) if (!bySeq.has(row.seq)) bySeq.set(row.seq, row);
+        const cursor = value.next_after_seq;
+        if (!value.has_more || cursor == null || cursor >= seenThrough) break;
+        const more = await loadPage(cursor, value.audit_through_seq);
+        if (!more) return;
+        value = more;
       }
-      const value: NativeDetailPage = await response.json();
-      if (!current()) return;
-      if (value.anchor_seq !== anchorSeq) throw new Error("Details belong to a different task.");
-      const messages = previous ? [...previous.messages, ...value.messages.filter((row) =>
-        !previous.messages.some((saved) => saved.seq === row.seq))] : value.messages;
+      const messages = [...bySeq.values()].sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1));
+      if (value.child?.runtime_metadata?.record?.work && !consistentVersionedTools(detailRows(messages))) {
+        throw new Error("Invalid saved tool history.");
+      }
       nextPage = { ...value, messages };
     } catch (failure) {
       if (deadline?.aborted) failureMessage = "Saved detail read timed out.";
@@ -97,7 +211,21 @@ export function NativeSubagentDetails({ sessionId, anchorSeq }: { sessionId: str
         setDetail({ owner: identity, page: nextPage, error: failureMessage, busy: false });
       }
     }
-  }, [sessionId, anchorSeq, identity, currentResource]);
+  }, [sessionId, anchorSeq, identity, currentResource, command, owner]);
+
+  const attemptedAudit = useRef<{ owner: typeof identity; seq: number } | null>(null);
+  useEffect(() => {
+    if (!command || !page || page.audit_through_seq == null || busy) return;
+    const cutoff = page.audit_through_seq;
+    const newAudit = (live ?? []).reduce((latest, row) =>
+      row.type === "native_subagent" && nativeWorkKey(row.runtime_metadata) === workKey &&
+      row.runtime_metadata?.record?.observation?.audit_tool_call_id != null
+        ? Math.max(latest, row.seq ?? -1) : latest, cutoff);
+    if (newAudit <= cutoff || (attemptedAudit.current?.owner === identity && attemptedAudit.current.seq >= newAudit)) return;
+    attemptedAudit.current = { owner: identity, seq: newAudit };
+    void load(undefined, page);
+  }, [busy, command, identity, live, load, page, workKey]);
+
   useEffect(() => {
     void load();
     return () => {
@@ -109,30 +237,58 @@ export function NativeSubagentDetails({ sessionId, anchorSeq }: { sessionId: str
     };
   }, [load, identity]);
 
-  return <section aria-label="Saved helper details" className="space-y-2 border-t border-gray-300 pt-2 text-xs">
+  const label = command ? "Saved command calls" : "Saved helper details";
+  return <section aria-label={label} className="space-y-2 border-t border-gray-300 pt-2 text-xs">
     <div className="flex items-center justify-between gap-2">
-      <strong>Saved helper details</strong>
+      <strong>{label}</strong>
       <button type="button" onClick={() => {
-        if (currentResource()) retireReader();
+        if (!currentResource()) return;
+        if (command && page) void load(undefined, page);
+        else retireReader();
       }}>Refresh details</button>
     </div>
-    <p className="text-gray-700">Collected content only. Helper completion does not confirm that its parent has consumed the result.</p>
-    {anchorSeq === undefined && <p>No saved reference is available for this helper yet.</p>}
+    {!command && <p className="text-gray-700">Collected content only. Helper completion does not confirm that its parent has consumed the result.</p>}
+    {anchorSeq === undefined && <p>No saved reference is available for this {command ? "command" : "helper"} yet.</p>}
     {busy && <p role="status">Loading saved details…</p>}
     {error && <p role="alert" className="text-destructive">{error} Refresh to try again.</p>}
-    {page?.availability === "not_collected" && <p>Helper history was not collected. Viewing it cannot recover missing content.</p>}
-    {page && <p>Observed helper state: {page.child.status}{page.child.stop_reason ? ` (${page.child.stop_reason})` : ""}</p>}
-    {page?.messages.map((message) => <div key={`${sessionId}:${anchorSeq}:${refresh}:${message.seq}`} className="rounded border border-gray-300 p-2">
-      <MessageDetails sessionId={sessionId} message={message}>{(shown) => shown !== message &&
-        "identity_unavailable" in message && message.identity_unavailable === true
-        ? <SavedMessageRecord message={shown} label="Full saved helper record" /> : <>
-        <p className="font-mono text-[10px] text-gray-600">{shown.type}{shown.tool_name ? ` · ${shown.tool_name}` : ""}{shown.is_error ? " · failed" : ""}</p>
-        {shown.tool_input && (shown.type === "tool_use" ? <ToolInputDetails message={shown} /> :
-          <pre className="whitespace-pre-wrap break-words">{JSON.stringify(displayToolInput(shown.tool_input, shown.content), null, 2)}</pre>)}
-        {shown.content !== null && shown.content !== undefined && <pre className="whitespace-pre-wrap break-words">{
-          typeof shown.content === "string" ? shown.content : JSON.stringify(shown.content, null, 2)
-        }</pre>}
-      </>}</MessageDetails>
+    {(truncated || partialAcpHistory) && <p>
+      {truncated ? (command ? "Command history was truncated." : "Helper history was truncated.") : "Only part of this helper’s history was collected."}
+      {partialAcpHistory ? " Showing saved ACP records. Local transcript supplement is unavailable."
+        : " Only collected items are shown."}
+    </p>}
+    {!truncated && page?.availability === "not_collected" && !rows.length && <p>
+      {command ? "No saved command calls were collected." : "Helper history was not collected. Viewing it cannot recover missing content."}
+    </p>}
+    {incompleteAcpHistory && rows.length === 0 && <p>Local transcript supplement is unavailable.</p>}
+    {page && !command && <p>Observed helper state: {status}{stopReason ? ` (${stopReason})` : ""}</p>}
+    {rows.map((message) => <div key={JSON.stringify([sessionId, anchorSeq, refresh,
+      message.compactionView?.key ?? (message.tool_records ? versionedToolOrigin(message.runtime_metadata) : message.seq)])}
+      className="rounded border border-gray-300 p-2">
+      {message.compactionView ? <AcpCompactionSummary sessionId={sessionId} view={message.compactionView} /> :
+      <SavedToolUpdates sessionId={sessionId} message={message}>{(projected, updates) =>
+        <MessageDetails sessionId={sessionId} message={projected}
+          toolRecord={projected.tool_records?.find((row) => row.seq === projected.seq)}>{(body) => {
+          if (body !== projected && projected.identity_unavailable) {
+            return <SavedMessageRecord message={body} label="Full saved helper record" />;
+          }
+          const shown = body === projected ? projected : withFullToolRecord(projected, normalizeMessage(body));
+          const result = shown.tool_output_message;
+          return <>
+            <p className="font-mono text-[10px] text-gray-600">{shown.type}{shown.tool_name ? ` · ${shown.tool_name}` : ""}{shown.is_error ? " · failed" : ""}</p>
+            {shown.type === "tool_use" ? <ToolInputDetails message={shown} /> : shown.tool_input &&
+              <pre className="whitespace-pre-wrap break-words">{JSON.stringify(displayToolInput(shown.tool_input, shown.content), null, 2)}</pre>}
+            {shown.tool_content !== undefined &&
+              <pre className="whitespace-pre-wrap break-words">{JSON.stringify(shown.tool_content, null, 2)}</pre>}
+            {result ? <MessageDetails sessionId={sessionId} message={result} toolRecord={result}>
+              {(full) => <pre className="whitespace-pre-wrap break-words">{toolResultPresentation(full === result ? result :
+                withFullToolRecord(shown, normalizeMessage(full)).tool_output_message ?? result).detail()}</pre>}
+            </MessageDetails> : "tool_raw_output" in shown && shown.tool_raw_output !== null ?
+              <pre className="whitespace-pre-wrap break-words">{JSON.stringify(shown.tool_raw_output, null, 2)}</pre> :
+              shown.content !== null && shown.content !== undefined && <pre className="whitespace-pre-wrap break-words">{shown.content}</pre>}
+            {updates}
+          </>;
+        }}</MessageDetails>}
+      </SavedToolUpdates>}
     </div>)}
     {page?.has_more && page.next_after_seq !== null && <button type="button" disabled={busy}
       onClick={() => void load(page.next_after_seq!, page)}>More saved items</button>}

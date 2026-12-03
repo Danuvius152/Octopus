@@ -10,8 +10,17 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..models import MessageContent, NativeDetailPage, RuntimeMetadata, SubagentRun
+from ..models import (
+    LegacyMessageContent,
+    MessageContent,
+    NativeDetailPage,
+    RuntimeMetadata,
+    SubagentRun,
+)
+from ..runtime_record_reads import SavedToolContext, history_message
+from ..runtime_records import CodexRecordSource, child_key
 from .projection import RecordProjection
+from .sessions import _MESSAGE_COLUMNS, _read_history_rows
 from .transaction import Transaction
 
 _MESSAGE = RecordProjection(
@@ -20,6 +29,8 @@ _MESSAGE = RecordProjection(
 )
 _SCOPE = ("request_id", "attempt_id", "native.root_thread_id", "native.root_turn_id")
 _TARGET = (*_SCOPE, "native.thread_id", "native.turn_id")
+_WORK = ("request_id", "attempt_id", "record.work.card_id")
+_WORK_OUTPUT = "'text','thinking','tool_use','tool_result','tool_patch','native_compaction'"
 
 
 class NativeDetailError(ValueError):
@@ -39,12 +50,19 @@ def _scope(identity: RuntimeMetadata) -> tuple[str, ...]:
 
 
 def _where(paths: tuple[str, ...]) -> str:
-    return " AND ".join(f"json_extract(runtime_metadata,'$.{path}')=?" for path in paths)
+    return " AND ".join(f"{_claim(path)}=?" for path in paths)
+
+
+def _claim(path: str) -> str:
+    # These paths locate rows. The relation reader checks the original
+    # metadata, including claims SQLite cannot project safely.
+    return f"json_extract(CASE WHEN json_valid(runtime_metadata) THEN runtime_metadata END,'$.{path}')"
 
 
 async def read_native_details(
     tx: Transaction, session_id: str, user_id: str | None, anchor_seq: int,
-    *, after_seq: int | None, limit: int,
+    *, after_seq: int | None, limit: int, tool_context: SavedToolContext | None = None,
+    audit_through_seq: int | None = None,
 ) -> NativeDetailPage:
     if await tx.fetch_one("SELECT id FROM sessions WHERE id=? AND user_id IS ?", (session_id, user_id)) is None:
         raise NativeDetailError("not_found")
@@ -56,6 +74,11 @@ async def read_native_details(
         raise NativeDetailError("not_found")
     anchor = _message(row)
     identity = anchor.runtime_metadata
+    if identity is not None and identity.record is not None:
+        return await _read_versioned_details(tx, session_id, anchor, after_seq=after_seq, limit=limit,
+                                             tool_context=tool_context, audit_through_seq=audit_through_seq)
+    if audit_through_seq is not None:
+        raise NativeDetailError("invalid_detail_cursor")
     if identity is None or identity.native is None:
         raise NativeDetailError("not_found")
     source = identity.native
@@ -122,6 +145,101 @@ async def read_native_details(
         (*target, -1 if after_seq is None else after_seq, limit + 1),
     )
     rows = await cursor.fetchall()
-    messages = [_message(record) for record in rows[:limit]]
+    messages = [LegacyMessageContent.model_validate(_message(record).model_dump()) for record in rows[:limit]]
     return NativeDetailPage(anchor_seq=anchor_seq, child=child, availability="available" if available else "not_collected",
         messages=messages, next_after_seq=messages[-1].seq if messages else None, has_more=len(rows) > limit)
+
+
+async def _read_versioned_details(
+    tx: Transaction, session_id: str, anchor: MessageContent, *,
+    after_seq: int | None, limit: int, tool_context: SavedToolContext | None, audit_through_seq: int | None,
+) -> NativeDetailPage:
+    identity = anchor.runtime_metadata
+    assert identity is not None and identity.record is not None and anchor.seq is not None
+    association = identity.record.work
+    if association is None or anchor.type not in {
+        "native_subagent", "text", "thinking", "tool_use", "tool_result", "tool_patch", "native_compaction",
+    }:
+        raise NativeDetailError("not_found")
+    params = (session_id, identity.request_id, identity.attempt_id, association.card_id)
+    members = f"session_id=? AND {_where(_WORK)}"
+    rows = f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE {members}"
+    cards = await tx.fetch_all(f"{rows} AND type='native_subagent' ORDER BY seq", params)
+    if not cards:
+        raise NativeDetailError("conflicting_native_identity")
+    anchor_row = await tx.fetch_one(f"{rows} AND seq=?", (*params, anchor.seq))
+    if anchor_row is None:
+        raise NativeDetailError("conflicting_native_identity")
+    output = f"{rows} AND type IN ({_WORK_OUTPUT})"
+    output_params: tuple[str | int, ...] = params
+    if association.kind == "command":
+        if after_seq is None and audit_through_seq is None:
+            audit_through_seq = cards[-1][0]
+        elif after_seq is None or audit_through_seq is None or all(row[0] != audit_through_seq for row in cards):
+            raise NativeDetailError("invalid_detail_cursor")
+        assert audit_through_seq is not None
+        # Keep membership fixed when an old invocation acquires evidence
+        # after its opening seq has already been passed by the reader.
+        command_cards = f"FROM messages WHERE {members} AND type='native_subagent' AND seq<=?"
+        output = (
+            f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id=? AND {_where(_WORK[:2])} "
+            "AND type IN ('tool_use','tool_result','tool_patch') "
+            f"AND {_claim('tool_call_id')} IN ("
+            f"SELECT {_claim('record.work.trigger_tool_call_id')} {command_cards} "
+            "UNION "
+            f"SELECT {_claim('record.observation.audit_tool_call_id')} {command_cards})"
+        )
+        output_params = (*params[:3], *params, audit_through_seq, *params, audit_through_seq)
+    elif audit_through_seq is not None:
+        raise NativeDetailError("invalid_detail_cursor")
+    cursor_row = None
+    if after_seq is not None:
+        cursor_row = await tx.fetch_one(f"{output} AND seq=?", (*output_params, after_seq))
+        if cursor_row is None:
+            raise NativeDetailError("invalid_detail_cursor")
+    page = await tx.fetch_all(
+        f"{output} AND seq>? ORDER BY seq LIMIT ?", (*output_params, -1 if after_seq is None else after_seq, limit + 1),
+    )
+    # Verify the anchor, card and cursor with the same relation reader as the
+    # transcript. Off-page conflicts and missing opening facts fail the read.
+    selected = {row[0]: row for row in (anchor_row, cursor_row, *cards, *page[:limit]) if row is not None}
+    verified = {row["seq"]: history_message(row) for row in await _read_history_rows(
+        tx, session_id, list(selected.values()), tool_context=tool_context if page else None,
+        # Forward pages carry their predecessor state. Only rows actually
+        # delivered by the browser projection can apply changes inside a page.
+        context_before_seq=page[0][0] if page else None)}
+    messages = [verified[row[0]] for row in page[:limit]]
+    card_metadata = verified[cards[-1][0]].runtime_metadata
+    assert card_metadata is not None and card_metadata.record is not None
+    record = card_metadata.record
+    work = record.work
+    assert work is not None
+    source = record.source
+    subject = child_key(source) if work.kind != "command" else None
+    fields: dict[str, Any] = {"status": "unknown"}
+    for row in cards:
+        observation = verified[row[0]]
+        metadata = observation.runtime_metadata
+        assert metadata is not None and metadata.record is not None
+        details = observation.tool_input or {}
+        patch = {key: value for key, value in details.items()
+                 if value is not None and value != ""}
+        if (phase := metadata.record.observation) is not None:
+            patch["status"] = phase.status
+            patch["stop_reason"] = phase.stop_reason
+            patch.update(phase.presentation or {})
+        elif fields["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+            patch.pop("status", None)
+        fields.update(patch)
+    fields.update({
+        "card_id": work.card_id,
+        "task_id": subject[0] if subject is not None else work.card_id,
+        "tool_call_id": work.trigger_tool_call_id,
+        "runtime_metadata": card_metadata,
+    })
+    if isinstance(source, CodexRecordSource) and subject is not None and source.item_id is None:
+        fields.update(native_thread_id=source.thread_id, native_turn_id=source.turn_id, parent_thread_id=source.parent_thread_id)
+    return NativeDetailPage(anchor_seq=anchor.seq, child=SubagentRun.model_validate(fields),
+        availability="available" if messages or cursor_row is not None else "not_collected",
+        messages=messages, next_after_seq=messages[-1].seq if messages else None,
+        has_more=len(page) > limit, audit_through_seq=audit_through_seq)

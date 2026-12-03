@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
+import type { SessionUpdate } from "../api";
 import { accountFetch } from "../lib/accountFetch";
 import { loadSessionSnapshots } from "../lib/hydrateSession";
 import { selectSession } from "../lib/selectSession";
@@ -19,14 +20,16 @@ import { Label } from "./ui/label";
 interface ModelPickerProps {
   session: SessionInfo;
   open: boolean;
+  createInSameDirectory?: boolean;
   onOpenChange: (open: boolean) => void;
   onApplied?: (session: SessionInfo) => void;
   onModelDefault?: (observed: RuntimeModelDefault) => void;
+  onAntigravityCatalog?: () => void;
 }
 
 type Draft = Pick<SessionInfo, "model" | "credential_id" | "reasoning_effort" | "service_tier">;
 type DraftField = keyof Draft;
-type EngineEdits = Partial<Record<BackendKind, Partial<Draft>>>;
+type EngineEdits = Partial<Record<BackendKind, Partial<Draft & Pick<SessionInfo, "defaults_source">>>>;
 const blankDraft = { model: null, credential_id: null, reasoning_effort: null, service_tier: null };
 const fieldLabels = {
   model: "Model", credential_id: "Sign-in", reasoning_effort: "Reasoning effort", service_tier: "Speed",
@@ -36,11 +39,12 @@ const fields = Object.keys(fieldLabels) as DraftField[];
 export function ModelPickerDialog(props: ModelPickerProps) {
   const account = useSessionStore((state) => state.accountGeneration);
   return props.open
-    ? <SessionModelPickerDialog key={JSON.stringify([account, props.session.id])} {...props} />
+    ? <SessionModelPickerDialog key={JSON.stringify([account, props.session.id, props.createInSameDirectory])} {...props} />
     : null;
 }
 
-function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onModelDefault }: ModelPickerProps) {
+function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpenChange, onApplied, onModelDefault,
+  onAntigravityCatalog }: ModelPickerProps) {
   const token = useSessionStore((state) => state.token);
   const agent = useSessionStore((state) => state.agents.find((item) => item.id === session.agent_id));
   const credentials = useSessionStore((state) => state.credentials);
@@ -76,18 +80,39 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
   const engineEdits = edits[backend] ?? {};
   const draft: Draft = { ...(switching ? blankDraft : initial), ...engineEdits };
   const unresolved = clearChoices?.backend === backend ? clearChoices.fields : [];
-  const useAgentDefaults = switching ? agent?.backend === backend : initial.defaults_source !== "backend";
+  const antigravity = backend === "antigravity-cli";
+  const sourceEdit = antigravity ? engineEdits.defaults_source : undefined;
+  const useAgentDefaults = sourceEdit ? sourceEdit === "agent"
+    : switching ? agent?.backend === backend : initial.defaults_source !== "backend";
   const defaults = useAgentDefaults ? agent : undefined;
   const defaultsKnown = !useAgentDefaults || !session.agent_id || !!agent;
   const enginesCatalog = engines.status === "ready" ? engines.catalog : undefined;
   const hostNative = usesHostNativeSignIn(backend, enginesCatalog);
-  const antigravity = backend === "antigravity-cli";
-  const effectiveCredential = draft.credential_id || defaults?.credential_id;
-  const model = draft.model || defaults?.model || null;
-  const { catalog: readCatalog, error: catalogError, loading, retry } = useModelSettings(
-    backend, effectiveCredential, defaultsKnown, [switching ? null : initial.model, defaults?.model],
-    antigravity ? { sessionId: session.id, model } : undefined,
+  const catalogCredential = antigravity ? null : draft.credential_id || defaults?.credential_id;
+  const startNew = createInSameDirectory || (switching && (started || initial.has_inputs || session.has_inputs
+    || (session.message_count ?? 0) > 0 || Boolean(session.claude_session_id) || session.status === "running"));
+  const saveEngine = switching || engineEdited;
+  const fieldsToSave = fields.filter((field) => createInSameDirectory || switching || field in engineEdits);
+  const sourceToSave = sourceEdit || (createInSameDirectory && !switching ? initial.defaults_source : undefined);
+  const changes: SessionUpdate = {
+    ...Object.fromEntries(fieldsToSave.map((field) => [field, draft[field] ?? null])),
+    ...(sourceToSave ? { defaults_source: sourceToSave } : {}),
+    ...(saveEngine ? { backend } : {}),
+  };
+  const precondition = { expected_backend: initialBackend, expected_configuration_version: initial.configuration_version };
+  const hasChanges = fieldsToSave.length > 0 || saveEngine || !!sourceEdit;
+  const { catalog: readCatalog, error: catalogError, conflict: previewConflict, loading, retry } = useModelSettings(
+    backend, catalogCredential, defaultsKnown, [switching ? null : initial.model, defaults?.model],
+    antigravity ? { sessionId: session.id, agentRevision: agent?.updated_at,
+      preview: { mode: startNew ? "create" : "update", settings: { ...changes, ...precondition } } } : undefined,
   );
+  const resolved = readCatalog?.effective_configuration;
+  const effectiveCredential = antigravity
+    ? resolved ? resolved.credential_id.value : draft.credential_id
+    : catalogCredential;
+  const model = resolved ? resolved.model.value : draft.model || defaults?.model || null;
+  if (previewConflict === "conversation_started" && !started) setStarted(true);
+  const needsReload = conflict === "reload" || previewConflict === "configuration_version_conflict" || previewConflict === "engine_changed";
   const catalog = catalogError && !antigravity ? null : readCatalog;
   const allowClear = antigravity || !!catalogError;
   const knowsModelDefault = !!readCatalog && (!catalogError || !!readCatalog.default_model);
@@ -100,31 +125,35 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
   const reportModelDefault = useEffectEvent((observed: RuntimeModelDefault) => onModelDefault?.(observed));
   useEffect(() => {
     // A draft for a different engine or login cannot update the saved header.
-    if (knowsModelDefault && backend === (session.backend ?? "claude-code") &&
+    if (!antigravity && knowsModelDefault && backend === (session.backend ?? "claude-code") &&
       (effectiveCredential || null) === (savedCredential || null)) {
-      reportModelDefault({ backend, credential: effectiveCredential || null, name: runtimeDefaultName,
-        ...(antigravity ? { sessionId: session.id, model, effortLabels, defaultEffort } : {}) });
+      reportModelDefault({ backend, credential: effectiveCredential || null, name: runtimeDefaultName });
     }
-  }, [antigravity, backend, defaultEffort, effectiveCredential, effortLabels, knowsModelDefault,
-    model, runtimeDefaultName, savedCredential, session.backend, session.id]);
+  }, [antigravity, backend, effectiveCredential, knowsModelDefault, runtimeDefaultName, savedCredential, session.backend]);
+  const refreshSavedPreview = useEffectEvent(() => onAntigravityCatalog?.());
+  useEffect(() => {
+    if (antigravity && session.backend === backend
+        && (readCatalog?.models_verified === true || readCatalog?.selected_model_verified === false)) refreshSavedPreview();
+  }, [antigravity, backend, readCatalog, session.backend]);
   const usableCredentials = credentials.filter((item) => item.backend === backend);
   const effectiveSignIn = usableCredentials.find((item) => item.id === effectiveCredential);
   const signInProblem = Boolean(effectiveCredential && (effectiveSignIn?.needs_reconnect ||
     (!effectiveSignIn && (credentials.some((item) => item.id === effectiveCredential) || !!catalogError))));
   const [showSignIn, setShowSignIn] = useState(false);
-  const startNew = switching && (started || initial.has_inputs || session.has_inputs || (session.message_count ?? 0) > 0 ||
-    Boolean(session.claude_session_id) || session.status === "running");
-  const saveEngine = switching || engineEdited;
-  const fieldsToSave = fields.filter((field) => switching || field in engineEdits);
-  const hasChanges = fieldsToSave.length > 0 || saveEngine;
   const efforts = selectedModel?.reasoning_efforts ?? catalog?.reasoning_efforts;
   const tiers = selectedModel?.service_tiers ?? catalog?.service_tiers;
-  const defaultModel = defaults?.model || readCatalog?.default_model;
+  const defaultModel = antigravity && resolved && !draft.model ? resolved.model.value : defaults?.model || readCatalog?.default_model;
   const defaultModelName = modelOption(readCatalog, defaultModel)?.name ?? defaultModel;
   const modelUnconfirmed = Boolean(draft.model && (switching || draft.model !== initial.model) &&
     (catalog?.models_verified === false || catalog?.selected_model_verified === false
       || !catalog?.models?.some((item) => item.id === draft.model)));
-  const canApply = hasChanges && !modelUnconfirmed && unresolved.length === 0;
+  const requiresModelVerification = resolved
+    ? Boolean([resolved.model, resolved.reasoning_effort].some(({ value, source }) => value && source !== "host"))
+    : !!(draft.model || defaults?.model || draft.reasoning_effort || defaults?.reasoning_effort);
+  const previewBlocksSave = antigravity && (((requiresModelVerification || sourceEdit === "agent") && loading)
+    || (requiresModelVerification && !!catalogError)
+    || (!!resolved?.issue && (requiresModelVerification || ["service_tier", "credential_id"].includes(resolved.issue.field))));
+  const canApply = hasChanges && !modelUnconfirmed && !previewBlocksSave && unresolved.length === 0;
   const setDraft = <K extends keyof Draft>(field: K, value: Draft[K]) => {
     setEdits((current) => ({ ...current, [backend]: { ...current[backend], [field]: value } }));
     if (unresolved.includes(field)) {
@@ -136,11 +165,19 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
     const source = useAgentDefaults ? "Agent default" : "Engine default";
     return defaultsKnown && value ? `${source} (${value})` : source;
   };
-  const inheritedEffortValue = defaults?.reasoning_effort || (antigravity ? defaultEffort
+  const inheritedModel = antigravity && (resolved && !draft.model ? resolved.model.source === "host" : !defaults?.model) && defaultModelName
+    ? `Engine default (${defaultModelName})` : inherited(defaultModelName);
+  const inheritedEffortValue = antigravity && resolved && !draft.reasoning_effort ? resolved.reasoning_effort.value
+    : defaults?.reasoning_effort || (antigravity ? defaultEffort
     : selectedModel?.default_reasoning_effort || readCatalog?.default_reasoning_effort);
-  const inheritedEffort = inherited(inheritedEffortValue && (effortLabels?.[inheritedEffortValue] ?? inheritedEffortValue));
-  const inheritedSpeed = inherited(defaults?.service_tier === "fast" ? "Fast" : "Normal");
-  const incompatibleSpeed = Boolean(defaults?.service_tier && tiers && !tiers.includes(defaults.service_tier));
+  const inheritedEffortLabel = inheritedEffortValue && (effortLabels?.[inheritedEffortValue] ?? inheritedEffortValue);
+  const inheritedEffort = antigravity && (resolved && !draft.reasoning_effort ? resolved.reasoning_effort.source === "host"
+    : !defaults?.reasoning_effort) && inheritedEffortLabel
+    ? `Engine default (${inheritedEffortLabel})` : inherited(inheritedEffortLabel);
+  const pendingDefaultEffort = !resolved || draft.reasoning_effort ? defaults?.reasoning_effort : null;
+  const inheritedTier = antigravity ? resolved?.service_tier.value : defaults?.service_tier;
+  const inheritedSpeed = inherited(inheritedTier === "fast" ? "Fast" : "Normal");
+  const incompatibleSpeed = Boolean(!antigravity && inheritedTier && tiers && !tiers.includes(inheritedTier));
   const knownEngines = enginesCatalog?.supported.filter((kind) =>
     enginesCatalog.available.includes(kind) || usesHostNativeSignIn(kind, enginesCatalog)) ?? [];
   const options = ([...new Set([initialBackend, ...knownEngines])] as BackendKind[]).sort();
@@ -161,7 +198,7 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
     const savedBackend = current.backend;
     const target = engineEdited ? backend : savedBackend;
     if (current.agent_id && (target === "antigravity-cli" || savedBackend === "antigravity-cli")
-      && (current.defaults_source !== "backend" || target !== savedBackend)) {
+      && (current.defaults_source !== "backend" || target !== savedBackend || edits["antigravity-cli"]?.defaults_source === "agent")) {
       const agentId = current.agent_id;
       await withAgentRequest(async (request) => {
         const latest = await deadline.wait((async () => {
@@ -197,13 +234,13 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
   };
 
   const apply = async () => {
-    if (!foreground.current || write.current || unconfirmed || (conflict !== "reload" && !canApply)) return;
+    if (!foreground.current || write.current || unconfirmed || (!needsReload && !canApply)) return;
     const observation = sessionList.capture();
     const deadline = new ArchiveDeadline();
     write.current = true;
     setBusy(true);
     setError(null);
-    let reloading = conflict === "reload";
+    let reloading = needsReload;
     let created: SessionInfo | null = null;
     try {
       if (reloading) {
@@ -211,15 +248,13 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
         return;
       }
       const updated = await deadline.wait((async () => {
-        const changes = Object.fromEntries(fieldsToSave.map((field) => [field, draft[field] ?? null]));
         const url = startNew ? `/api/agents/${session.agent_id}/sessions` : `/api/sessions/${session.id}`;
         const res = await accountFetch(url, {
           method: startNew ? "POST" : "PATCH",
           signal: deadline.signal,
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify(startNew ? { ...changes, backend, working_dir: session.working_dir }
-            : { ...changes, ...(saveEngine ? { backend } : {}), expected_backend: initialBackend,
-              expected_configuration_version: initial.configuration_version }),
+            : { ...changes, ...precondition }),
         });
         if (!res.ok) {
           const unknown = res.status >= 500 || res.status === 408;
@@ -264,8 +299,9 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
           setError("The new conversation was saved. Open it from the session list.");
           return;
         }
-        if (knowsModelDefault) onModelDefault?.({ backend, credential: effectiveCredential || null, name: runtimeDefaultName,
-          ...(antigravity ? { sessionId: created.id, model, effortLabels, defaultEffort } : {}) });
+        if (!antigravity && knowsModelDefault) onModelDefault?.({
+          backend, credential: effectiveCredential || null, name: runtimeDefaultName,
+        });
         onOpenChange(false);
         void selectSession(created.id, created.agent_id, { fresh: true });
         return;
@@ -273,8 +309,9 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
       const row = updated.row;
       sessionList.settingsSaved(row, observation);
       if (!foreground.current || !sessionList.current(observation)) return;
-      if (knowsModelDefault) onModelDefault?.({ backend, credential: effectiveCredential || null, name: runtimeDefaultName,
-        ...(antigravity ? { sessionId: row.id, model, effortLabels, defaultEffort } : {}) });
+      if (!antigravity && knowsModelDefault) onModelDefault?.({
+        backend, credential: effectiveCredential || null, name: runtimeDefaultName,
+      });
       onApplied?.(row);
       onOpenChange(false);
     } catch (cause) {
@@ -297,13 +334,36 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
     }
   };
 
-  const canEdit = !busy && !unconfirmed && conflict !== "reload";
+  const canEdit = !busy && !unconfirmed && !needsReload;
   const savedDefault = initial.defaults_source === "backend" ? "Engine default" : "Agent default";
+  const savedAntigravity = initialBackend === "antigravity-cli";
+  const savedCatalog = useModelSettings(initialBackend, null, conflict === "review" && savedAntigravity, [],
+    savedAntigravity ? {
+      sessionId: initial.id, agentRevision: agent?.updated_at,
+      preview: { mode: "saved", settings: precondition },
+    } : undefined);
   const displayValue = (field: DraftField, value: Draft[DraftField], empty: string) => {
     if (!value) return empty;
     if (field === "service_tier") return value === "fast" ? "Fast" : "Normal";
     if (field === "credential_id") return credentials.find((item) => item.id === value)?.label ?? "Selected sign-in";
     return value;
+  };
+  const displaySaved = (field: DraftField) => {
+    if (savedAntigravity) {
+      const effective = savedCatalog.catalog?.effective_configuration?.[field];
+      if (!effective) return displayValue(field, initial[field], savedCatalog.loading ? "Checking…" : "Unavailable");
+      if (effective.source === "session") return displayValue(field, effective.value, "Unavailable");
+      const source = effective.source === "agent" ? "Agent default" : "Host defaults";
+      if (effective.value) return `${source} (${displayValue(field, effective.value, source)})`;
+      if (field === "credential_id" && effective.source === "host") return "Host sign-in";
+      if (field === "service_tier" && effective.source === "host") return "Unsupported";
+      return source;
+    }
+    if (initial[field]) return displayValue(field, initial[field], savedDefault);
+    if (initial.defaults_source !== "backend" && agent?.[field]) {
+      return `${savedDefault} (${displayValue(field, agent[field], savedDefault)})`;
+    }
+    return savedDefault;
   };
   const readyFields = fieldsToSave.filter((field) => !unresolved.includes(field));
   const retainedDrafts = Object.entries(edits).flatMap(([engine, values]) => {
@@ -311,7 +371,7 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
     const pending = fields.filter((field) => (
       field in values && (values[field] !== null || (engineEdits[field] !== null && !unresolved.includes(field)))
     ));
-    return pending.length ? [{ engine, values, pending }] : [];
+    return pending.length || values.defaults_source ? [{ engine, values, pending }] : [];
   });
   return (
     <Dialog open={open} onOpenChange={(next) => {
@@ -327,8 +387,8 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
           }
         }}>
         <DialogHeader>
-          <DialogTitle>Conversation settings</DialogTitle>
-          <DialogDescription>{startNew
+          <DialogTitle>{createInSameDirectory ? "New chat in this directory" : "Conversation settings"}</DialogTitle>
+          <DialogDescription>{createInSameDirectory ? session.working_dir : startNew
             ? "Starts a new conversation. You can still return to this one."
             : switching ? "Changes the engine of this empty conversation." : "Changes apply from the next turn."}
           </DialogDescription>
@@ -341,18 +401,17 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
                 <dt>Engine</dt><dd>{backendLabel(initialBackend)}</dd>
                 <dt>Defaults</dt><dd>{savedDefault}</dd>
                 {fields.map((field) => <div className="contents" key={field}>
-                  <dt>{fieldLabels[field]}</dt><dd>{initial[field] ? displayValue(field, initial[field], savedDefault)
-                    : initial.defaults_source !== "backend" && agent?.[field]
-                      ? `${savedDefault} (${displayValue(field, agent[field], savedDefault)})` : savedDefault}</dd>
+                  <dt>{fieldLabels[field]}</dt><dd>{displaySaved(field)}</dd>
                 </div>)}
               </dl>
               <p role="status">Review your changes before applying them.</p>
             </section>}
-            {conflict === "review" && (saveEngine || readyFields.length > 0) && (
+            {conflict === "review" && (saveEngine || sourceEdit || readyFields.length > 0) && (
               <section aria-label="Changes to apply" className="space-y-1 rounded-lg border border-border p-3 text-sm">
                 <p className="font-medium">Changes to apply</p>
                 <dl className="grid grid-cols-[max-content_1fr] gap-x-3">
                   {saveEngine && <><dt>Engine</dt><dd>{backendLabel(backend)}</dd></>}
+                  {sourceEdit && <><dt>Defaults</dt><dd>{sourceEdit === "agent" ? "Agent default" : "Host defaults"}</dd></>}
                   {readyFields.map((field) => <div className="contents" key={field}>
                     <dt>{fieldLabels[field]}</dt><dd>{displayValue(field, draft[field], "Use default")}</dd>
                   </div>)}
@@ -366,6 +425,7 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
               return <section aria-label={title} className="space-y-1 rounded-lg border border-border p-3 text-sm" key={engine}>
                 <p className="font-medium">{title}</p>
                 <dl className="grid grid-cols-[max-content_1fr] gap-x-3">
+                  {values.defaults_source && <><dt>Defaults</dt><dd>{values.defaults_source === "agent" ? "Agent default" : "Host defaults"}</dd></>}
                   {pending.map((field) => <div className="contents" key={field}>
                     <dt>{fieldLabels[field]}</dt><dd>{displayValue(field, values[field] ?? null, "Use default")}</dd>
                   </div>)}
@@ -403,8 +463,21 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
               </div>
               <BackendCatalogStatus read={engines} />
             </fieldset>
+            {antigravity && agent && <div className="space-y-2">
+              <Label htmlFor="session-defaults-source">Configuration defaults</Label>
+              <select id="session-defaults-source" value={useAgentDefaults ? "agent" : "backend"}
+                className="h-9 w-full rounded-lg border border-border bg-card px-3 text-sm"
+                onChange={(event) => {
+                  const defaults_source = event.target.value === "agent" ? "agent" : "backend";
+                  setEdits((current) => ({ ...current, [backend]: { ...current[backend], defaults_source } }));
+                  setError(null);
+                }}>
+                <option value="agent">Agent defaults</option>
+                <option value="backend">Host defaults</option>
+              </select>
+            </div>}
             <ModelSelect id="session-model" value={draft.model ?? ""} catalog={catalog} allowClear={allowClear}
-              inherited={inherited(defaultModelName)} onChange={(value) => setDraft("model", value || null)} />
+              inherited={inheritedModel} onChange={(value) => setDraft("model", value || null)} />
             {modelUnconfirmed && catalog && <p className="text-xs text-destructive">
               {catalog.models_verified === false || catalog.selected_model_verified === false
                 ? "Model verification is pending." : "Choose a model from the current catalog."}
@@ -412,11 +485,11 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
             {(draft.reasoning_effort || defaults?.reasoning_effort || efforts?.length || effortPending) ? (
               <ReasoningEffortSelect id="session-reasoning-effort" value={draft.reasoning_effort ?? ""}
                 onChange={(value) => setDraft("reasoning_effort", value || null)} model={model} catalog={catalog} allowClear={allowClear}
-                inherited={defaults?.reasoning_effort && effortPending ? `${inheritedEffort} — verification pending`
-                  : defaults?.reasoning_effort && efforts && !efforts.includes(defaults.reasoning_effort)
+                inherited={pendingDefaultEffort && effortPending ? `${inheritedEffort} — verification pending`
+                  : pendingDefaultEffort && efforts && !efforts.includes(pendingDefaultEffort)
                     ? `${inheritedEffort} — unavailable for this model` : inheritedEffort} />
             ) : null}
-            {(draft.service_tier || defaults?.service_tier === "fast" || incompatibleSpeed || tiers?.includes("fast")) && (
+            {(draft.service_tier || inheritedTier === "fast" || incompatibleSpeed || tiers?.includes("fast")) && (
               <ServiceTierSelect id="session-service-tier" value={draft.service_tier ?? ""}
                 onChange={(value) => setDraft("service_tier", value === "fast" || value === "default" ? value : null)}
                 model={model} catalog={catalog} allowClear={allowClear}
@@ -427,8 +500,12 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
             {!defaultsKnown && <p className="text-xs text-muted-foreground">Agent defaults are unavailable.</p>}
             {loading && <p role="status" className="text-xs text-muted-foreground">Loading model catalog…</p>}
             {catalogError && <div className="flex flex-wrap items-center gap-2 text-xs text-destructive">
-              <p role="alert">{catalogError}</p><Button type="button" size="sm" variant="outline" onClick={retry}>Retry catalog</Button>
+              {!resolved?.issue && <p role="alert">{catalogError}</p>}
+              {!previewConflict && <Button type="button" size="sm" variant="outline" onClick={retry}>Retry catalog</Button>}
             </div>}
+            {resolved?.issue && <p role="alert" className="text-xs text-destructive">{resolved.issue.message}</p>}
+            {antigravity && effectiveCredential && <Button type="button" size="sm" variant="outline"
+              onClick={() => setDraft("credential_id", null)}>Use host sign-in</Button>}
             {hostNative ? <p className="text-xs text-muted-foreground">{hostNativeSignIn}</p> :
             <details open={showSignIn || signInProblem} onToggle={(event) => setShowSignIn(event.currentTarget.open)} className="border-t border-border pt-3">
               <summary className="cursor-pointer text-sm font-medium">Sign-in</summary>
@@ -451,13 +528,13 @@ function SessionModelPickerDialog({ session, open, onOpenChange, onApplied, onMo
           </fieldset>
           {error && <p role="alert" className="model-error text-xs text-destructive">{error}</p>}
           {busy && <p role="status" className="text-xs text-muted-foreground">
-            {conflict === "reload" ? "Reading current settings…" : startNew ? "Creating conversation…" : "Saving settings…"}
+            {needsReload ? "Reading current settings…" : startNew ? "Creating conversation…" : "Saving settings…"}
           </p>}
           <div className="flex shrink-0 justify-end gap-2 border-t border-border pt-3">
             <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
             <Button type="submit" className="btn-apply-model-settings"
-              disabled={conflict === "reload" ? busy : !canEdit || !canApply}>
-              {conflict === "reload" ? "Reload settings" : startNew ? `New session with ${backendLabel(backend)}`
+              disabled={needsReload ? busy : !canEdit || !canApply}>
+              {needsReload ? "Reload settings" : startNew ? `New session with ${backendLabel(backend)}`
                 : conflict === "review" ? "Apply changes" : "Apply"}
             </Button>
           </div>

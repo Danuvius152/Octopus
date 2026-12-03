@@ -1,3 +1,6 @@
+import type { IdleWarning } from "../api";
+import type { components } from "../api/contracts";
+
 /** The server's in-memory dispatch snapshot; revision is per session. */
 export interface DispatchState {
   generation: string;
@@ -5,7 +8,8 @@ export interface DispatchState {
   paused: boolean;
   active_request_id: string | null;
   active_operation: "message" | "compact" | null;
-  items: { request_id: string; operation: "message" | "compact"; source: string; summary: string; priority: boolean }[];
+  idle_warning?: IdleWarning | null;
+  items: components["schemas"]["DispatchQueueItem"][];
 }
 
 export interface ActiveAttempt { request_id: string; attempt_id: string }
@@ -23,14 +27,19 @@ export function readActiveAttempt(value: unknown, dispatch: DispatchState): Acti
 export function readDispatchState(value: unknown): DispatchState | null {
   if (!value || typeof value !== "object") return null;
   const data = value as DispatchState;
+  const warning = data.idle_warning;
   if (typeof data.generation !== "string" || !data.generation ||
       !Number.isInteger(data.revision) || data.revision < 0 ||
       typeof data.paused !== "boolean" ||
       !(data.active_request_id === null || typeof data.active_request_id === "string") ||
       !(data.active_request_id === null ? data.active_operation === null : ["message", "compact"].includes(data.active_operation ?? "")) ||
+      (warning != null && (!data.active_request_id || typeof warning.attempt_id !== "string" || !warning.attempt_id ||
+        !Number.isInteger(warning.after_seconds) || warning.after_seconds <= 0 ||
+        !(warning.in_flight === null || typeof warning.in_flight === "string"))) ||
       !Array.isArray(data.items) || !data.items.every((item) => item &&
         ["message", "compact"].includes(item.operation) &&
         typeof item.request_id === "string" && typeof item.source === "string" &&
+        (item.reason_code == null || typeof item.reason_code === "string") &&
         typeof item.summary === "string" && typeof item.priority === "boolean")) return null;
   return data;
 }

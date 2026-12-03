@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .events import HarnessCredential
-from .profile import McpServerEntry, RuntimeProfile, TurnContext
+from .profile import (
+    MCP_ANSWER_GRACE_SECONDS,
+    McpServerEntry,
+    RuntimeProfile,
+    TurnContext,
+)
 
 if TYPE_CHECKING:
     from .run import RunConfig
@@ -54,7 +59,8 @@ def assemble_turn(
     return TurnContext(
         prompt=prompt, working_dir=str(Path(working_dir).resolve()), resume_id=resume_id,
         system_prompt=system_prompt, model=config.model, reasoning_effort=config.reasoning_effort,
-        service_tier=config.service_tier, tool_allow=config.tool_allow, tool_deny=config.tool_deny,
+        service_tier=config.service_tier, setting_sources=config.setting_sources,
+        tool_allow=config.tool_allow, tool_deny=config.tool_deny,
         mcp_servers=mcp_servers, credential=credential, memory_dir=config.memory_dir,
         web_research=config.web_research, subagents=config.subagents,
         turn_instructions=turn_instructions if profile.separate_turn_instructions else "",
@@ -212,13 +218,11 @@ def _http_entries(
             credential=mint(session_id, installation_id, user_id, wiki_task_id, run_lease_id, work_id),
             installation_id=installation_id,
             # Ask waits for a human. Keep the client's tool deadline beyond
-            # the host's answer deadline; Codex otherwise defaults to 60s.
-            # Its numeric setting has no documented infinity value. The
-            # positive sentinel allows a disabled host deadline in practice
-            # without treating zero as a native timeout-disable instruction.
+            # the host's answer deadline. Each adapter owns the native value
+            # for an open-ended host wait.
             tool_timeout_seconds=(
-                _settings.ask_user_question_timeout_seconds + 60
-                if _settings.ask_user_question_timeout_seconds > 0 else 2**31 - 1
+                _settings.ask_user_question_timeout_seconds + MCP_ANSWER_GRACE_SECONDS
+                if _settings.ask_user_question_timeout_seconds > 0 else 0
             ) if namespace == "ask" else None,
         )
 

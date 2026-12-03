@@ -584,7 +584,7 @@ async def test_speed_survives_archive_replacement_restore_and_fork(client):
     await session_manager.db.create_fork_session(
         fork_id="speed-fork", name="Fork", working_dir=old.working_dir, created_at=old.created_at,
         parent_id=sid, backend="codex", service_tier=old.service_tier,
-        agent_id=old.agent_id, credential_id=None, resume_id="copied-thread", fork_after_seq=-1,
+        agent_id=old.agent_id, user_id=old.user_id, credential_id=None, resume_id="copied-thread", fork_after_seq=-1,
     )
     rows = await session_manager.db.load_sessions()
     fork = next(row for row in rows if row["id"] == "speed-fork")

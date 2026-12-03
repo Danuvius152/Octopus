@@ -13,8 +13,15 @@ from server.crypto import master_key
 from server.database import Database
 from server.db.portability import snapshot_account
 from server.db.schema import CURRENT_VERSION
+from server.models import MessageExportPage
 from server.portability import export_account, import_account
+from server.routers.sessions import get_session
+from server.runtime_record_reads import (
+    RuntimeRecordError,
+    RuntimeRecordReadBudgetExceeded,
+)
 from server.service_installation import InstallationError, configure_service
+from server.session_manager import SessionManager
 from server.storage_verification import verify_main, verify_storage
 from tests.accounts import create_account
 from tests.test_service_runtime import installation_settings
@@ -95,6 +102,1498 @@ async def test_publication_verification_leaves_current_messages_and_input_facts_
         assert submission['request_id'] == 'original-request'
     finally:
         await database.close()
+
+
+async def test_history_and_publication_read_saved_runtime_sources(installation):
+    legacy = {
+        "request_id": "old-request", "attempt_id": "old-attempt", "tool_call_id": "spawn",
+        "native": {"thread_id": "codex-child", "turn_id": "child-turn", "item_id": "child-item",
+                   "root_thread_id": "codex-root", "root_turn_id": "root-turn",
+                   "parent_thread_id": "codex-root", "phase": "commentary"},
+    }
+    legacy_card = {"task_id": "codex-child", "card_id": "legacy-card",
+                   "native_thread_id": "codex-child", "native_turn_id": "child-turn",
+                   "tool_call_id": "spawn", "status": "interrupted", "stop_reason": "user_stop"}
+    acp = {
+        "version": 1,
+        "source": {"kind": "acp", "session_id": "agy-root", "root_session_id": "agy-root"},
+    }
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        owner, = stored.execute("SELECT user_id FROM sessions WHERE id='original'").fetchone()
+        stored.execute("UPDATE sessions SET backend='codex', archived=1 WHERE id='original'")
+        stored.execute("INSERT INTO sessions(id,name,working_dir,created_at,backend,archived,user_id) "
+                       "SELECT 'agd','Saved AGY',working_dir,created_at,'antigravity-cli',1,user_id "
+                       "FROM sessions WHERE id='original'")
+        stored.executemany(
+            "INSERT INTO messages(session_id,seq,role,type,content,tool_input,runtime_metadata) "
+            "VALUES(?,?,?,?,?,?,?)",
+            [
+                ("original", 3, "system", "native_subagent", None, json.dumps(legacy_card), json.dumps(legacy)),
+                ("agd", 1, "assistant", "text", '"Saved root text"', None, json.dumps({
+                    "request_id": "agy-request", "attempt_id": "agy-attempt", "record": acp,
+                })),
+            ],
+        )
+
+    database = Database(installation.db_path)
+    await database.initialize()
+    manager = SessionManager()
+    await manager.initialize(database)
+    try:
+        old = await get_session(manager, "original", user_id=owner, view="full")
+        saved = old.messages[-1].model_dump()
+        assert saved["runtime_metadata"] == {**legacy, "receipt": None}
+        assert saved["tool_input"] == legacy_card
+        new = await get_session(manager, "agd", user_id=owner, view="full")
+        saved = new.messages[-1].model_dump()
+        assert saved["content"] == "Saved root text"
+        assert saved["runtime_metadata"]["record"] == acp
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+    finally:
+        await database.close()
+
+
+@pytest.mark.parametrize("damage", ["foreign-backend", "synthetic-agy-turn"])
+async def test_publication_rejects_invalid_runtime_source(installation, damage):
+    source = {"kind": "acp", "session_id": "agy-root", "root_session_id": "agy-root"}
+    backend = "codex" if damage == "foreign-backend" else "antigravity-cli"
+    if damage == "synthetic-agy-turn":
+        source["turn_id"] = "invented-turn"
+    raw = json.dumps({
+        "request_id": "request", "attempt_id": "attempt", "record": {"version": 1, "source": source},
+    })
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend=? WHERE id='original'", (backend,))
+        stored.execute("INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+                       "VALUES('original',3,'assistant','text','\"Saved text\"',?)", (raw,))
+    before = Path(installation.db_path).read_bytes()
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+    assert Path(installation.db_path).read_bytes() == before
+    database = Database(installation.db_path)
+    await database.initialize()
+    try:
+        with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+            await database.load_messages("original")
+    finally:
+        await database.close()
+
+
+_ACP_ROOT = {"kind": "acp", "session_id": "root", "root_session_id": "root", "input_group_id": "group"}
+
+
+def _retained_runtime_metadata(source, *, attempt="attempt", tool=None, **evidence):
+    return {"request_id": "request", "attempt_id": attempt, "tool_call_id": tool,
+            "record": {"version": 1, "source": source, **evidence}}
+
+
+def _save_runtime_message(stored, seq, role, kind, metadata, *, content=None, inputs=None, terminal=None):
+    stored.execute(
+        "INSERT INTO messages(session_id,seq,role,type,content,tool_input,runtime_metadata,terminal_request_id) "
+        "VALUES('original',?,?,?,?,?,?,?)", (seq, role, kind, json.dumps(content),
+        json.dumps(inputs) if inputs is not None else None, json.dumps(metadata), terminal),
+    )
+
+
+@pytest.fixture
+async def versioned_runtime(installation):
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        owner, = stored.execute("SELECT user_id FROM sessions WHERE id='original'").fetchone()
+        stored.execute("UPDATE sessions SET backend='antigravity-cli', archived=1 WHERE id='original'")
+    database = Database(installation.db_path)
+    await database.initialize()
+    manager = SessionManager()
+    await manager.initialize(database)
+    try:
+        yield installation, database, manager, owner
+    finally:
+        await database.close()
+
+
+@pytest.mark.parametrize("damage", [None, "cross-attempt-parent", "wrong-native-parent", "reassigned-card",
+                                    "foreign-trigger", "parent-is-text"])
+async def test_saved_work_observations_keep_card_scope_and_coverage(versioned_runtime, damage):
+    installation, _, manager, owner = versioned_runtime
+    parent = {"card_id": "parent", "trigger_tool_call_id": "spawn"}
+    child = {"card_id": "child", "parent_card_id": "parent", "trigger_tool_call_id": "nested-spawn"}
+    another = child | {"card_id": "next-card"}
+    parent_source = _ACP_ROOT | {"session_id": "native-parent"}
+    child_source = _ACP_ROOT | {"session_id": "native-child", "parent_session_id": "native-parent"}
+    if damage == "wrong-native-parent":
+        child_source["parent_session_id"] = "wrong-parent"
+    observer = {"status": "interrupted", "stop_reason": "user_stop", "observation_status": "closed",
+                "coverage": "partial", "close_reason": "stop", "last_activity_at": "2026-12-02T03:55:00Z",
+                "truncated": True}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        attempt = "foreign-attempt" if damage == "cross-attempt-parent" else "attempt"
+        _save_runtime_message(stored, 3, "assistant", "tool_use", _retained_runtime_metadata(
+            _ACP_ROOT, attempt="foreign-attempt" if damage == "foreign-trigger" else attempt, tool="spawn"))
+        fake_parent = damage == "parent-is-text"
+        _save_runtime_message(stored, 4, "assistant" if fake_parent else "system",
+                              "text" if fake_parent else "native_subagent", _retained_runtime_metadata(
+                                  parent_source, attempt=attempt, work=parent))
+        _save_runtime_message(stored, 5, "assistant", "tool_use", _retained_runtime_metadata(
+            parent_source, attempt=attempt, tool="nested-spawn", work=parent))
+        _save_runtime_message(stored, 6, "system", "native_subagent", _retained_runtime_metadata(_ACP_ROOT, work=child))
+        _save_runtime_message(stored, 7, "system", "native_subagent", _retained_runtime_metadata(child_source, work=another))
+        _save_runtime_message(stored, 8, "system", "native_subagent", _retained_runtime_metadata(child_source, work=child, observation=observer))
+        _save_runtime_message(stored, 9, "assistant", "text", _retained_runtime_metadata(
+            child_source | {"session_id": "wrong-child"} if damage == "reassigned-card" else child_source,
+            work=child if damage == "reassigned-card" else another), content="Known child body")
+    if damage is not None:
+        with pytest.raises(RuntimeRecordError):
+            await get_session(manager, "original", user_id=owner, view="full")
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+        return
+    detail = await get_session(manager, "original", user_id=owner, view="full")
+    assert detail.messages[-2].model_dump()["runtime_metadata"]["record"]["observation"] == observer
+    assert detail.messages[-1].model_dump()["runtime_metadata"]["record"]["work"] == another
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("damage", [None, "orphan-update", "foreign-call-scope", "duplicate-snapshot",
+                                     "duplicate-use", "duplicate-opening", "duplicate-result", "incomplete-snapshot"])
+async def test_saved_tool_patch_has_one_complete_body_and_original_call(versioned_runtime, damage):
+    installation, database, manager, owner = versioned_runtime
+    metadata = _retained_runtime_metadata(_ACP_ROOT, tool="tool")
+    snapshot = {"mode": "snapshot", "name": "Run", "raw_input": False, "raw_output": 0, "content": ["first"]}
+    update = {"mode": "update", "name": None, "raw_output": "", "content": []}
+    large = {"mode": "update", "raw_input": "x" * 25_000}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        if damage != "orphan-update":
+            if damage == "incomplete-snapshot":
+                snapshot.pop("name")
+            if damage == "duplicate-opening":
+                _save_runtime_message(stored, 3, "assistant", "tool_use", metadata)
+            else:
+                _save_runtime_message(stored, 3, "tool", "tool_patch", metadata, content=snapshot)
+        if damage == "foreign-call-scope":
+            metadata = _retained_runtime_metadata(_ACP_ROOT | {"input_group_id": "other"}, tool="tool")
+        if damage == "duplicate-snapshot":
+            update = snapshot
+        _save_runtime_message(stored, 4, "tool", "tool_patch", metadata, content=update)
+        _save_runtime_message(stored, 5, "tool", "tool_patch", metadata, content=large)
+        if damage in {"duplicate-use", "duplicate-opening"}:
+            _save_runtime_message(stored, 6, "assistant", "tool_use", metadata)
+        elif damage == "duplicate-result":
+            _save_runtime_message(stored, 6, "tool", "tool_result", metadata)
+            _save_runtime_message(stored, 7, "tool", "tool_result", metadata)
+    if damage is not None:
+        with pytest.raises(RuntimeRecordError):
+            await get_session(manager, "original", user_id=owner, view="full")
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 4)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+        return
+    view = await get_session(manager, "original", user_id=owner, view="full")
+    assert [row.model_dump()["content"] for row in view.messages[-3:]] == [snapshot, update, large]
+    browser = await get_session(manager, "original", user_id=owner, view="browser")
+    preview = browser.messages[-1].model_dump()
+    assert preview["body_state"] == "preview"
+    assert preview["runtime_metadata"]["tool_call_id"] == "tool"
+    assert preview["detail_ref"] == "/api/sessions/original/messages/5"
+    row = await database.read_message_detail("original", owner, 5)
+    assert row.model_dump()["content"] == large
+    export = await database.read_message_export("original", owner)
+    assert MessageExportPage.model_validate_json(export.model_dump_json()).messages[-2].model_dump()["content"] == update
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("case", ["valid", "empty", "missing-seqs", "wrong-owner", "wrong-root", "wrong-group",
+                                  "wrong-attempt", "child", "progress", "missing-body", "duplicate", "future",
+                                  "implicit-terminal", "no-answer", "missing-group", "empty-missing-group",
+                                  "duplicate-reference-key", "nonfinite-reference", "deep-reference"])
+async def test_saved_final_reference_uses_original_terminal_and_body(versioned_runtime, case):
+    installation, database, manager, owner = versioned_runtime
+    body_source = {"child": _ACP_ROOT | {"session_id": "child"},
+                   "wrong-group": _ACP_ROOT | {"input_group_id": "another"}}.get(case, _ACP_ROOT)
+    ref_source = (_ACP_ROOT | {"session_id": "unproven", "root_session_id": "unproven"}
+                  if case == "wrong-root" else _ACP_ROOT)
+    terminal_source = _ACP_ROOT
+    if case in {"missing-group", "empty-missing-group"}:
+        ref_source = body_source = terminal_source = {"kind": "acp", "session_id": "root", "root_session_id": "root"}
+    seqs = {"empty": [], "empty-missing-group": [], "wrong-root": [], "missing-body": [4], "duplicate": [3, 3], "future": [7],
+            "implicit-terminal": [7]}.get(case, [3])
+    answer = {"version": 1, "source": ref_source, "attempt_id": "attempt", "message_seqs": seqs}
+    if case == "missing-seqs":
+        del answer["message_seqs"]
+    outcome = {"kind": "outcome", "status": "success", "request_id": "request", "final_answer": answer}
+    if case == "implicit-terminal":
+        del outcome["kind"]
+        ref_source = body_source = _ACP_ROOT | {"session_id": "foreign-root", "root_session_id": "foreign-root"}
+        answer["source"] = ref_source
+    if case == "no-answer":
+        del outcome["final_answer"]
+    context = {"request_id": "foreign" if case == "wrong-owner" else "request", "attempt_id": "attempt"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        purpose = "progress" if case in {"child", "progress", "no-answer"} else "final_answer"
+        _save_runtime_message(stored, 7 if case == "implicit-terminal" else 3, "assistant", "text", _retained_runtime_metadata(
+            body_source, attempt="foreign" if case == "wrong-attempt" else "attempt", text_purpose=purpose),
+            content="Original body", inputs={"attempt_context": context})
+        _save_runtime_message(stored, 6, "system", "result", _retained_runtime_metadata(terminal_source),
+                              content=outcome, inputs={"attempt_context": context}, terminal="request")
+        invalid_selection = {"duplicate-reference-key": '"message_seqs": [], "message_seqs": [3]',
+                             "nonfinite-reference": '"message_seqs": [1e999]',
+                             "deep-reference": '"message_seqs": ' + "[" * 990 + "3" + "]" * 990}.get(case)
+        if invalid_selection is not None:
+            raw = json.dumps(outcome).replace('"message_seqs": [3]', invalid_selection)
+            stored.execute("UPDATE messages SET content=? WHERE session_id='original' AND seq=6", (raw,))
+    result = await database.read_session_result("original", "request")
+    if invalid_selection is not None:
+        assert result.outcome is not None and result.outcome.status == "success"
+    if case == "no-answer":
+        assert result.missing == "answer_reference_missing" and result.fragments == ()
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+        return
+    if case not in {"valid", "empty"}:
+        assert result.missing in {"answer_reference_invalid", "terminal_invalid"}
+        assert result.fragments == ()
+        with pytest.raises(RuntimeRecordError):
+            await get_session(manager, "original", user_id=owner, view="full")
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+        return
+    assert result.missing is None
+    assert result.fragments == (("Original body",) if case == "valid" else ())
+    detail = await get_session(manager, "original", user_id=owner, view="full")
+    assert detail.messages[-1].model_dump()["content"]["final_answer"] == answer
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+@pytest.mark.parametrize(("role", "kind", "body"), [
+    ("tool", "tool_patch", {"mode": "snapshot", "name": "Original"}),
+    ("system", "native_compaction", {"mode": "update", "compaction_id": "observed", "during_resume": False, "status": "completed"}),
+])
+async def test_retained_patch_requires_its_versioned_source_at_every_boundary(versioned_runtime, role, kind, body):
+    installation, database, manager, owner = versioned_runtime
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, role, kind, None, content=body)
+    with pytest.raises(RuntimeRecordError):
+        await get_session(manager, "original", user_id=owner, view="full")
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_export("original", owner)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+async def test_export_codec_rejects_damaged_versioned_tool_patch(versioned_runtime):
+    from pydantic import ValidationError
+
+    _, database, _, owner = versioned_runtime
+    page = (await database.read_message_export("original", owner)).model_dump()
+    assert MessageExportPage.model_validate(page).messages[0].type == "text"
+    page["messages"].append({"role": "tool", "type": "tool_patch", "content": {"mode": "snapshot"},
+                             "runtime_metadata": _retained_runtime_metadata(_ACP_ROOT, tool="tool")})
+    with pytest.raises(ValidationError):
+        MessageExportPage.model_validate(page)
+
+
+async def test_openapi_accepts_an_export_with_patch_and_legacy_rows(versioned_runtime):
+    from jsonschema import Draft202012Validator
+    from pydantic import TypeAdapter, ValidationError
+
+    from server.main import app
+    from server.models import MessageRead
+
+    installation, database, _, owner = versioned_runtime
+    fixture = Path(__file__).parent / "fixtures" / "legacy-message-extension.json"
+    opaque_legacy = json.loads(fixture.read_text(encoding="utf-8"))
+    await database.append_message("original", 3, opaque_legacy["role"], opaque_legacy["type"], opaque_legacy["content"])
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 4, "tool", "tool_patch", _retained_runtime_metadata(_ACP_ROOT, tool="call"),
+                              content={"mode": "snapshot", "name": "Tool", "raw_output": False})
+    response = (await database.read_message_export("original", owner)).model_dump(mode="json")
+    schema = app.openapi()
+    route = schema["paths"]["/api/sessions/{session_id}/message-export"]["get"]
+    body = route["responses"]["200"]["content"]["application/json"]["schema"]
+    validator = Draft202012Validator({**body, "components": schema["components"]})
+    validator.validate(response)
+    patch = response["messages"][-1]
+    route = schema["paths"]["/api/sessions/{session_id}/messages/{seq}"]["get"]
+    body = route["responses"]["200"]["content"]["application/json"]["schema"]
+    detail_validator = Draft202012Validator({**body, "components": schema["components"]})
+    legacy_detail = (await database.read_message_detail("original", owner, 3)).model_dump(mode="json")
+    assert {field: legacy_detail[field] for field in opaque_legacy} == opaque_legacy
+    assert response["messages"][-2] == legacy_detail
+    detail_validator.validate(legacy_detail)
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+    patch_without_source = {field: value for field, value in patch.items() if field != "runtime_metadata"}
+    codex = {"kind": "codex", "thread_id": "root", "turn_id": "turn",
+             "root_thread_id": "root", "root_turn_id": "turn", "phase": "final_answer"}
+    tool_result = {**patch, "type": "tool_result", "content": "Saved tool result"}
+    for valid in (
+        tool_result,
+        {**tool_result, "role": "assistant", "type": "tool_use"},
+        {**tool_result, "runtime_metadata": None},
+        {**patch, "runtime_metadata": _retained_runtime_metadata(codex | {"item_id": "original"}, tool="call")},
+    ):
+        TypeAdapter(MessageRead).validate_python(valid)
+        detail_validator.validate(valid)
+        validator.validate({**response, "messages": [valid]})
+    result_metadata = {key: value for key, value in tool_result["runtime_metadata"].items() if key != "tool_call_id"}
+    invalid_tools = (
+        {**tool_result, "role": "user"},
+        {**tool_result, "role": "tool", "type": "tool_use"},
+        {**tool_result, "runtime_metadata": result_metadata},
+        {**tool_result, "runtime_metadata": {**result_metadata, "tool_call_id": None}},
+        {**patch, "runtime_metadata": _retained_runtime_metadata(codex, tool="call")},
+    )
+    for unbound in (patch_without_source, patch_without_source | {"runtime_metadata": None}, *invalid_tools):
+        assert not detail_validator.is_valid(unbound)
+        assert not validator.is_valid({**response, "messages": [unbound]})
+        with pytest.raises(ValidationError):
+            TypeAdapter(MessageRead).validate_python(unbound)
+    for content in ({"mode": "snapshot", "raw_output": False}, {"mode": "snapshot", "name": None},
+                    {"mode": "update"}, {"mode": "update", "content": None}):
+        invalid = {**patch, "content": content}
+        assert not detail_validator.is_valid(invalid)
+        assert not validator.is_valid({**response, "messages": [invalid]})
+    detail_validator.validate({**patch, "content": {"mode": "update", "raw_output": None}})
+    detail_validator.validate({**patch, "content": {"mode": "update", "content": []}})
+    patch["runtime_metadata"]["native"] = {"thread_id": "root", "turn_id": "turn",
+        "root_thread_id": "root", "root_turn_id": "turn"}
+    assert not validator.is_valid(response)
+    assert not detail_validator.is_valid(patch)
+    native = patch["runtime_metadata"]["native"]
+    text = next(message for message in response["messages"] if message["type"] == "text")
+    text["runtime_metadata"] = {"request_id": "", "attempt_id": "", "native": native}
+    detail_validator.validate(text)
+    validator.validate({**response, "messages": [text]})
+    text["runtime_metadata"] = _retained_runtime_metadata(_ACP_ROOT)
+    detail_validator.validate(text)
+    acp_without_group = {key: value for key, value in _ACP_ROOT.items() if key != "input_group_id"}
+    agy = _ACP_ROOT | {"kind": "agy_transcript", "record_id": "saved"}
+    for source, valid in ((_ACP_ROOT, True), (agy, True), (codex | {"item_id": "message"}, True),
+                          (acp_without_group, False), (agy | {"input_group_id": None}, False),
+                          (codex, False), (codex | {"item_id": "message", "phase": "commentary"}, False)):
+        final_text = {**text, "role": "assistant",
+                      "runtime_metadata": _retained_runtime_metadata(source, text_purpose="final_answer")}
+        assert detail_validator.is_valid(final_text) is valid
+        assert validator.is_valid({**response, "messages": [final_text]}) is valid
+    final_metadata = _retained_runtime_metadata(_ACP_ROOT, text_purpose="final_answer")
+    for invalid in (
+        {**text, "role": "user", "runtime_metadata": final_metadata},
+        {**text, "role": "assistant", "content": {"text": "not original body"}, "runtime_metadata": final_metadata},
+        {**patch, "runtime_metadata": {**final_metadata, "tool_call_id": "call"}},
+        {**text, "runtime_metadata": _retained_runtime_metadata(
+            _ACP_ROOT, observation={"status": "running", "observation_status": "open", "coverage": "partial"},
+        )},
+    ):
+        checks = [detail_validator.is_valid(invalid), validator.is_valid({**response, "messages": [invalid]})]
+        with pytest.raises(ValidationError):
+            TypeAdapter(MessageRead).validate_python(invalid)
+        assert checks == [False, False]
+    for key in ("request_id", "attempt_id"):
+        for message in (text, patch):
+            invalid = {**message, "runtime_metadata": _retained_runtime_metadata(_ACP_ROOT, tool="call") | {key: ""}}
+            assert not detail_validator.is_valid(invalid)
+            assert not validator.is_valid({**response, "messages": [invalid]})
+    text["runtime_metadata"]["native"] = native
+    assert not detail_validator.is_valid(text)
+    assert not validator.is_valid({**response, "messages": [text]})
+    response["messages"][-1]["runtime_metadata"] = {"request_id": "request", "attempt_id": "attempt"}
+    assert not validator.is_valid(response)
+
+
+@pytest.mark.parametrize("shape", ["agy", "agy-turn", "acp-turn", "missing-metadata", "null-record", "explicit-nulls"])
+async def test_terminal_details_and_export_share_the_typed_reference(versioned_runtime, shape):
+    from jsonschema import Draft202012Validator
+    from pydantic import TypeAdapter, ValidationError
+
+    from server.main import app
+    from server.models import MessageRead
+
+    installation, database, manager, owner = versioned_runtime
+    source = _ACP_ROOT | {"kind": "agy_transcript", "record_id": "saved"}
+    if shape in {"acp-turn", "explicit-nulls"}:
+        source = _ACP_ROOT
+    metadata = _retained_runtime_metadata(source)
+    reference_source = source | {"turn_id": "synthetic"} if shape.endswith("-turn") else source
+    if shape == "explicit-nulls":
+        reference_source = source | {"parent_session_id": None}
+    content = {"kind": "outcome", "request_id": "request", "status": "success",
+               "final_answer": {"version": 1, "attempt_id": "attempt", "source": reference_source, "message_seqs": []}}
+    if shape == "explicit-nulls":
+        content["ticket_supplement"] = None
+    if shape == "missing-metadata":
+        metadata = None
+    if shape == "null-record":
+        metadata = {"request_id": "request", "attempt_id": "attempt", "record": None}
+        content["final_answer"] = {"thread_id": "thread", "turn_id": "turn", "message_seqs": []}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "system", "result", metadata, content=content,
+                              inputs={"attempt_context": {"request_id": "request", "attempt_id": "attempt"}}, terminal="request")
+
+    schema = app.openapi()
+    detail, export = [
+        Draft202012Validator({
+            **schema["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+            "components": schema["components"],
+        })
+        for path in ("/api/sessions/{session_id}/messages/{seq}", "/api/sessions/{session_id}/message-export")
+    ]
+    if shape.endswith("-turn") or shape in {"missing-metadata", "null-record"}:
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 3)
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_export("original", owner)
+        previous_page = (await database.read_message_export("original", owner, limit=1)).model_dump(mode="json")
+        row = {**previous_page["messages"][0], "role": "system", "type": "result",
+               "seq": 3, "content": content, "runtime_metadata": metadata}
+        with pytest.raises(ValidationError):
+            TypeAdapter(MessageRead).validate_python(row)
+        assert not detail.is_valid(row)
+        assert not export.is_valid({**previous_page, "messages": [row]})
+        legacy = {**row, "runtime_metadata": None, "content": {
+            "kind": "outcome", "request_id": "request", "status": "success",
+            "final_answer": {"thread_id": "thread", "turn_id": "turn", "message_seqs": []},
+        }}
+        TypeAdapter(MessageRead).validate_python(legacy)
+        detail.validate(legacy)
+        export.validate({**previous_page, "messages": [legacy]})
+        if shape == "null-record":
+            legacy_text = {**legacy, "role": "assistant", "type": "text", "content": "saved"}
+            for candidate, valid in ((legacy_text, True), ({**legacy_text, "runtime_metadata": metadata}, False)):
+                assert detail.is_valid(candidate) is valid
+                assert export.is_valid({**previous_page, "messages": [candidate]}) is valid
+    else:
+        row = (await database.read_message_detail("original", owner, 3)).model_dump(mode="json")
+        page = (await database.read_message_export("original", owner)).model_dump(mode="json")
+        assert "terminal_request_id" not in row
+        assert page["messages"][-1] == {**row, "terminal_request_id": "request"}
+        assert row["content"] == content
+        detail.validate(row)
+        export.validate(page)
+        browser = await get_session(manager, "original", user_id=owner, view="browser")
+        assert browser.messages[-1].model_dump(mode="json")["content"] == content
+
+
+@pytest.mark.parametrize(("status", "coverage", "truncated", "valid"), [
+    ("unknown", "complete", False, True),
+    ("unknown", "partial", True, True),
+    ("running", "partial", False, False),
+    ("unknown", "complete", True, False),
+])
+def test_work_observation_combinations_in_endpoint_schemas(status, coverage, truncated, valid):
+    from jsonschema import Draft202012Validator
+    from pydantic import TypeAdapter, ValidationError
+
+    from server.main import app
+    from server.models import MessageRead
+
+    row = {"role": "system", "type": "native_subagent", "seq": 3, "attachments": [],
+           "runtime_metadata": _retained_runtime_metadata(
+               _ACP_ROOT, work={"card_id": "child"},
+               observation={"status": status, "observation_status": "closed", "coverage": coverage, "truncated": truncated})}
+    schema = app.openapi()
+    detail = schema["paths"]["/api/sessions/{session_id}/messages/{seq}"]["get"]["responses"]["200"]["content"]["application/json"]
+    export = schema["paths"]["/api/sessions/{session_id}/message-export"]["get"]["responses"]["200"]["content"]["application/json"]
+    components = schema["components"]
+    page = components["schemas"][export["schema"]["$ref"].split("/")[-1]]
+    detail_validator = Draft202012Validator({**detail["schema"], "components": components})
+    export_row_validator = Draft202012Validator({**page["properties"]["messages"]["items"], "components": components})
+    assert detail_validator.is_valid(row) is valid
+    assert export_row_validator.is_valid(row) is valid
+    if valid:
+        TypeAdapter(MessageRead).validate_python(row)
+    else:
+        with pytest.raises(ValidationError):
+            TypeAdapter(MessageRead).validate_python(row)
+
+
+@pytest.mark.parametrize(("kind", "child", "valid"), [
+    ("tool_use", True, True),
+    ("tool_use", False, False),
+    ("text", False, False),
+    ("result", False, True),
+    ("result", True, False),
+])
+async def test_claude_work_and_terminal_require_their_original_subject(versioned_runtime, kind, child, valid):
+    from jsonschema import Draft202012Validator
+    from pydantic import TypeAdapter, ValidationError
+
+    from server.main import app
+    from server.models import MessageRead
+
+    installation, database, _, owner = versioned_runtime
+    root = {"kind": "claude", "session_id": "native-root"}
+    worker = {**root, "agent_id": "worker"}
+    source = worker if child else root
+    terminal = kind == "result"
+    work = {"card_id": "worker-card"}
+    scope = {"request_id": "request", "attempt_id": "attempt"}
+    if terminal:
+        role = "system"
+        metadata = _retained_runtime_metadata(source)
+        content = {"kind": "outcome", "status": "success", "request_id": "request"}
+        inputs = {"attempt_context": scope}
+    else:
+        role = "assistant"
+        metadata = (_retained_runtime_metadata(source, work=work, tool="call") if kind == "tool_use"
+                    else _retained_runtime_metadata(source, work=work, text_purpose="progress"))
+        content = "Saved child activity"
+        inputs = None
+    row = {"role": role, "type": kind, "seq": 4, "attachments": [], "content": content,
+           "runtime_metadata": metadata, "tool_input": inputs}
+    schema = app.openapi()
+    detail = schema["paths"]["/api/sessions/{session_id}/messages/{seq}"]["get"]["responses"]["200"]["content"]["application/json"]
+    export = schema["paths"]["/api/sessions/{session_id}/message-export"]["get"]["responses"]["200"]["content"]["application/json"]
+    components = schema["components"]
+    page = components["schemas"][export["schema"]["$ref"].split("/")[-1]]
+    detail_validator = Draft202012Validator({**detail["schema"], "components": components})
+    export_row_validator = Draft202012Validator({**page["properties"]["messages"]["items"], "components": components})
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='claude-code' WHERE id='original'")
+        if not terminal:
+            _save_runtime_message(stored, 3, "system", "native_subagent", _retained_runtime_metadata(worker, work=work))
+        _save_runtime_message(stored, 4, role, kind, metadata, content=content, inputs=inputs,
+                              terminal="request" if terminal else None)
+    if valid:
+        TypeAdapter(MessageRead).validate_python(row)
+        saved = (await database.read_message_detail("original", owner, 4)).model_dump(mode="json")
+        exported = (await database.read_message_export("original", owner)).messages[-1].model_dump(mode="json")
+        assert "terminal_request_id" not in saved
+        identity = {"terminal_request_id": "request"} if terminal else {}
+        assert exported == {**saved, **identity}
+        detail_validator.validate(saved)
+        export_row_validator.validate(exported)
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+    else:
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 4)
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_export("original", owner)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+        assert not detail_validator.is_valid(row)
+        assert not export_row_validator.is_valid(row)
+        with pytest.raises(ValidationError):
+            TypeAdapter(MessageRead).validate_python(row)
+
+
+@pytest.mark.parametrize(("kind", "missing"), [
+    ("native_subagent", None),
+    ("native_subagent", "tool_input"),
+    ("native_subagent", "native_thread_id"),
+    ("native_subagent", "parent_thread_id"),
+    ("native_subagent", "native_turn_id"),
+    ("result", None),
+    ("result", "tool_input"),
+    ("result", "attempt_context"),
+    ("result", "request_id"),
+    ("result", "attempt_id"),
+])
+async def test_runtime_endpoints_require_work_and_attempt_evidence(versioned_runtime, kind, missing):
+    from dataclasses import asdict
+
+    from jsonschema import Draft202012Validator
+    from pydantic import TypeAdapter, ValidationError
+
+    from server.harness.codex_output import CodexNativeOutput
+    from server.main import app
+    from server.models import MessageRead
+
+    installation, database, _, owner = versioned_runtime
+    role, seq = "system", 3
+    if kind == "native_subagent":
+        output = CodexNativeOutput("request", "attempt", "root", "root-turn")
+        pending, = output.observe("item/completed", {"threadId": "root", "turnId": "root-turn",
+            "item": {"type": "subAgentActivity", "id": "spawn", "kind": "started", "agentThreadId": "child"}})
+        inputs = asdict(pending.subagent)
+        inputs.pop("runtime_metadata")
+        metadata = _retained_runtime_metadata(
+            {"kind": "codex", **pending.runtime_metadata["native"]}, work={"card_id": pending.subagent.card_id},
+        )
+        content, terminal = None, None
+        if missing == "native_turn_id":
+            inputs[missing] = "child-turn"
+        elif missing not in {None, "tool_input"}:
+            inputs.pop(missing)
+    else:
+        context = {"request_id": "request", "attempt_id": "attempt"}
+        if missing in {"request_id", "attempt_id"}:
+            context.pop(missing)
+        inputs = {"attempt_context": context, "rejected_input": None}
+        if missing == "attempt_context":
+            inputs.pop(missing)
+        metadata = _retained_runtime_metadata(_ACP_ROOT)
+        content = {"kind": "outcome", "status": "success", "request_id": "request"}
+        terminal = "request"
+    row = {"role": role, "type": kind, "seq": seq, "attachments": [], "content": content,
+           "runtime_metadata": metadata}
+    if missing == "tool_input":
+        inputs = None
+    else:
+        row["tool_input"] = inputs
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        if kind == "native_subagent":
+            stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        _save_runtime_message(stored, seq, role, kind, metadata, content=content, inputs=inputs, terminal=terminal)
+    schema = app.openapi()
+    detail, export = [
+        Draft202012Validator({
+            **schema["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+            "components": schema["components"],
+        })
+        for path in ("/api/sessions/{session_id}/messages/{seq}", "/api/sessions/{session_id}/message-export")
+    ]
+    page = (await database.read_message_export("original", owner, limit=1)).model_dump(mode="json")
+    if missing is None:
+        TypeAdapter(MessageRead).validate_python(row)
+        saved = (await database.read_message_detail("original", owner, seq)).model_dump(mode="json")
+        exported = (await database.read_message_export("original", owner)).model_dump(mode="json")
+        assert "terminal_request_id" not in saved
+        identity = {"terminal_request_id": terminal} if terminal is not None else {}
+        assert exported["messages"][-1] == {**saved, **identity}
+        assert saved["tool_input"] == inputs
+        detail.validate(saved)
+        export.validate(exported)
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+    else:
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, seq)
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_export("original", owner)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+        rows = [row, {**row, "tool_input": None}] if missing == "tool_input" else [row]
+        for invalid in rows:
+            assert not detail.is_valid(invalid)
+            assert not export.is_valid({**page, "messages": [invalid]})
+            with pytest.raises(ValidationError):
+                TypeAdapter(MessageRead).validate_python(invalid)
+
+
+def test_submission_status_schema_keeps_versioned_answer_references_out_of_legacy_branch():
+    from jsonschema import Draft202012Validator
+    from pydantic import ValidationError
+
+    from server.main import app
+    from server.models import TurnOutcome
+
+    schema = app.openapi()
+    route = schema["paths"]["/api/sessions/{session_id}/submissions/{client_id}"]["get"]
+    response_schema = route["responses"]["200"]["content"]["application/json"]["schema"]
+    submission = schema["components"]["schemas"][response_schema["$ref"].split("/")[-1]]
+    terminal = next(field for field in submission["properties"].values()
+                    if "TurnOutcome" in json.dumps(field))
+    validator = Draft202012Validator({**terminal, "components": schema["components"]})
+    legacy = {"thread_id": "root", "turn_id": "turn", "message_seqs": []}
+    versioned = {"version": 1, "source": _ACP_ROOT, "attempt_id": "attempt", "message_seqs": []}
+    agy_source = _ACP_ROOT | {"kind": "agy_transcript", "record_id": "saved"}
+    outcome = {"kind": "outcome", "request_id": "request", "status": "success"}
+    for answer in (legacy, versioned, versioned | {"source": agy_source, "message_seqs": [3, 7]}):
+        record = {**outcome, "final_answer": answer}
+        validator.validate(record)
+        TurnOutcome.model_validate(record)
+    acp_without_group = {key: value for key, value in _ACP_ROOT.items() if key != "input_group_id"}
+    for answer in (legacy | {"version": 2},
+                   versioned | {"message_seqs": [3, 3]},
+                   legacy | versioned | {"source": _ACP_ROOT | {"turn_id": "synthetic"}},
+                   versioned | {"source": acp_without_group},
+                   versioned | {"source": acp_without_group | {"input_group_id": None}},
+                   versioned | {"source": {"kind": "claude", "session_id": "root", "agent_id": "child"}},
+                   versioned | {"source": acp_without_group | {"kind": "agy_transcript", "record_id": "saved"}}):
+        record = {**outcome, "final_answer": answer}
+        with pytest.raises(ValidationError):
+            TurnOutcome.model_validate(record)
+        assert not validator.is_valid(record)
+
+
+@pytest.mark.parametrize(("kind", "same_card", "same_turn"), [
+    ("text", False, True), ("tool_use", False, True), ("text", True, True), ("text", False, False),
+])
+async def test_codex_child_body_and_observation_share_card_identity(versioned_runtime, kind, same_card, same_turn):
+    from dataclasses import asdict
+
+    from server.harness.codex_output import CodexNativeOutput
+
+    installation, database, _, owner = versioned_runtime
+    output = CodexNativeOutput("request", "attempt", "root", "root-turn")
+    pending, = output.observe("item/completed", {"threadId": "root", "turnId": "root-turn",
+        "item": {"type": "subAgentActivity", "id": "spawn", "kind": "started", "agentThreadId": "child"}})
+    payload = asdict(pending.subagent)
+    payload.pop("runtime_metadata")
+    card = {"card_id": pending.subagent.card_id}
+    source = {"kind": "codex", "thread_id": "child", "turn_id": "child-turn",
+              "root_thread_id": "root", "root_turn_id": "root-turn"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        _save_runtime_message(stored, 3, "system", "native_subagent", _retained_runtime_metadata(
+            {"kind": "codex", **pending.runtime_metadata["native"]}, work=card), inputs=payload)
+        _save_runtime_message(stored, 4, "assistant", kind, _retained_runtime_metadata(
+            source | {"item_id": "body"}, tool="child-call" if kind == "tool_use" else None, work=card),
+            content="Child progress")
+        _save_runtime_message(stored, 5, "system", "native_subagent", _retained_runtime_metadata(
+            source if same_turn else source | {"turn_id": "later"},
+            work=card if same_card else {"card_id": "other"}))
+    if not same_card and same_turn:
+        for seq in (3, 4, 5):
+            with pytest.raises(RuntimeRecordError):
+                await database.read_message_detail("original", owner, seq)
+        with pytest.raises(RuntimeRecordError):
+            await database.load_messages("original", limit=1, newest_first=True)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+    else:
+        for seq in (3, 4, 5):
+            assert (await database.read_message_detail("original", owner, seq)).seq == seq
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("damage", [None, "wrong-target", "unrelated-pending"])
+async def test_codex_pending_work_keeps_its_target_when_the_child_turn_binds(versioned_runtime, damage):
+    from dataclasses import asdict
+
+    from server.harness.codex_output import CodexNativeOutput
+
+    installation, database, _, owner = versioned_runtime
+    output = CodexNativeOutput("request", "attempt", "root", "root-turn")
+    pending, = output.observe("item/completed", {"threadId": "root", "turnId": "root-turn",
+        "item": {"type": "subAgentActivity", "id": "spawn", "kind": "started", "agentThreadId": "child"}})
+    other, = output.observe("item/completed", {"threadId": "root", "turnId": "root-turn",
+        "item": {"type": "subAgentActivity", "id": "other", "kind": "started", "agentThreadId": "other-child"}})
+    bound, = output.observe("turn/started", {"threadId": "child", "turn": {"id": "child-turn"}})
+    assert pending.subagent.card_id == bound.subagent.card_id
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        for seq, event in ((3, pending), (4, bound), (5, other)):
+            payload = asdict(event.subagent)
+            payload.pop("runtime_metadata")
+            if damage == "wrong-target" and seq == 3:
+                payload["native_thread_id"] = "another-child"
+            source = {"kind": "codex", **event.runtime_metadata["native"]}
+            _save_runtime_message(stored, seq, "system", "native_subagent", _retained_runtime_metadata(
+                source, work={"card_id": event.subagent.card_id}), inputs=payload)
+        if damage == "unrelated-pending":
+            stored.execute("UPDATE messages SET tool_input='[]' WHERE session_id='original' AND seq=5")
+    if damage == "wrong-target":
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 4)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+        return
+    first = await database.read_message_detail("original", owner, 3)
+    assert first.runtime_metadata.record.source.thread_id == "root"
+    assert first.tool_input["native_thread_id"] == "child" and first.tool_input["native_turn_id"] is None
+    last = await database.read_message_detail("original", owner, 4)
+    assert last.tool_input["native_turn_id"] == "child-turn"
+    assert last.runtime_metadata.record.work == first.runtime_metadata.record.work
+    if damage == "unrelated-pending":
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 5)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+        return
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+async def test_nested_codex_pending_cards_do_not_supply_their_parents_generation(versioned_runtime, monkeypatch):
+    from dataclasses import asdict
+
+    from server.db.transaction import TransactionCursor
+    from server.harness.codex_output import CodexNativeOutput
+
+    installation, database, _, owner = versioned_runtime
+    output = CodexNativeOutput("request", "attempt", "root", "root-turn")
+    output.observe("item/completed", {"threadId": "root", "turnId": "root-turn",
+        "item": {"type": "subAgentActivity", "id": "first-spawn", "kind": "started", "agentThreadId": "parent"}})
+    parent, = output.observe("turn/started", {"threadId": "parent", "turn": {"id": "parent-turn"}})
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        for seq in range(4, 132):
+            pending, = output.observe("item/completed", {"threadId": "parent", "turnId": "parent-turn",
+                "item": {"type": "subAgentActivity", "id": f"spawn-{seq}", "kind": "started",
+                         "agentThreadId": f"child-{seq}", "prompt": "x" * (128 * 1024)}})
+            payload = asdict(pending.subagent)
+            payload.pop("runtime_metadata")
+            _save_runtime_message(stored, seq, "system", "native_subagent", _retained_runtime_metadata(
+                {"kind": "codex", **pending.runtime_metadata["native"]},
+                work={"card_id": pending.subagent.card_id, "parent_card_id": parent.subagent.card_id}), inputs=payload)
+        child, = output.observe("turn/started", {"threadId": "child-4", "turn": {"id": "child-turn"}})
+        for seq, event, work in ((3, parent, {}), (132, child, {"parent_card_id": parent.subagent.card_id})):
+            payload = asdict(event.subagent)
+            payload.pop("runtime_metadata")
+            _save_runtime_message(stored, seq, "system", "native_subagent", _retained_runtime_metadata(
+                {"kind": "codex", **event.runtime_metadata["native"]},
+                work={"card_id": event.subagent.card_id, **work}), inputs=payload)
+    fetchall = TransactionCursor.fetchall
+    sizes = []
+
+    async def measured(cursor):
+        rows = await fetchall(cursor)
+        sizes.append(sum(len(value) for row in rows for value in row if isinstance(value, (str, bytes))))
+        return rows
+
+    monkeypatch.setattr(TransactionCursor, "fetchall", measured)
+    assert (await database.read_message_detail("original", owner, 3)).seq == 3
+    assert sum(sizes) < 8 * 1024
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE messages SET tool_input='[]' WHERE session_id='original' AND seq=5")
+    assert (await database.read_message_detail("original", owner, 3)).seq == 3
+    assert (await database.read_message_detail("original", owner, 132)).seq == 132
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_detail("original", owner, 5)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("older_cards", ["valid", "duplicate-turn", "duplicate-turn-on-same-thread"])
+async def test_codex_history_page_bounds_generation_lookup_work(versioned_runtime, older_cards):
+    installation, database, _, _ = versioned_runtime
+    card_count = 10_000
+    limit = 500
+
+    def metadata(seq):
+        thread = "shared" if older_cards == "duplicate-turn-on-same-thread" else f"child-{seq}"
+        source = {"kind": "codex", "thread_id": thread, "turn_id": f"turn-{seq}",
+                  "root_thread_id": "root", "root_turn_id": "root-turn"}
+        raw = json.dumps(_retained_runtime_metadata(source, work={"card_id": f"card-{seq}"}))
+        if older_cards != "valid" and seq < card_count + 3 - limit:
+            raw = raw.replace('"turn_id":', '"turn_id": "other-old-turn", "turn_id":')
+        return raw
+
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        stored.executemany(
+            "INSERT INTO messages(session_id,seq,role,type,runtime_metadata) "
+            "VALUES('original',?,'system','native_subagent',?)",
+            ((seq, metadata(seq)) for seq in range(3, card_count + 3)),
+        )
+
+    steps = 0
+
+    def count_sqlite_work():
+        nonlocal steps
+        steps += 1_000
+        return steps > 5_000_000
+
+    await database.conn.set_progress_handler(count_sqlite_work, 1_000)
+    try:
+        page = await database.load_messages("original", limit=limit, newest_first=True)
+    finally:
+        await database.conn.set_progress_handler(None, 0)
+    assert len(page) == limit
+    assert page[-1]["runtime_metadata"]["record"]["work"]["card_id"] == f"card-{card_count + 2}"
+    assert 0 < steps <= 5_000_000
+
+
+@pytest.mark.parametrize("damage", ["duplicate-turn-first", "duplicate-turn-last", "unrelated-turn",
+                                    "oversized-integer", "deep-extension", "utf16-deep-extension", "utf32-deep-extension"])
+async def test_codex_generation_lookup_keeps_ambiguous_off_page_claims(versioned_runtime, damage):
+    installation, database, _, owner = versioned_runtime
+    source = {"kind": "codex", "thread_id": "child", "turn_id": "child-turn",
+              "root_thread_id": "root", "root_turn_id": "root-turn"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        _save_runtime_message(stored, 3, "system", "native_subagent",
+                              _retained_runtime_metadata(source, work={"card_id": "card"}))
+        _save_runtime_message(stored, 4, "system", "native_subagent",
+                              _retained_runtime_metadata(source, work={"card_id": "other"}))
+        peer = _retained_runtime_metadata(source, work={"card_id": "other"})
+        raw = json.dumps(peer)
+        declaration = '"turn_id": "child-turn"'
+        other = '"turn_id": "other-turn"'
+        if damage in {"duplicate-turn-first", "duplicate-turn-last", "unrelated-turn"}:
+            turns = {
+                "duplicate-turn-first": declaration + ", " + other,
+                "duplicate-turn-last": other + ", " + declaration,
+                "unrelated-turn": other,
+            }
+            raw = raw.replace(declaration, turns[damage])
+        else:
+            extension = "9" * 4301 if damage == "oversized-integer" else "[" * 10_000 + "0" + "]" * 10_000
+            raw = '{"extension":' + extension + "," + raw[1:]
+        encoding = {"utf16-deep-extension": "utf-16-le", "utf32-deep-extension": "utf-32"}.get(damage)
+        stored.execute("UPDATE messages SET runtime_metadata=? WHERE session_id='original' AND seq=4",
+                       (raw.encode(encoding) if encoding else raw,))
+    if damage == "unrelated-turn":
+        assert (await database.read_message_detail("original", owner, 3)).seq == 3
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+        return
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_detail("original", owner, 3)
+    with pytest.raises(RuntimeRecordError):
+        await database.load_messages("original", limit=1, max_seq=3, newest_first=True)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("scope_match", [False, True])
+async def test_history_scope_matching_does_not_multiply_ambiguous_claims(versioned_runtime, scope_match):
+    installation, database, _, _ = versioned_runtime
+    metadata = _retained_runtime_metadata(_ACP_ROOT, tool="call")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", metadata,
+                              content={"mode": "snapshot", "name": "Tool"})
+        _save_runtime_message(stored, 4, "tool", "tool_patch", metadata,
+                              content={"mode": "update", "raw_output": False})
+        declarations = [
+            json.dumps(field) + ": " + json.dumps(f"{field}-{index % 3000}")
+            for field in ("request_id", "attempt_id") for index in range(6000)
+        ]
+        declarations.append('"request_id": "request"')
+        if scope_match:
+            declarations.append('"attempt_id": "attempt"')
+        raw = "{" + ",".join(declarations) + ',"tool_call_id":"call","record":' + json.dumps(metadata["record"]) + "}"
+        stored.execute(
+            "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+            "VALUES('original',5,'tool','tool_patch','{}',?)", (raw,),
+        )
+    steps = 0
+
+    def count_sqlite_work():
+        nonlocal steps
+        steps += 1_000
+        return steps > 100_000
+
+    await database.conn.set_progress_handler(count_sqlite_work, 1_000)
+    try:
+        if scope_match:
+            with pytest.raises(RuntimeRecordError):
+                await database.load_messages("original", limit=1, max_seq=4, newest_first=True)
+        else:
+            page = await database.load_messages("original", limit=1, max_seq=4, newest_first=True)
+            assert [message["seq"] for message in page] == [4]
+    finally:
+        await database.conn.set_progress_handler(None, 0)
+    assert steps <= 100_000
+
+
+async def test_deep_page_metadata_budget_refuses_read_without_stopping_storage(versioned_runtime):
+    installation, database, _, _ = versioned_runtime
+    metadata = _retained_runtime_metadata(_ACP_ROOT, tool="call")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", metadata,
+                              content={"mode": "snapshot", "name": "Tool"})
+        _save_runtime_message(stored, 4, "tool", "tool_patch", metadata,
+                              content={"mode": "update", "raw_output": False})
+        unrelated = json.dumps({**metadata, "request_id": "unrelated"})
+        deep = unrelated[:-1] + ',"extension":' + "[" * 100_000 + "0" + "]" * 100_000 + "}"
+        stored.executemany(
+            "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+            "VALUES('original',?,'tool','tool_patch','{}',?)",
+            ((seq, deep) for seq in range(5, 69)),
+        )
+    with pytest.raises(RuntimeRecordReadBudgetExceeded, match="runtime_record_read_budget_exceeded"):
+        await database.load_messages("original", limit=1, max_seq=4, newest_first=True)
+    assert (await database.load_messages("original", limit=1))[0]["seq"] == 2
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("DELETE FROM messages WHERE session_id='original' AND seq>=5")
+    assert (await database.load_messages("original", limit=1, newest_first=True))[0]["seq"] == 4
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize("supplied_snapshot", [False, True])
+async def test_fork_transaction_copies_original_runtime_records(versioned_runtime, versioned, supplied_snapshot):
+    installation, database, _, owner = versioned_runtime
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        if versioned:
+            _save_runtime_message(stored, 3, "tool", "tool_patch", _retained_runtime_metadata(_ACP_ROOT, tool="call"),
+                                  content={"mode": "snapshot", "name": "Tool"})
+            stored.execute("UPDATE messages SET content=? WHERE session_id='original' AND seq=3",
+                           ('{ "mode": "snapshot", "name": "Tool" }',))
+        else:
+            stored.execute("INSERT INTO messages(session_id,seq,role,type,content) "
+                           "VALUES ('original',3,'assistant','text',?)", ('"legacy \\u539f"',))
+        outcome = '{ "kind": "outcome", "request_id": "fork-proof", "status": "interrupted", "native_status": "interrupted" }'
+        stored.execute("INSERT INTO messages(session_id,seq,role,type,content,terminal_request_id) "
+                       "VALUES ('original',4,'system','result',?,'fork-proof')", (outcome,))
+    if versioned:
+        assert (await database.read_message_detail("original", owner, 3)).type == "tool_patch"
+    snapshot = await database.snapshot_fork_messages("original", 4) if supplied_snapshot else None
+    arguments = dict(fork_id="fork", name="Copy", working_dir=".", created_at="time", parent_id="original",
+                     user_id=owner, backend="antigravity-cli", agent_id=None, credential_id=None, resume_id=None,
+                     fork_after_seq=4, message_snapshot=snapshot)
+    await database.create_fork_session(**arguments)
+    assert await database.load_messages("fork") == await database.load_messages("original", max_seq=4)
+    projection = ("SELECT seq,role,type,content,tool_input,runtime_metadata,terminal_request_id,created_at "
+                  "FROM messages WHERE session_id=? AND seq<=4 ORDER BY seq")
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        original = stored.execute(projection, ("original",)).fetchall()
+        assert stored.execute(projection, ("fork",)).fetchall() == original
+        assert [(row[0], row[6]) for row in original] == [(2, None), (3, None), (4, "fork-proof")]
+
+
+@pytest.mark.parametrize("damage", ["bare-result", "patch-input-array", "nested-nonfinite", "overflow",
+                                    "duplicate-mode", "nonfinite-input", "duplicate-nested-input", "trailing-nul"])
+async def test_patch_cannot_use_invalid_off_page_tool_evidence(versioned_runtime, damage):
+    installation, database, _, owner = versioned_runtime
+    metadata = _retained_runtime_metadata(_ACP_ROOT, tool="call")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        if damage == "bare-result":
+            _save_runtime_message(stored, 3, "tool", "tool_result", metadata)
+        else:
+            _save_runtime_message(stored, 3, "tool", "tool_patch", metadata,
+                                  content={"mode": "snapshot", "name": "Tool"},
+                                  inputs=[] if damage == "patch-input-array" else None)
+        if damage in {"nested-nonfinite", "overflow"}:
+            value = "[NaN]" if damage == "nested-nonfinite" else "1e999"
+            stored.execute("UPDATE messages SET content=? WHERE session_id='original' AND seq=3",
+                           ('{"mode":"snapshot","name":"Tool","raw_output":' + value + "}",))
+        if damage == "duplicate-mode":
+            stored.execute("UPDATE messages SET content=? WHERE session_id='original' AND seq=3",
+                           ('{"mode":"update","mode":"snapshot","name":"Tool"}',))
+        if damage in {"nonfinite-input", "duplicate-nested-input"}:
+            raw = '{"input":[NaN]}' if damage == "nonfinite-input" else '{"input":{"key":0,"key":1}}'
+            stored.execute("UPDATE messages SET tool_input=? WHERE session_id='original' AND seq=3", (raw,))
+        if damage == "trailing-nul":
+            stored.execute("UPDATE messages SET tool_input=? WHERE session_id='original' AND seq=3",
+                           ("{}\x00garbage",))
+        _save_runtime_message(stored, 4, "tool", "tool_patch", metadata, content={"mode": "update", "raw_output": False})
+    for seq in (3, 4):
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, seq)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("valid", [False, True])
+async def test_off_page_card_uses_complete_json_keys(versioned_runtime, valid):
+    installation, database, _, owner = versioned_runtime
+    parent_source = _ACP_ROOT | {"session_id": "native-parent"}
+    child_source = _ACP_ROOT | {"session_id": "native-child", "parent_session_id": "native-parent"}
+    inputs = {"card_id\x00suffix": "wrong" if valid else "parent", "card_id": "parent" if valid else "wrong"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "system", "native_subagent",
+                              _retained_runtime_metadata(parent_source, work={"card_id": "parent"}), inputs=inputs)
+        _save_runtime_message(stored, 4, "system", "native_subagent", _retained_runtime_metadata(
+            child_source, work={"card_id": "child", "parent_card_id": "parent"}))
+    if valid:
+        assert (await database.read_message_detail("original", owner, 4)).seq == 4
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+    else:
+        for seq in (3, 4):
+            with pytest.raises(RuntimeRecordError):
+                await database.read_message_detail("original", owner, seq)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+async def test_publication_classifies_terminal_version_without_sqlite_json_paths(versioned_runtime, versioned):
+    installation, database, _, owner = versioned_runtime
+    answer = ({"version": 1, "source": _ACP_ROOT, "attempt_id": "attempt", "message_seqs": []} if versioned
+              else {"version\x00extra": 1, "thread_id": "root", "turn_id": "turn", "message_seqs": []})
+    terminal = {"kind": "outcome", "status": "success", "request_id": "request", "final_answer": answer}
+    inputs = {"attempt_context": {"request_id": "request", "attempt_id": "attempt"}}
+    if versioned:
+        terminal["extension"] = float("nan")
+        with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+            _save_runtime_message(stored, 3, "system", "result", None, content=terminal, inputs=inputs, terminal="request")
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 3)
+        assert (await database.read_session_result("original", "request")).missing == "answer_reference_invalid"
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+    else:
+        await database.append_message("original", 3, "system", "result", terminal, tool_input=inputs,
+                                      terminal_request_id="request")
+        assert (await database.read_message_detail("original", owner, 3)).seq == 3
+        assert (await database.read_session_result("original", "request")).missing is None
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("selected", [False, True])
+async def test_versioned_result_validates_exact_selected_body_bytes(versioned_runtime, selected):
+    installation, database, _, owner = versioned_runtime
+    inputs = {"attempt_context": {"request_id": "request", "attempt_id": "attempt"}}
+    answer = {"version": 1, "source": _ACP_ROOT, "attempt_id": "attempt", "message_seqs": [4]}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "assistant", "text", _retained_runtime_metadata(
+            _ACP_ROOT, attempt="older", text_purpose="progress"), content="Previous attempt")
+        _save_runtime_message(stored, 4, "assistant", "text", _retained_runtime_metadata(
+            _ACP_ROOT, text_purpose="final_answer"), content="Original answer", inputs=inputs)
+        _save_runtime_message(stored, 5, "system", "result", _retained_runtime_metadata(_ACP_ROOT),
+                              content={"kind": "outcome", "request_id": "request", "status": "success", "final_answer": answer},
+                              inputs=inputs, terminal="request")
+        stored.execute("UPDATE messages SET tool_input=? WHERE session_id='original' AND seq=?",
+                       ("", 4) if selected else ('{"extension": NaN}', 3))
+    result = await database.read_session_result("original", "request")
+    if selected:
+        assert result.missing == "answer_reference_invalid" and result.fragments == ()
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 5)
+    else:
+        assert result.missing is None and result.fragments == ("Original answer",)
+        assert (await database.read_message_detail("original", owner, 5)).seq == 5
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+async def test_off_page_terminal_cannot_supply_work_identity(versioned_runtime):
+    installation, database, _, owner = versioned_runtime
+    work = {"card_id": "child"}
+    child = _ACP_ROOT | {"session_id": "child"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "system", "native_subagent", _retained_runtime_metadata(_ACP_ROOT, work=work))
+        _save_runtime_message(stored, 4, "system", "result", _retained_runtime_metadata(child, work=work),
+                              terminal="request", content={"kind": "outcome", "request_id": "request", "status": "success"},
+                              inputs={"attempt_context": {"request_id": "request", "attempt_id": "attempt"}})
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_detail("original", owner, 3)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("versioned_first", [False, True])
+async def test_duplicate_answer_key_cannot_hide_the_versioned_reference(versioned_runtime, versioned_first):
+    installation, database, _, owner = versioned_runtime
+    legacy = {"thread_id": "root", "turn_id": "turn", "message_seqs": []}
+    new = {"version": 1, "source": _ACP_ROOT, "attempt_id": "attempt", "message_seqs": []}
+    first, last = (new, legacy) if versioned_first else (legacy, new)
+    raw = ('{"kind":"outcome","status":"success","request_id":"request","final_answer":'
+           + json.dumps(first) + ',"final_answer":' + json.dumps(last) + "}")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("INSERT INTO messages(session_id,seq,role,type,content,terminal_request_id) "
+                       "VALUES('original',3,'system','result',?,'request')", (raw,))
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_detail("original", owner, 3)
+    assert (await database.read_session_result("original", "request")).missing == "answer_reference_invalid"
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+async def test_ordinary_tool_call_keeps_its_codex_item_across_history_pages(versioned_runtime, conflicting):
+    installation, database, _, owner = versioned_runtime
+    source = {"kind": "codex", "thread_id": "root", "root_thread_id": "root", "turn_id": "turn", "root_turn_id": "turn"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        _save_runtime_message(stored, 3, "assistant", "tool_use",
+                              _retained_runtime_metadata(source | {"item_id": "start"}, tool="call"))
+        _save_runtime_message(stored, 5, "tool", "tool_result",
+                              _retained_runtime_metadata(source | {"item_id": "different" if conflicting else "start"}, tool="call"))
+    if not conflicting:
+        for seq in (3, 5):
+            assert (await database.read_message_detail("original", owner, seq)).seq == seq
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+        return
+    for seq in (3, 5):
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, seq)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("damage", ["root-trigger", "invalid-parent", "invalid-grandparent", "late-parent"])
+async def test_saved_child_requires_the_original_parent_and_export_membership(versioned_runtime, damage):
+    installation, database, _, owner = versioned_runtime
+    related = damage != "root-trigger"
+    parent = {"card_id": "parent", "trigger_tool_call_id": "missing-spawn"}
+    child = {"card_id": "child", **({"parent_card_id": "parent"} if related else {"trigger_tool_call_id": "spawn"})}
+    child_source = _ACP_ROOT | {"session_id": "child", "parent_session_id": "native-parent"}
+    parent_source = _ACP_ROOT | {"session_id": "native-parent"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        if damage == "root-trigger":
+            _save_runtime_message(stored, 3, "assistant", "tool_use", _retained_runtime_metadata(_ACP_ROOT, tool="spawn"))
+        if damage == "invalid-grandparent":
+            grandparent_source = _ACP_ROOT | {"session_id": "native-grandparent"}
+            _save_runtime_message(stored, 3, "system", "native_subagent", _retained_runtime_metadata(
+                grandparent_source, work={"card_id": "grandparent", "trigger_tool_call_id": "missing-spawn"}))
+            _save_runtime_message(stored, 4, "system", "native_subagent", _retained_runtime_metadata(
+                parent_source | {"parent_session_id": "native-grandparent"},
+                work={"card_id": "parent", "parent_card_id": "grandparent"}))
+        elif damage == "invalid-parent":
+            _save_runtime_message(stored, 4, "system", "native_subagent",
+                                  _retained_runtime_metadata(parent_source, work=parent))
+        _save_runtime_message(stored, 7, "system", "native_subagent", _retained_runtime_metadata(child_source, work=child))
+    if damage == "late-parent":
+        page = await database.read_message_export("original", owner, limit=1)
+        with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+            _save_runtime_message(stored, 4, "system", "native_subagent",
+                                  _retained_runtime_metadata(parent_source, work={"card_id": "parent"}))
+        assert (await database.read_message_detail("original", owner, 7)).seq == 7
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_export("original", owner, snapshot=page.snapshot, after_seq=page.next_after_seq)
+        return
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_detail("original", owner, 7)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("damage", ["cross-item", "user-result", "missing-call", "missing-item"])
+async def test_patch_anchor_requires_original_item_and_tool_role(versioned_runtime, damage):
+    installation, database, _, owner = versioned_runtime
+    source = {"kind": "codex", "thread_id": "root", "root_thread_id": "root", "turn_id": "turn", "root_turn_id": "turn"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        anchor = _retained_runtime_metadata(source | {"item_id": "a"}, tool="call")
+        if damage == "missing-item":
+            anchor["record"]["source"] = source
+        if damage in {"cross-item", "missing-item"}:
+            _save_runtime_message(stored, 3, "tool", "tool_patch", anchor, content={"mode": "snapshot", "name": "Tool"})
+        else:
+            if damage == "missing-call":
+                del anchor["tool_call_id"]
+            _save_runtime_message(stored, 3, "user" if damage == "user-result" else "tool", "tool_result", anchor,
+                                  content="Saved tool result")
+        _save_runtime_message(stored, 4, "tool", "tool_patch", _retained_runtime_metadata(
+            source | {"item_id": "b" if damage == "cross-item" else "a"}, tool="call"),
+            content={"mode": "update", "raw_output": False})
+    if damage == "cross-item":
+        assert (await database.read_message_detail("original", owner, 3)).seq == 3
+    else:
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 3)
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_detail("original", owner, 4)
+    with pytest.raises(RuntimeRecordError):
+        await database.read_message_export("original", owner)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize("calls", [("focus", "other"), ("other", "focus"), ("other",), (r"focus",)])
+async def test_related_tool_lookup_preserves_duplicate_and_escaped_claims(versioned_runtime, calls):
+    installation, database, _, owner = versioned_runtime
+    focus = _retained_runtime_metadata(_ACP_ROOT, tool="focus")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Open"})
+        _save_runtime_message(stored, 4, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Conflict"})
+        fields = json.dumps({key: value for key, value in focus.items() if key != "tool_call_id"})[1:]
+        claim = ",".join(r'"tool_\u0063all_id":' + json.dumps(call) for call in calls)
+        stored.execute("UPDATE messages SET runtime_metadata=? WHERE session_id='original' AND seq=4",
+                       ("{" + claim + "," + fields,))
+        _save_runtime_message(stored, 5, "tool", "tool_patch", focus, content={"mode": "update", "raw_output": 0})
+    if calls == ("other",):
+        assert (await database.read_message_detail("original", owner, 5)).seq == 5
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+    else:
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 5)
+        with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+            verify_storage(installation)
+
+
+async def test_same_call_updates_do_not_load_off_page_bodies(versioned_runtime, monkeypatch):
+    from server.db.transaction import TransactionCursor
+
+    installation, database, _, owner = versioned_runtime
+    focus = _retained_runtime_metadata(_ACP_ROOT, tool="focus")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Open"})
+        update = json.dumps({"mode": "update", "raw_output": "x" * (128 * 1024)})
+        stored.executemany("INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+                           "VALUES('original',?,'tool','tool_patch',?,?)",
+                           ((seq, update, json.dumps(focus)) for seq in range(4, 132)))
+        _save_runtime_message(stored, 132, "tool", "tool_patch", focus, content={"mode": "update", "raw_output": 0})
+    fetchall = TransactionCursor.fetchall
+    returned = []
+
+    async def measured(cursor):
+        rows = await fetchall(cursor)
+        returned.extend(len(value) for row in rows for value in row if isinstance(value, (str, bytes)))
+        return rows
+
+    monkeypatch.setattr(TransactionCursor, "fetchall", measured)
+    assert (await database.read_message_detail("original", owner, 132)).seq == 132
+    assert sum(returned) < 128 * 1024
+
+
+async def test_large_runtime_history_pages_and_verifies_with_batch_relationships(versioned_runtime, monkeypatch):
+    from server.db.transaction import TransactionCursor
+
+    installation, _, manager, owner = versioned_runtime
+    count = 35_000
+    body = json.dumps({"mode": "snapshot", "name": "Original tool"})
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.executemany(
+            "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+            "VALUES('original',?,'tool','tool_patch',?,?)",
+            ((seq, body, json.dumps(_retained_runtime_metadata(_ACP_ROOT, tool=f"call-{seq}")))
+             for seq in range(3, count + 3)),
+        )
+        _save_runtime_message(stored, count + 3, "tool", "tool_patch",
+                              _retained_runtime_metadata(_ACP_ROOT, tool="call-3"),
+                              content={"mode": "update", "raw_output": False})
+    fetchall = TransactionCursor.fetchall
+    returned = []
+
+    async def measured(cursor):
+        rows = await fetchall(cursor)
+        returned.append((len(rows), sum(len(value) for row in rows for value in row if isinstance(value, (str, bytes)))))
+        return rows
+
+    monkeypatch.setattr(TransactionCursor, "fetchall", measured)
+    detail = await manager.db.read_message_detail("original", owner, count + 3)
+    assert detail.seq == count + 3
+    assert sum(rows for rows, _ in returned) < 8
+    assert sum(size for _, size in returned) < 8 * 1024
+    returned.clear()
+    page = await get_session(manager, "original", user_id=owner, view="full")
+    assert len(page.messages) == 200 and page.has_more_messages
+    assert sum(rows for rows, _ in returned) < 220
+    assert sum(size for _, size in returned) < 128 * 1024
+    assert page.messages[-1].model_dump()["content"] == {"mode": "update", "raw_output": False}
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        traces = []
+        stored.set_trace_callback(traces.append)
+        assert verify_main(stored) == CURRENT_VERSION
+    assert len(traces) < 200
+
+
+async def test_work_pages_fetch_related_identity_without_body_bytes(versioned_runtime, monkeypatch):
+    from server.db.transaction import TransactionCursor
+
+    installation, database, _, _ = versioned_runtime
+    parent = {"card_id": "parent"}
+    child = {"card_id": "child", "parent_card_id": "parent"}
+    parent_source = _ACP_ROOT | {"session_id": "native-parent"}
+    child_source = _ACP_ROOT | {"session_id": "child", "parent_session_id": "native-parent"}
+    parent_meta = _retained_runtime_metadata(parent_source, work=parent)
+    child_meta = _retained_runtime_metadata(child_source, work=child)
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "system", "native_subagent", parent_meta)
+        _save_runtime_message(stored, 4, "system", "native_subagent", child_meta)
+        large = json.dumps("x" * (128 * 1024))
+        stored.executemany(
+            "INSERT INTO messages(session_id,seq,role,type,content,tool_input,runtime_metadata) "
+            "VALUES('original',?,'assistant','text',?,?,?)",
+            ((seq, large, json.dumps({"details": "x" * (8 * 1024)}), json.dumps(parent_meta if seq % 2 else child_meta))
+             for seq in range(5, 133)),
+        )
+        _save_runtime_message(stored, 133, "system", "native_subagent", child_meta)
+
+    fetchall = TransactionCursor.fetchall
+    sizes = []
+
+    async def measured(cursor):
+        rows = await fetchall(cursor)
+        sizes.append(sum(len(value) for row in rows for value in row if isinstance(value, (str, bytes))))
+        return rows
+
+    monkeypatch.setattr(TransactionCursor, "fetchall", measured)
+    for anchor in (133, 4):
+        sizes.clear()
+        page = await database.load_messages("original", limit=1, max_seq=anchor, newest_first=True)
+        assert [row["seq"] for row in page] == [anchor]
+        assert sum(sizes) < 128 * 1024
+
+
+@pytest.mark.parametrize("same_card", [False, True])
+async def test_patch_lookup_filters_other_calls_before_parsing_snapshot_bodies(versioned_runtime, same_card, monkeypatch):
+    from server import runtime_record_reads
+    from server.db.transaction import TransactionCursor
+
+    installation, database, _, owner = versioned_runtime
+    source = _ACP_ROOT | {"session_id": "child"} if same_card else _ACP_ROOT
+    evidence = {"work": {"card_id": "card"}} if same_card else {}
+    focus = _retained_runtime_metadata(source, tool="focus", **evidence)
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Tool"})
+        if same_card:
+            _save_runtime_message(stored, 133, "system", "native_subagent", _retained_runtime_metadata(source, **evidence))
+        body = json.dumps({"mode": "snapshot", "name": "Unrelated", "raw_output": "x" * (128 * 1024)})
+        stored.executemany(
+            "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+            "VALUES('original',?,'tool','tool_patch',?,?)",
+            ((seq, body, json.dumps(_retained_runtime_metadata(source, tool=f"other-{seq}", **evidence))) for seq in range(4, 132)),
+        )
+        _save_runtime_message(stored, 132, "tool", "tool_patch", focus, content={"mode": "update", "raw_output": 0})
+    parsed = []
+    returned = []
+    runtime_json = runtime_record_reads._runtime_json
+    fetchall = TransactionCursor.fetchall
+
+    def observed_json(raw):
+        if raw is not None:
+            parsed.append(len(raw))
+        return runtime_json(raw)
+
+    async def observed_fetchall(cursor):
+        rows = await fetchall(cursor)
+        returned.extend(len(value) for row in rows for value in row if isinstance(value, (str, bytes)))
+        return rows
+
+    monkeypatch.setattr(runtime_record_reads, "_runtime_json", observed_json)
+    monkeypatch.setattr(TransactionCursor, "fetchall", observed_fetchall)
+    patch = await database.read_message_detail("original", owner, 132)
+    assert patch.model_dump()["content"] == {"mode": "update", "raw_output": 0}
+    assert parsed and max(parsed) < 8 * 1024 and sum(returned) < 128 * 1024
+
+
+@pytest.mark.parametrize("damage", [None, "other-item", "old-parent-turn", "duplicate-parent-card"])
+async def test_nested_codex_cards_keep_the_original_parent_turn_and_spawn(versioned_runtime, damage):
+    from dataclasses import asdict
+
+    from server.harness.codex_output import CodexNativeOutput
+
+    installation, database, _, owner = versioned_runtime
+    output = CodexNativeOutput("request", "attempt", "root", "root-turn")
+    output.observe("item/completed", {"threadId": "root", "turnId": "root-turn",
+        "item": {"type": "subAgentActivity", "id": "first-spawn", "kind": "started", "agentThreadId": "parent"}})
+    old_parent, = output.observe("turn/started", {"threadId": "parent", "turn": {"id": "previous"}})
+    parent, = output.observe("turn/started", {"threadId": "parent", "turn": {"id": "current"}})
+    pending, = output.observe("item/completed", {"threadId": "parent", "turnId": "current",
+        "item": {"type": "subAgentActivity", "id": "nested-spawn", "kind": "started", "agentThreadId": "child"}})
+    bound, = output.observe("turn/started", {"threadId": "child", "turn": {"id": "child-turn"}})
+    trigger = "other" if damage == "other-item" else "spawn"
+    parent_card = old_parent if damage == "old-parent-turn" else parent
+    parent_id = "duplicate-parent" if damage == "duplicate-parent-card" else parent_card.subagent.card_id
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        for seq, event in ((3, old_parent), (4, parent), (8, pending), (9, bound)):
+            payload = asdict(event.subagent)
+            payload.pop("runtime_metadata")
+            source = {"kind": "codex", **event.runtime_metadata["native"]}
+            work = {"card_id": event.subagent.card_id}
+            if seq >= 8:
+                work.update(parent_card_id=parent_id, trigger_tool_call_id=trigger)
+                payload["tool_call_id"] = trigger
+            _save_runtime_message(stored, seq, "system", "native_subagent",
+                                  _retained_runtime_metadata(source, work=work), inputs=payload)
+        if damage == "duplicate-parent-card":
+            source = {"kind": "codex", **parent.runtime_metadata["native"]}
+            _save_runtime_message(stored, 7, "system", "native_subagent",
+                                  _retained_runtime_metadata(source, work={"card_id": parent_id}))
+        for seq, call, item, event in ((5, "spawn", "nested-spawn", parent), (6, "other", "command", parent_card)):
+            source = {"kind": "codex", **event.runtime_metadata["native"], "item_id": item}
+            if damage == "old-parent-turn" and call == "spawn":
+                source["turn_id"] = "previous"
+                event = old_parent
+            card_id = parent_id if damage == "duplicate-parent-card" and call == "spawn" else event.subagent.card_id
+            _save_runtime_message(stored, seq, "assistant", "tool_use", _retained_runtime_metadata(
+                source, tool=call, work={"card_id": card_id}))
+    if damage is None:
+        for seq in (8, 9):
+            assert (await database.read_message_detail("original", owner, seq)).seq == seq
+        assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+        return
+    for seq in (8, 9):
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, seq)
+    with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+        verify_storage(installation)
+
+
+@pytest.mark.parametrize(("backend", "source", "body_evidence"), [
+    ("codex", {"kind": "codex", "thread_id": "thread", "turn_id": "turn",
+               "root_thread_id": "thread", "root_turn_id": "turn"}, {"item_id": "body", "phase": "final_answer"}),
+    ("claude-code", {"kind": "claude", "session_id": "session"}, {"message_id": "body"}),
+    ("antigravity-cli", {"kind": "agy_transcript", "session_id": "session", "root_session_id": "session",
+                         "record_id": "terminal", "input_group_id": "group"}, {"record_id": "body"}),
+])
+async def test_saved_final_reference_retains_provider_root_evidence(versioned_runtime, backend, source, body_evidence):
+    installation, database, manager, owner = versioned_runtime
+    answer = {"version": 1, "source": source, "attempt_id": "attempt", "message_seqs": [3]}
+    outcome = {"kind": "outcome", "status": "interrupted", "request_id": "request", "final_answer": answer}
+    context = {"request_id": "request", "attempt_id": "attempt"}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend=? WHERE id='original'", (backend,))
+        _save_runtime_message(stored, 3, "assistant", "text", _retained_runtime_metadata(
+            source | body_evidence, text_purpose="final_answer"), content="")
+        _save_runtime_message(stored, 4, "system", "result", _retained_runtime_metadata(source),
+                              content=outcome, inputs={"attempt_context": context}, terminal="request")
+    result = await database.read_session_result("original", "request")
+    assert result.fragments == ("",) and result.missing is None
+    assert result.outcome.status == "interrupted"
+    detail = await get_session(manager, "original", user_id=owner, view="full")
+    assert detail.messages[-1].model_dump()["content"] == outcome
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
 
 
 @pytest.mark.parametrize("field", ["backend", "origin"])
@@ -626,6 +2125,40 @@ async def test_publication_checks_native_input_correlations_without_backfilling(
         db.execute('UPDATE client_submissions SET native_inputs=?', (json.dumps(entries),))
     before = path.read_bytes()
     with pytest.raises(RuntimeError, match='invalid current native input evidence'):
+        verify_storage(installation)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damage", ["duplicate-rpc", "detached-response"])
+async def test_publication_checks_acp_managed_return_bindings_without_exit_evidence(installation, damage):
+    path = Path(installation.db_path)
+    group = {"transport": "antigravity-acp", "attempt_id": "attempt", "connection_generation": "connection",
+             "thread_id": "root"}
+    opening = {**group, "input_id": "original-request", "state": "unknown", "rpc_id": "opening"}
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE sessions SET backend='antigravity-cli'")
+        db.execute("UPDATE client_submissions SET native_inputs=?,delivery_state='unknown'", (json.dumps([opening]),))
+        for slot, task in enumerate(("first", "second"), start=1):
+            delivery_id = f"bg:{task}"
+            payload = {"operation": {"kind": "message", "content": "Background result", "attachment_ids": []},
+                       "source": "bg", "delivery_id": delivery_id, "return_attempt_id": "attempt"}
+            proof = {**group, "kind": "steer", "input_id": task, "owner_request_id": "original-request",
+                     "state": "rejected", "rpc_id": task, "write_order": slot}
+            db.execute("""INSERT INTO client_submissions
+                          (session_id,client_id,payload_sha256,request_id,payload,execution_state,execution_owner,native_inputs)
+                          VALUES ('original',?,'digest',?,?,'pending',?,?)""",
+                       (f"bg:{delivery_id}", task, json.dumps(payload),
+                        "original-request" if slot == 1 else None, json.dumps([proof])))
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+    with closing(sqlite3.connect(path)) as db, db:
+        if damage == "duplicate-rpc":
+            db.execute("""UPDATE client_submissions SET execution_owner='original-request',
+                         native_inputs=json_set(native_inputs,'$[0].rpc_id','first') WHERE request_id='second'""")
+        else:
+            db.execute("""UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].response_error_code',-32601)
+                         WHERE request_id='second'""")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="invalid current native input evidence"):
         verify_storage(installation)
     assert path.read_bytes() == before
 

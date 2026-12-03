@@ -30,7 +30,7 @@ record = install(audit_path, agy_binary=agy_binary)
 # The guard is active before the app, lifespan or harness registry is imported.
 from server import fork_git, fork_helpers
 from server.harness import OneshotAdapter, all_backends, get_harness
-from server.harness.claude_code import CLAUDE_CODE
+from server.harness.claude_code import ClaudeEventParser
 from server.harness.driver import ArgvDriver
 from tests.harness_profiles import process_profile
 
@@ -73,8 +73,7 @@ for backend in all_backends():
         binary=OFFLINE_ARGV[0],
         build_turn_argv=offline_argv,
         oneshot=OneshotAdapter.strict(offline_oneshot_argv, str.strip),
-        new_event_parser=CLAUDE_CODE.new_event_parser,
-        new_driver=ArgvDriver,
+        new_driver=lambda runtime: ArgvDriver(runtime, ClaudeEventParser()),
         premature_exit_recovery=False,
         activity_observer=None,
         prepare_resume=None,

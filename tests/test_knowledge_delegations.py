@@ -299,8 +299,20 @@ async def test_legacy_round_without_a_contract_retains_its_result_without_an_aut
         parent_session_id=parent.id, agent_name="Worker", request="GATE:legacy",
     )
     await asyncio.wait_for(starts.get(), 5)
-    # Represent an in-flight record made by the old format. There is no
-    # model-facing operation that can clear this server-owned value.
+    # Seed an old snapshot. Same-round progress must retain the stored
+    # identity even when a live projection disagrees with it.
+    previous = child._persisted_state
+    assert previous is not None
+    legacy = json.loads(previous)
+    legacy["knowledge_context"] = None
+    saved_legacy = json.dumps(legacy, sort_keys=True, separators=(",", ":"))
+    async with manager.db.transaction(write=True) as tx:
+        replaced = await tx.execute(
+            "UPDATE sessions SET delegation_state=? WHERE id=? AND delegation_state=?",
+            (saved_legacy, child.delegation_id, previous),
+        )
+        assert replaced.rowcount == 1
+    monkeypatch.setattr(child, "_persisted_state", saved_legacy)
     monkeypatch.setattr(child, "owned_context", None)
     (tmp_path / "legacy").touch()
     async with asyncio.timeout(5):

@@ -6,8 +6,6 @@ and its original supervisor own the short host, pipes and process group.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -16,86 +14,26 @@ from typing import Any
 
 from ..config import settings
 from ..diagnostics import diagnostic_text
-from . import codex_rpc
 from .codex import _cleanup_legacy_fork, _codex_sessions_dir
 from .codex_app_server import (
     _REQUIRED_FEATURES,
-    initialize_connection,
     profile,
 )
-from .codex_items import NATIVE_LINE_BYTES, diagnostic_frame
-from .codex_rpc import NativeProtocolError, NativeRpcError, RpcConnection
-from .driver import RunDriver
-from .events import HarnessCredential, HarnessEvent
+from .codex_history_driver import HistoryDriver
+from .codex_rpc import NativeProtocolError, NativeRpcError
+from .events import HarnessCredential
 from .fork import ForkArtifact, ForkCheckpoint, ForkHooks
-from .profile import ParseOutput, RuntimeProfile, TurnContext
 from .registry import get_harness
 from .run import HarnessRun, RunConfig
 
 logger = logging.getLogger(__name__)
 
 
-class _HistoryDriver(RunDriver):
-    input_in_argv = False
-    multiplexed = True
-    stdout_line_limit_bytes = NATIVE_LINE_BYTES
-
-    def __init__(self, selected: RuntimeProfile, config_cwd: str,
-                 operation: Callable[[_HistoryDriver], Awaitable[dict[str, Any]]]) -> None:
-        super().__init__(selected)
-        self.config_cwd = config_cwd
-        self.operation = operation
-        self.result: dict[str, Any] = {}
-        self._io: HarnessRun | None = None
-        self._rpc = RpcConnection()
-
-    @property
-    def connection_generation(self) -> str:
-        return self._rpc.generation
-
-    async def begin_input(self, io: HarnessRun, resume_id: str | None) -> None:
-        self._io = io  # No model input, input recorder or accepted root exists.
-
-    async def start_input(self, io: HarnessRun, context: TurnContext) -> None:
-        await initialize_connection(io, self.config_cwd, self.request)
-        self.result = await self.operation(self)
-
-    async def request(self, method: str, params: dict[str, Any], *,
-                      before_write: Callable[[str], Awaitable[None]] | None = None) -> dict[str, Any]:
-        assert self._io is not None
-        with self._rpc.request(method, params) as request:
-            if before_write is not None:
-                await self._io.authorize_input()
-                await before_write(request.identifier)
-            await self._io.write_authorized_control(request.data)
-            async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
-                return await request.response
-
-    def receive(self, obj: dict[str, Any]) -> ParseOutput:
-        try:
-            if "method" in obj:
-                if obj["method"].startswith(("turn/", "item/")) or "id" in obj:
-                    raise NativeProtocolError("Native history operation attempted implicit execution")
-            else:
-                self._rpc.receive(obj)
-            return ParseOutput(activity=False)
-        except Exception as error:
-            self._rpc.reject_all(error)
-            if self._io is not None:
-                self._io._note_protocol_issue("fatal_protocol_error", json.dumps(diagnostic_frame(obj)), error=error)
-                self._io.retire()
-            return ParseOutput(events=[HarnessEvent(type="result", is_error=True,
-                error_code="native_protocol_failed", content=str(error))], end_of_stream=True)
-
-    def connection_closed(self) -> None:
-        self._rpc.close(NativeProtocolError("Native history connection ended without acknowledgment"))
-
-
 async def _operate(working_dir: str, credential: HarnessCredential | None, hooks: ForkHooks,
-                   operation: Callable[[_HistoryDriver], Awaitable[dict[str, Any]]],
+                   operation: Callable[[HistoryDriver], Awaitable[dict[str, Any]]],
                    artifact: ForkCheckpoint, *, config_cwd: str | None = None) -> dict[str, Any]:
     selected = profile(get_harness("codex").profile)
-    driver = _HistoryDriver(selected, config_cwd or working_dir, operation)
+    driver = HistoryDriver(selected, config_cwd or working_dir, operation)
     run = HarnessRun(replace(selected, new_driver=lambda _: driver), RunConfig(
         session_id=hooks.session_id, user_id=hooks.user_id, mcp_servers=[],
     ))
@@ -140,11 +78,13 @@ async def fork_copy(*, parent_working_dir: str, parent_resume_id: str | None, pa
     state: ForkCheckpoint = {"transport": "app-server", "phase": "unknown", "cleanup_allowed": False, "home": home,
                              "source_thread_id": parent_resume_id}
 
-    async def create(driver: _HistoryDriver) -> dict[str, Any]:
-        async def before_write(rpc_id: str) -> None:
+    async def create(driver: HistoryDriver) -> dict[str, Any]:
+        async def prepare(rpc_id: str) -> None:
             state["rpc_id"] = rpc_id
             state["connection_generation"] = driver.connection_generation
             await hooks.checkpoint(state)
+
+        def verify() -> None:
             try:
                 cwd.require_current()
             except Exception:
@@ -152,19 +92,23 @@ async def fork_copy(*, parent_working_dir: str, parent_resume_id: str | None, pa
                 state["phase"] = "not_sent"
                 raise
 
+        async def record_created(result: dict[str, Any]) -> None:
+            thread = result.get("thread") or {}
+            identity = thread.get("id")
+            if not isinstance(identity, str) or not identity or identity == parent_resume_id:
+                raise NativeProtocolError("Native fork returned no independent history identity")
+            # Keep the exact creation identity even when the writer or later
+            # site validation fails. Retirement still controls compensation.
+            state["phase"] = "created"
+            state["thread_id"] = identity
+            state["path"] = thread.get("path")
+            await hooks.checkpoint(state)
+
         result = await driver.request("thread/fork", {"threadId": parent_resume_id,
             "cwd": cwd.path, "approvalPolicy": "never", "sandbox": "danger-full-access",
-            "config": _REQUIRED_FEATURES, "deferGoalContinuation": True, "excludeTurns": True}, before_write=before_write)
-        thread = result.get("thread") or {}
-        identity = thread.get("id")
-        if not isinstance(identity, str) or not identity or identity == parent_resume_id:
-            raise NativeProtocolError("Native fork returned no independent history identity")
-        # Save the returned identity before subsequent validation or shutdown.
-        # A failure after creation must never send cleanup to the old hint.
-        state["phase"] = "created"
-        state["thread_id"] = identity
-        state["path"] = thread.get("path")
-        await hooks.checkpoint(state)
+            "config": _REQUIRED_FEATURES, "deferGoalContinuation": True, "excludeTurns": True},
+            prepare=prepare, verify=verify, record_created=record_created)
+        thread = result["thread"]
         path = thread.get("path")
         if (not isinstance(path, str) or not Path(path).resolve().is_relative_to(home)
                 or result.get("cwd") != cwd.path or thread.get("cwd") != dest_working_dir):
@@ -201,7 +145,7 @@ async def fork_cleanup(working_dir: str, resume_id_hint: str | None, fork_id: st
             or not isinstance(path, str) or not Path(path).resolve().is_relative_to(home)):
         raise NativeProtocolError("Native fork cleanup has no verified independent artifact")
 
-    async def remove(driver: _HistoryDriver) -> dict[str, Any]:
+    async def remove(driver: HistoryDriver) -> dict[str, Any]:
         try:
             current = (await driver.request("thread/read", {"threadId": identity, "includeTurns": False}))["thread"]
         except NativeRpcError as error:

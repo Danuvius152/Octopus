@@ -15,8 +15,8 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from ..context_models import (
     ContextInvalidationReason,
@@ -25,6 +25,7 @@ from ..context_models import (
     ContextReading,
     ContextSource,
 )
+from ..runtime_records import CodexRecordSource
 from ..session_operations import CompactResult
 from ..submission_models import CodexNativeInputEvidence
 from . import codex_rpc
@@ -46,22 +47,29 @@ from .codex_items import (
     observation_frame,
     validate_item,
 )
+from .codex_output import CodexNativeOutput
 from .codex_rpc import NativeProtocolError, NativeRpcError, RpcConnection
 from .codex_rpc import encode_frame as _encode_frame
 from .driver import (
     ActiveTurnRef,
-    CodexTurnTarget,
     InputDispatch,
     InputTarget,
     RunDriver,
     SteerNotAccepted,
 )
-from .events import HarnessEvent, HarnessPreparationError, NativeQuestionRef
-from .native_output import NativeOutput
+from .driver_host import (
+    BusinessInputScope,
+    DriverHost,
+    NativeInputRecorder,
+    NativeRequest,
+)
+from .events import (
+    HarnessEvent,
+    HarnessPreparationError,
+    NativeQuestionRef,
+    QuestionCleanupTarget,
+)
 from .profile import ParseOutput, RuntimeProfile, TurnContext
-
-if TYPE_CHECKING:
-    from .run import HarnessRun
 
 logger = logging.getLogger(__name__)
 
@@ -212,13 +220,13 @@ def _check_mcp_layers(reply: dict[str, Any], overrides: list[str]) -> None:
         raise _mcp_conflict(sorted(conflicts))
 
 
-async def initialize_connection(io: HarnessRun, working_dir: str,
+async def initialize_connection(io: DriverHost, scope: BusinessInputScope, working_dir: str,
                                 request: Callable[..., Awaitable[dict[str, Any]]],
                                 mcp_overrides: list[str] | None = None) -> dict[str, Any]:
     """Shared native handshake and required configuration, without turn state."""
     await request("initialize", {"clientInfo": {"name": "octopus", "version": "1"},
                                   "capabilities": {"experimentalApi": True}})
-    await io.write_authorized_control(b'{"method":"initialized"}\n')
+    await io.write_active_control(scope, b'{"method":"initialized"}\n')
     try:
         reply = await request("config/read", {"includeLayers": True, "cwd": working_dir})
     except NativeRpcError as error:
@@ -242,17 +250,26 @@ async def initialize_connection(io: HarnessRun, working_dir: str,
     return config
 
 
+@dataclass(frozen=True)
+class _TurnTarget:
+    thread_id: str
+    turn_id: str
+
+
 class AppServerDriver(RunDriver):
     input_in_argv = False
     multiplexed = True
+    accepts_retirement_requests = True
     stdout_line_limit_bytes = NATIVE_LINE_BYTES
 
     def __init__(self, profile: RuntimeProfile) -> None:
         super().__init__(profile)
-        self._io: HarnessRun | None = None
+        self._io: DriverHost | None = None
+        self._scope: BusinessInputScope | None = None
+        self._recorder: NativeInputRecorder | None = None
         self._rpc = RpcConnection()
         self._input: CodexNativeInputEvidence | None = None
-        self._buffer: list[dict[str, Any]] = []
+        self._buffer: list[tuple[dict[str, Any], NativeRequest | None]] = []
         self._buffer_bytes = 0
         self._terminal: str | None = None
         self._terminal_error: dict[str, Any] | None = None
@@ -260,10 +277,10 @@ class AppServerDriver(RunDriver):
         # Retain original evidence after a waiter times out or is cancelled;
         # a late ACK can still settle only that input on this connection.
         self._steers: dict[str, CodexNativeInputEvidence] = {}
-        self._questions: dict[str | int, NativeQuestionRef] = {}
+        self._questions: dict[str | int, tuple[NativeQuestionRef, NativeRequest]] = {}
         self._proof_tail: asyncio.Task[None] | None = None
         self._proofs: set[asyncio.Task[None]] = set()
-        self._output: NativeOutput | None = None
+        self._output: CodexNativeOutput | None = None
         self._items: dict[tuple[str, str, str], ItemObservation] = {}
         self._items_changed = asyncio.Event()
         self._started_turns: set[tuple[str, str]] = set()
@@ -294,7 +311,7 @@ class AppServerDriver(RunDriver):
         self._input_history_path: str | None = None
         self._input_history_prompt: str | None = None
 
-    def installed_input_history(self) -> str | None:
+    def installed_input_history(self, *, should_stop: Callable[[], bool] | None = None) -> str | None:
         from .input_history import codex_input_installed
         evidence = self._input
         if (evidence is not None and evidence.kind == "start" and evidence.thread_id and evidence.turn_id
@@ -309,8 +326,9 @@ class AppServerDriver(RunDriver):
             raise ValueError("Native recovery cannot change its transport")
         self._controls = previous._controls
 
-    def _save_proof(self, evidence: CodexNativeInputEvidence, completed: Any) -> None:
-        assert self._io is not None
+    def _save_proof(self, evidence: CodexNativeInputEvidence, completed: Callable[[], None]) -> None:
+        io, record = self._io, self._recorder
+        assert io is not None and record is not None
         if len(self._proofs) >= 256:
             raise NativeProtocolError("Native input proof handoff exceeded capacity")
         previous = self._proof_tail
@@ -319,13 +337,14 @@ class AppServerDriver(RunDriver):
             try:
                 if previous is not None:
                     await previous
-                assert self._io is not None
-                await self._io.record_input(evidence)
+                await record(evidence)
                 completed()
             except Exception as error:
-                assert self._io is not None
-                self._io.fail_stream("native_input_recording_failed", self._io.format_exception(error))
-                self._rpc.reject_all(error)
+                io.fail_stream("native_input_recording_failed", io.format_exception(error))
+                protected = self._protected_rpc_proofs()
+                if evidence.rpc_id is not None:
+                    protected.discard(evidence.rpc_id)
+                self._rpc.reject_all(error, exclude=protected)
 
         task = self._proof_tail = asyncio.create_task(save(), name="native-input-proof")
         self._proofs.add(task)
@@ -369,7 +388,7 @@ class AppServerDriver(RunDriver):
             return
         self._flush_measurements(final=True)
         now = time.monotonic()
-        started, closed = self._io._started_at, self._io.admission_closed_at
+        started, closed = self._io.started_at, self._io.admission_closed_at
 
         def elapsed(start: float | None, end: float | None) -> float | None:
             return round(max(0, end - start) * 1000, 3) if start is not None and end is not None else None
@@ -381,7 +400,7 @@ class AppServerDriver(RunDriver):
             "input_state": self._input.state, "native_status": self._terminal,
             "resource_state": "proven" if retired else "failed", "end_reason": self._io.native_end_reason,
             "host_ms": elapsed(started, now), "preparation_ms": elapsed(started, self._prepared_at),
-            "spawn_ms": elapsed(started, self._io._spawned_at), "preparation_mode": self._preparation_mode,
+            "spawn_ms": elapsed(started, self._io.spawned_at), "preparation_mode": self._preparation_mode,
             "start_ack_ms": elapsed(self._submitted_at, self._accepted_at),
             "first_output_ms": elapsed(self._submitted_at, self._first_output_at),
             "root_active_ms": elapsed(self._submitted_at, self._terminal_at or closed),
@@ -390,7 +409,7 @@ class AppServerDriver(RunDriver):
             "metrics_capacity_drops": self._metrics_capacity_drops,
             "metrics_collection_complete": complete,
             "retirement_phases": self._io.retirement_phases,
-        }), request_id=self._input.input_id, attempt_id=self._input.attempt_id)
+        }), request_id=self._input.input_id, attempt_id=self._input.attempt_id, include_attempt_clock=True)
         self._metrics.clear()
         self._metrics_env.clear()
 
@@ -454,13 +473,14 @@ class AppServerDriver(RunDriver):
         return observer
 
     def question_open(self, ref: NativeQuestionRef) -> bool:
+        question = self._questions.get(ref.server_request_id)
         return (not self._terminal and ref.connection_generation == self._rpc.generation
-                and self._questions.get(ref.server_request_id) == ref)
+                and question is not None and question[0] == ref)
 
     def question_sent(self, ref: NativeQuestionRef) -> None:
         self._questions.pop(ref.server_request_id, None)
 
-    async def answer_question(self, io: HarnessRun, ref: NativeQuestionRef,
+    async def answer_question(self, io: DriverHost, ref: NativeQuestionRef,
                               answers: list[dict[str, Any]] | None) -> None:
         if not self.question_open(ref):
             return
@@ -468,19 +488,16 @@ class AppServerDriver(RunDriver):
             question_id: {"answers": [answer["text"]] if answer.get("text") else
                             [option["label"] for option in answer["selected"]]}
             for question_id, answer in zip(ref.question_ids, answers, strict=True)}}
-        await io.write_question((json.dumps({"id": ref.server_request_id, "result": result}) + "\n").encode(), ref)
+        _, request = self._questions[ref.server_request_id]
+        await io.write_question(request, (json.dumps({"id": ref.server_request_id, "result": result}) + "\n").encode(), ref)
 
-    def _question(self, obj: dict[str, Any]) -> ParseOutput:
+    def _question(self, obj: dict[str, Any], request: NativeRequest) -> ParseOutput:
         assert self._input is not None and self._io is not None
         params = obj.get("params") or {}
         if (params.get("threadId") != self._input.thread_id or params.get("turnId") != self._input.turn_id
                 or not isinstance(params.get("itemId"), str)):
             raise NativeProtocolError("Native user question does not belong to the accepted root")
-        identifier = obj["id"]
-        if isinstance(identifier, bool) or not isinstance(identifier, (str, int)):
-            raise NativeProtocolError("Native server request has no usable identity")
-        if identifier in self._questions:
-            raise NativeProtocolError("Duplicate outstanding native server request")
+        identifier = request.request_id
         if len(self._questions) >= 64:
             raise NativeProtocolError("Outstanding native questions exceeded capacity")
         questions = params["questions"]
@@ -493,7 +510,7 @@ class AppServerDriver(RunDriver):
         ref = NativeQuestionRef(uuid.uuid4().hex, self._rpc.generation, identifier, self._input.input_id,
             self._input.attempt_id, params["threadId"], params["turnId"], params["itemId"],
             tuple(question["id"] for question in questions), params["isBlocking"])
-        self._questions[identifier] = ref
+        self._questions[identifier] = (ref, request)
         self._io.offer_question(HarnessEvent(type="question_request", tool_use_id=ref.question_id,
             tool_input={"questions": questions}, native_question=ref, raw=obj))
         return ParseOutput()
@@ -508,7 +525,7 @@ class AppServerDriver(RunDriver):
         if root is None or self._input is None:
             return None
         return InputTarget(self._input.input_id, root.attempt_id, root.connection_generation,
-                           CodexTurnTarget(root.thread_id, root.turn_id))
+                           _TurnTarget(root.thread_id, root.turn_id), "active_turn_checked")
 
     @property
     def observed_root(self) -> ActiveTurnRef | None:
@@ -517,6 +534,36 @@ class AppServerDriver(RunDriver):
             return None
         assert evidence.thread_id and evidence.turn_id
         return ActiveTurnRef(self._rpc.generation, evidence.attempt_id, evidence.thread_id, evidence.turn_id)
+
+    def mcp_question_cleanup_target(self, identity: dict[str, Any], attempt_id: str) -> QuestionCleanupTarget | None:
+        root = self.active_turn
+        metadata = identity.get("metadata")
+        if (root is None or root.attempt_id != attempt_id or not isinstance(metadata, dict)
+                or (identity.get("server"), identity.get("tool")) != ("ask", "user")):
+            return None
+        turn, call_id = metadata.get("x-codex-turn-metadata"), metadata.get("callId")
+        if (not isinstance(turn, dict) or not isinstance(call_id, str) or not call_id
+                or (metadata.get("threadId"), turn.get("thread_id"), turn.get("turn_id"))
+                    != (root.thread_id, root.thread_id, root.turn_id)):
+            return None
+        return QuestionCleanupTarget(root.thread_id, root.turn_id, call_id, "mcpToolCall", "ask", "user")
+
+    def mcp_question_cleanup_gaps(self, location: dict[str, Any]) -> tuple[QuestionCleanupTarget, ...]:
+        missing = location.get("missing_items")
+        root = self.observed_root
+        if (root is None or location.get("kind") != "native_collection_incomplete"
+                or location.get("origin") != "required_items" or not isinstance(missing, list) or not missing
+                or location.get("missing_total") != len(missing)
+                or (location.get("root_thread_id"), location.get("root_turn_id")) != (root.thread_id, root.turn_id)):
+            return ()
+        gaps = []
+        for item in missing:
+            if (not isinstance(item, dict) or (item.get("thread_id"), item.get("turn_id")) != (root.thread_id, root.turn_id)
+                    or (item.get("type"), item.get("server"), item.get("tool")) != ("mcpToolCall", "ask", "user")
+                    or not isinstance(identifier := item.get("item_id"), str) or not identifier):
+                return ()
+            gaps.append(QuestionCleanupTarget(root.thread_id, root.turn_id, identifier, "mcpToolCall", "ask", "user"))
+        return tuple(gaps)
 
     @property
     def native_terminal_status(self) -> str | None:
@@ -536,11 +583,18 @@ class AppServerDriver(RunDriver):
             thread_id=evidence.thread_id if evidence else None, turn_id=evidence.turn_id if evidence else None,
             item_ids=sorted(self._compacted_items))
 
-    async def steer(self, io: HarnessRun, text: str, *, input_id: str | None,
+    async def steer(self, io: DriverHost, text: str, *, input_id: str | None,
                     target: InputTarget | None) -> InputDispatch:
-        if (target is None or not isinstance(target.provider, CodexTurnTarget)
-                or io.active_input_target != target or input_id is None):
+        scope, record = self._scope, self._recorder
+        if (target is None or not isinstance(target.provider, _TurnTarget)
+                or self.active_input_target != target or input_id is None or scope is None or record is None
+                or io.admission_closed_at is not None):
             raise SteerNotAccepted("The original native target is not active")
+
+        def verify_target() -> None:
+            if self.active_input_target != target:
+                raise SteerNotAccepted("The original native target is closed")
+
         provider = target.provider
         try:
             request = self._rpc.request("turn/steer", {"threadId": provider.thread_id,
@@ -554,13 +608,13 @@ class AppServerDriver(RunDriver):
                 connection_generation=target.connection_generation, thread_id=provider.thread_id, target_turn_id=provider.turn_id)
             writing = False
             try:
-                await io.record_input(evidence)
+                await record(evidence)
                 evidence = evidence.model_copy(update={"rpc_id": identifier, "state": "unknown"})
-                await io.record_input(evidence)
+                await record(evidence)
                 self._steers[identifier] = evidence
                 self._steer_started[identifier] = time.monotonic()
                 writing = True
-                await io.write_input(request.data, target=target)
+                await io.write_steering_input(scope, request.data, verify=verify_target)
                 async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
                     await request.response
                 return InputDispatch(input_id, identifier, "accepted")
@@ -570,7 +624,7 @@ class AppServerDriver(RunDriver):
                     known = self._steers.get(identifier)
                     if evidence.state == "unknown" and (known is None or known.state != "rejected"):
                         rejected = evidence.model_copy(update={"state": "rejected"})
-                        await io.record_input(rejected)
+                        await record(rejected)
                         self._steers[identifier] = rejected
                     raise SteerNotAccepted("Native input was not accepted",
                         submitted=isinstance(error, SteerNotAccepted) and error.submitted) from error
@@ -633,17 +687,18 @@ class AppServerDriver(RunDriver):
                     "type": "message", "role": "developer", "content": [{
                         "type": "input_text", "text": turn_message(context.turn_instructions)}]}]})
 
-    async def begin_input(self, io: HarnessRun, resume_id: str | None) -> None:
+    async def begin_input(self, io: DriverHost, resume_id: str | None, *, operation: Literal["message", "compact"]) -> None:
         self._io = io
+        self._recorder = io.capture_input_recorder()
         self._metrics_started = time.time()
         self._preparation_mode = "resume" if resume_id else "new"
         request_id, attempt_id = io.input_identity
         self._input = CodexNativeInputEvidence(input_id=request_id, attempt_id=attempt_id, thread_id=resume_id,
-                                          kind="compact" if io.operation == "compact" else "start",
+                                          kind="compact" if operation == "compact" else "start",
                                           connection_generation=self._rpc.generation)
         await self._record()
 
-    async def prepare(self, io: HarnessRun, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
+    async def prepare(self, io: DriverHost, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
         self._metrics_env = {"CODEX_HOME": (kwargs.get("env") or os.environ).get("CODEX_HOME") or ""}
 
     async def _model_metadata(self, model: str | None) -> dict[str, Any]:
@@ -667,21 +722,21 @@ class AppServerDriver(RunDriver):
         return matches[0]
 
     async def _record(self, **changes: Any) -> None:
-        assert self._input is not None and self._io is not None
+        assert self._input is not None and self._recorder is not None
         updated = CodexNativeInputEvidence.model_validate({**self._input.model_dump(), **changes})
-        await self._io.record_input(updated)
+        await self._recorder(updated)
         self._input = updated
 
     async def _request(self, method: str, params: dict[str, Any], *, business: bool = False,
                        controller_change: bool = False) -> dict[str, Any]:
-        assert self._io is not None
+        assert self._io is not None and self._scope is not None
         with self._rpc.request(method, params) as request:
             try:
                 if business:
                     await self._record(rpc_id=request.identifier, state="unknown")
                     self._submitted_at = time.monotonic()
                     try:
-                        await self._io.write_input(request.data)
+                        await self._io.write_business_input(self._scope, request.data)
                     except (Exception, asyncio.CancelledError):
                         # The Run marks possible execution immediately before
                         # stdin.write. Authorization/lock failures before that
@@ -692,7 +747,7 @@ class AppServerDriver(RunDriver):
                 else:
                     if controller_change:
                         await self._record(controller="unknown")
-                    await self._io.write_authorized_control(request.data)
+                    await self._io.write_active_control(self._scope, request.data)
                 async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
                     if business and self._input is not None and self._input.kind == "compact":
                         return await self._wait_compact_start(request.response)
@@ -701,7 +756,7 @@ class AppServerDriver(RunDriver):
                 if business:
                     raise NativeProtocolError(
                         "Native input acceptance is unknown; no input will be replayed. "
-                        f"Unbound native observations: {json.dumps(self._buffer, ensure_ascii=False)}"
+                        f"Unbound native observations: {self._unbound_diagnostic()}"
                     ) from error
                 raise
 
@@ -714,19 +769,20 @@ class AppServerDriver(RunDriver):
             root.cancel()
             await asyncio.gather(root, return_exceptions=True)
 
-    async def start_input(self, io: HarnessRun, context: TurnContext) -> None:
+    async def start_input(self, io: DriverHost, context: TurnContext) -> None:
         await self._start(io, context)
 
-    async def start_compact(self, io: HarnessRun, context: TurnContext) -> None:
+    async def start_compact(self, io: DriverHost, context: TurnContext) -> None:
         if not context.resume_id or context.operation != "compact":
             raise ValueError("Compaction requires its exact original native history")
         await self._start(io, context)
 
-    async def _start(self, io: HarnessRun, context: TurnContext) -> None:
+    async def _start(self, io: DriverHost, context: TurnContext) -> None:
         assert self._input is not None
         request_id = self._input.input_id
         try:
-            config = await initialize_connection(io, context.working_dir, self._request, _mcp_config_args(context))
+            self._scope = io.capture_business_input()
+            config = await initialize_connection(io, self._scope, context.working_dir, self._request, _mcp_config_args(context))
             controller = controller_message(context.system_prompt)
             # Null product overrides select this invocation's native defaults,
             # rather than the settings persisted in the resumed history.
@@ -828,17 +884,17 @@ class AppServerDriver(RunDriver):
 
             self._save_proof(self._input, completed)
             assert self._input.thread_id is not None
-            self._output = NativeOutput(self._input.input_id, self._input.attempt_id, self._input.thread_id, turn_id)
+            self._output = CodexNativeOutput(self._input.input_id, self._input.attempt_id, self._input.thread_id, turn_id)
         # Start acceptance and stream integrity are independent. Resolve the
         # accepted start before interpreting its buffered output, so a later
         # malformed item fails through the stream without discarding partials.
         buffered, self._buffer = self._buffer, []
         self._buffer_bytes = 0
         output = ParseOutput()
-        for frame in buffered:
+        for frame, request in buffered:
             try:
-                if frame["method"] == "item/tool/requestUserInput" and "id" in frame:
-                    parsed = self._question(frame)
+                if request is not None:
+                    parsed = self._question(frame, request)
                 elif frame["method"] == "serverRequest/resolved":
                     self._resolve_question(frame.get("params") or {})
                     parsed = ParseOutput()
@@ -878,15 +934,64 @@ class AppServerDriver(RunDriver):
     def _protocol_failure(self, obj: dict[str, Any], error: Exception) -> ParseOutput:
         detail = f"{error}; native frame: {json.dumps(obj)}"
         if self._input is not None and self._input.state == "unknown":
-            detail += f"; unbound observations: {json.dumps(self._buffer, ensure_ascii=False)}"
-        protected = {identifier for identifier, evidence in self._steers.items() if evidence.state == "accepted"}
-        if self._input is not None and self._input.state == "accepted" and self._input.rpc_id:
-            protected.add(self._input.rpc_id)
-        self._rpc.reject_all(NativeProtocolError(detail), exclude=protected)
+            detail += f"; unbound observations: {self._unbound_diagnostic()}"
+        self._rpc.reject_all(NativeProtocolError(detail), exclude=self._protected_rpc_proofs())
         if self._io is not None:
-            self._io._note_protocol_issue("fatal_protocol_error", json.dumps(obj), error=error)
+            self._io.note_protocol_issue("fatal_protocol_error", json.dumps(obj), error=error)
             self._io.fail_stream("native_protocol_failed", detail)
         return ParseOutput(activity=False)
+
+    def _protected_rpc_proofs(self) -> set[str]:
+        # An already correlated ACK or refusal owns its waiter until commit.
+        protected = {identifier for identifier, proof in self._steers.items() if proof.state in {"accepted", "rejected"}}
+        if self._input is not None and self._input.rpc_id and self._input.state in {"accepted", "rejected"}:
+            protected.add(self._input.rpc_id)
+        return protected
+
+    def _server_request(self, obj: dict[str, Any], identifier: Any) -> ParseOutput:
+        assert self._io is not None and self._input is not None
+        method = obj["method"]
+        connection = self._io.connection
+        if connection is None:
+            return ParseOutput(activity=False)
+        if isinstance(identifier, bool) or not isinstance(identifier, (str, int)):
+            raise NativeProtocolError("Native server request has no usable identity")
+        thread = (obj.get("params") or {}).get("threadId")
+        request = self._io.register_native_request(connection, identifier,
+            origin=thread if isinstance(thread, str) else None, fingerprint=codex_rpc.frame_fingerprint(obj))
+        if request is None:
+            return ParseOutput(activity=False)
+
+        ordinary_replies_open = not self._terminal and self._io.admission_closed_at is None
+        if method == "item/tool/requestUserInput":
+            if not ordinary_replies_open:
+                return ParseOutput(activity=False)
+            if self._input.turn_id:
+                return self._question(obj, request)
+            self._buffer_frame(obj, request)
+            return ParseOutput()
+        denied: dict[str, Any] | None = None
+        if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
+            denied = {"decision": "decline"}
+        elif method == "item/permissions/requestApproval":
+            denied = {"permissions": {}, "scope": "turn"}
+        elif method == "mcpServer/elicitation/request":
+            denied = {"action": "decline"}
+        elif method in {"execCommandApproval", "applyPatchApproval"}:
+            denied = {"decision": "denied"}
+        elif method == "item/tool/call":
+            denied = {"success": False, "contentItems": [{"type": "inputText",
+                "text": "No dynamic tool is registered for this request"}]}
+        if denied is not None:
+            self._io.queue_native_reply(request, (json.dumps({"id": identifier, "result": denied}) + "\n").encode(),
+                                        terminal=True)
+            return ParseOutput()
+        if not ordinary_replies_open:
+            return ParseOutput(activity=False)
+        self._io.queue_native_reply(request, (json.dumps({"id": identifier, "error": {
+            "code": -32601, "message": "This native request is not supported by the selected transport"}}) + "\n").encode(),
+            terminal=True)
+        raise NativeProtocolError(f"Unsupported native request: {method}")
 
     def _receive(self, obj: dict[str, Any]) -> ParseOutput:
         assert self._input is not None
@@ -956,34 +1061,8 @@ class AppServerDriver(RunDriver):
                 else:
                     self._rpc.receive(obj)
             return output
-        if identifier is not None:
-            if self._io is not None and (self._terminal or not self._io.question_admission_open):
-                return ParseOutput(activity=False)
-            if obj["method"] == "item/tool/requestUserInput":
-                if not self._input.turn_id:
-                    self._buffer_frame(obj)
-                    return ParseOutput()
-                return self._question(obj)
-            assert self._io is not None
-            method = obj["method"]
-            denied: dict[str, Any] | None = None
-            if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
-                denied = {"decision": "decline"}
-            elif method == "item/permissions/requestApproval":
-                denied = {"permissions": {}, "scope": "turn"}
-            elif method == "mcpServer/elicitation/request":
-                denied = {"action": "decline"}
-            elif method in {"execCommandApproval", "applyPatchApproval"}:
-                denied = {"decision": "denied"}
-            elif method == "item/tool/call":
-                denied = {"success": False, "contentItems": [{"type": "inputText",
-                    "text": "No dynamic tool is registered for this request"}]}
-            if denied is not None:
-                self._io.reply_control((json.dumps({"id": identifier, "result": denied}) + "\n").encode())
-                return ParseOutput()
-            self._io.reply_control((json.dumps({"id": identifier, "error": {
-                "code": -32601, "message": "This native request is not supported by the selected transport"}}) + "\n").encode())
-            raise NativeProtocolError(f"Unsupported native request: {obj['method']}")
+        if "id" in obj:
+            return self._server_request(obj, identifier)
         params = obj.get("params") or {}
         if obj["method"] == "model/rerouted":
             if self._input.rpc_id is not None and not self._input.turn_id and params.get("threadId") == self._input.thread_id:
@@ -998,6 +1077,12 @@ class AppServerDriver(RunDriver):
                 return ParseOutput(activity=False)
             return self._context_usage(params)
         if obj["method"] == "serverRequest/resolved":
+            assert self._io is not None
+            thread, request_id = params.get("threadId"), params.get("requestId")
+            connection = self._io.connection
+            if (connection is not None and isinstance(thread, str) and isinstance(request_id, (str, int))
+                    and not isinstance(request_id, bool)):
+                self._io.resolve_native_request(connection, request_id, origin=thread)
             if not self._input.turn_id:
                 self._buffer_frame(obj)
             else:
@@ -1124,17 +1209,20 @@ class AppServerDriver(RunDriver):
                 observation_seq=self._context_seq), reading=reading, kind=kind,
             reading_source=reading_source, compacting=bool(self._context_items), invalidation_reason=reason))
 
-    def _buffer_frame(self, obj: dict[str, Any]) -> None:
+    def _buffer_frame(self, obj: dict[str, Any], request: NativeRequest | None = None) -> None:
         self._buffer_bytes += len(json.dumps(obj, ensure_ascii=False).encode())
         if self._buffer_bytes > 8 * 1024 * 1024 or len(self._buffer) >= 256:
             raise NativeProtocolError("Unbound native events exceeded the correlation buffer")
-        self._buffer.append(obj)
+        self._buffer.append((obj, request))
+
+    def _unbound_diagnostic(self) -> str:
+        return json.dumps([frame for frame, _ in self._buffer], ensure_ascii=False)
 
     def _resolve_question(self, params: dict[str, Any]) -> None:
         identifier = params.get("requestId")
-        ref = self._questions.get(identifier) if isinstance(identifier, (str, int)) else None
-        if ref is not None and params.get("threadId") == ref.thread_id:
-            self.question_sent(ref)
+        question = self._questions.get(identifier) if isinstance(identifier, (str, int)) and not isinstance(identifier, bool) else None
+        if question is not None and params.get("threadId") == question[0].thread_id:
+            self.question_sent(question[0])
             if self._io is not None:
                 self._io.questions_changed()
 
@@ -1222,8 +1310,22 @@ class AppServerDriver(RunDriver):
                 output.events.insert(0, self._context_event("invalidated"))
         source = self._output.source(params["threadId"], turn_id, item.get("id") or params.get("itemId"),
                                      item.get("phase"))
+        root_output = source.thread_id == source.root_thread_id and source.turn_id == source.root_turn_id
         for event in output.events:
             event.runtime_metadata = self._output.metadata(source)
+            if root_output and event.type in {"text", "result"}:
+                event.answer_source = CodexRecordSource(kind="codex", **source.model_dump())
+                if event.type == "result":
+                    event.answer_group = 0
+            if event.tool_use_id:
+                event.host_tool_key = (self._input.input_id, self._input.attempt_id, source.thread_id,
+                                       source.turn_id, source.item_id)
+            if event.type == "text":
+                if source.thread_id != source.root_thread_id:
+                    event.text_purpose = "child"
+                elif root_output and source.phase == "final_answer":
+                    event.text_purpose = "root_final"
+                    event.answer_group = 0
         observations = self._output.observe(method, params)
         output.events.extend(observations)
         if observer is not None and self._output.contains_turn(params["threadId"], turn_id):
@@ -1236,7 +1338,7 @@ class AppServerDriver(RunDriver):
             output.activity = True
         for event in output.events:
             if event.subagent is not None and event.subagent.status == "interrupted":
-                event.subagent.stop_reason = self._io.native_end_reason if self._io and self._io._lease_closed else "native_interrupted"
+                event.subagent.stop_reason = self._io.native_end_reason if self._io and self._io.admission_closed_at is not None else "native_interrupted"
         return output
 
     def retirement_events(self, reason: str, *, reconcile: bool = False) -> list[HarnessEvent]:
@@ -1248,8 +1350,14 @@ class AppServerDriver(RunDriver):
             events.append(self._context_event("invalidated"))
         # Freeze positive constraints before release_output clears the wire
         # cache. The original ordered consumer checks committed rows and refs.
+        root = self._output.source(self._output.thread_id, self._output.turn_id)
+        accepted = self._input is not None and self._input.state == "accepted"
+        # A disconnected accepted turn can still own complete saved items.
+        partial = accepted and self._terminal is None
         events.append(HarnessEvent(type="native_completion", raw=dict(self._summary_finals),
-            runtime_metadata=self._output.metadata(self._output.source(self._output.thread_id, self._output.turn_id))))
+            runtime_metadata=self._output.metadata(root),
+            answer_source=CodexRecordSource(kind="codex", **root.model_dump()) if partial else None,
+            answer_group=0 if partial else None))
         return events
 
     def release_output(self) -> None:
@@ -1260,7 +1368,6 @@ class AppServerDriver(RunDriver):
         self._buffer_bytes = 0
         self._context_items.clear()
         self._output = None
-        self.parser = self.profile.new_event_parser()
 
     def _raw_event(self, obj: dict[str, Any]) -> ParseOutput:
         assert self._input is not None
@@ -1283,7 +1390,7 @@ class AppServerDriver(RunDriver):
                 error_details={**error, "willRetry": params["willRetry"], "connection_generation": self._rpc.generation})],
                 activity=bool(params["willRetry"] and not self._terminal and self._output
                     and isinstance(turn_id, str) and self._output.active_turn(params["threadId"], turn_id)
-                    and self._io and self._io.question_admission_open))
+                    and self._io and self._io.admission_closed_at is None))
         if method == "turn/completed":
             if not root:
                 error = (params.get("turn") or {}).get("error")
@@ -1308,9 +1415,7 @@ class AppServerDriver(RunDriver):
             self._terminal_error = error
             self._terminal_at = time.monotonic()
             assert self._io is not None
-            if self._io.native_end_reason == "process_ended":
-                self._io.native_end_reason = "parent_done" if turn.get("status") == "completed" else "parent_error"
-            self._io.retire()
+            self._io.retire("parent_done" if status == "completed" else "parent_error")
             return ParseOutput(events=[HarnessEvent(type="result", session_id=self._input.thread_id,
                 is_error=status != "completed", error_code=None if status == "completed" else
                     _provider_error_code(turn.get("error") or {}) if status == "failed" else "native_turn_interrupted",
@@ -1346,9 +1451,12 @@ class AppServerDriver(RunDriver):
             constraints[item["id"]] = digest
         self._summary_finals.update(constraints)
 
-    async def interrupt(self, io: HarnessRun) -> None:
+    async def interrupt(self, io: DriverHost) -> None:
+        connection = io.connection
+        if connection is None:
+            return
         if self._input is not None and self._input.turn_id and not self._terminal:
-            await io.write_control((json.dumps({"id": "octopus:interrupt", "method": "turn/interrupt",
+            await io.write_retirement_control(connection, (json.dumps({"id": "octopus:interrupt", "method": "turn/interrupt",
                 "params": {"threadId": self._input.thread_id, "turnId": self._input.turn_id}}) + "\n").encode())
         if self._pending_root_commands():
             # EOF removes the native notification subscriber before killing its
@@ -1356,7 +1464,7 @@ class AppServerDriver(RunDriver):
             # an ACK alone cannot prove the command's complete output arrived.
             assert self._input is not None
             with self._rpc.request("thread/backgroundTerminals/clean", {"threadId": self._input.thread_id}) as request:
-                await io.write_control(request.data)
+                await io.write_retirement_control(connection, request.data)
                 await request.response
                 while self._pending_root_commands():
                     self._items_changed.clear()
@@ -1384,12 +1492,8 @@ class AppServerDriver(RunDriver):
                                        "type": value.kind, "server": value.server, "tool": value.operation}
                                       for key, value in gaps[:8]],
                 })
-        protected = {identifier for identifier, evidence in self._steers.items() if evidence.state in {"accepted", "rejected"}}
-        if self._input and self._input.rpc_id:
-            if self._input.state in {"accepted", "rejected"}:
-                protected.add(self._input.rpc_id)  # Its original proof still owns its commit.
-            elif self._input.state == "unknown":
-                self._rpc.reject(self._input.rpc_id, NativeProtocolError(
-                    "Native connection ended without acknowledgment; acceptance unknown; "
-                    f"unbound observations: {json.dumps(self._buffer, ensure_ascii=False)}"))
-        self._rpc.close(NativeProtocolError("Native connection ended without acknowledgment"), exclude=protected)
+        if self._input and self._input.rpc_id and self._input.state == "unknown":
+            self._rpc.reject(self._input.rpc_id, NativeProtocolError(
+                "Native connection ended without acknowledgment; acceptance unknown; "
+                f"unbound observations: {self._unbound_diagnostic()}"))
+        self._rpc.close(NativeProtocolError("Native connection ended without acknowledgment"), exclude=self._protected_rpc_proofs())

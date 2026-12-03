@@ -1,10 +1,17 @@
 import { readRuntimeMetadata } from "./toolIdentity";
 import type { MessageContent } from "../api";
 
-export type ToolInputSource = Pick<MessageContent, "type" | "tool_name" | "tool_input" | "content" | "runtime_metadata">;
+export type ToolInputSource = Pick<MessageContent, "type" | "tool_name" | "tool_input" | "content" | "runtime_metadata"> & {
+  tool_raw_input?: unknown;
+};
+
+export function effectiveToolInput(message: ToolInputSource): unknown {
+  return Object.hasOwn(message, "tool_raw_input") ? message.tool_raw_input : message.tool_input;
+}
 
 /** Only a matching native observation proves that native_item is a runtime wrapper. */
 export function presentToolInput(message: ToolInputSource): string {
+  if (Object.hasOwn(message, "tool_raw_input")) return JSON.stringify(effectiveToolInput(message), null, 2) ?? "";
   const input = message.tool_input;
   if (!input) return "";
   const native = readRuntimeMetadata(message.runtime_metadata)?.native;

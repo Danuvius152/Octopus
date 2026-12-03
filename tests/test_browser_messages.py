@@ -16,6 +16,105 @@ from tests.websocket_client import connection, frame
 CONTROL_SAMPLES = Path(__file__).parents[1] / "web/src/lib/browserProjectionReplay.json"
 
 
+@pytest.mark.parametrize("location", ["current", "prior"])
+def test_bulk_acp_form_replies_preserve_terminal_preview_and_saved_detail(location):
+    from server.browser_messages import (
+        MESSAGE_BYTES,
+        event_view,
+        message_view,
+        record_view,
+    )
+    from server.models import MessageContent, MessageRole
+    from server.runtime_records import NativeResponseEvidence
+
+    session = "form-session"
+    replies = [
+        {"attempt_id": "attempt", "connection_generation": "generation", "session_id": "root",
+         "rpc_id": f"form-{index}", "rpc_key": f"{index:064x}", "method": "elicitation/create",
+         "local_choice": "unsupported", "protocol_action": "cancel", "delivery": "drained",
+         "reason": "unsupported_schema"}
+        for index in range(300)
+    ]
+    evidence = {"version": 1, location: replies if location == "current" else [
+        {"request_id": "request", "attempt_id": "attempt", "replies": replies},
+    ]}
+    NativeResponseEvidence.model_validate(evidence)
+    content = {"status": "success", "request_id": "request"}
+    inputs = {"native_response_evidence": evidence}
+    saved = MessageContent(role=MessageRole.system, type="result", seq=0, content=content, tool_input=inputs)
+
+    base = f"/api/sessions/{session}"
+    preview = message_view(session, saved).model_dump()
+    assert preview["type"] == "result" and preview["content"] == content
+    assert preview["body_state"] == "preview" and preview["detail_ref"] == f"{base}/messages/0"
+    assert preview["tool_input"]["form_replies_deferred"] is True
+    assert len(json.dumps(preview).encode()) < MESSAGE_BYTES
+    event = event_view({"type": "result", "terminal": True, "seq": 0, "session_id": session,
+                        "content": content, "tool_input": inputs})
+    assert event["type"] == "result" and event["terminal"]
+    assert event["tool_input"]["form_replies_deferred"] is True
+    detail = record_view(saved)
+    assert detail.type == "result" and detail.tool_input == inputs
+
+
+def test_unversioned_reply_extension_keeps_its_legacy_browser_projection():
+    from server.browser_messages import message_view, record_view
+    from server.models import MessageContent, MessageRole
+
+    extension = {"current": [{"method": "elicitation/create", "other": "x" * 70_000}], "prior": []}
+    saved = MessageContent(role=MessageRole.system, type="result", seq=0, content={"status": "success"},
+                           tool_input={"native_response_evidence": extension})
+    preview = message_view("form-session", saved)
+    assert preview.type == "notice"
+    assert not (preview.tool_input or {}).get("form_replies_deferred")
+    assert record_view(saved).tool_input == {"native_response_evidence": extension}
+
+
+def test_equal_width_tool_previews_for_browser_replay(request):
+    from server.browser_messages import page_view
+    from server.models import (
+        MessagePage,
+        RuntimeToolResultMessage,
+        RuntimeToolUseMessage,
+    )
+
+    session = "sample-session"
+    key = ("request", "attempt", "call")
+    metadata = {"request_id": key[0], "attempt_id": key[1], "tool_call_id": key[2],
+        "record": {"version": 1, "source": {"kind": "acp", "session_id": "root", "root_session_id": "root"}}}
+    alias = "provider-" + "x" * 28_000
+    name, body = "n" * 507 + "\x1b", "c" * 507 + "\x1b"
+    opening = RuntimeToolUseMessage.model_validate({"role": "assistant", "type": "tool_use", "seq": 1,
+        "runtime_metadata": metadata, "tool_use_id": alias, "tool_name": name,
+        "tool_input": {"file_path": "/known-path", "oversized": "x" * 20_000}})
+    settlement = RuntimeToolResultMessage.model_validate({"role": "tool", "type": "tool_result", "seq": 3,
+        "runtime_metadata": metadata, "tool_use_id": alias, "content": body,
+        "tool_input": {"filler": "f" * 14_000, "oversized": "x" * 20_000}})
+    # In the wider page the rows fit independently. In the narrower page the
+    # settlement must share its byte budget with the opening's preview.
+    wide = page_view(session, MessagePage(messages=[opening, settlement]), {key: [opening]})
+    narrow = page_view(session, MessagePage(messages=[settlement], has_more_messages=True), {key: [opening]})
+    context = narrow.messages[0].tool_context
+    assert context and len(context) == 1
+    assert all(row.body_state == "preview" for row in (*wide.messages, *narrow.messages, *context))
+    assert wide.messages[0].tool_name == name
+    assert wide.messages[1].content == body
+    assert context[0].tool_name == name[:-1] + "…"
+    assert narrow.messages[0].content == body[:-1] + "…"
+
+    # Normalize the padding after projecting. The browser replays the
+    # selected rows, preview flags and exact projected text.
+    for row in (*wide.messages, *narrow.messages, *context):
+        row.tool_use_id = "provider-tool"
+    wide.messages[1].tool_input = {"filler": "payload"}
+    actual = {label: page.model_dump(mode="json", exclude_none=True) for label, page in (("wide", wide), ("narrow", narrow))}
+    samples = json.loads(CONTROL_SAMPLES.read_text())
+    if request.config.getoption("--update-ws-fixtures"):
+        samples["equal_width_tool_previews"] = actual
+        CONTROL_SAMPLES.write_text(json.dumps(samples, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    assert samples["equal_width_tool_previews"] == actual
+
+
 async def test_historical_ignored_baseline_stays_private_in_all_browser_message_reads(export_runtime):
     db, _, session, client, _, _ = export_runtime
     baseline = '{"version":1,"paths":["private-build-directory"]}'
@@ -307,6 +406,27 @@ async def test_saved_card_externalizes_display_text_before_original_identity(exp
     assert (await client.get(shown["detail_ref"])).json()["tool_input"] == details
 
 
+@pytest.mark.parametrize(("spare_bytes", "shows_provenance"), [(0, False), (64, True)])
+def test_acp_invocation_provenance_uses_the_message_budget(spare_bytes, shows_provenance):
+    from server.browser_messages import MESSAGE_BYTES, page_view
+    from server.models import LegacyMessageContent, MessagePage
+
+    inputs = {"card_id": "call", "task_id": "call", "tool_call_id": "call", "status": "unknown",
+              "description": "d" * 6_000, "padding": ""}
+    card = LegacyMessageContent(role="system", type="native_subagent", seq=9, tool_input=inputs)
+    baseline, = page_view("session", MessagePage(messages=[card])).messages
+    inputs["padding"] = "p" * (MESSAGE_BYTES - wire_size(baseline.model_dump(mode="json")) - spare_bytes)
+    card = card.model_copy(update={"tool_input": inputs})
+    page = MessagePage(messages=[card])
+    baseline, = page_view("session", page).messages
+    shown, = page_view("session", page, acp_invocations={9}).messages
+    assert wire_size(baseline.model_dump(mode="json")) == MESSAGE_BYTES - spare_bytes
+    assert wire_size(shown.model_dump(mode="json")) <= MESSAGE_BYTES
+    assert (shown.acp_subagent_invocation is True) is shows_provenance
+    assert (shown.seq, shown.detail_ref) == (9, "/api/sessions/session/messages/9")
+    assert shown.tool_input == baseline.tool_input
+
+
 def wire_size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
@@ -525,8 +645,9 @@ async def test_large_rejected_draft_has_bounded_recovery_cue_in_http_and_ws(expo
 
 async def test_pending_question_keeps_saved_reference_outside_the_browser_window(export_runtime, monkeypatch):
     from server.harness import HarnessEvent
+    from server.runtime_records import ClaudeRecordSource
 
-    db, manager, session, client, _, _ = export_runtime
+    _, manager, session, client, _, _ = export_runtime
     started, release, emitted, finish = (asyncio.Event() for _ in range(4))
 
     class Run(FakeRunBase):
@@ -535,8 +656,11 @@ async def test_pending_question_keeps_saved_reference_outside_the_browser_window
 
         async def _stream(self):
             await release.wait()
-            for _ in range(100):
-                yield HarnessEvent(type="text", content="Later text " * 4_000)
+            for index in range(100):
+                yield HarnessEvent(type="text", content="Later text " * 4_000,
+                                   answer_source=ClaudeRecordSource(
+                                       kind="claude", session_id=session.claude_session_id, message_id=f"later-{index}",
+                                   ))
             emitted.set()
             await finish.wait()
             yield HarnessEvent(type="result", session_id="question-browser-native")

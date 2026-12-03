@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING, Any
 from .agent_configuration import AgentConfigurationError
 from .aio import complete_cleanup
 from .applications import data_dir_for
+from .runtime_record_reads import RuntimeRecordError
+from .runtime_records import CodexAnswerSource, VersionedFinalAnswerRef
 from .session_results import LiveReply, committed_result
 from .sessions.runtime_types import SessionAdmissionClosed
 
@@ -169,6 +171,7 @@ class _Turn:
 
     session_id: str
     app_id: str
+    backend: str
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     status_url_prefix: str = ""
     observer: asyncio.Task | None = field(default=None, repr=False)
@@ -180,7 +183,7 @@ class _Turn:
     cost: float | None = None
 
     def __post_init__(self) -> None:
-        self.body = LiveReply(self.request_id)
+        self.body = LiveReply(self.request_id, session_id=self.session_id, backend=self.backend)
 
     @property
     def attempt_id(self) -> str | None:
@@ -335,9 +338,13 @@ class AppAgentManager:
         reload instead of starting from a blank panel."""
         session = self._require_conversation(app_id, conversation_id)
         db = self._require_db()
-        rows = await db.load_messages(conversation_id)
+        try:
+            rows = await db.load_messages(conversation_id, include_terminal_identity=True)
+        except RuntimeRecordError as error:
+            raise AppAgentError("The recorded conversation is unavailable", status_code=409) from error
         native_requests = {(row.get("runtime_metadata") or {})["request_id"]
-                           for row in rows if (row.get("runtime_metadata") or {}).get("native")}
+                           for row in rows if (metadata := row.get("runtime_metadata"))
+                           and (metadata.get("native") or "record" in metadata)}
         associated: dict[str, list[dict[str, Any]]] = {request_id: [] for request_id in native_requests}
         for row in rows:
             runtime_request = (row.get("runtime_metadata") or {}).get("request_id")
@@ -345,24 +352,34 @@ class AppAgentManager:
             attempt_request = attempt_context.get("request_id") if isinstance(attempt_context, dict) else None
             # Preserve the original OR association and row order. The two IDs
             # may differ, but an equal pair contributes this row only once.
-            for request_id in dict.fromkeys(value for value in (runtime_request, attempt_request) if isinstance(value, str)):
+            for request_id in dict.fromkeys(value for value in (row.get("terminal_request_id"), runtime_request, attempt_request)
+                                           if isinstance(value, str)):
                 if request_id in associated:
                     associated[request_id].append(row)
         selected: set[int] = set()
+        versioned_answers: dict[int, str] = {}
         for request_id in native_requests:
-            saved = committed_result(request_id, request_id, associated[request_id])
-            if saved.missing not in {None, "terminal_missing"}:
+            saved = committed_result(request_id, request_id, associated[request_id], backend=session.backend)
+            if saved.missing not in {None, "terminal_missing", "answer_reference_missing"}:
                 raise AppAgentError(f"The recorded reply is unavailable: {saved.missing}", status_code=409)
-            selected.update(saved.message_seqs)
+            answer = saved.outcome.final_answer if saved.outcome is not None else None
+            if isinstance(answer, VersionedFinalAnswerRef) and not isinstance(answer.source, CodexAnswerSource):
+                if saved.message_seqs and (text := saved.reply_text()):
+                    versioned_answers[saved.message_seqs[0]] = text
+            else:
+                selected.update(saved.message_seqs)
         messages = [
             {
                 "role": r["role"],
-                "text": r["content"],
+                "text": versioned_answers.get(r["seq"], r["content"]),
                 "seq": r["seq"],
             }
             for r in rows
-            if r.get("type") == "text" and (r.get("content") or "").strip()
-            and (not (r.get("runtime_metadata") or {}).get("native") or r["seq"] in selected)
+            if r.get("type") == "text" and (r["seq"] in versioned_answers or (
+                (r.get("content") or "").strip()
+                and (not ((metadata := r.get("runtime_metadata") or {}).get("native") or "record" in metadata)
+                     or r["seq"] in selected)
+            ))
         ]
         return {**self._conversation_summary(session), "messages": messages}
 
@@ -595,7 +612,7 @@ class AppAgentManager:
                 status_code=409,
             )
 
-        turn = _Turn(session_id=session.id, app_id=app_id, status_url_prefix=status_url_prefix)
+        turn = _Turn(session_id=session.id, app_id=app_id, backend=session.backend, status_url_prefix=status_url_prefix)
         if observe_stream:
             turn.stream = _SSEObservation()
             turn.stream.offer({"type": "conversation", "conversation_id": turn.session_id, "request_id": turn.request_id})
@@ -777,14 +794,12 @@ class AppAgentManager:
             turn.emit({"type": "error", "code": turn.body.missing, "message": turn.error})
             turn.done.set()
             return
-        native = (msg.get("runtime_metadata") or {}).get("native")
-        if native and kind in {"assistant_delta", "assistant_text"}:
-            if native.get("thread_id") != native.get("root_thread_id") or native.get("turn_id") != native.get("root_turn_id"):
-                return
-            if kind == "assistant_delta" or native.get("phase") != "final_answer":
-                if msg.get("content"):
-                    turn.emit({"type": "progress", "text": msg["content"]})
-                return
+        if reset and kind == "result" and turn.reply():
+            turn.emit({"type": "message", "text": turn.reply()})
+        if turn.body.delivery in {"ignore", "progress"}:
+            if turn.body.delivery == "progress" and msg.get("content"):
+                turn.emit({"type": "progress", "text": msg["content"]})
+            return
         if kind == "recording_failed":
             reason = msg.get("message") or "The agent finished, but saving its result is unconfirmed."
             turn.error = f"{reason} Open the conversation to inspect the recorded messages."

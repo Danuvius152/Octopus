@@ -78,7 +78,7 @@ async def test_nonblocking_question_does_not_suspend_idle_retirement(native_runt
     from server.config import settings
 
     manager, database, session, _, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     monkeypatch.setattr(settings, "turn_max_seconds", 0)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     receipt = await start_output(native_runtime)
@@ -91,9 +91,6 @@ async def test_nonblocking_question_does_not_suspend_idle_retirement(native_runt
     assert question.request_id == receipt["request_id"]
     assert question.native_ref.blocking is False
 
-    # Arm the real idle deadline only after the original question is pending.
-    # A fresh content event wakes the Owner; no fixed sleep guesses completion.
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .05)
     inject(tmp_path, item("exact-native-thread", "turn-1", "partial", "Before idle expiry"))
     await wait_dispatch_idle(manager, session.id)
     result = await database.read_session_result(session.id, receipt["request_id"])
@@ -293,6 +290,432 @@ async def test_native_requests_preserve_permission_policy(native_runtime, tmp_pa
     assert not manager.get_pending_questions(session.id)
 
 
+async def test_replayed_native_approval_is_answered_once(native_runtime, tmp_path):
+    manager, _, session, mode, _, _ = native_runtime
+    mode[0] = "control_output"
+    await submit_client_message(manager, session.id, "Request", [], "request", wiki_mode=None)
+    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {
+        "threadId": "child", "turnId": "child-turn", "itemId": "approval"}}
+    inject(tmp_path, approval)
+    await until(lambda: any(frame.get("id") == 12 and "result" in frame for frame in wire_frames(tmp_path)))
+    inject(tmp_path, approval, {**approval, "id": 13})
+    await until(lambda: any(frame.get("id") == 13 and "result" in frame for frame in wire_frames(tmp_path)))
+    assert [frame["id"] for frame in wire_frames(tmp_path) if frame.get("id") in {12, 13}] == [12, 13]
+
+
+@pytest.mark.parametrize("conflict", ["method", "threadId", "turnId", "itemId"])
+async def test_native_request_identity_conflict_retires_with_only_the_original_reply(native_runtime, tmp_path, conflict):
+    manager, database, session, *_ = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {
+        "threadId": "child", "turnId": "child-turn", "itemId": "approval"}}
+    inject(tmp_path, approval)
+    await until(lambda: any(frame.get("id") == 12 for frame in wire_frames(tmp_path)))
+    if conflict == "method":
+        repeated = {**approval, "method": "item/unknown/request"}
+    else:
+        repeated = {**approval, "params": {**approval["params"], conflict: "other"}}
+    inject(tmp_path, repeated)
+    await wait_dispatch_idle(manager, session.id)
+    assert run.protocol_issues.get("fatal_protocol_error") == 1
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.outcome.status == "failed"
+    assert [frame for frame in wire_frames(tmp_path) if frame.get("id") == 12] == [
+        {"id": 12, "result": {"permissions": {}, "scope": "turn"}}]
+
+
+@pytest.mark.parametrize("question_state", ["open", "resolved", "revoked"])
+async def test_full_control_queue_records_only_eligible_question_reply_failures(native_runtime, tmp_path, question_state):
+    manager, database, session, *_ = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    inject(tmp_path, question_request("stale-form"))
+    await until(lambda: manager.get_pending_questions(session.id))
+    question, = manager.get_pending_questions(session.id)
+    ref = question.native_ref
+    assert ref is not None
+    approval = {"method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+
+    async with run._write_lock:
+        inject(tmp_path, {"__raw_stdout": "\n".join(
+            json.dumps({**approval, "id": identifier}) for identifier in range(64))})
+        await until(lambda: len(run._question_replies) == 64)
+        if question_state == "resolved":
+            inject(tmp_path, {"method": "serverRequest/resolved", "params": {
+                "threadId": ROOT, "requestId": ref.server_request_id}})
+            await until(lambda: not run.question_open(ref))
+        elif question_state == "revoked":
+            run.close_admission()
+        assert len(run._question_replies) == 64
+        if question_state == "open":
+            assert run.question_open(ref)
+            assert await manager.answer_question(session.id, question.question_id, [{"text": "saved answer"}])
+            assert run.collection_error.error_code == "native_control_overflow"
+        else:
+            # The local answer may have committed before the original reply scope closed.
+            run.reply_question(ref, None)
+            assert run.collection_error is None
+
+    inject(tmp_path, terminal())
+    await wait_dispatch_idle(manager, session.id)
+    assert run.retirement_state == "proven"
+    replies = [frame["id"] for frame in wire_frames(tmp_path) if "result" in frame and "method" not in frame]
+    assert replies == list(range(64))
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    if question_state == "open":
+        result = await database.get_question_result(session.id, question.question_id)
+        assert result["resolution"]["answers"][0]["text"] == "saved answer"
+        assert saved.outcome.status == "failed"
+        assert saved.outcome.recording_issues == {
+            "native_control_overflow": 1,
+            "native_response_failed": 1,
+            "native_response_failed_not_written": 1,
+        }
+        overflow, reply_failure = saved.outcome.recording_locations
+        assert overflow["kind"] == "native_control_overflow"
+        assert reply_failure["kind"] == "native_response_failed"
+        assert reply_failure["reply_may_have_written"] is False
+    else:
+        assert saved.outcome.status == "success" and not saved.outcome.recording_issues
+
+
+async def test_answered_native_question_cannot_reopen_during_reply_drain(native_runtime, tmp_path, monkeypatch):
+    manager, database, session, *_ = native_runtime
+    await start_output(native_runtime)
+    original_frame = question_request("answered")
+    inject(tmp_path, original_frame)
+    await until(lambda: manager.get_pending_questions(session.id))
+    original, = manager.get_pending_questions(session.id)
+    run = session._run.backend
+    draining, release = asyncio.Event(), asyncio.Event()
+    stdin = run._process.stdin
+    drain = stdin.drain
+
+    async def block_drain():
+        await drain()
+        draining.set()
+        await release.wait()
+
+    monkeypatch.setattr(stdin, "drain", block_drain)
+    try:
+        assert await manager.answer_question(session.id, original.question_id, [{"text": "original answer"}])
+        await asyncio.wait_for(draining.wait(), 3)
+        inject(tmp_path, original_frame, question_request("next"))
+        await until(lambda: any(question.native_ref.server_request_id == "next"
+                                for question in manager.get_pending_questions(session.id)))
+        assert [q.native_ref.server_request_id for q in manager.get_pending_questions(session.id)] == ["next"]
+        assert len([frame for frame in wire_frames(tmp_path) if frame.get("id") == "answered"]) == 1
+        saved = await database.get_question_result(session.id, original.question_id)
+        assert saved["resolution"]["answers"][0]["text"] == "original answer"
+    finally:
+        release.set()
+
+
+async def test_matching_native_resolution_revokes_a_queued_approval(native_runtime, tmp_path):
+    manager, _, session, *_ = native_runtime
+    await start_output(native_runtime)
+    run = session._run.backend
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+
+    def resolved(identifier, thread):
+        return {"method": "serverRequest/resolved", "params": {"threadId": thread, "requestId": identifier}}
+
+    async with run._write_lock:
+        inject(tmp_path, approval, {**approval, "id": 13}, resolved(12, "child"), resolved(13, "other"),
+               question_request("marker"))
+        await until(lambda: manager.get_pending_questions(session.id))
+    await until(lambda: any(frame.get("id") == 13 for frame in wire_frames(tmp_path)))
+    assert [frame["id"] for frame in wire_frames(tmp_path) if frame.get("id") in {12, 13}] == [13]
+
+
+async def test_child_approval_can_be_declined_during_original_retirement(native_runtime, tmp_path):
+    manager, _, session, *_ = native_runtime
+    await start_output(native_runtime)
+    run = session._run.backend
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+    frames = [terminal(), {"method": "thread/status/changed", "params": {"threadId": ROOT}},
+              approval, approval, question_request("too-late")]
+    inject(tmp_path, {"__raw_stdout": "\n".join(map(json.dumps, frames))})
+    await wait_dispatch_idle(manager, session.id)
+    assert [frame for frame in wire_frames(tmp_path) if frame.get("id") in {12, "too-late"}] == [
+        {"id": 12, "result": {"permissions": {}, "scope": "turn"}}]
+    assert not manager.get_pending_questions(session.id)
+    assert run.retirement_state == "proven"
+
+
+async def test_retirement_reads_approval_buffered_before_the_reader_resumes(native_runtime, tmp_path, monkeypatch):
+    manager, _, session, *_ = native_runtime
+    await start_output(native_runtime)
+    run = session._run.backend
+    stdout = run._process.stdout
+    interrupt = run._driver.interrupt
+    fed = False
+
+    async def buffer_approval(host):
+        nonlocal fed
+        await interrupt(host)
+        await until(lambda: stdout._waiter is not None and not stdout._waiter.done())
+        waiter = stdout._waiter
+        approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+        line_number = run._stdout_line_number
+        # Subprocess transport callbacks feed the same StreamReader. Return
+        # directly to retirement, ahead of the newly runnable stdout reader.
+        stdout.feed_data((json.dumps(approval) + "\n").encode())
+        assert waiter.done() and run._stdout_line_number == line_number
+        fed = True
+
+    monkeypatch.setattr(run._driver, "interrupt", buffer_approval)
+    inject(tmp_path, terminal())
+    await wait_dispatch_idle(manager, session.id)
+    assert fed
+    assert [frame for frame in wire_frames(tmp_path) if frame.get("id") == 12] == [
+        {"id": 12, "result": {"permissions": {}, "scope": "turn"}}]
+    assert run.retirement_state == "proven"
+
+
+@pytest.mark.parametrize("blocked", ["question_replies", "protocol_interrupt"])
+async def test_delayed_retirement_uses_only_the_remaining_control_budget(native_runtime, tmp_path, monkeypatch, blocked):
+    manager, _, session, _, _, events = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    stdin = run._process.stdin
+    stop_process, drain, close = run._stop_process, stdin.drain, stdin.close
+    retiring, release, draining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    closed_at = []
+    interrupts = []
+
+    async def delayed_stop():
+        retiring.set()
+        await release.wait()
+        await stop_process()
+
+    async def block_drain():
+        await drain()
+        draining.set()
+        await asyncio.Event().wait()
+
+    async def block_interrupt(_host):
+        interrupts.append(loop.time())
+        await asyncio.Event().wait()
+
+    def record_close():
+        closed_at.append(loop.time())
+        close()
+
+    monkeypatch.setattr(run, "_stop_process", delayed_stop)
+    monkeypatch.setattr(run._driver, "interrupt", block_interrupt)
+    monkeypatch.setattr(stdin, "close", record_close)
+    if blocked == "question_replies":
+        monkeypatch.setattr(stdin, "drain", block_drain)
+    try:
+        inject(tmp_path, terminal())
+        await asyncio.wait_for(retiring.wait(), 2)
+        deadline = run._retirement_control_until
+        assert deadline is not None
+        await asyncio.sleep(max(0, deadline - loop.time() - 0.2))
+        if blocked == "question_replies":
+            approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+            stdout = run._process.stdout
+            stdout.feed_data((json.dumps(approval) + "\n").encode())
+            await asyncio.wait_for(draining.wait(), 1)
+            reply, = run._question_replies
+            request = run._native_requests[12]
+        assert loop.time() < deadline
+    finally:
+        release.set()
+    await wait_dispatch_idle(manager, session.id)
+    budgets = {phase["phase"]: phase["grace_ms"] for phase in run.retirement_phases}
+    assert 0 < budgets[blocked] < 230
+    assert closed_at[0] < deadline + 0.2
+    if blocked == "question_replies":
+        assert not interrupts
+        assert reply.done() and not run._question_replies
+        assert request.may_have_written
+        assert [frame.get("id") for frame in wire_frames(tmp_path) if frame.get("id") == 12] == [12]
+        matching = [frame for frame in events if frame.get("request_id") == receipt["request_id"]]
+        diagnostic = next(i for i, frame in enumerate(matching) if frame.get("code") == "native_response_failed")
+        terminal_index = next(i for i, frame in enumerate(matching) if frame.get("terminal") and frame["type"] == "result")
+        assert diagnostic < terminal_index
+    assert run.retirement_state == "proven"
+
+
+@pytest.mark.parametrize("resolved", [True, False], ids=["resolved", "unanswered"])
+async def test_retirement_accounts_for_replies_still_waiting_to_write(native_runtime, tmp_path, monkeypatch, resolved):
+    import server.harness.run as run_module
+
+    manager, _, session, _, _, events = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    monkeypatch.setattr(run_module, "_REPLY_GRACE", 0.1)
+    monkeypatch.setattr(run_module, "_INTERRUPT_GRACE", 0.1)
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+    frames = [approval]
+    if resolved:
+        frames.append({"method": "serverRequest/resolved", "params": {"threadId": "child", "requestId": 12}})
+    frames.append(terminal())
+
+    async with run._write_lock:
+        inject(tmp_path, {"__raw_stdout": "\n".join(map(json.dumps, frames))})
+        await until(lambda: run._retirement_started.is_set())
+        reply, = run._question_replies
+        request = run._native_requests[12]
+        await wait_dispatch_idle(manager, session.id)
+
+    assert reply.done() and not run._question_replies
+    assert not request.may_have_written and not any(frame.get("id") == 12 for frame in wire_frames(tmp_path))
+    failures = [event for event in events if event.get("request_id") == receipt["request_id"]
+                and event.get("code") == "native_response_failed"]
+    assert len(failures) == (0 if resolved else 1)
+    assert run.retirement_state == "proven"
+
+
+@pytest.mark.parametrize("loss", ["eof", "deadline"])
+async def test_accepted_retirement_reply_reports_lost_write_scope_before_retirement_joins(
+    native_runtime, tmp_path, monkeypatch, loss,
+):
+    manager, _, session, _, _, events = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    resume = asyncio.Event()
+    stop_process = run._stop_process
+
+    async def delayed_stop():
+        await resume.wait()
+        await stop_process()
+
+    monkeypatch.setattr(run, "_stop_process", delayed_stop)
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+    try:
+        async with run._write_lock:
+            inject(tmp_path, {"__raw_stdout": "\n".join(map(json.dumps, [terminal(), approval]))})
+            await until(lambda: run._retirement_started.is_set() and 12 in run._native_requests)
+            reply, = run._question_replies
+            request = run._native_requests[12]
+            assert run._retirement_control_open()
+            if loss == "eof":
+                # Advance the original reader to EOF while the writer is queued.
+                run._process.stdout.feed_eof()
+                await until(lambda: run.connection is None)
+            else:
+                run._retirement_control_until = asyncio.get_running_loop().time()
+        # Ensure the writer returns and its callback removes it before joining.
+        await asyncio.wait_for(reply, 1)
+        await until(lambda: not run._question_replies)
+    finally:
+        resume.set()
+    await wait_dispatch_idle(manager, session.id)
+    assert not request.may_have_written and not any(frame.get("id") == 12 for frame in wire_frames(tmp_path))
+    matching = [frame for frame in events if frame.get("request_id") == receipt["request_id"]]
+    endings = [frame.get("code") if frame["type"] == "recovery" else "result" for frame in matching
+               if frame.get("code") == "native_response_failed" or frame["type"] == "result" and frame.get("terminal")]
+    assert endings == ["native_response_failed", "result"]
+    assert run.retirement_state == "proven"
+
+
+@pytest.mark.parametrize(("boundary", "resolved"), [
+    ("before_queue", False), ("before_dispatch", False), ("before_queue", True),
+])
+async def test_retirement_accounts_for_a_reply_when_the_deadline_expires_before_dispatch(
+    native_runtime, tmp_path, monkeypatch, boundary, resolved,
+):
+    manager, database, session, *_ = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    queue, dispatch = run.queue_native_reply, run._control_reply
+    attempts = []
+
+    def expire():
+        assert run._retirement_control_open()
+        run._retirement_control_until = asyncio.get_running_loop().time()
+
+    def enqueue(request, data, *, terminal):
+        if resolved:
+            run.resolve_native_request(request.connection, request.request_id, origin=request.origin)
+        if boundary == "before_queue":
+            expire()
+        attempts.append(queue(request, data, terminal=terminal))
+        attempts.append(queue(request, data, terminal=terminal))
+
+    def dispatch_after_deadline(*args, **kwargs):
+        if run._retirement_control_open():
+            expire()
+        return dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(run, "queue_native_reply", enqueue)
+    if boundary == "before_dispatch":
+        monkeypatch.setattr(run, "_control_reply", dispatch_after_deadline)
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+    inject(tmp_path, {"__raw_stdout": "\n".join(map(json.dumps, [terminal(), approval]))})
+    await wait_dispatch_idle(manager, session.id)
+    assert attempts == [False, False]
+    assert not any(frame.get("id") == 12 for frame in wire_frames(tmp_path))
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.outcome.status == ("success" if resolved else "failed")
+    issues = saved.outcome.recording_issues
+    assert issues.get("native_response_failed", 0) == (0 if resolved else 1)
+    assert issues.get("native_response_failed_not_written", 0) == (0 if resolved else 1)
+    assert "native_response_failed_may_have_written" not in issues
+    locations = [loc for loc in saved.outcome.recording_locations if loc["kind"] == "native_response_failed"]
+    assert [loc["reply_may_have_written"] for loc in locations] == ([] if resolved else [False])
+    assert run.retirement_state == "proven"
+
+
+@pytest.mark.parametrize("approval_first", [True, False], ids=["approval-first", "approval-last"])
+@pytest.mark.parametrize("ignored_method", ["question", "unknown"])
+async def test_retiring_connection_keeps_an_unanswered_request_identity(
+    native_runtime, tmp_path, approval_first, ignored_method,
+):
+    manager, database, session, *_ = native_runtime
+    receipt = await start_output(native_runtime)
+    run = session._run.backend
+    identifier = "late-request"
+    approval = {"id": identifier, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+    ignored = question_request(identifier)
+    if ignored_method == "unknown":
+        ignored["method"] = "item/unknown/request"
+    first, second = (approval, ignored) if approval_first else (ignored, approval)
+    inject(tmp_path, {"__raw_stdout": "\n".join(map(json.dumps, [terminal(), first, second]))})
+    await wait_dispatch_idle(manager, session.id)
+    assert run.protocol_issues.get("fatal_protocol_error") == 1
+    saved = await database.read_session_result(session.id, receipt["request_id"])
+    assert saved.outcome.code == "protocol_failed"
+    assert not manager.get_pending_questions(session.id)
+    assert not any(row["type"] == "question_request" for row in await database.load_messages(session.id))
+    assert [frame for frame in wire_frames(tmp_path) if frame.get("id") == identifier] == (
+        [{"id": identifier, "result": {"permissions": {}, "scope": "turn"}}] if approval_first else [])
+
+
+async def test_retiring_reader_accepts_another_approval_while_the_first_reply_drains(native_runtime, tmp_path, monkeypatch):
+    manager, _, session, *_ = native_runtime
+    await start_output(native_runtime)
+    run = session._run.backend
+    stdin = run._process.stdin
+    draining, release = asyncio.Event(), asyncio.Event()
+    drain = stdin.drain
+
+    async def hold_drain():
+        await drain()
+        draining.set()
+        await release.wait()
+
+    monkeypatch.setattr(stdin, "drain", hold_drain)
+    approval = {"id": 12, "method": "item/permissions/requestApproval", "params": {"threadId": "child"}}
+    try:
+        inject(tmp_path, {"__raw_stdout": "\n".join(map(json.dumps, [terminal(), approval]))})
+        await asyncio.wait_for(draining.wait(), 2)
+        inject(tmp_path, {**approval, "id": 13})
+        await until(lambda: 13 in run._native_requests)
+        assert not stdin.is_closing()
+    finally:
+        release.set()
+    await wait_dispatch_idle(manager, session.id)
+    assert [frame["id"] for frame in wire_frames(tmp_path) if frame.get("id") in {12, 13}] == [12, 13]
+    assert run.retirement_state == "proven"
+
+
 @pytest.mark.parametrize("child_terminal", ["unfinished", "causes_overflow", "after_overflow"])
 async def test_output_overflow_retires_before_presentation_and_never_reports_success(native_runtime, tmp_path, monkeypatch, child_terminal):
     import server.harness.run as run_module
@@ -339,7 +762,10 @@ async def test_output_overflow_retires_before_presentation_and_never_reports_suc
             release_history.set()
             await until(lambda: execution.input_history is None and not execution.input_changed.is_set())
         inject(tmp_path, item("exact-native-thread", "turn-1", "item-0", "part-0"))
-        await until(lambda: any(frame.get("content") == "part-0" for frame in execution.frames))
+        async with asyncio.timeout(3):
+            while not any(row["content"] == "part-0" for row in await database.load_messages(session.id)):
+                await asyncio.sleep(.01)
+        assert not any(event.get("content") == "part-0" for event in events)
         inject(tmp_path, item("exact-native-thread", "turn-1", "item-1", "part-1"))
         await until(lambda: execution.reader.ready and execution.reader.event.content == "part-1")
         inject(tmp_path, *[item("exact-native-thread", "turn-1", f"item-{index}", f"part-{index}") for index in range(2, 6)])
@@ -457,8 +883,11 @@ async def test_retained_question_budget_cannot_be_bypassed_by_draining_inbox(nat
     await wait_dispatch_idle(manager, session.id)
 
 
-async def test_rejected_input_commit_does_not_block_root_terminal(native_runtime, tmp_path, monkeypatch):
-    from tests.native_app_server import active_root
+@pytest.mark.parametrize("ending", ["terminal", "bad_frame", "eof"])
+async def test_rejected_input_commit_owns_writer_during_original_retirement(native_runtime, tmp_path, monkeypatch, ending):
+    from server.harness.driver import SteerNotAccepted
+    from server.sessions.client_submissions import submission_status
+    from tests.native_app_server import active_root, wait_until
     manager, database, session, mode, _, _ = native_runtime
     mode[0] = "steer_reject"
     monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 30)
@@ -477,12 +906,30 @@ async def test_rejected_input_commit_does_not_block_root_terminal(native_runtime
         await submit_client_message(manager, session.id, "Refused", [], "refused", wiki_mode=None)
         await asyncio.wait_for(entered.wait(), 3)
         run = session._run.backend
-        inject(tmp_path, terminal())
+        owner = manager._session_owners[id(session)]
+        writer = owner.runtime.steer.write
+        if ending == "eof":
+            run.close_stdin()
+        else:
+            inject(tmp_path, terminal("completed" if ending == "terminal" else "invalid-status"))
         await until(lambda: run._retirement_started.is_set())
-        assert run.native_end_reason == "parent_done"
-        assert run._stream_failure is None
+        if ending == "terminal":
+            assert run.native_end_reason == "parent_done"
+            assert run._stream_failure is None
+        elif ending == "bad_frame":
+            assert run.protocol_issues["fatal_protocol_error"] == 1
+        assert not writer.done()
     finally:
         release.set()
+    with pytest.raises(SteerNotAccepted) as error:
+        await asyncio.wait_for(asyncio.shield(writer), 3)
+    assert error.value.submitted
+
+    async def proved_rejection():
+        saved = await submission_status(manager, session.id, "refused")
+        return any(evidence["state"] == "rejected" for evidence in saved["execution"]["native_inputs"])
+
+    await wait_until(proved_rejection)
 
 
 async def test_correlated_stop_seals_native_answer_while_answer_storage_waits(native_runtime, tmp_path, monkeypatch):

@@ -226,7 +226,9 @@ async def codex_turns(conn: aiosqlite.Connection, window: str = "24h") -> list[d
     """, (_since(window),))
 
 
-async def _codex_details(conn: aiosqlite.Connection, window: str, kind: str, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+async def _run_details(
+    conn: aiosqlite.Connection, window: str, kind: str, fields: tuple[str, ...],
+) -> list[dict[str, Any]]:
     # Callers supply fixed field names. Provider counters are snapshots, never
     # input to the response/TPS aggregates above.
     columns = ", ".join(f"json_extract(detail, '$.{field}') {field}" for field in fields)
@@ -235,7 +237,7 @@ async def _codex_details(conn: aiosqlite.Connection, window: str, kind: str, fie
 
 
 async def codex_runs(conn: aiosqlite.Connection, window: str = "24h") -> list[dict[str, Any]]:
-    return await _codex_details(conn, window, "codex_run", (
+    return await _run_details(conn, window, "codex_run", (
         "request_id", "attempt_id", "root_thread_id", "root_turn_id", "root_turns", "child_turns",
         "input_state", "native_status", "resource_state", "end_reason", "host_ms", "preparation_ms",
         "start_ack_ms", "first_output_ms", "root_active_ms", "retirement_ms", "overall_elapsed_ms",
@@ -246,9 +248,18 @@ async def codex_runs(conn: aiosqlite.Connection, window: str = "24h") -> list[di
 
 
 async def codex_native_usage(conn: aiosqlite.Connection, window: str = "24h") -> list[dict[str, Any]]:
-    return await _codex_details(conn, window, "codex_native_usage", (
+    return await _run_details(conn, window, "codex_native_usage", (
         "request_id", "attempt_id", "native_thread_id", "native_turn_id", "historical",
         "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "total_tokens",
+    ))
+
+
+async def antigravity_attempts(conn: aiosqlite.Connection, window: str = "24h") -> list[dict[str, Any]]:
+    return await _run_details(conn, window, "antigravity_attempt", (
+        "request_id", "attempt_id", "request_source", "end_reason", "retrying", "timeout_limit_seconds",
+        "idle_policy_source", "idle_limit_ms", "idle_warning_ms", "idle_suspended", "overall_limit_ms",
+        "last_activity_scope", "last_activity_age_ms", "acp_session_observed", "acp_child_observation_enabled",
+        "observations_intact", "activity_coverage_limited", "resource_state", "owner_failed", "native_stop_reason",
     ))
 
 
@@ -308,6 +319,7 @@ async def overview(conn: aiosqlite.Connection, window: str = "24h") -> dict[str,
 
 
 REPORTS = {
+    "antigravity_attempts": antigravity_attempts,
     "codex": codex,
     "codex_turns": codex_turns,
     "codex_runs": codex_runs,

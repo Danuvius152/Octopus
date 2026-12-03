@@ -1,17 +1,24 @@
 """Public browser submission status and manual input recovery contracts."""
 
-from typing import Annotated, Any, Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from .models import AttachmentMetadata, BackendKind, TurnOutcome
+from .runtime_records import MAX_ACP_STEER_WRITE_ORDER, AcpResumeExit
 from .session_operations import (
     CompactOperation,
     MessageOperation,
     OperationKind,
+    ResumeAssessment,
     SessionOperation,
+    TicketExecutionBinding,
     Utf8Text,
 )
+
+if TYPE_CHECKING:
+    from .runtime_record_reads import RuntimeHistory
 
 
 class SubmissionConflict(ValueError):
@@ -117,6 +124,18 @@ class CodexNativeInputEvidence(BaseModel):
     acknowledged: bool = False
     controller: Literal["not_needed", "unknown", "confirmed"] = "not_needed"
 
+    @property
+    def is_send_marker(self) -> bool:
+        return self.state == "unknown"
+
+    @property
+    def ticket_execution(self) -> None:
+        return None
+
+    @property
+    def inline_owner(self) -> None:
+        return None
+
     @model_validator(mode="after")
     def require_evidence(self) -> "CodexNativeInputEvidence":
         if self.kind == "steer" and (not self.connection_generation or not self.target_turn_id or not self.thread_id):
@@ -172,10 +191,41 @@ class AcpNativeInputEvidence(BaseModel):
     state: Literal["not_sent", "unknown", "accepted", "rejected"] = "not_sent"
     acceptance_source: Literal["prompt_response"] | None = None
     stop_reason: str | None = Field(default=None, min_length=1)
+    write_order: int | None = Field(default=None, ge=1, le=MAX_ACP_STEER_WRITE_ORDER, strict=True)
+    response_error_code: int | None = Field(default=None, strict=True)
+
+    @property
+    def has_response(self) -> bool:
+        return self.stop_reason is not None or self.response_error_code is not None
+
+    @property
+    def is_send_marker(self) -> bool:
+        return self.state == "unknown" and not self.has_response
+
+    @property
+    def is_dispatcher_rejection(self) -> bool:
+        return self.state == "rejected" and self.response_error_code == -32601
+
+    @property
+    def ordered_slot(self) -> tuple[str, str, int] | None:
+        if self.owner_request_id is None or self.write_order is None:
+            return None
+        return self.owner_request_id, self.attempt_id, self.write_order
 
     @property
     def native_session_id(self) -> str | None:
         return self.thread_id
+
+    @property
+    def ticket_execution(self) -> TicketExecutionBinding | None:
+        if self.thread_id is None or self.connection_generation is None:
+            return None
+        return TicketExecutionBinding(request_id=self.owner_request_id or self.input_id, attempt_id=self.attempt_id,
+                                      connection_generation=self.connection_generation, native_session_id=self.thread_id)
+
+    @property
+    def inline_owner(self) -> str | None:
+        return self.owner_request_id if self.kind == "steer" else None
 
     @model_validator(mode="after")
     def require_evidence(self) -> "AcpNativeInputEvidence":
@@ -183,8 +233,12 @@ class AcpNativeInputEvidence(BaseModel):
             raise ValueError("ACP steer requires its original owner, connection and session")
         if self.kind != "steer" and self.owner_request_id not in (None, self.input_id):
             raise ValueError("Opening ACP input must belong to its own execution")
+        if self.kind != "steer" and self.write_order is not None:
+            raise ValueError("ACP steer order follows the opening input")
+        if self.response_error_code is not None and self.stop_reason is not None:
+            raise ValueError("An ACP error cannot also claim a stop reason")
         if self.state == "not_sent":
-            if self.rpc_id is not None or self.stop_reason is not None:
+            if self.rpc_id is not None or self.has_response or self.write_order is not None:
                 raise ValueError("An unsent ACP input cannot claim a submitted RPC or response")
         elif not (self.rpc_id and self.thread_id and self.connection_generation):
             raise ValueError("A possibly submitted ACP input requires its RPC, session and connection")
@@ -197,6 +251,40 @@ class AcpNativeInputEvidence(BaseModel):
 
 
 NativeInputTransport = Literal["codex-app-server", "antigravity-acp"]
+
+
+@dataclass(frozen=True)
+class SavedResumeInput:
+    request_id: str
+    operation: str
+    delivery_state: str
+    installation_required: bool
+    input: AcpNativeInputEvidence
+    terminal: dict[str, Any] | None
+    resume_exit: AcpResumeExit | None = None
+
+
+@dataclass(frozen=True)
+class ResumeAuditScope:
+    request_id: str
+    attempt_id: str
+    terminal_seq: int
+    root: str
+    rpc: str
+    connection: str
+
+
+class ResumeInputProof(Protocol):
+    transport: NativeInputTransport
+
+    def assess(self, history_id: str, saved: SavedResumeInput) -> ResumeAssessment | ResumeAuditScope: ...
+
+    def assess_audit(
+        self, scope: ResumeAuditScope, audit: "RuntimeHistory | None", bg_starts: set[str],
+        delegation_starts: set[tuple[str, str]],
+    ) -> tuple[ResumeAssessment, set[tuple[str, str]]]: ...
+
+
 NATIVE_INPUT_BACKENDS: dict[NativeInputTransport, str] = {
     "codex-app-server": "codex",
     "antigravity-acp": "antigravity-cli",
@@ -211,6 +299,37 @@ def decode_native_input(value: Any) -> NativeInputEvidence:
     if isinstance(value, dict) and "transport" not in value:
         return CodexNativeInputEvidence.model_validate(value)
     return _native_input.validate_python(value)
+
+
+def native_input_allows_requeue(evidence: NativeInputEvidence) -> bool:
+    return evidence.state in {"not_sent", "rejected"} and (
+        not isinstance(evidence, AcpNativeInputEvidence) or not evidence.has_response
+    )
+
+
+def bound_execution_input(row: dict[str, Any], binding: TicketExecutionBinding, kind: str,
+                          state: str) -> dict[str, Any] | None:
+    """Find saved input evidence tied to the same original execution."""
+    for item in row["native_inputs"]:
+        evidence = decode_native_input(item)
+        if (evidence.kind != kind or evidence.state != state or evidence.input_id != row["request_id"]
+                or (original := evidence.ticket_execution) is None):
+            continue
+        if (original.request_id == binding.request_id and original.attempt_id == binding.attempt_id
+                and original.native_session_id == binding.native_session_id
+                and original.connection_generation == binding.connection_generation):
+            return item
+    return None
+
+
+def opening_execution_binding(row: dict[str, Any], attempt_id: str, native_id: str) -> TicketExecutionBinding | None:
+    for item in row["native_inputs"]:
+        evidence = decode_native_input(item)
+        if (evidence.kind == "start" and evidence.state in {"unknown", "accepted"}
+                and evidence.input_id == row["request_id"] and evidence.attempt_id == attempt_id
+                and (binding := evidence.ticket_execution) is not None and binding.native_session_id == native_id):
+            return binding
+    return None
 
 
 def new_native_input(transport: NativeInputTransport, *, input_id: str, attempt_id: str,

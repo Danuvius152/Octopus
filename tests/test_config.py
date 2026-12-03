@@ -55,6 +55,28 @@ def test_settings_from_env(monkeypatch):
     assert s.turn_idle_max_retries == 0
 
 
+@pytest.mark.parametrize(("global_limit", "backend_limit", "backend", "expected"), [
+    (None, None, "antigravity-cli", (900, 300, "profile")),
+    (None, None, "codex", (300, None, "default")),
+    (300, None, "antigravity-cli", (300, None, "global")),
+    (0, None, "antigravity-cli", (0, None, "global")),
+    (0, 301, "antigravity-cli", (301, 300, "backend")),
+    (900, 299, "antigravity-cli", (299, None, "backend")),
+    (900, 0, "antigravity-cli", (0, None, "backend")),
+    (900, 12, "codex", (900, None, "global")),
+])
+def test_attempt_idle_policy_precedence(monkeypatch, global_limit, backend_limit, backend, expected):
+    from server.config import Settings
+    from server.harness import get_harness
+    from server.sessions import runtime_types
+
+    config = Settings(_env_file=None, turn_idle_timeout_seconds=global_limit,
+                      turn_idle_timeout_by_backend={} if backend_limit is None else {"antigravity-cli": backend_limit})
+    monkeypatch.setattr(runtime_types, "settings", config)
+    policy = runtime_types.IdlePolicy.capture(get_harness(backend).profile)
+    assert (policy.hard, policy.soft, policy.source) == expected
+
+
 def test_default_backend_rejects_an_unknown_harness():
     from pydantic import ValidationError
 

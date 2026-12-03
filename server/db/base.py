@@ -4,14 +4,26 @@ import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from contextlib import asynccontextmanager
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from typing import Any
 
 import aiosqlite
 
 from ..account_baseline import require_account_database
 from ..expiry import is_expired
+from ..runtime_record_reads import (
+    runtime_acp_command_delta,
+    runtime_relation_keys,
+    runtime_scope_overlap,
+)
 from ..service_health import ServiceHealth
 from .projection import RecordProjection
 from .schema import initialize_main_storage, require_current_main_format
@@ -22,6 +34,51 @@ logger = logging.getLogger(__name__)
 
 class DatabaseBusy(TimeoutError):
     """The transaction could not acquire ownership and ran no domain SQL."""
+
+
+class DatabaseLockAdmissionClosed(RuntimeError):
+    """The observer was retired before taking transaction ownership."""
+
+
+class DatabaseLockAdmission:
+    """Let an observer owner interrupt lock waits without cancelling acquired SQL."""
+
+    def __init__(self, *, wait_budget: float | None = None) -> None:
+        self.closed = False
+        self._wait_budget = wait_budget
+        self._waits: set[asyncio.Timeout] = set()
+
+    @property
+    def exhausted(self) -> bool:
+        return self._wait_budget is not None and self._wait_budget <= 0
+
+    @contextmanager
+    def waiting(self, deadline: asyncio.Timeout) -> Iterator[None]:
+        if self.closed:
+            raise DatabaseLockAdmissionClosed()
+        started = None
+        if self._wait_budget is not None:
+            # A serial drain shares its remaining budget only across lock
+            # acquisitions. The transaction has a separate SQL deadline.
+            started = asyncio.get_running_loop().time()
+            limit = started + max(0, self._wait_budget)
+            current = deadline.when()
+            if current is None or limit < current:
+                deadline.reschedule(limit)
+        self._waits.add(deadline)
+        try:
+            yield
+        finally:
+            self._waits.remove(deadline)
+            if started is not None:
+                assert self._wait_budget is not None
+                self._wait_budget -= asyncio.get_running_loop().time() - started
+
+    def close(self) -> None:
+        self.closed = True
+        for deadline in self._waits:
+            if not deadline.expired():
+                deadline.reschedule(0)
 
 
 def _load_json_list(raw: Any) -> list[Any]:
@@ -52,7 +109,7 @@ class DatabaseBase:
     # Complete SELECTs and field mappings share one explicit declaration.
     # Conversion remains local to the domain; partial queries stay independent.
 
-    def _row_to_application(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_application(self, row: Sequence[Any]) -> dict[str, Any]:
         record = self._APPLICATION_COLS.read(row)
         record.update(archived=bool(record["archived"]), pinned=bool(record["pinned"]))
         record["deletion"] = json.loads(record["deletion"]) if record["deletion"] else None
@@ -150,23 +207,41 @@ class DatabaseBase:
 
     @asynccontextmanager
     async def transaction(self, *, write: bool = True, timeout: float = 5.0,
+                          lock_timeout: float | None = None,
+                          lock_admission: DatabaseLockAdmission | None = None,
                           before_commit: Callable[[], None] | None = None) -> AsyncIterator[Transaction]:
         """Own BEGIN, SQL, cursors and commit/rollback under one total deadline.
 
         Helpers receive this transaction explicitly. A public operation cannot
         recursively enter another public operation on the same connection.
+        An explicit lock timeout or observer admission bounds the lock wait
+        separately. Acquiring the lock starts the normal storage deadline.
         A before_commit guard can refuse the commit without failing storage.
         """
         self.health.require_healthy()
         if self._write_owner is asyncio.current_task():
             raise RuntimeError("Nested database operation; pass the current transaction to its SQL helper")
-        deadline = asyncio.get_running_loop().time() + timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        lock_deadline = deadline if lock_timeout is None else loop.time() + lock_timeout
+        lock_wait = asyncio.timeout_at(lock_deadline)
         try:
-            async with asyncio.timeout_at(deadline):
-                await self._write_lock.acquire()
+            async with lock_wait:
+                with lock_admission.waiting(lock_wait) if lock_admission is not None else nullcontext():
+                    await self._write_lock.acquire()
+                    if lock_admission is not None and lock_admission.closed:
+                        self._write_lock.release()
+                        raise DatabaseLockAdmissionClosed()
         except TimeoutError as error:
+            if lock_admission is not None:
+                if lock_admission.closed:
+                    raise DatabaseLockAdmissionClosed() from error
+                if lock_admission.exhausted:
+                    raise DatabaseLockAdmissionClosed("Database lock-wait budget exhausted") from error
             raise DatabaseBusy("Timed out waiting for the database transaction lock") from error
         try:
+            if lock_timeout is not None or lock_admission is not None:
+                deadline = loop.time() + timeout
             async with asyncio.timeout_at(deadline):
                 self.health.require_healthy()
                 await self._ensure_connected()
@@ -239,6 +314,10 @@ class DatabaseBase:
                     await durability.close()
                     tx = Transaction(self.conn, self.health, deadline)
                     await tx._wait(self.conn.create_function("octopus_is_expired", 1, is_expired))
+                    await tx._wait(self.conn.create_function("octopus_runtime_relation_keys", 5, runtime_relation_keys, deterministic=True))
+                    await tx._wait(self.conn.create_function("octopus_acp_command_delta", 8, runtime_acp_command_delta, deterministic=True))
+                    await tx._wait(self.conn.create_function("octopus_runtime_scope_overlap", 2,
+                                                            runtime_scope_overlap, deterministic=True))
                     await tx.execute("BEGIN IMMEDIATE")
                     await initialize_main_storage(tx)
                     await tx.finish()

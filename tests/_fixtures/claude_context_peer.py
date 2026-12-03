@@ -33,6 +33,9 @@ current = None
 def send(value):
     if value.get("__exit"):
         sys.exit(0)
+    if value.get("__close_stdout"):
+        os.close(sys.stdout.fileno())
+        return
     print(json.dumps(value), flush=True)
 
 
@@ -46,8 +49,12 @@ def injections(*, finished=False):
 
 
 pending = b""
+hold_stdin = (root / "claude-hold-stdin").exists()
 while True:
     injections()
+    if hold_stdin:
+        time.sleep(.01)
+        continue
     if not select.select([sys.stdin], [], [], .01)[0]:
         continue
     chunk = os.read(sys.stdin.fileno(), 65536)
@@ -66,8 +73,11 @@ while True:
             handle.write(json.dumps({"input": current, "pid": os.getpid(), "argv": sys.argv[2:]}) + "\n")
         plan_path = root / "claude-plan.json"
         plan = json.loads(plan_path.read_text()) if plan_path.exists() else {}
-        send({"type": "system", "subtype": "init", "session_id": plan.get("init_session_id", sid),
-              "model": model, "slash_commands": plan.get("commands", ["compact"])})
+        init = {"type": "system", "subtype": "init", "session_id": plan.get("init_session_id", sid),
+                "model": model, "slash_commands": plan.get("commands", ["compact"])}
+        if plan.get("tag_init"):
+            init["user_message_uuids"] = [current["uuid"]]
+        send(init)
         if plan.get("hold"):
             continue
         identity = {"session_id": sid, "parent_tool_use_id": None,

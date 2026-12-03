@@ -111,6 +111,8 @@ async def test_large_log_preview_pressure_second_tool_and_committed_final_share_
         assert row["runtime_metadata"]["native"]["thread_id"] == ROOT
         assert row["runtime_metadata"]["native"]["turn_id"] == "turn-1"
     assert all(value.raw is None for value in observed if value.type in {"tool_use", "tool_result", "text_delta", "text", "result"})
+    final_event, = [value for value in observed if value.type == "text" and value.content == final_text]
+    assert final_event.text_purpose == "root_final"
     final_row = next(row for row in rows if row["content"] == final_text)
     assert saved.outcome.final_answer.message_seqs == [final_row["seq"]]
     proof = next(value for value in observed if value.type == "native_completion")

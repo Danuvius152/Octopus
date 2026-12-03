@@ -147,14 +147,9 @@ class ProcessesMixin(SessionManagerBase):
         await drain_cancelled(task, "held-process reaper")
 
 
-    def _forget_backend(self, session: Session, expected: HarnessRun | None = None, *, reason: str = "process_ended") -> list[dict[str, Any]]:
-        """Detach a session from its CLI process and close out what that
-        process was still doing.
-
-        Sub-agents live inside the process: when it goes, anything still
-        marked running is over, and saying so beats a card that spins for the
-        rest of the session (native-subagents.md §7).
-        """
+    def _forget_backend(self, session: Session, expected: HarnessRun | None = None, *, reason: str = "process_ended",
+                        defer_legacy_cards: bool = False) -> list[dict[str, Any]]:
+        """Detach the original CLI process and revoke its business access."""
         from ..mcp_identity import revoke_run
         if expected is not None and session._run.backend is not expected:
             revoke_run(getattr(expected, "run_lease_id", None))
@@ -162,6 +157,10 @@ class ProcessesMixin(SessionManagerBase):
         revoke_run(getattr(session._run.backend, "run_lease_id", None))
         session._run.backend = None
         session._run.held_since = None
+        return [] if defer_legacy_cards else self._interrupt_legacy_subagents(session, reason)
+
+    def _interrupt_legacy_subagents(self, session: Session, reason: str) -> list[dict[str, Any]]:
+        """Close unfinished legacy cards after the original writer's prefix."""
         frames = []
         for key, run in list(session._subagents.items()):
             if run.status in {"running", "unknown"} and not run.card_id:

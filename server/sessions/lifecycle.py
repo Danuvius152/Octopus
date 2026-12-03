@@ -11,8 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -42,6 +42,7 @@ from ..models import (
     SessionRestoreRequest,
     SessionRestoreStatus,
 )
+from ..runtime_record_reads import SavedToolContext, history_message
 from ..users import owner_is_available
 from ..workspace import WorkspaceError, confine, decode_extra_roots
 from .base import (
@@ -56,6 +57,7 @@ from .base import (
 )
 from .configuration import (
     SessionConfigurationConflict,
+    SessionConfigurationError,
     configuration_snapshot,
     validate_session_settings,
     validate_session_tool_policy,
@@ -84,13 +86,15 @@ _ARCHIVED_MESSAGE_WINDOW = 200
 _IMPORT_MESSAGES_JSON = TypeAdapter(Sequence[MessageContent])
 
 
-def _imported_tool_input(message: MessageContent) -> dict[str, Any] | None:
+def _imported_tool_input(message: MessageContent, *, typed_transcript: bool) -> dict[str, Any] | None:
     # Request, replay and result readers interpret these keys on history rows.
     # Other rows can carry tool arguments with the same names.
     if not message.tool_input:
         return message.tool_input
     if message.type == "result":
         reserved = {"ticket_supplement_receipt"}
+        if typed_transcript and message.terminal_request_id is not None:
+            reserved.update(("copied_compact", "imported_compact"))
     elif message.type == "text" and message.role == MessageRole.user:
         reserved = {"request_context", "handoff_id", "handoff_withdrawn", "copied_input"}
     elif message.type == "text" and message.role == MessageRole.assistant:
@@ -160,8 +164,10 @@ class LifecycleMixin(SessionManagerBase):
                     or command.reason in {"deleted", "application_deleted"} and session._archive_reservation is not None):
                 raise ForkError("A fork or archive is still using this session; retry deletion when it completes",
                                 reason="session_lifecycle_busy", status_code=409)
-            if not owner.runtime.can_close_request(command.only_request_id):
-                return False
+            if command.only_request_id is not None:
+                await self._join_session_owner_commands(session)
+                if not owner.runtime.can_close_request(command.only_request_id):
+                    return False
             if command.reservation is not None:
                 if (session._archive_reservation not in {None, command.reservation}
                         or self.session_deleting(session.id)):
@@ -327,6 +333,21 @@ class LifecycleMixin(SessionManagerBase):
             lock = asyncio.Lock()
             self._session_lifecycle_locks[session_id] = lock
         return lock
+
+    @contextmanager
+    def _session_deletion_preflight(self, session_id: str) -> Iterator[None]:
+        """Publish the authorized preflight under the session lifecycle lock."""
+        finished = self._session_deletion_preflights[session_id] = asyncio.Event()
+        try:
+            yield
+        finally:
+            del self._session_deletion_preflights[session_id]
+            finished.set()
+
+    async def await_session_deletion_preflight(self, session_id: str) -> None:
+        """Let queued resource creation observe the original deletion decision."""
+        while (preflight := self._session_deletion_preflights.get(session_id)) is not None:
+            await preflight.wait()
 
     async def require_active_agent(self, agent_id: str | None) -> None:
         if agent_id in self._closed_agents:
@@ -521,20 +542,27 @@ class LifecycleMixin(SessionManagerBase):
         parent_session_id: str | None = None, delegation_request: str | None = None,
         app_id: str | None = None,
         *, model: str | None = None, reasoning_effort: str | None = None, service_tier: str | None = None,
-        validate_models: bool = False,
+        defaults_source: SessionDefaultsSource | None = None, validate_models: bool = False,
         bearer: str | None = None,
     ) -> Session:
         db = self.input_database()
         async def read_candidate() -> tuple[Session, dict[str, Any] | None]:
-            return await self._new_session_candidate(
+            candidate, agent = await self._new_session_candidate(
                 agent_id, name or None, working_dir, credential_id, origin, backend,
                 parent_session_id, delegation_request, app_id, model=model,
                 reasoning_effort=reasoning_effort, service_tier=service_tier,
             )
+            if defaults_source is not None:
+                if candidate.backend != "antigravity-cli":
+                    raise SessionConfigurationError("Select Agent defaults or host defaults for Antigravity.")
+                candidate.defaults_source = defaults_source
+            return candidate, agent
 
-        preflight = validate_models or any(value is not None for value in (model, reasoning_effort, service_tier))
+        explicit_controls = validate_models or any(value is not None for value in (model, reasoning_effort, service_tier))
+        preflight = explicit_controls or (bearer is not None and backend in (None, "antigravity-cli"))
         snapshot = None
         preflight_error = None
+        verify_evidence = None
         if preflight:
             admission = self._agent_model_admissions.setdefault(agent_id, asyncio.Event())
 
@@ -549,23 +577,26 @@ class LifecycleMixin(SessionManagerBase):
             await require_active()
             check_active()
             candidate, agent = await read_candidate()
-            snapshot = configuration_snapshot(candidate, agent)
-            try:
-                await validate_session_settings(
-                    db, candidate, agent, bearer=bearer,
-                    require_live=model_settings.ModelAdmission(("Agent", agent_id, admission), check_active, require_active),
-                )
-            except ValueError as error:
-                preflight_error = error
+            if explicit_controls or candidate.backend == "antigravity-cli":
+                snapshot = configuration_snapshot(candidate, agent)
+                try:
+                    verify_evidence = await validate_session_settings(
+                        db, candidate, agent, bearer=bearer,
+                        require_live=model_settings.ModelAdmission(("Agent", agent_id, admission), check_active, require_active),
+                    )
+                except ValueError as error:
+                    preflight_error = error
 
         async def create() -> Session:
             async with db.configuration_lock:
                 session, agent = await read_candidate()
-                if preflight and snapshot != configuration_snapshot(session, agent):
+                if snapshot is not None and snapshot != configuration_snapshot(session, agent):
+                    raise SessionConfigurationConflict()
+                if snapshot is None and preflight and session.backend == "antigravity-cli":
                     raise SessionConfigurationConflict()
                 if preflight_error is not None:
                     raise preflight_error
-                return await self._finalize_session_creation(session, agent, persist=True)
+                return await self._finalize_session_creation(session, agent, persist=True, verify_evidence=verify_evidence)
 
         return await self._run_agent_operation(agent_id, create)
 
@@ -662,6 +693,7 @@ class LifecycleMixin(SessionManagerBase):
 
     async def _finalize_session_creation(
         self, session: Session, agent: dict[str, Any] | None, *, persist: bool,
+        verify_evidence: Callable[[], None] | None = None,
     ) -> Session:
         if self.db:
             credential = model_settings.effective_settings(session, agent)["credential_id"]
@@ -683,6 +715,7 @@ class LifecycleMixin(SessionManagerBase):
                 user_id=session.user_id,
                 defaults_source=session.defaults_source,
                 model=session.model, reasoning_effort=session.reasoning_effort, service_tier=session.service_tier,
+                verify_configuration=verify_evidence,
             )
         if persist:
             self.sessions[session.id] = session
@@ -691,13 +724,14 @@ class LifecycleMixin(SessionManagerBase):
     async def import_session(
         self, name: str, working_dir: str | None = None,
         claude_session_id: str | None = None, credential_id: str | None = None,
-        messages: list[MessageContent] | None = None, agent_id: str | None = None,
+        messages: Sequence[MessageContent] | None = None, agent_id: str | None = None,
         origin: str = "user", backend: str | None = None,
+        *, typed_transcript: bool = False,
     ) -> SessionDetail:
         return await self._run_agent_operation(
             agent_id, lambda: self._import_session(
                 name, working_dir, claude_session_id, credential_id, messages,
-                agent_id, origin, backend,
+                agent_id, origin, backend, typed_transcript=typed_transcript,
             ),
         )
 
@@ -707,17 +741,22 @@ class LifecycleMixin(SessionManagerBase):
         working_dir: str | None = None,
         claude_session_id: str | None = None,
         credential_id: str | None = None,
-        messages: list[MessageContent] | None = None,
+        messages: Sequence[MessageContent] | None = None,
         agent_id: str | None = None,
         origin: str = "user",
         backend: str | None = None,
+        *, typed_transcript: bool = False,
     ) -> SessionDetail:
         db = self.input_database()
         sid = uuid.uuid4().hex[:12]
+        if typed_transcript and backend is None:
+            raise ValueError("A typed transcript requires its original backend")
         history = [
             message.model_copy(update={
-                "seq": seq, "created_at": message.created_at or datetime.now(UTC).isoformat(),
-                "tool_input": _imported_tool_input(message),
+                "seq": message.seq if typed_transcript else seq,
+                "terminal_request_id": message.terminal_request_id if typed_transcript else None,
+                "created_at": message.created_at or datetime.now(UTC).isoformat(),
+                "tool_input": _imported_tool_input(message, typed_transcript=typed_transcript),
                 "content": transcript_result_content(message.type, message.content),
             })
             for seq, message in enumerate(messages or [])
@@ -725,7 +764,9 @@ class LifecycleMixin(SessionManagerBase):
         message_count = len(history)
         # SQLite accepts JSON that the HTTP response serializer can refuse.
         _IMPORT_MESSAGES_JSON.dump_json(history)
-        rows = prepare_imported_message_rows(sid, history)
+        rows = prepare_imported_message_rows(sid, history, typed_backend=backend if typed_transcript else None)
+        next_seq = (history[-1].seq or 0) + 1 if history else 0
+        response_history = [history_message(message.model_dump(exclude={"terminal_request_id"})) for message in history]
 
         async with db.configuration_lock:
             session = await self._create_session(
@@ -736,7 +777,7 @@ class LifecycleMixin(SessionManagerBase):
             detail = SessionDetail(
                 **session_info(session, message_count).model_dump(),
                 dispatch_state=DispatchState(**self._session_dispatch_snapshot(session)),
-                next_message_seq=message_count,
+                next_message_seq=next_seq,
             )
             detail.model_dump_json()
             await db.install_session_history(
@@ -758,10 +799,10 @@ class LifecycleMixin(SessionManagerBase):
                 ),
                 rows,
             )
-            session.restore_message_state(message_count, message_count, 0)
+            session.restore_message_state(count=message_count, next_seq=next_seq, duplicates=0)
             self.sessions[sid] = session
 
-        detail.messages = history
+        detail.messages = response_history
         return detail
 
     async def archive_session(
@@ -924,7 +965,8 @@ class LifecycleMixin(SessionManagerBase):
                 self.sessions.pop(session.id, None)
                 self._session_removed(session)
             snapshot = self._session_dispatch_snapshot(session)
-            snapshot["revision"] += 1
+            session._dispatch_revision += 1
+            snapshot["revision"] = session._dispatch_revision
             self._archived_dispatch[session.id] = (session._dispatch_paused, snapshot["revision"], session._dispatch_order)
             return snapshot
         finally:
@@ -1076,7 +1118,8 @@ class LifecycleMixin(SessionManagerBase):
                             transcript_integrity="duplicate_seq" if row["duplicate_seqs"] else "ok")
 
     async def load_archived_session_detail(
-        self, session_id: str, user_id: str | None = None
+        self, session_id: str, user_id: str | None = None, *, tool_context: SavedToolContext | None = None,
+        acp_invocations: set[int] | None = None,
     ) -> SessionDetail | None:
         """Read full message history for an archived session straight
         from the DB. Returns None if the id isn't an archived row — or isn't
@@ -1091,9 +1134,10 @@ class LifecycleMixin(SessionManagerBase):
         # stopped being the message count once a window is all we fetch
         # (polish-2026-09.md §4 B2).
         messages_raw = await database.load_messages(
-            session_id, limit=_ARCHIVED_MESSAGE_WINDOW, newest_first=True
+            session_id, limit=_ARCHIVED_MESSAGE_WINDOW, newest_first=True, tool_context=tool_context,
+            acp_invocations=acp_invocations,
         )
-        messages = [MessageContent(**m) for m in messages_raw]
+        messages = [history_message(row) for row in messages_raw]
         total, duplicates = match["message_count"], match["duplicate_seqs"]
         if duplicates:
             messages = []
@@ -1467,14 +1511,22 @@ class LifecycleMixin(SessionManagerBase):
             if task is None or task.done():
                 if audience is None:
                     raise ValueError("The session has no attachment owner")
-                self._close_independent_session_work(session_id, permanent=True)
-                task = asyncio.create_task(self._delete_captured_session(session_id, session, audience),
-                                           name=f"delete-session-{session_id}")
-                if session is None:
-                    self._archived_deletions[session_id] = (audience, task)
-                else:
-                    session._deletion_task = task
-                self._own_task(task)
+                with self._session_deletion_preflight(session_id):
+                    if self.db is not None:
+                        await self.db.check_session_deletion(session_id)
+                    # The Owner can reserve a fork while the preflight awaits SQLite.
+                    if self.sessions.get(session_id) is not session:
+                        return False
+                    if session is not None and (session._forking or session._archive_reservation is not None):
+                        raise self._session_deletion_busy()
+                    self._close_independent_session_work(session_id, permanent=True)
+                    task = asyncio.create_task(self._delete_captured_session(session_id, session, audience),
+                                               name=f"delete-session-{session_id}")
+                    if session is None:
+                        self._archived_deletions[session_id] = (audience, task)
+                    else:
+                        session._deletion_task = task
+                    self._own_task(task)
         return await asyncio.shield(task)
 
     @staticmethod

@@ -231,6 +231,19 @@ async def test_confirmed_command_does_not_determine_effect_or_override_terminal(
             assert verify_main_layout_and_facts(reader) == CURRENT_VERSION
             with pytest.raises(RuntimeError, match="invalid current compact result"):
                 verify_main(reader)
+        mode[0] = "control_output"
+        next_turn = await submit_client_message(manager, session.id, "Continue", [], "after-compact", wiki_mode=None)
+        await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+        finish = terminal()
+        finish["params"]["turn"]["id"] = "turn-2"
+        inject(tmp_path, {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": ROOT, "turnId": "compact-turn",
+            "tokenUsage": {"last": {"totalTokens": 395}, "modelContextWindow": 1000},
+        }}, item(ROOT, "turn-2", "new-final", "Continued"), finish)
+        await wait_dispatch_idle(manager, session.id)
+        status = await get_submission_status(manager, session.id, "after-compact", user_id=session.user_id)
+        assert status["request_id"] == next_turn["request_id"] and status["outcome"]["status"] == "success"
+        assert (await get_session(manager, session.id, user_id=session.user_id)).context_state == after
 
 
 async def test_http_and_ws_share_typed_durable_compact_without_alias_or_recovery(native_runtime, tmp_path):
@@ -627,25 +640,36 @@ async def test_compact_authorization_failure_before_business_write_proves_no_eff
     from server.harness import HarnessRun
 
     manager, database, session, mode, _, _ = native_runtime
-    await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
+    await start_output(native_runtime)
+    inject(tmp_path, {"method": "thread/tokenUsage/updated", "params": {
+        "threadId": ROOT, "turnId": "turn-1",
+        "tokenUsage": {"last": {"totalTokens": 250}, "modelContextWindow": 1000},
+    }}, item(ROOT, "turn-1", "final", "Done"), terminal())
     await wait_dispatch_idle(manager, session.id)
+    before = (await get_session(manager, session.id, user_id=session.user_id)).context_state
+    assert before.validity == "valid"
     mode[0] = "compact_ack_first"
     authorize = HarnessRun.authorize_input
+    revoked = False
 
     async def revoke_at_write(run):
-        if getattr(run, "operation", None) == "compact":
-            row = await database.get_client_submission(session.id, "prewrite-revoked")
-            if row["native_inputs"][-1]["state"] == "unknown":
-                raise ValueError("Original write authorization was revoked")
+        nonlocal revoked
+        row = await database.get_client_submission(session.id, "prewrite-revoked")
+        inputs = row["native_inputs"] if row is not None else []
+        if inputs and inputs[-1]["kind"] == "compact" and inputs[-1]["state"] == "unknown":
+            revoked = True
+            raise ValueError("Original write authorization was revoked")
         await authorize(run)
 
     monkeypatch.setattr(HarnessRun, "authorize_input", revoke_at_write)
     await manager.start_compact(session.id, client_request_id="prewrite-revoked")
     await wait_dispatch_idle(manager, session.id)
     status = await get_submission_status(manager, session.id, "prewrite-revoked", user_id=session.user_id)
+    assert revoked
     assert status["outcome"]["compact"]["effect"] == "not_applied"
     assert status["execution"]["state"] == "withdrawn"
     assert not (tmp_path / "native-compacts.jsonl").exists()
+    assert (await get_session(manager, session.id, user_id=session.user_id)).context_state == before
 
 
 async def test_lost_ack_cannot_interrupt_a_proven_root_after_the_rpc_timeout(native_runtime, tmp_path):
@@ -682,12 +706,12 @@ async def test_late_compact_terminal_keeps_expired_budget_and_applied_effect(nat
     await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)
     mode[0] = "compact_control"
-    limit = 1 if deadline == "overall" else .3
+    limit = 1 if deadline == "overall" else .5
     monkeypatch.setattr(settings, "turn_max_seconds", limit if deadline == "overall" else 0)
-    receipt = await manager.start_compact(session.id, client_request_id="late-compact")
-    await until(lambda: any(event["type"] == "context_state" and event.get("context_state", {}).get("activity") == "compacting" for event in events))
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", limit if deadline == "idle" else 0)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
+    receipt = await manager.start_compact(session.id, client_request_id="late-compact")
+    await until(lambda: any(event["type"] == "context_state" and event.get("context_state", {}).get("activity") == "compacting" for event in events))
     entered, release = asyncio.Event(), asyncio.Event()
     update = database.update_session_field
 

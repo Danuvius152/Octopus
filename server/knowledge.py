@@ -56,6 +56,7 @@ class AdmittedRequest:
     context: KnowledgeContext
     work_id: str | None = None
     captured_after_seq: int | None = None
+    attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,7 +150,7 @@ def capture(session, scope: McpScope | None, *, prompt: str, selected: str | Non
             or tasks.token_for_scope(scope) != session._run.wiki_task_id or session._run.work_id != scope.work_id):
         raise ValueError("The original requesting run is no longer active")
     return AdmittedRequest(RequestRef(session.id, settlement.request_id, session.user_id), context,
-                           scope.work_id, session._next_message_seq - 1)
+                           scope.work_id, session._next_message_seq - 1, settlement.attempt_id)
 
 
 def derive(parent: AdmittedRequest, prompt: str, *, selected: str | None = None,
@@ -274,8 +275,12 @@ def render(context: KnowledgeContext | None, *, original: bool = True) -> str:
 def encode(value: KnowledgeContext | OwnedTaskContext) -> str:
     """Persist requirements without capturing any execution credentials."""
     data = asdict(value, dict_factory=lambda fields: {
-        key: item for key, item in fields if key != "presented_request" or item is not None
+        key: item for key, item in fields if item is not None or key != "presented_request"
     })
+    if isinstance(value, OwnedTaskContext):
+        # An attempt is a live target. Restored work can still use its saved
+        # caller, but cannot target an attempt from before restart.
+        del data["return_binding"]["attempt_id"]
     return json.dumps({"version": 1, "value": data}, ensure_ascii=False, sort_keys=True)
 
 
@@ -301,4 +306,5 @@ def decode_context(raw: str | None) -> KnowledgeContext | None:
 
 
 def decode_owned(raw: str | None) -> OwnedTaskContext | None:
-    return _decode(raw, _OWNED)
+    value = _decode(raw, _OWNED)
+    return value if value is not None and value.return_binding.attempt_id is None else None

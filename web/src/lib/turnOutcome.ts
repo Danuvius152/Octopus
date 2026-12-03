@@ -1,5 +1,7 @@
 import type { Message } from "../stores/sessionStore";
 import type { components } from "../api/contracts";
+import { isAcpCompactionPatch } from "./acpCompaction";
+import { isToolPatchShape } from "./toolPatch";
 
 export interface TurnOutcome {
   operation?: "message" | "compact";
@@ -9,7 +11,7 @@ export interface TurnOutcome {
   code?: string;
   provider_code?: string;
   recovery: Record<string, number>;
-  final_answer?: components["schemas"]["FinalAnswerRef"] | null;
+  final_answer?: components["schemas"]["TurnOutcome"]["final_answer"];
   native_status?: "completed" | "failed" | "interrupted" | null;
   compact?: components["schemas"]["CompactResult"] | null;
   ticket_supplement?: "adopted" | "not_applied";
@@ -40,6 +42,13 @@ function text(value: unknown): string | undefined {
 }
 
 export function normalizeMessage(message: MessageInput): Message {
+  if (message.type === "native_compaction") {
+    const compaction = message.compaction ?? (isAcpCompactionPatch(message.content) ? message.content : undefined);
+    return { ...message, compaction, content: undefined };
+  }
+  if (message.type === "tool_patch" && isToolPatchShape(message.content)) {
+    return { ...message, tool_patch: message.content, content: undefined };
+  }
   // A result with text already has the UI shape. Preserve its identity so the
   // card and the viewport can share its preview without reparsing the body.
   if (message.type === "tool_result" && typeof message.content === "string") return message as Message;
@@ -87,6 +96,10 @@ export function presentOutcome(message: Message) {
   const outcome = normalizeMessage(message).outcome!;
   const labels = { success: "Done", failed: "Failed", interrupted: "Interrupted", unknown: "Ended · outcome not recorded" };
   const compactEffect = outcome.compact?.effect;
+  const compactReturnUnconfirmed = outcome.operation === "compact" && outcome.status === "failed" &&
+    outcome.code === "compact_unconfirmed" && outcome.native_status === "completed" &&
+    outcome.recording_integrity === "complete" && outcome.compact?.request_returned === true &&
+    compactEffect === "unknown" && !outcome.compact.reason;
   let compactSuccessLabel = "Compaction effect unknown";
   if (compactEffect === "applied") compactSuccessLabel = "Context compacted";
   else if (compactEffect === "not_applied") compactSuccessLabel = "No compaction needed";
@@ -95,7 +108,7 @@ export function presentOutcome(message: Message) {
   }
   const compactLabels = {
     success: compactSuccessLabel,
-    failed: "Compaction failed",
+    failed: compactReturnUnconfirmed ? "Compaction request returned. Effect unconfirmed." : "Compaction failed",
     interrupted: "Compaction interrupted",
     unknown: "Compaction result unknown",
   };
@@ -121,7 +134,10 @@ export function presentOutcome(message: Message) {
     .filter(Boolean).join(" ");
   const supplement = outcome.ticket_supplement === "adopted" ? "已纳入后续批次范围"
     : outcome.ticket_supplement === "not_applied" ? "补充未纳入" : undefined;
-  return { outcome, label: outcome.operation === "compact" ? compactLabels[outcome.status] : labels[outcome.status], supplement,
+  const answerUnavailable = outcome.operation !== "compact" && outcome.status === "success" && outcome.final_answer == null &&
+    (message.runtime_metadata?.record?.version === 1 || Boolean(outcome.recording_issues?.native_answer_source_missing));
+  return { outcome, label: outcome.operation === "compact" ? compactLabels[outcome.status] : labels[outcome.status], supplement, answerUnavailable,
+    showFailure: outcome.status === "failed" && !compactReturnUnconfirmed,
     primary: outcome.operation === "compact" ? [primary,
       compactReason && !outcome.message?.includes(compactReason) ? compactReason : undefined,
       compactNote].filter(Boolean).join(" ") : primary };

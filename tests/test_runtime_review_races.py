@@ -9,6 +9,7 @@ import shlex
 import signal
 import sys
 import time
+import uuid
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -21,14 +22,23 @@ from server.agent_manager import AgentManager
 from server.bg_tasks import BgTaskManager
 from server.config import settings
 from server.database import Database
+from server.db.delegation_evidence import DelegationAdmissionConflict
 from server.delegations import DelegationError, DelegationManager
 from server.deps import get_session_manager
 from server.harness import get_harness
-from server.mcp_identity import mint, register_run, revoke_run, scope_is_live, verify
+from server.harness import run as harness_run
+from server.knowledge import capture, derive
+from server.mcp_identity import (
+    close_work,
+    mint,
+    register_run,
+    revoke_run,
+    scope_is_live,
+    verify,
+)
 from server.routers.sessions import router as sessions_router
 from server.routers.ws import router as ws_router
-from server.sessions import SessionManager
-from server.sessions import turns as turn_module
+from server.sessions import SessionManager, owner_runtime
 from server.sessions.submission import ReturnRefused
 from server.users import UserManager
 from tests.accounts import create_account
@@ -699,6 +709,7 @@ async def test_delete_prevents_background_spawn_after_its_row_is_created(backgro
     bg, session, _, _ = background
     manager, db, _, _, _, _ = runtime
     monkeypatch.setattr(bg_tasks, "bg_task_manager", bg)
+    monkeypatch.setattr(bg, "_session_mgr", manager)
     persisted, resume_start = asyncio.Event(), asyncio.Event()
     request_ready, admit_delete = asyncio.Event(), asyncio.Event()
     claimed, resume_delete = asyncio.Event(), asyncio.Event()
@@ -755,6 +766,173 @@ async def test_delete_prevents_background_spawn_after_its_row_is_created(backgro
             resume_delete.set()
             await asyncio.gather(startup, deleting, return_exceptions=True)
         assert deleting.result().status_code == 204
+
+
+@pytest.mark.parametrize(("history", "decision"), [
+    ("live", "refuse"),
+    ("archived", "delete"),
+    ("restored", "delete"),
+    ("live", "timeout"),
+    ("live", "work_withdrawn"),
+    ("live", "cancel"),
+])
+async def test_background_start_waits_for_session_deletion_preflight(background, runtime, monkeypatch, tmp_path, history, decision):
+    from server import bg_tasks
+
+    bg, session, _, _ = background
+    manager, db, _, _, _, _ = runtime
+    monkeypatch.setattr(bg_tasks, "bg_task_manager", bg)
+    monkeypatch.setattr(bg, "_session_mgr", manager)
+    registered, release_registration = asyncio.Event(), asyncio.Event()
+    checking, release_check, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    create, check = db.create_bg_task, db.check_session_deletion
+    wait_for_preflight = manager.await_session_deletion_preflight
+    spawn = asyncio.create_subprocess_exec
+    launches = []
+    task_id = None
+    work_id = uuid.uuid4().hex if decision == "work_withdrawn" else None
+    original = derive(capture(session, None, prompt="true"), "true")
+    owned = replace(original, return_binding=replace(original.return_binding, work_id=work_id))
+
+    async def hold_registration(**kwargs):
+        nonlocal task_id
+        await create(**kwargs)
+        task_id = kwargs["task_id"]
+        registered.set()
+        await release_registration.wait()
+
+    async def check_deletion(session_id):
+        assert session_id == session.id
+        checking.set()
+        await release_check.wait()
+        if decision != "delete":
+            raise DelegationAdmissionConflict("Conflicting saved delegation admission")
+        await check(session_id)
+
+    async def observe_wait(original):
+        waiting.set()
+        await wait_for_preflight(original)
+
+    async def observe_spawn(*args, **kwargs):
+        launches.append(args)
+        return await spawn(*args, **kwargs)
+
+    monkeypatch.setattr(db, "create_bg_task", hold_registration)
+    monkeypatch.setattr(db, "check_session_deletion", check_deletion)
+    monkeypatch.setattr(manager, "await_session_deletion_preflight", observe_wait)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
+    async with await session_client(manager, session) as client:
+        startup = asyncio.create_task(bg.start_task(
+            session_id=session.id, working_dir=str(tmp_path), command="true",
+            timeout_seconds=1 if decision in {"timeout", "work_withdrawn"} else 30,
+            owned_context=owned,
+        ))
+        deleting = None
+        try:
+            await asyncio.wait_for(registered.wait(), 3)
+            if history != "live":
+                await manager.archive_session(session.id, replace=False)
+                assert session.id not in manager.sessions
+                if history == "restored":
+                    restored = await manager.unarchive_session(session.id, session.user_id)
+                    assert restored is not session and restored.id == session.id
+            deleting = asyncio.create_task(client.delete(
+                f"/api/sessions/{session.id}", params={"archived_only": "true"} if history == "archived" else {},
+            ))
+            await asyncio.wait_for(checking.wait(), 3)
+            release_registration.set()
+            await asyncio.wait_for(waiting.wait(), 3)
+            assert launches == []
+            if work_id is not None:
+                # Delegation closes work before its awaited retirement steps
+                # can deliver the later cancellation to the BG manager.
+                close_work(work_id)
+            if decision in {"timeout", "work_withdrawn"}:
+                done, _ = await asyncio.wait({startup}, timeout=3)
+                assert startup in done, "startup outlived its total deadline while deletion was still pending"
+                assert isinstance(startup.exception(), bg_tasks.BgTaskError)
+                row = await db.get_bg_task(task_id)
+                expected = ("failed", "total_timeout") if work_id is None else ("cancelled", "work_cancelled")
+                assert (row["status"], row["stop_reason"]) == expected
+            elif decision == "cancel":
+                assert await bg.cancel_task(task_id)
+                await wait_until(lambda: not bg.drain_blockers(), timeout=3)
+                assert startup.cancelled()
+                row = await db.get_bg_task(task_id)
+                assert (row["status"], row["stop_reason"]) == ("cancelled", "user_cancel")
+            release_check.set()
+            response = await asyncio.wait_for(deleting, 3)
+            assert response.status_code == (204 if decision == "delete" else 409)
+            if decision == "refuse":
+                assert (await asyncio.wait_for(startup, 3)).session_id == session.id
+                assert launches == [("/bin/sh", "-c", "true")]
+                assert manager.sessions[session.id] is session
+            else:
+                assert launches == []
+                if decision == "delete":
+                    with pytest.raises(bg_tasks.BgTaskError):
+                        await startup
+        finally:
+            release_registration.set()
+            release_check.set()
+            await asyncio.gather(*(t for t in (startup, deleting) if t is not None), return_exceptions=True)
+
+
+async def test_foreign_archived_delete_lookup_does_not_delay_registered_background(
+    background, runtime, monkeypatch, tmp_path,
+):
+    from server import bg_tasks
+
+    bg, session, _, _ = background
+    manager, db, _, _, _, _ = runtime
+    foreign, _ = await create_account(db, username="foreign-reviewer")
+    monkeypatch.setattr(bg_tasks, "bg_task_manager", bg)
+    monkeypatch.setattr(bg, "_session_mgr", manager)
+    registered, release_registration = asyncio.Event(), asyncio.Event()
+    looking_up, release_lookup = asyncio.Event(), asyncio.Event()
+    create, get_binding = db.create_bg_task, db.get_session_binding
+    spawn = asyncio.create_subprocess_exec
+    launches = []
+
+    async def hold_registration(**kwargs):
+        await create(**kwargs)
+        registered.set()
+        await release_registration.wait()
+
+    async def hold_lookup(session_id):
+        if session_id == session.id:
+            looking_up.set()
+            await release_lookup.wait()
+        return await get_binding(session_id)
+
+    async def observe_spawn(*args, **kwargs):
+        launches.append(args)
+        return await spawn(*args, **kwargs)
+
+    monkeypatch.setattr(db, "create_bg_task", hold_registration)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
+    async with await session_client(manager, SimpleNamespace(user_id=foreign["id"])) as client:
+        startup = asyncio.create_task(bg.start_task(
+            session_id=session.id, working_dir=str(tmp_path), command="true", timeout_seconds=2,
+        ))
+        deleting = None
+        try:
+            await asyncio.wait_for(registered.wait(), 3)
+            await manager.archive_session(session.id, replace=False)
+            monkeypatch.setattr(db, "get_session_binding", hold_lookup)
+            deleting = asyncio.create_task(client.delete(f"/api/sessions/{session.id}", params={"archived_only": "true"}))
+            await asyncio.wait_for(looking_up.wait(), 3)
+            release_registration.set()
+            assert (await asyncio.wait_for(startup, 3)).session_id == session.id
+            assert launches == [("/bin/sh", "-c", "true")]
+            assert not deleting.done()
+            release_lookup.set()
+            assert (await asyncio.wait_for(deleting, 3)).status_code == 404
+            assert (await get_binding(session.id))["user_id"] == session.user_id
+        finally:
+            release_registration.set()
+            release_lookup.set()
+            await asyncio.gather(*(t for t in (startup, deleting) if t is not None), return_exceptions=True)
 
 
 async def test_public_deletion_shares_retirement_of_a_late_background_group(background, runtime, monkeypatch, tmp_path):
@@ -1524,27 +1702,37 @@ async def test_overall_timeout_during_process_start_reports_timeout_not_user_sto
     assert "maximum duration" in outcomes[0]["content"]["message"]
 
 
-async def test_elapsed_cap_retires_a_reusable_run_before_its_success_can_be_held(runtime, monkeypatch):
+async def test_elapsed_cap_retires_a_reusable_run_before_its_success_can_be_held(runtime, monkeypatch, tmp_path):
     manager, database, parent, _, starts, events = runtime
     agent = await database.get_system_agent()
     session = await manager.create_session(agent["id"], "Held cap", parent.working_dir, backend="claude-code")
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", 1)
     offset = [0.0]
-    monkeypatch.setattr(turn_module, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0]))
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0], time=time.time)
+    monkeypatch.setattr(owner_runtime, "time", clock)
+    monkeypatch.setattr(harness_run, "time", clock)
+    release_terminal = tmp_path / "release-terminal"
 
-    async def advance_clock(event):
-        if event["type"] == "assistant_text" and event["session_id"] == session.id:
+    handle_event = manager._handle_stream_event
+
+    async def advance_clock(current, attempt, event):
+        frames = await handle_event(current, attempt, event)
+        if current is session and event.type == "text":
             offset[0] = 2.0
+            release_terminal.touch()
+        return frames
 
-    manager.on_broadcast("advance-overall-clock", advance_clock)
+    monkeypatch.setattr(manager, "_handle_stream_event", advance_clock)
 
     def argv(context):
         starts.put_nowait(context)
-        code = "import json,sys\n"
+        code = "import json,sys,time\nfrom pathlib import Path\n"
+        code += f"release_terminal = Path({str(release_terminal)!r})\n"
         code += "for line in sys.stdin:\n"
         code += " print(json.dumps({'type':'system','subtype':'init','session_id':'held-cap'}),flush=True)\n"
         code += " print(json.dumps({'type':'assistant','message':{'role':'assistant','content':[{'type':'text','text':'Ready.'}]}}),flush=True)\n"
+        code += " while not release_terminal.is_file(): time.sleep(.01)\n"
         code += " print(json.dumps({'type':'result','subtype':'success','session_id':'held-cap','result':'Done.','is_error':False}),flush=True)\n"
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 

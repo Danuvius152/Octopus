@@ -28,14 +28,215 @@ from server.harness import (
 )
 from server.harness.driver import ArgvDriver
 from server.harness.events import HarnessDeadlineExceeded
-from server.mcp_identity import close_work
+from server.mcp_identity import McpScope, close_work, scope_is_live
 from server.session_manager import session_manager
+from server.sessions.commands import process_command
+from server.sessions.owner_questions import BeginQuestionAttempt, OwnerQuestions
 from server.workspace import paths_for
 from tests import test_live_account_authorization as live_authorization
+from tests.claude_runtime import claude_runtime as claude_runtime
+from tests.claude_runtime import inject, inputs
 from tests.harness_profiles import process_profile
+from tests.session_runtime import wait_dispatch_idle
 
 accounts = live_authorization.accounts
 client = live_authorization.client
+
+
+async def test_correlated_stop_keeps_its_target_before_attempt_binding(claude_runtime, tmp_path, monkeypatch):
+    manager, _, session, starts, _ = claude_runtime
+    binding, release = asyncio.Event(), asyncio.Event()
+    original = OwnerQuestions.handle
+
+    async def hold_attempt(questions, command):
+        if isinstance(command, BeginQuestionAttempt) and questions.owner.session is session:
+            binding.set()
+            await release.wait()
+        return await original(questions, command)
+
+    monkeypatch.setattr(OwnerQuestions, "handle", hold_attempt)
+    request = await manager.start_message(session.id, "Stop before binding the first attempt")
+    stop = None
+    try:
+        await asyncio.wait_for(binding.wait(), 3)
+        stop = asyncio.create_task(process_command(manager, {
+            "type": "interrupt", "session_id": session.id, "client_command_id": "stop-before-attempt",
+            "request_id": request.request_id, "attempt_id": None,
+            "generation": manager.dispatch_snapshot(session.id)["generation"],
+        }, session.user_id))
+        await asyncio.sleep(0)
+        assert not stop.done()
+    finally:
+        release.set()
+        if stop is not None:
+            reply = await asyncio.wait_for(stop, 3)
+    assert reply["accepted"]
+    assert (await asyncio.wait_for(request.wait(), 3)).outcome.status == "interrupted"
+    assert not starts and not (tmp_path / "claude-inputs.jsonl").exists()
+
+
+async def test_idle_stop_revokes_the_held_run_while_owner_storage_waits(claude_runtime, monkeypatch):
+    manager, database, session, starts, _ = claude_runtime
+    assert (await (await manager.start_message(session.id, "First request")).wait()).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    run = session._run.backend
+    assert run is not None and run.is_alive()
+    scope = McpScope(session.id, user_id=session.user_id, run_lease_id=run.run_lease_id)
+    assert scope_is_live(scope)
+    saving, release = asyncio.Event(), asyncio.Event()
+    original = database.has_delivery_notice
+
+    async def hold_notice(session_id, delivery_id):
+        if delivery_id == "held-stop-barrier":
+            saving.set()
+            await release.wait()
+        return await original(session_id, delivery_id)
+
+    monkeypatch.setattr(database, "has_delivery_notice", hold_notice)
+    notice = asyncio.create_task(manager.retain_result_notice(session.id, "held-stop-barrier", "A delivery notice"))
+    stop = None
+    try:
+        await asyncio.wait_for(saving.wait(), 3)
+        snapshot = manager.dispatch_snapshot(session.id)
+        stop = asyncio.create_task(process_command(manager, {
+            "type": "interrupt", "session_id": session.id, "client_command_id": "stop-held",
+            "request_id": None, "attempt_id": None, "generation": snapshot["generation"],
+            "revision": snapshot["revision"],
+        }, session.user_id))
+        await asyncio.sleep(0)
+        assert not stop.done()
+        assert not scope_is_live(scope)
+    finally:
+        release.set()
+        await asyncio.wait_for(notice, 3)
+        if stop is not None:
+            assert (await asyncio.wait_for(stop, 3))["accepted"]
+    await asyncio.wait_for(run.wait_retirement(), 3)
+    followup = await manager.start_message(session.id, "A new request after Stop")
+    assert (await asyncio.wait_for(followup.wait(), 3)).outcome.status == "success"
+    assert len(starts) == 2
+
+
+@pytest.mark.parametrize("while_binding", [False, True])
+async def test_next_request_replaces_half_closed_claude_host(claude_runtime, tmp_path, monkeypatch, while_binding):
+    manager, _, session, starts, _ = claude_runtime
+    first = await manager.start_message(session.id, "Warm up a Claude connection")
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    original = session._run.backend
+    assert original is not None and original.connection is not None
+    binding, release = asyncio.Event(), asyncio.Event()
+    handle = OwnerQuestions.handle
+
+    async def hold_binding(questions, command):
+        if isinstance(command, BeginQuestionAttempt) and questions.owner.session is session and not binding.is_set():
+            binding.set()
+            await release.wait()
+        return await handle(questions, command)
+
+    second = None
+    if while_binding:
+        monkeypatch.setattr(OwnerQuestions, "handle", hold_binding)
+        second = await manager.start_message(session.id, "Use a new connection")
+    try:
+        if while_binding:
+            await asyncio.wait_for(binding.wait(), 3)
+        inject(tmp_path, {"__close_stdout": True})
+        async with asyncio.timeout(3):
+            while original.connection is not None:
+                await asyncio.sleep(.01)
+        assert original.is_alive()
+    finally:
+        release.set()
+    if second is None:
+        second = await manager.start_message(session.id, "Use a new connection")
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await asyncio.wait_for(original.wait_retirement(), 3)
+    records = await inputs(tmp_path, 2)
+    assert len(starts) == len(records) == 2 and records[0]["pid"] != records[1]["pid"]
+
+
+@pytest.mark.parametrize("after_write", [False, True], ids=["authorization", "drain"])
+async def test_owner_stop_seals_claude_opening_while_owner_and_writer_wait(
+    claude_runtime, tmp_path, monkeypatch, after_write,
+):
+    manager, database, session, _, _ = claude_runtime
+    writing, release_write, left_drain = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    saving, release_save = asyncio.Event(), asyncio.Event()
+    require_authority, has_notice = database.require_run_authority, database.has_delivery_notice
+    drain = asyncio.StreamWriter.drain
+
+    async def hold_write_authority(*args):
+        await require_authority(*args)
+        run = session._run.backend
+        if run is not None and run.process_group_id is not None:
+            writing.set()
+            await release_write.wait()
+
+    async def hold_first_drain(writer):
+        if not writing.is_set():
+            writing.set()
+            try:
+                await release_write.wait()
+            finally:
+                left_drain.set()
+        await drain(writer)
+
+    async def hold_notice(session_id, delivery_id):
+        if delivery_id == "stop-while-saving":
+            saving.set()
+            await release_save.wait()
+        return await has_notice(session_id, delivery_id)
+
+    if after_write:
+        (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", hold_first_drain)
+    else:
+        monkeypatch.setattr(database, "require_run_authority", hold_write_authority)
+    monkeypatch.setattr(database, "has_delivery_notice", hold_notice)
+    prompt = "Stop while waiting on the opening frame"
+    request = await manager.start_message(session.id, prompt)
+    notice = stop = None
+    try:
+        await asyncio.wait_for(writing.wait(), 3)
+        run = session._run.backend
+        assert run is not None
+        assert request.execution is not None
+        (attempt,) = request.execution.attempts
+        original_input = run.capture_business_input()
+        assert original_input.identity == (request.request_id, attempt.attempt_id)
+        scope = McpScope(session.id, user_id=session.user_id, run_lease_id=run.run_lease_id)
+        assert scope_is_live(scope) and run.input_may_have_run is after_write
+        if after_write:
+            (frame,) = await inputs(tmp_path, 1)
+            assert frame["input"]["message"]["content"] == prompt
+        notice = asyncio.create_task(manager.retain_result_notice(session.id, "stop-while-saving", "A delivery notice"))
+        await asyncio.wait_for(saving.wait(), 3)
+
+        stop = asyncio.create_task(manager.interrupt(session.id))
+        await asyncio.sleep(0)
+        assert not stop.done()
+        assert not scope_is_live(scope)
+        assert run.admission_closed_at is not None
+        release_save.set()
+        assert await asyncio.wait_for(stop, 3)
+        completion = await asyncio.wait_for(request.wait(), 3)
+        assert completion.request_id == request.request_id and completion.outcome.status == "interrupted"
+        assert attempt.run_lease_id == run.run_lease_id
+        assert await asyncio.wait_for(request.execution.wait_resources(), 3) == ("proven",)
+        assert run.input_may_have_run is after_write
+        if after_write:
+            assert left_drain.is_set()
+            assert len((tmp_path / "claude-inputs.jsonl").read_text().splitlines()) == 1
+        else:
+            assert not (tmp_path / "claude-inputs.jsonl").exists()
+    finally:
+        release_write.set()
+        release_save.set()
+        if notice is not None:
+            await asyncio.wait_for(notice, 3)
+        if stop is not None:
+            assert await asyncio.wait_for(stop, 3)
 
 
 class _Parser(EventParser):
@@ -82,12 +283,11 @@ def _profile(model: Path, marker: Path, observer: _Observer) -> RuntimeProfile:
         tools_prompt="",
         credential_style="env_secret",
         premature_exit_recovery=False,
-        new_driver=ArgvDriver,
+        new_driver=lambda runtime: ArgvDriver(runtime, _Parser()),
         build_turn_argv=lambda context: (
             [sys.executable, "-u", str(model), str(marker)],
             {"cwd": context.working_dir},
         ),
-        new_event_parser=_Parser,
         oneshot=OneshotAdapter.strict(lambda context: ([sys.executable], {}), lambda stdout: stdout),
         activity_observer=lambda *args, **kwargs: observer,
     )
@@ -98,11 +298,16 @@ async def test_waiting_work_control_cannot_write_after_authority_expires(tmp_pat
     class ControlDriver(ArgvDriver):
         input_in_argv = False
 
+        def __init__(self, runtime: RuntimeProfile) -> None:
+            super().__init__(runtime, _Parser())
+
         async def start_input(self, io, context):
             pass
 
         async def interrupt(self, io):
-            await io.write_control(b"cleanup\n")
+            connection = io.connection
+            assert connection is not None
+            await io.write_retirement_control(connection, b"cleanup\n")
 
     marker = tmp_path / "frames"
     model = tmp_path / "model.py"
@@ -140,17 +345,18 @@ async def test_waiting_work_control_cannot_write_after_authority_expires(tmp_pat
     async def record_history(identity, may_have_run):
         history.append((identity, may_have_run))
 
-    async def queue_work():
-        queued.set()
-        await run.write_authorized_control(b"queued work\n")
-
     run.bind_input_history_recorder(record_history)
     tasks = []
     try:
         await run.start("prompt", str(tmp_path))
         running = True
-        write_work_control = run.write_authorized_control
-        tasks.append(asyncio.create_task(write_work_control(b"first work\n")))
+        scope = run.capture_business_input()
+
+        async def queue_work():
+            queued.set()
+            await run.write_active_control(scope, b"queued work\n")
+
+        tasks.append(asyncio.create_task(run.write_active_control(scope, b"first work\n")))
         await asyncio.wait_for(entered.wait(), 2)
         tasks.append(asyncio.create_task(queue_work()))
         await asyncio.wait_for(queued.wait(), 2)
@@ -171,8 +377,6 @@ async def test_waiting_work_control_cannot_write_after_authority_expires(tmp_pat
         results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
         assert all(isinstance(result, expected_error) for result in results)
 
-        if invalidated_by != "stop":
-            await run.write_control(b"cleanup\n")
         await run.stop()
         assert marker.read_text() == "cleanup\n"
         assert not run.input_may_have_run
@@ -284,7 +488,6 @@ async def test_spawn_authorization_reads_account_and_credential_as_one_view(acco
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
-        new_driver=ArgvDriver,
         build_turn_argv=lambda context: ([sys.executable, "-u", str(model), str(marker)], {"cwd": context.working_dir}),
     ))
     auth_task = disable_task = None
@@ -385,7 +588,6 @@ async def test_session_stopped_during_spawn_authorization_can_run_again_without_
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, build_turn_argv=argv,
         activity_observer=observer_factory, prepare_resume=None,
-        new_driver=ArgvDriver,
     ))
     original_create_run = harness.create_run
     gated = False

@@ -176,30 +176,24 @@ def _consolidate_messages(messages: list[MessageContent]) -> list[MessageContent
 
     consolidated: list[MessageContent] = []
     for index, msg in enumerate(messages):
-        # Skip standalone tool_results — they'll be folded into tool_use
+        # Skip only results attached to a matching tool use below.
         if index in folded_results:
             continue
 
         # For tool_use, attach a content summary from its result
-        if msg.type == "tool_use" and msg.tool_use_id:
-            result = messages[pairs[index]] if index in pairs else None
+        if index in pairs:
+            result = messages[pairs[index]]
             result_preview = None
-            if result and result.content:
+            if result.content is not None:
                 preview = str(result.content)[:200]
                 if result.is_error:
                     result_preview = f"[error] {preview}"
                 else:
                     result_preview = preview
-            consolidated.append(MessageContent(
-                role=msg.role,
-                type=msg.type,
-                content=result_preview,
-                tool_name=msg.tool_name,
-                tool_input=msg.tool_input,
-                tool_use_id=msg.tool_use_id,
-                runtime_metadata=result.runtime_metadata if result and result.runtime_metadata else msg.runtime_metadata,
-                created_at=msg.created_at,
-            ))
+            consolidated.append(msg.model_copy(update={
+                "content": result_preview,
+                "runtime_metadata": result.runtime_metadata or msg.runtime_metadata,
+            }))
             continue
 
         # Merge consecutive text messages with the same role

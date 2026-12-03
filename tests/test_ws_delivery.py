@@ -84,6 +84,53 @@ async def runtime(tmp_path):
         await db.close()
 
 
+@pytest.mark.parametrize("lifecycle", ["live", "archived", "restored"])
+async def test_dispatch_cleared_during_socket_authorization_keeps_the_queued_notice(runtime, monkeypatch, lifecycle):
+    from server.models import IdleWarning
+
+    manager, db, bearer = runtime
+    agent = await db.get_system_agent()
+    session = await manager.create_session(agent["id"], "Dispatch observation")
+    owner = manager._session_owner(session)
+    entered, release = asyncio.Event(), asyncio.Event()
+    resolve = deps.resolve_socket_access
+
+    async def hold_access(token, session_id):
+        if session_id == session.id and not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await resolve(token, session_id)
+
+    monkeypatch.setattr(deps, "resolve_socket_access", hold_access)
+    try:
+        async with connection(manager, bearer) as browser:
+            warning = IdleWarning(attempt_id="original", after_seconds=300, in_flight=None)
+            owner.runtime._set_idle_warning(warning)
+            original = manager.dispatch_snapshot(session.id)
+            await asyncio.wait_for(entered.wait(), 2)
+            queued = {"type": "queued", "session_id": session.id, "request_id": "original-input",
+                      "content": "Original admission", "queue_length": 1, "dispatch_state": original}
+            publication = owner.publisher.offer(queued, session.user_id)
+            async with asyncio.timeout(2):
+                while not publication.delivered:
+                    await asyncio.sleep(.01)
+            owner.runtime.clear_idle_warning(warning.attempt_id)
+            clearance = manager.dispatch_snapshot(session.id)
+            if lifecycle != "live":
+                await manager.archive_session(session.id, replace=False)
+                assert manager.get_session(session.id) is None
+                if lifecycle == "restored":
+                    await manager.unarchive_session(session.id)
+                    assert manager.get_session(session.id) is not session
+            release.set()
+            assert (await frame(browser[1]))["dispatch_state"] == clearance
+            assert await receipt_frame(browser[1], "queued") == {**queued, "dispatch_state": clearance}
+            assert original["idle_warning"]["attempt_id"] == warning.attempt_id
+    finally:
+        release.set()
+        await owner.close()
+
+
 @pytest.mark.parametrize("kind", ["text", "tool_use", "tool_result", "delta"])
 async def test_large_committed_answer_has_browser_preview_and_full_http_detail(runtime, monkeypatch, tmp_path, kind):
     import io

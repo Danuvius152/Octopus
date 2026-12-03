@@ -6,11 +6,15 @@ import { withPinOrder } from "../lib/sidebarPins";
 import { unreadList, type ListReadState } from "../lib/listState";
 import type { ControlCommandStatus } from "../lib/submission";
 import type { QuestionDraft } from "../lib/questionDrafts";
+import type { AcpFormInfo } from "../lib/acpForms";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { readActiveAttempt, readDispatchState, type ActiveAttempt, type DispatchState } from "../lib/sessionDispatch";
-import { nativeItemKey } from "../lib/nativeOutput";
+import { nativeItemKey, thinkingItemKey } from "../lib/nativeOutput";
 import { readAttemptIdentity, sameAttempt, type AttemptIdentity } from "../lib/toolIdentity";
 import { readContextState, type ContextState } from "../lib/sessionContext";
+import { reconcileVersionedAnswers, validVersionedText } from "../lib/versionedAnswer";
+import { addSavedToolContext, consistentVersionedTools, mergeSavedToolRows, validVersionedTool } from "../lib/versionedTool";
+import type { ToolPatch, ToolPatchField } from "../lib/toolPatch";
 import type { WsEvent } from "../lib/wsEvents";
 import type {
   AgentRead as ApiAgentRead,
@@ -133,7 +137,7 @@ const delegationUpdates = new WeakMap<Delegation, symbol>();
 // from FastAPI's openapi.json via `bun run generate:contracts`.
 export type SessionStatus = ApiSessionStatus;
 export type SessionInfo = ApiSessionInfo;
-export type SubagentRun = ApiSubagentRun & { display_truncated?: boolean };
+export type SubagentRun = ApiSubagentRun & { display_truncated?: boolean; acp_subagent_invocation?: true };
 export type SubagentDefinition = ApiSubagentDefinition;
 export type Agent = ApiAgentRead;
 export type Application = ApiApplicationRead;
@@ -176,14 +180,31 @@ export interface Message {
   detail_ref?: string | null;
   identity_unavailable?: boolean;
   native_item_type?: "fileChange" | null;
+  acp_subagent_invocation?: true | null;
   role: "user" | "assistant" | "system" | "tool";
   type: string;
   content?: string;
+  compaction?: import("../lib/acpCompaction").AcpCompactionPatch;
+  compactionView?: import("../lib/acpCompaction").AcpCompactionView;
   outcome?: import("../lib/turnOutcome").TurnOutcome;
   recovery?: import("../lib/turnOutcome").TurnRecovery;
   tool_name?: string;
   tool_input?: Record<string, unknown>;
   tool_use_id?: string;
+  tool_patch?: ToolPatch;
+  tool_patch_omitted?: ToolPatchField[] | null;
+  tool_preview_omitted?: ("content" | "tool_input")[] | null;
+  tool_context?: MessageInput[] | null;
+  tool_context_refs?: import("../api/contracts").components["schemas"]["BrowserToolContextRef"][] | null;
+  tool_context_deferred?: boolean | null;
+  tool_context_complete?: boolean;
+  tool_context_reference?: boolean;
+  tool_receipt_deferred?: boolean;
+  tool_raw_input?: unknown;
+  tool_raw_output?: unknown;
+  tool_content?: unknown[];
+  tool_records?: Message[];
+  tool_output_message?: Message;
   runtime_metadata?: RuntimeMetadata | null;
   is_error?: boolean;
   session_id?: string;
@@ -211,6 +232,7 @@ export interface Message {
 export interface StreamingItem {
   content: string;
   runtime_metadata: RuntimeMetadata;
+  kind?: "thinking";
 }
 
 interface RootStreamingPreview {
@@ -244,6 +266,7 @@ export interface PendingQuestion {
   detail_ref?: string | null;
   question_id: string;
   questions: QuestionItem[];
+  form?: AcpFormInfo;
   deadline?: string | null;
   request_id?: string | null;
   attempt_id?: string | null;
@@ -308,6 +331,13 @@ export interface Identity {
 }
 
 type DispatchReadStart = Pick<SessionStore, "accountGeneration" | "dispatchGeneration" | "dispatchStates" | "executionObservations">;
+
+export interface ToolHistoryReadScope {
+  account: number;
+  window: symbol | undefined;
+  connected: boolean;
+  service: string | null;
+}
 
 interface SessionStore {
   contextStates: Record<string, { generation: string; state: ContextState | null; pending: boolean }>;
@@ -410,7 +440,8 @@ interface SessionStore {
   forgetSession: (id: string) => void;
 
   messages: Record<string, Message[]>;
-  addMessage: (sessionId: string, msg: MessageInput) => void;
+  addMessage: (sessionId: string, msg: MessageInput) => boolean;
+  attachToolContext: (sessionId: string, body: MessageInput, scope: ToolHistoryReadScope) => void;
   setMessages: (sessionId: string, msgs: MessageInput[]) => void;
   installTranscript: (sessionId: string, snapshot: {
     messages: MessageInput[]; high: number; oldestSeq: number | null; hasMore: boolean;
@@ -458,7 +489,7 @@ interface SessionStore {
   // arrives. Never persisted, never part of `messages`.
   streamingText: Record<string, RootStreamingPreview>;
   streamingItems: Record<string, Record<string, StreamingItem>>;
-  appendStreamingText: (sessionId: string, chunk: string, metadata?: RuntimeMetadata) => void;
+  appendStreamingText: (sessionId: string, chunk: string, metadata?: RuntimeMetadata, thinkingBlock?: string) => void;
   clearStreamingText: (sessionId: string, attempt?: AttemptIdentity) => void;
 
   // Sub-agents running inside the current turn, per session, keyed by the
@@ -728,6 +759,30 @@ interface StreamingAdmission {
 const admissionsByHistory = new WeakMap<Message[], StreamingAdmission>();
 const attemptKey = (identity: AttemptIdentity) => JSON.stringify([identity.request_id, identity.attempt_id]);
 
+// A saved thinking block stays closed for its active attempt even when paging
+// replaces the transcript. If the index fills, suppress previews for that attempt.
+const thinkingSeals = new WeakMap<ActiveAttempt, { keys: Set<string>; size: number; saturated: boolean }>();
+
+function rememberThinkingSeals(attempt: ActiveAttempt | undefined, rows: MessageInput[]) {
+  if (!attempt) return;
+  const seals = thinkingSeals.get(attempt) ?? { keys: new Set<string>(), size: 0, saturated: false };
+  if (seals.saturated) return;
+  for (const row of rows) {
+    if (row.type !== "thinking" || row.role !== "assistant" || typeof row.seq !== "number" ||
+        !sameAttempt(attempt, readAttemptIdentity(row))) continue;
+    const key = savedStreamingItem(row);
+    if (!key || seals.keys.has(key)) continue;
+    seals.size += key.length;
+    if (seals.keys.size >= 1024 || seals.size > 64 * 1024) {
+      seals.keys.clear();
+      seals.saturated = true;
+      break;
+    }
+    seals.keys.add(key);
+  }
+  if (seals.size) thinkingSeals.set(attempt, seals);
+}
+
 function streamingAdmission(messages: Message[]): StreamingAdmission {
   const cached = admissionsByHistory.get(messages);
   if (cached) return cached;
@@ -736,13 +791,18 @@ function streamingAdmission(messages: Message[]): StreamingAdmission {
     if (message.type === "result") {
       const attempt = readAttemptIdentity(message);
       if (attempt) admission.terminals.add(attemptKey(attempt));
-    } else if (message.role === "assistant" && message.type === "text") {
-      const key = nativeItemKey(message.runtime_metadata);
+    } else if (message.role === "assistant") {
+      const key = savedStreamingItem(message);
       if (key) admission.collectedItems.add(key);
     }
   }
   admissionsByHistory.set(messages, admission);
   return admission;
+}
+
+function savedStreamingItem(message: MessageInput): string | undefined {
+  if (message.type === "text") return nativeItemKey(message.runtime_metadata);
+  if (message.type === "thinking") return thinkingItemKey(message.runtime_metadata, message.tool_input?.thinking_block_id);
 }
 
 function retainStreamingPreviews(state: SessionStore, sessionId: string, keep: (attempt: AttemptIdentity | undefined) => boolean) {
@@ -800,11 +860,12 @@ function shareTranscript(previous: Message[], messages: MessageInput[]): Message
   const sequenced = new Map(previous.filter(row => typeof row.seq === "number").map(row => [row.seq, row]));
   const occurrences = new Set(previous);
   const rows = messages.map(message => {
-    const normalized = normalizeMessage(message);
     // A copied unsequenced notice does not identify the same occurrence,
     // even at the same index. Only its actual retained object can prove that.
     const old = typeof message.seq === "number" ? sequenced.get(message.seq)
       : occurrences.has(message as Message) ? message as Message : undefined;
+    if (old && old === message) return old;
+    const normalized = normalizeMessage(message);
     return old && sameJsonValue(old, normalized) ? old : normalized;
   });
   return rows.length === previous.length && rows.every((row, index) => row === previous[index]) ? previous : rows;
@@ -812,6 +873,8 @@ function shareTranscript(previous: Message[], messages: MessageInput[]): Message
 
 function replaceTranscript(state: SessionStore, sessionId: string, messages: MessageInput[], window: symbol | undefined,
   preserveStreaming: boolean, streamingBasis?: StreamingReadBasis): Partial<SessionStore> {
+  rememberThinkingSeals(state.activeAttempts[sessionId], state.messages[sessionId] ?? []);
+  rememberThinkingSeals(state.activeAttempts[sessionId], messages);
   const root = state.streamingText[sessionId];
   const keepRoot = root && (preserveStreaming ||
     (streamingBasis && streamingFacts.get(root)?.arrival !== streamingBasis.root)) &&
@@ -820,7 +883,7 @@ function replaceTranscript(state: SessionStore, sessionId: string, messages: Mes
   const retainedItems = items && (preserveStreaming || streamingBasis) ? Object.entries(items).filter(([key, item]) =>
     (preserveStreaming || streamingFacts.get(item)?.arrival !== streamingBasis?.native[key]) &&
     !hasTerminalFor(messages, item.runtime_metadata) &&
-    !messages.some((message) => message.type === "text" && nativeItemKey(message.runtime_metadata) === key)) : [];
+    !messages.some((message) => savedStreamingItem(message) === key)) : [];
   return {
     ...settledQuestions(state, sessionId, messages),
     messageWindows: { ...state.messageWindows, [sessionId]: window },
@@ -832,7 +895,7 @@ function replaceTranscript(state: SessionStore, sessionId: string, messages: Mes
   };
 }
 
-function insertMessage(rows: Message[], message: Message): void {
+function insertMessage<T extends MessageInput>(rows: T[], message: T): void {
   const before = typeof message.seq === "number" ? rows.findIndex((row) =>
     typeof row.seq === "number" && row.seq > message.seq!) : -1;
   rows.splice(before < 0 ? rows.length : before, 0, message);
@@ -866,7 +929,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   executionObservations: {},
   setActiveAttempt: (sessionId, attempt) => set((s) => ({
     ...(attempt ? retainStreamingPreviews(s, sessionId, (owner) => sameAttempt(attempt, owner)) : {}),
-    activeAttempts: attempt ? { ...s.activeAttempts, [sessionId]: attempt } : dropKey(s.activeAttempts, sessionId),
+    activeAttempts: attempt ? { ...s.activeAttempts,
+      [sessionId]: sameAttempt(attempt, s.activeAttempts[sessionId]) ? s.activeAttempts[sessionId] : attempt,
+    } : dropKey(s.activeAttempts, sessionId),
     executionObservations: { ...s.executionObservations, [sessionId]: (s.executionObservations[sessionId] ?? 0) + 1 },
   })),
   applyExecutionSnapshot: (sessionId, detail, start) => {
@@ -894,7 +959,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const previews = active && !patch.streamingText && !sameAttempt(attempts[sessionId], active)
         ? retainStreamingPreviews(s, sessionId, (owner) => !owner || sameAttempt(active, owner)) : {};
       applied = true;
-      return { ...patch, ...previews, activeAttempts: active ? { ...attempts, [sessionId]: active } : dropKey(attempts, sessionId) };
+      return { ...patch, ...previews, activeAttempts: active ? { ...attempts,
+        [sessionId]: sameAttempt(active, attempts[sessionId]) ? attempts[sessionId] : active,
+      } : dropKey(attempts, sessionId) };
     });
     return applied;
   },
@@ -1126,16 +1193,24 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   messages: {},
   addMessage: (sessionId, msg) => {
     let consumers = NO_TEXT_CONSUMERS;
+    let added = false;
     set((s) => {
+      if (!validVersionedTool(msg)) return s;
       const current = s.messages[sessionId] || [];
+      if (msg.runtime_metadata?.record && ["tool_use", "tool_result", "tool_patch"].includes(msg.type) &&
+          !consistentVersionedTools(current, msg)) return s;
       if (typeof msg.seq === "number" && current.some((message) => message.seq === msg.seq)) return s;
+      const messages = [...current];
+      const normalized = normalizeMessage(msg);
+      if (msg.type === "result" && !reconcileVersionedAnswers(messages, [normalized])) return s;
+      insertMessage(messages, normalized);
+      rememberThinkingSeals(s.activeAttempts[sessionId], [msg]);
+      added = true;
       if (msg.role === "assistant" && msg.type === "text" && typeof msg.content === "string" && msg.content.length > 0) {
         consumers = textConsumers(sessionId, s.accountGeneration);
       }
-      const messages = [...current];
-      insertMessage(messages, normalizeMessage(msg));
-      const itemKey = nativeItemKey(msg.runtime_metadata);
       const identity = readAttemptIdentity(msg);
+      const itemKey = savedStreamingItem(msg);
       const root = s.streamingText[sessionId];
       // A completed assistant text block supersedes whatever was streaming:
       // drop the buffer in the same update that appends the real message, so
@@ -1153,7 +1228,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           [sessionId]: messages,
         },
         streamingText: streaming,
-        streamingItems: itemKey && msg.type === "text" ? {
+        streamingItems: itemKey ? {
           ...s.streamingItems, [sessionId]: dropKey(s.streamingItems[sessionId] || {}, itemKey),
         } : msg.type === "result" && identity ? { ...s.streamingItems, [sessionId]: Object.fromEntries(
           Object.entries(s.streamingItems[sessionId] || {}).filter(([, item]) => !sameAttempt(item.runtime_metadata, identity)))
@@ -1164,7 +1239,21 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     // is installed. Departure may cancel a receiver during that publication;
     // a newly registered successor must never receive its predecessor's output.
     notifyAcceptedText(consumers);
+    return added;
   },
+  attachToolContext: (sessionId, body, scope) => set((state) => {
+    if (state.accountGeneration !== scope.account || state.messageWindows[sessionId] !== scope.window ||
+        state.connected !== scope.connected || state.dispatchGeneration !== scope.service) return state;
+    const rows = state.messages[sessionId];
+    const index = rows?.findIndex((row) => row.seq === body.seq) ?? -1;
+    if (index < 0) return state;
+    const current = rows[index];
+    const updated = addSavedToolContext(current, body);
+    if (updated === current) return state;
+    const messages = [...rows];
+    messages[index] = updated;
+    return { messages: { ...state.messages, [sessionId]: messages } };
+  }),
   setMessages: (sessionId, msgs) =>
     set((s) => {
       const previous = s.messages[sessionId] || [];
@@ -1180,7 +1269,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   installTranscript: (sessionId, snapshot, streamingBasis) => {
     let applied = false;
     set((s) => {
-      if (snapshot.high < (s.lastAppliedSeq[sessionId] ?? -1)) return s;
+      if (snapshot.high < (s.lastAppliedSeq[sessionId] ?? -1) ||
+          !snapshot.messages.every((row) => validVersionedText(row) && validVersionedTool(row))) return s;
       const previous = s.messages[sessionId] ?? [];
       const oldest = snapshot.oldestSeq;
       const currentOldest = s.oldestSeq[sessionId];
@@ -1192,10 +1282,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         prefix.every((seq, index) => seq === currentOldest + index);
       const retained = previous.filter((message) => typeof message.seq === "number" &&
         (message.seq > snapshot.high || preservePrefix && message.seq < oldest!));
-      const merged = [...retained, ...snapshot.messages];
+      const merged = [...retained, ...mergeSavedToolRows(previous, snapshot.messages)];
       const sequenced = new Map(merged.filter((message) => typeof message.seq === "number").map((message) => [message.seq!, message]));
       const rows = [...sequenced.values()].sort((a, b) => a.seq! - b.seq!);
       rows.push(...snapshot.messages.filter((message) => typeof message.seq !== "number"));
+      if (!reconcileVersionedAnswers(rows) || !consistentVersionedTools(rows)) return s;
       const nextOldest = preservePrefix ? currentOldest : oldest;
       const hasMore = preservePrefix ? Boolean(s.hasMoreMessages[sessionId]) : snapshot.hasMore;
       const equivalentEmpty = !previous.some((message) => typeof message.seq === "number") &&
@@ -1232,6 +1323,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           new Set(msgs.map((message) => message.seq)).size !== msgs.length) {
         result = { state: "failed", error: "Invalid history page sequence." }; return cur;
       }
+      if (!msgs.every((row) => validVersionedText(row) && validVersionedTool(row))) {
+        result = { state: "failed", error: "Invalid versioned record in history page." }; return cur;
+      }
       const page = msgs.filter((message) => message.seq! < basis.beforeSeq).sort((a, b) => a.seq! - b.seq!);
       if (page.length && oldestSeq !== null && oldestSeq !== page[0].seq) {
         result = { state: "failed", error: "History page cursor does not match its rows." }; return cur;
@@ -1242,8 +1336,18 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const previous = cur.messages[sessionId] || [];
       const known = new Set(previous.map((message) => message.seq));
       const fresh = page.filter((message) => !known.has(message.seq));
-      const messages = fresh.length ? [...previous] : previous;
-      fresh.forEach((message) => insertMessage(messages, normalizeMessage(message)));
+      let messages = previous;
+      if (fresh.length) {
+        const merged: MessageInput[] = [...previous];
+        mergeSavedToolRows(previous, fresh).forEach((message) => insertMessage(merged, message));
+        if (!reconcileVersionedAnswers(merged)) {
+          result = { state: "failed", error: "History page contradicts a saved answer." }; return cur;
+        }
+        if (!consistentVersionedTools(merged)) {
+          result = { state: "failed", error: "History page contradicts a saved tool call." }; return cur;
+        }
+        messages = shareTranscript(previous, merged);
+      }
       result = { state: "merged", added: fresh.length };
       return {
       ...settledQuestions(cur, sessionId, fresh),
@@ -1259,7 +1363,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       streamingItems: { ...cur.streamingItems, [sessionId]: Object.fromEntries(
         Object.entries(cur.streamingItems[sessionId] || {}).filter(([key, item]) =>
           !hasTerminalFor(page, item.runtime_metadata) && !page.some((message) =>
-            message.role === "assistant" && message.type === "text" && nativeItemKey(message.runtime_metadata) === key))) },
+            message.role === "assistant" && savedStreamingItem(message) === key))) },
       hasMoreMessages: { ...cur.hasMoreMessages, [sessionId]: hasMore },
     }; });
     return result;
@@ -1271,23 +1375,30 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   // lets the UI paint before it arrives.
   streamingText: {},
   streamingItems: {},
-  appendStreamingText: (sessionId, chunk, metadata) => {
+  appendStreamingText: (sessionId, chunk, metadata, thinkingBlock) => {
     let consumers = NO_TEXT_CONSUMERS;
     set((s) => {
-      const key = nativeItemKey(metadata);
+      const key = thinkingBlock === undefined ? nativeItemKey(metadata) : thinkingItemKey(metadata, thinkingBlock);
+      if (thinkingBlock !== undefined && !key) return s;
       const identity = readAttemptIdentity(metadata);
-      if (identity && !sameAttempt(identity, s.activeAttempts[sessionId])) return s;
+      const active = s.activeAttempts[sessionId];
+      if (identity && !sameAttempt(identity, active)) return s;
+      if (thinkingBlock !== undefined && key && active) {
+        const seals = thinkingSeals.get(active);
+        if (seals?.saturated || seals?.keys.has(key)) return s;
+      }
       const messages = s.messages[sessionId] ?? [];
       if (messages.length && identity) {
         const admission = streamingAdmission(messages);
         if (admission.terminals.has(attemptKey(identity)) || key && admission.collectedItems.has(key)) return s;
       }
-      if (chunk.length > 0) consumers = textConsumers(sessionId, s.accountGeneration);
+      if (chunk.length > 0 && thinkingBlock === undefined) consumers = textConsumers(sessionId, s.accountGeneration);
       if (key && metadata) {
         const previous = s.streamingItems[sessionId]?.[key];
-        const { content, truncated } = streamingPreview(previous, chunk, 16 * 1024);
+        if (thinkingBlock !== undefined && previous && !chunk.startsWith(previous.content)) return s;
+        const { content, truncated } = streamingPreview(thinkingBlock === undefined ? previous : undefined, chunk, 16 * 1024);
         const item = previous && content === previous.content && sameJsonValue(previous.runtime_metadata, metadata)
-          ? previous : { content, runtime_metadata: metadata };
+          ? previous : { content, runtime_metadata: metadata, ...(thinkingBlock !== undefined && { kind: "thinking" as const }) };
         if (!chunk && item === previous) return s;
         streamingFacts.set(item, { truncated, arrival: Symbol() });
         if (item === previous) return s;
@@ -1337,7 +1448,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ? run.steps
         : appendStep(prev?.steps, run.description);
       const updated = { ...prev, ...prune(run), steps };
-      if (run.card_id && prev && ["completed", "failed", "cancelled", "interrupted"].includes(prev.status)) updated.status = prev.status;
+      const record = run.runtime_metadata?.record;
+      if (record?.observation) {
+        updated.status = record.observation.status;
+        updated.stop_reason = record.observation.stop_reason ?? null;
+        Object.assign(updated, record.observation.presentation);
+      } else if (run.card_id && prev && ["completed", "failed", "cancelled", "interrupted"].includes(prev.status)) {
+        updated.status = prev.status;
+      }
       subagentUpdates.set(updated, Symbol());
       return {
         subagents: {

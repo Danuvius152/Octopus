@@ -136,12 +136,12 @@ async def test_live_native_question_replies_on_original_connection(live_product,
     requests, replies = [], []
     receive, write = AppServerDriver._question, HarnessRun.write_question
 
-    def observe_request(driver, frame):
+    def observe_request(driver, frame, request):
         requests.append(frame)
-        return receive(driver, frame)
+        return receive(driver, frame, request)
 
-    async def observe_reply(run, data, ref):
-        await write(run, data, ref)
+    async def observe_reply(run, request, data, ref):
+        await write(run, request, data, ref)
         replies.append((run, ref, json.loads(data)))
 
     # Observe actual decoded server requests and reply calls, without
@@ -210,11 +210,11 @@ async def test_live_unattended_native_question_preserves_partial_effect_and_stop
     replies = []
     write = HarnessRun.write_question
 
-    async def observe_reply(run, data, ref):
+    async def observe_reply(run, request, data, ref):
         proc = run._process
         writer = proc.stdin if proc is not None else None
         if writer is None:
-            await write(run, data, ref)
+            await write(run, request, data, ref)
             return
         pipe_write = writer.write
 
@@ -225,7 +225,7 @@ async def test_live_unattended_native_question_preserves_partial_effect_and_stop
 
         with monkeypatch.context() as patch:
             patch.setattr(writer, "write", observe_write)
-            await write(run, data, ref)
+            await write(run, request, data, ref)
 
     monkeypatch.setattr(HarnessRun, "write_question", observe_reply)
     monkeypatch.setitem(codex_app_server._REQUIRED_FEATURES, "features.default_mode_request_user_input", True)
@@ -347,9 +347,14 @@ async def test_live_nested_wait_followup_keeps_one_root_and_collected_rounds(liv
     await assert_retired(receipt)
     result = await database.read_session_result(session.id, receipt.request_id)
     assert "NATIVE_ROOT=899" in result.reply_text(), result
-    assert all(row["runtime_metadata"]["native"]["thread_id"] == session.claude_session_id
-               for row in await database.load_messages(session.id) if row["seq"] in result.message_seqs)
     rows = await database.load_messages(session.id)
+    selected = [row for row in rows if row["seq"] in result.message_seqs]
+    assert selected and tuple(row["seq"] for row in selected) == result.message_seqs
+    for row in selected:
+        source = row["runtime_metadata"]["record"]["source"]
+        assert source["kind"] == "codex" and source["phase"] == "final_answer"
+        assert source["thread_id"] == source["root_thread_id"] == session.claude_session_id
+        assert source.get("parent_thread_id") is None
     cards = {row["tool_input"]["card_id"]: row["tool_input"] for row in rows if row["type"] == "native_subagent"}
     assert len(cards) == 3 and all(card["status"] == "completed" for card in cards.values()), cards
     assert len({card["native_thread_id"] for card in cards.values()}) == 2

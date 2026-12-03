@@ -4,6 +4,8 @@ import json
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from server.jsonl_parser import (
     _consolidate_messages,
     _convert_line,
@@ -25,6 +27,31 @@ def _make_line(type_: str, role: str, content, session_id: str = "sess-1", **ext
         **extra,
     }
     return json.dumps(data)
+
+
+@pytest.mark.parametrize("reverse_starts", [False, True])
+def test_jsonl_keeps_an_unattributed_result_with_multiple_possible_starts(reverse_starts):
+    metadata = {"request_id": "request", "attempt_id": "attempt", "tool_call_id": "call"}
+    starts = [{"type": "tool_use", "id": "raw", "name": "Read"}, {"type": "tool_use", "name": "Read"}]
+    if reverse_starts:
+        starts.reverse()
+    result = {"type": "tool_result", "content": "Keep this answer"}
+    messages = parse_jsonl_lines([
+        _make_line("assistant", "assistant", starts, octopusRuntime=metadata),
+        _make_line("user", "user", [result], octopusRuntime=metadata),
+    ]).messages
+    assert [(msg.type, msg.content) for msg in messages] == [
+        ("tool_use", None), ("tool_use", None), ("tool_result", "Keep this answer"),
+    ]
+
+
+def test_jsonl_folds_a_paired_result_into_its_only_start_without_raw_id():
+    metadata = {"request_id": "request", "attempt_id": "attempt", "tool_call_id": "call"}
+    messages = parse_jsonl_lines([
+        _make_line("assistant", "assistant", [{"type": "tool_use", "name": "Read"}], octopusRuntime=metadata),
+        _make_line("user", "user", [{"type": "tool_result", "content": "Known answer"}], octopusRuntime=metadata),
+    ]).messages
+    assert [(msg.type, msg.content) for msg in messages] == [("tool_use", "Known answer")]
 
 
 class TestConvertLine:

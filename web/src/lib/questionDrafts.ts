@@ -2,21 +2,26 @@ import { useSessionStore, type PendingQuestion } from "../stores/sessionStore";
 import { accountFetch } from "./accountFetch";
 import { classifySubmission, readSubmission, type SubmissionReply } from "./submission";
 import type { PendingAttachment } from "../hooks/useDraftAttachments";
+import { formContent, type AcpFormAnswer, type AcpFormDraft } from "./acpForms";
 
 export interface AnswerPayload {
   selected?: string[];
   text?: string;
 }
 
+export type QuestionAnswerPayload = AnswerPayload[] | AcpFormAnswer;
+
 export interface QuestionDraft {
   sessionId: string;
   accountGeneration: number;
   question: PendingQuestion;
   answers: AnswerPayload[];
+  formValues?: AcpFormDraft;
   transmission?: {
     kind: "answer" | "continuation";
     id: string;
     answers: AnswerPayload[];
+    formValues?: AcpFormDraft;
     state: "pending" | "unknown" | "rejected" | "readonly";
     content?: string;
     attachments?: PendingAttachment[];
@@ -70,7 +75,7 @@ export function finishQuestionTransmission(key: string, id: string, reply?: Subm
           text: draft.transmission.content ?? questionDraftText(draft), attachments: draft.transmission.attachments });
       }
       // A receipt confirms only the exact submitted snapshot, not later edits.
-      if (draft.answers === draft.transmission.answers) delete drafts[key];
+      if (draft.answers === draft.transmission.answers && draft.formValues === draft.transmission.formValues) delete drafts[key];
       else drafts[key] = { ...draft, transmission: undefined };
     } else drafts[key] = { ...draft, transmission: { ...draft.transmission,
       state: outcome === "unknown" ? "unknown" : outcome === "readonly" ? "readonly" : "rejected",
@@ -89,7 +94,8 @@ export function observeQuestionResolution(key: string, raw: unknown): boolean {
     || !["answered", "expired", "closed"].includes(String(resolution.disposition))) return false;
   const transmission = draft.transmission;
   if (transmission?.kind === "answer" && transmission.state !== "rejected") {
-    if (resolution.disposition === "answered" && resolution.client_command_id === transmission.id) {
+    if ((resolution.disposition === "answered" || resolution.form_answer != null)
+      && resolution.client_command_id === transmission.id) {
       finishQuestionTransmission(key, transmission.id, { accepted: true });
     } else if (resolution.disposition !== "answered" || typeof resolution.client_command_id === "string") {
       finishQuestionTransmission(key, transmission.id, { accepted: false,
@@ -130,6 +136,10 @@ export function discardQuestionDraft(key: string): void {
 }
 
 export function questionDraftText(draft: QuestionDraft): string {
+  if (draft.question.form && draft.formValues) {
+    const body = formContent(draft.question.form, draft.formValues) ?? draft.formValues;
+    return draft.question.form.message + "\n\n" + JSON.stringify(body, null, 2);
+  }
   return "Continuing a closed question (new message):\n\n" + draft.question.questions.map((question, index) => {
     const answer = draft.answers[index];
     return `Q: ${question.question}\nA: ${answer?.text || answer?.selected?.join(", ") || "(unanswered)"}`;

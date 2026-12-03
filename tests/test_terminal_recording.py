@@ -54,6 +54,41 @@ async def test_terminal_ack_also_confirms_the_recoverable_input(database):
     assert (await database.load_messages("s"))[0]["tool_input"] == recovery
 
 
+@pytest.mark.parametrize("conflict", [{"session_id": "other"}, {"message_id": "other"}], ids=["session", "message"])
+async def test_retry_of_terminal_with_promoted_body_confirms_only_its_original_sources(database, conflict):
+    scope = {"request_id": "request", "attempt_id": "attempt"}
+    source = {"kind": "claude", "session_id": "native", "message_id": "original"}
+    root = {**scope, "record": {"version": 1, "source": source}}
+    body = {**root, "record": {**root["record"], "text_purpose": "progress"}}
+    await database.append_message("s", 0, "assistant", "text", "Saved answer", runtime_metadata=body)
+    proposal = terminal(seq=1, runtime_metadata=root, tool_input={"attempt_context": scope},
+        content={"kind": "outcome", "request_id": "request", "status": "success", "final_answer": {
+            "version": 1, "source": source, "attempt_id": "attempt", "message_seqs": [0],
+        }})
+    wrong_body = {**body, "record": {**body["record"], "source": {**source, **conflict}}}
+    with pytest.raises(ValueError, match="conflict"):
+        await database.record_terminal(**proposal, answer_promotions={0: wrong_body})
+    assert await database.count_messages("s") == 1
+    async with database.transaction() as tx:
+        await tx.execute("UPDATE messages SET runtime_metadata=? WHERE session_id='s' AND seq=0",
+                         (json.dumps(wrong_body),))
+    with pytest.raises(ValueError, match="conflict"):
+        await database.record_terminal(**proposal, answer_promotions={0: wrong_body})
+    stored, = await database.load_messages("s")
+    assert stored["runtime_metadata"] == wrong_body
+    async with database.transaction() as tx:
+        await tx.execute("UPDATE messages SET runtime_metadata=? WHERE session_id='s' AND seq=0", (json.dumps(body),))
+    await database.record_terminal(**proposal, answer_promotions={0: body})
+    # Observe after a lost receipt, then try to substitute or omit the source.
+    receipt = await database.record_terminal(**proposal, answer_promotions={0: body})
+    assert receipt.answer_promotions == (0,)
+    for promotions in (None, {0: wrong_body}):
+        with pytest.raises(ValueError, match="conflict"):
+            await database.record_terminal(**proposal, answer_promotions=promotions)
+    saved = await database.read_session_result("s", "request")
+    assert saved.missing is None and saved.reply_text() == "Saved answer"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("committed", [False, True])
 async def test_uncertain_terminal_commit_exits_and_restart_keeps_one_outcome(tmp_path, committed):

@@ -6,6 +6,7 @@ import json
 import pytest
 
 from server.config import settings
+from server.runtime_records import CodexAnswerSource
 from tests.native_app_server import ROOT, inject, item, start_output, terminal, until
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
@@ -16,17 +17,16 @@ from tests.session_runtime import wait_dispatch_idle
 async def test_repeated_native_reconnect_activity_can_finish_in_the_original_attempt(native_runtime, tmp_path, monkeypatch, info, scope):
     from tests.native_app_server import child_end, child_start
     manager, database, session, _, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", 3)
     receipt = await start_output(native_runtime)
     if scope == "child":
         inject(tmp_path, child_start())
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .2)
     error = {"message": "The selected model is at capacity. Reconnecting..."}
     if info:
         error["codexErrorInfo"] = info
-    for _ in range(12):
+    for _ in range(18):
         inject(tmp_path, {"method": "error", "params": {
             "threadId": ROOT if scope == "root" else "child", "turnId": "turn-1" if scope == "root" else "child-turn",
             "willRetry": True, "error": error}})
@@ -72,7 +72,8 @@ async def test_transient_root_failure_continues_only_after_the_original_writer_r
     assert len({entry["attempt_id"] for entry in saved["native_inputs"]}) == 2
     assert all(entry["state"] == "accepted" for entry in saved["native_inputs"])
     assert len([event for event in events if event.get("type") == "result"]) == 1
-    assert result.outcome.final_answer.turn_id == "turn-2"
+    source = result.outcome.final_answer.source
+    assert isinstance(source, CodexAnswerSource) and source.root_turn_id == "turn-2"
 
 
 @pytest.mark.parametrize("message", [
@@ -301,10 +302,9 @@ async def test_unknown_input_cannot_use_an_old_thread_to_authorize_continuation(
 
 async def test_a_single_retry_notice_does_not_disable_idle_timeout(native_runtime, tmp_path, monkeypatch):
     manager, database, session, _, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     receipt = await start_output(native_runtime)
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .1)
     inject(tmp_path, {"method": "error", "params": {
         "threadId": ROOT, "turnId": "turn-1", "willRetry": True, "error": {"message": "Reconnecting..."}}})
     await wait_dispatch_idle(manager, session.id)
@@ -348,11 +348,10 @@ async def test_stop_while_the_failed_writer_is_retiring_prevents_continuation(na
 
 async def test_native_activity_cannot_extend_the_overall_logical_deadline(native_runtime, tmp_path, monkeypatch):
     manager, database, session, _, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", .8)
     receipt = await start_output(native_runtime)
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .2)
     for _ in range(24):
         inject(tmp_path, {"method": "error", "params": {
             "threadId": ROOT, "turnId": "turn-1", "willRetry": True, "error": {"message": "Reconnecting..."}}})
@@ -360,6 +359,7 @@ async def test_native_activity_cannot_extend_the_overall_logical_deadline(native
     await wait_dispatch_idle(manager, session.id)
     result = await database.read_session_result(session.id, receipt["request_id"])
     assert result.outcome.status == "failed" and result.outcome.code == "turn_timeout"
+    assert "0.8s maximum duration" in result.outcome.message
     assert len(starts) == 1
 
 
@@ -398,7 +398,7 @@ async def test_overall_deadline_in_backoff_survives_blocked_notifications(native
 @pytest.mark.parametrize("info", ["unauthorized", "usageLimitExceeded", "rateLimitExceeded"])
 async def test_nonrecoverable_provider_fact_in_the_idle_tail_prevents_continuation(native_runtime, tmp_path, monkeypatch, info):
     manager, database, session, mode, starts, events = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
     mode[0] = "control_stop_tail"
     receipt = await manager.start_message(session.id, "Retain the original effects")
@@ -407,7 +407,6 @@ async def test_nonrecoverable_provider_fact_in_the_idle_tail_prevents_continuati
     failure["params"]["turn"]["error"] = {"codexErrorInfo": info, "message": "Provider refused this request"}
     (tmp_path / "native-stop-tail.json").write_text(json.dumps([failure]))
     mode[0] = "normal"  # A mistaken continuation would succeed and hide the refusal.
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .1)
     inject(tmp_path, item(ROOT, "turn-1", "prefix", "Known effect before idle"))
     completion = await asyncio.wait_for(receipt.wait(), 4)
     assert completion.outcome.status == "failed" and completion.outcome.code == "turn_timeout"
@@ -425,22 +424,30 @@ async def test_nonrecoverable_provider_fact_in_the_idle_tail_prevents_continuati
 async def test_preparation_quota_failure_preserves_classification_before_transient_words(native_runtime, tmp_path, monkeypatch, message, info, expected_code, expire_idle):
     import os
     import sys
+    import time
+    from types import SimpleNamespace
 
     from server.harness import HarnessRun, codex_app_server
+    from server.harness import run as run_module
+    from server.sessions import owner_runtime, runtime_types
     from tests.test_session_manager import _bind_credential
 
     manager, database, session, _, starts, _ = native_runtime
     credential = await _bind_credential(manager, "codex")
     await manager.update_session_configuration(session.id, {"expected_backend": session.backend, "expected_configuration_version": session.configuration_version, "credential_id": credential}, session.user_id)
     starts.clear()
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10 if expire_idle else 0)
     monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
     if expire_idle:
+        clock = SimpleNamespace(offset=0.0, time=time.time)
+        clock.monotonic = lambda: time.monotonic() + clock.offset
+        for module in (owner_runtime, runtime_types, run_module):
+            monkeypatch.setattr(module, "time", clock)
         retire = HarnessRun.retire
+
         def expired_close(run, reason=None):
-            # Apply the short budget at the refusal's real admission closure;
-            # do not spend it on process startup or replace the cleanup owner.
-            monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .001)
+            # Move the captured attempt clock past its limit at the original refusal.
+            clock.offset = 12
             return retire(run, reason)
         monkeypatch.setattr(HarnessRun, "retire", expired_close)
     error = {"code": -32603, "message": message, **({"data": {"codexErrorInfo": info}} if info else {})}

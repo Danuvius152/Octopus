@@ -15,7 +15,7 @@ from server.harness.launch_limits import LaunchConfigurationError, validate_laun
 from server.harness.profile import McpServerEntry
 from server.harness.registry import _REGISTRY
 from server.session_manager import session_manager
-from tests.harness_profiles import native_submission
+from tests.harness_profiles import native_submission, process_profile
 from tests.test_agent_credential_bindings import bindings as bindings
 
 
@@ -85,7 +85,9 @@ async def test_changed_subagents_replace_held_process_and_deliver_new_configurat
     def render(ctx):
         return [sys.executable, str(model), json.dumps({"subagents": ctx.subagents})], {"cwd": ctx.working_dir}
 
-    monkeypatch.setitem(_REGISTRY, "claude-code", Harness(replace(profile, build_turn_argv=render, activity_observer=None)))
+    monkeypatch.setitem(_REGISTRY, "claude-code", Harness(process_profile(
+        profile, build_turn_argv=render, activity_observer=None,
+    )))
     agent = await client.post("/api/agents", headers=headers, json={"name": "Configuration", "backend": "claude-code"})
     agent_id = agent.json()["id"]
     created = await client.post("/api/sessions", headers=headers, json={"agent_id": agent_id})

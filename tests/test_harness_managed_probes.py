@@ -19,13 +19,14 @@ from server.harness import (
     OneShotContext,
     get_harness,
 )
+from server.harness import harness as harness_module
 from server.harness.model_settings import ModelOption, ModelSettings
 from server.harness.private_settings import PrivateSettings
 from server.harness.profile import PARSER_TEXT, PreparedOneshot
 from server.process_groups import group_exists
 
 
-async def _probe_catalog(credential, working_dir, model, run_probe):
+async def _read_probe_catalog(run_probe):
     async def read(process):
         out, _ = await process.communicate()
         return out.decode().strip()
@@ -34,8 +35,12 @@ async def _probe_catalog(credential, working_dir, model, run_probe):
     return ModelSettings(models=[ModelOption(offered, offered, service_tier_support="unsupported")])
 
 
+async def _probe_catalog(credential, working_dir, model, run_probe, authorize):
+    return await _read_probe_catalog(run_probe)
+
+
 def discovery_harness(*, shared=False):
-    identity = (lambda _: "fixture-runtime") if shared else None
+    identity = (lambda _, *, executable=None: "fixture-runtime") if shared else None
     return Harness(replace(get_harness("codex").profile, discover_model_settings=_probe_catalog,
                            model_discovery_identity=identity))
 
@@ -62,7 +67,7 @@ async def test_explicit_refresh_prevents_older_authority_from_refilling_discover
     release = asyncio.Event()
     count = 0
 
-    async def discover(credential, working_dir, model, run_probe):
+    async def discover(credential, working_dir, model, run_probe, authorize):
         nonlocal count
         count += 1
         effort = "high"
@@ -85,6 +90,170 @@ async def test_explicit_refresh_prevents_older_authority_from_refilling_discover
     cached = await harness.discover_model_settings(scope="workspace", flight_authority="reader")
     assert cached.reasoning_efforts == ["high"]
     assert count == 2
+
+
+async def test_antigravity_complete_refusal_supersedes_earlier_acp_launch_even_when_requested_first():
+    entered, release = asyncio.Event(), asyncio.Event()
+    probes = 0
+
+    async def discover(credential, working_dir, model, run_probe, authorize):
+        nonlocal probes
+        probes += 1
+        refused = probes == 1
+
+        async def collect(process):
+            assert await process.wait() == 0
+            return ModelSettings(
+                models=[ModelOption("host", "Host"), ModelOption("target", "Target")],
+                models_verified=True, selected_model_verified=not refused,
+                default_model="host", default_reasoning_effort="low",
+                catalog_error="Antigravity could not verify the selected model." if refused else None,
+            )
+
+        return await run_probe([sys.executable, "-c", "pass"], {}, collect, interactive=True)
+
+    async def wait_for_authorization():
+        entered.set()
+        await release.wait()
+
+    async def authorize():
+        return None
+
+    profile = replace(get_harness("antigravity-cli").profile, discover_model_settings=discover,
+                      model_discovery_identity=lambda _, *, executable=None: "host-revision")
+    harness = Harness(profile)
+    query = {"scope": "workspace", "model": "target"}
+    pending = asyncio.create_task(harness.discover_model_settings(
+        **query, refresh=True, flight_authority="directory", authorize_spawn=wait_for_authorization,
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        approved = await harness.discover_model_settings(
+            **query, refresh=True, flight_authority="draft", authorize_spawn=authorize,
+        )
+        assert approved.check_current().selected_model_verified is True
+    finally:
+        release.set()
+        refused = await pending
+    assert refused.check_current().selected_model_verified is False
+    with pytest.raises(HarnessOneshotError, match="model directory changed"):
+        approved.check_current()
+    saved = await harness.discover_model_settings(**query, cached_only=True)
+    assert saved.check_current().selected_model_verified is False
+    assert probes == 2
+
+
+async def test_antigravity_complete_refusal_stays_current_when_newer_refresh_only_returns_candidates():
+    entered, release = asyncio.Event(), asyncio.Event()
+    probes = 0
+
+    async def discover(credential, working_dir, model, run_probe, authorize):
+        nonlocal probes
+        probes += 1
+        offered = [ModelOption("host", "Host"), ModelOption("target", "Target")]
+        if probes == 3:
+            return ModelSettings(models=offered, models_verified=False, catalog_error="Host login unavailable")
+        refused = probes == 2
+        if refused:
+            entered.set()
+            await release.wait()
+        return ModelSettings(
+            models=offered, models_verified=True, selected_model_verified=not refused,
+            default_model="host", default_reasoning_effort="low",
+            catalog_error="Antigravity could not verify the selected model." if refused else None,
+        )
+
+    profile = replace(get_harness("antigravity-cli").profile, discover_model_settings=discover)
+    harness = Harness(profile)
+    query = {"scope": "workspace", "model": "target"}
+    approved = (await harness.discover_model_settings(**query)).check_current()
+    assert approved.selected_model_verified is True
+    pending = asyncio.create_task(harness.discover_model_settings(**query, refresh=True, flight_authority="directory"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        candidates = await harness.discover_model_settings(**query, refresh=True, flight_authority="draft")
+        assert candidates.check_current().models_verified is False
+    finally:
+        release.set()
+        refused = await pending
+    assert refused.check_current().selected_model_verified is False
+    with pytest.raises(HarnessOneshotError, match="model directory changed"):
+        approved.check_current()
+    saved = await harness.discover_model_settings(**query, cached_only=True)
+    assert saved.check_current().selected_model_verified is False
+    assert probes == 3
+
+
+async def test_antigravity_late_probe_cannot_republish_a_rejection_evicted_from_the_directory():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    target_requests = 0
+
+    async def discover(credential, working_dir, model, run_probe, authorize):
+        nonlocal target_requests
+        verified = True
+        if model == "target":
+            target_requests += 1
+            verified = target_requests == 1
+            if verified:
+                entered.set()
+                await release.wait()
+        return ModelSettings(
+            models=[ModelOption("fixture", "Fixture")], default_model="fixture",
+            default_reasoning_effort="low", models_verified=True, selected_model_verified=verified,
+            catalog_error=None if verified else "Antigravity could not verify the selected model.",
+        )
+
+    profile = replace(get_harness("antigravity-cli").profile, discover_model_settings=discover)
+    harness = Harness(profile)
+    old = asyncio.create_task(harness.discover_model_settings(scope="workspace", model="target", flight_authority="first"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        result = await harness.discover_model_settings(scope="workspace", model="target", flight_authority="second")
+        assert result.selected_model_verified is False
+        for index in range(harness_module._MODEL_CACHE_SIZE):
+            await harness.discover_model_settings(scope="workspace", model=f"other-{index}")
+    finally:
+        release.set()
+    delayed = await old
+    with pytest.raises(HarnessOneshotError, match="model directory changed"):
+        delayed.check_current()
+    latest = await harness.discover_model_settings(scope="workspace", model="target")
+    assert latest.selected_model_verified is False
+    assert target_requests == 3
+
+
+async def test_antigravity_probe_cannot_republish_old_host_defaults_after_other_scope_eviction():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def discover(credential, working_dir, model, run_probe, authorize, *, defaults_only=False):
+        effort = "high"
+        if model == "old-target":
+            effort = "low"
+            entered.set()
+            await release.wait()
+        return ModelSettings(
+            models=[ModelOption("fixture", "Fixture")], default_model="fixture",
+            default_reasoning_effort=effort, models_verified=True, selected_model_verified=True,
+        )
+
+    profile = replace(get_harness("antigravity-cli").profile, discover_model_settings=discover)
+    harness = Harness(profile)
+    old = asyncio.create_task(harness.discover_model_settings(scope="workspace", model="old-target"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        newer = await harness.discover_model_settings(scope="workspace", model="new-target")
+        assert newer.default_reasoning_effort == "high"
+        for index in range(harness_module._MODEL_CACHE_SIZE):
+            await harness.discover_model_settings(scope=f"other-{index}", model="new-target")
+    finally:
+        release.set()
+    delayed = await old
+    with pytest.raises(HarnessOneshotError, match="native model defaults changed"):
+        delayed.check_current()
+    resume = await harness.discover_model_settings(scope="workspace", model="", native_defaults_only=True)
+    assert resume.native_evidence is not None and resume.native_evidence.defaults.reasoning_effort == "high"
 
 
 @pytest.mark.parametrize("invalidate", ["cancel", "shutdown"])
@@ -383,7 +552,7 @@ async def test_headless_recipe_is_checked_at_final_spawn_and_classified_after_re
         return launch.environment["RECIPE"] == "approved"
 
     async def prepare(ctx, probe):
-        await _probe_catalog(ctx.credential, ctx.working_dir, ctx.model, probe)
+        await _read_probe_catalog(probe)
         return PreparedOneshot(verify)
 
     def build(ctx, prepared):

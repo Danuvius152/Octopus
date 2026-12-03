@@ -143,6 +143,7 @@ class BgTaskRecord:
     knowledge_context: str | None = None
     delivery_disposition: Literal["stopped", "unknown"] | None = None
     delivery_error: str | None = None
+    _return_attempt_id: str | None = None
 
 
 def _now_iso() -> str:
@@ -230,11 +231,21 @@ class _StartingTask:
     stop_reason: str | None = None
     running: _RunningTask | None = None
     owner: asyncio.Task[Any] | None = None
+    preflight_waiter: asyncio.Task[Any] | None = None
     cleanup: asyncio.Task[None] | None = None
     terminal_fields: dict[str, Any] | None = None
     # The caller can continue unrelated work after start_task returns/raises.
     # Retirement joins only registration or compensation handoff, not its life.
     handoff: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+
+    def cancel_preflight_wait(self) -> None:
+        # Cancellation is safe only before the launch coroutine enters OS creation.
+        if self.preflight_waiter is not None:
+            self.preflight_waiter.cancel()
+
+    def request_stop(self, reason: str) -> None:
+        self.stop_reason = self.stop_reason or reason
+        self.cancel_preflight_wait()
 
 
 class BgTaskManager:
@@ -301,7 +312,7 @@ class BgTaskManager:
         self._shutting_down = True
         current = asyncio.current_task()
         for item in self._starting.values():
-            item.stop_reason = item.stop_reason or "server_shutdown"
+            item.request_stop("server_shutdown")
             # Once spawned, registration may already be committing its row.
             # Signal that captured process and join the registration owner;
             # cancelling the writer here would make its acknowledgement unknown.
@@ -421,6 +432,7 @@ class BgTaskManager:
         task_id = _short_id()
         started_at = _now_iso()
         started_monotonic = time.monotonic()
+        deadline = started_monotonic + limits.timeout_seconds
         record = BgTaskRecord(
             id=task_id,
             session_id=session_id,
@@ -438,6 +450,7 @@ class BgTaskManager:
             timeout_seconds=limits.timeout_seconds,
             work_id=work_id,
             knowledge_context=encode(owned_context),
+            _return_attempt_id=owned_context.return_binding.attempt_id,
         )
         if session_mgr is not None:
             assert parent_session is not None
@@ -507,9 +520,27 @@ class BgTaskManager:
         # (pipes, redirects, &&) — same trust model as the SDK's Bash
         # tool. working_dir confines blast radius the same way.
         async def spawn_process() -> asyncio.subprocess.Process | None:
+            if self._shutting_down or reservation.stop_reason:
+                return None
+            if session_mgr is not None:
+                reservation.preflight_waiter = asyncio.current_task()
+                try:
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                        await session_mgr.await_session_deletion_preflight(session_id)
+                except TimeoutError:
+                    # Work may have closed before its BG cancellation arrived.
+                    # Use the same admission checks when the wait uses up the budget.
+                    pass
+                except asyncio.CancelledError:
+                    return None
+                finally:
+                    reservation.preflight_waiter = None
             if session_id in self._closed_sessions or not work_is_open(work_id):
                 reservation.stop_reason = reservation.stop_reason or "work_cancelled"
             if self._shutting_down or reservation.stop_reason:
+                return None
+            if time.monotonic() >= deadline:
+                reservation.stop_reason = "total_timeout"
                 return None
             return await asyncio.create_subprocess_exec(
                 "/bin/sh",
@@ -528,6 +559,7 @@ class BgTaskManager:
         except asyncio.CancelledError:
             # Cancellation only withdraws this observer. Original compensation
             # owns the pending spawn, group, pipes and terminal commit.
+            reservation.cancel_preflight_wait()
             compensate_start(spawn)
             raise
         except Exception as e:
@@ -536,6 +568,8 @@ class BgTaskManager:
 
         if proc is None:
             await await_owned_task(compensate_start(spawn))
+            if reservation.stop_reason == "total_timeout":
+                raise BgTaskError("Background task total timeout elapsed before process launch")
             raise BgTaskError("Background task admission closed before process launch")
 
         creation = replace(record)
@@ -567,7 +601,7 @@ class BgTaskManager:
         """Initiate/join cancellation of an original startup or running task."""
         starting = self._starting.get(task_id)
         if starting is not None:
-            starting.stop_reason = starting.stop_reason or "user_cancel"
+            starting.request_stop("user_cancel")
             if starting.running is not None:
                 await self._terminate_proc(starting.running, reason="user_cancel")
             owner = starting.owner
@@ -605,7 +639,7 @@ class BgTaskManager:
         self, starting: list[_StartingTask], running: list[_RunningTask],
     ) -> None:
         for item in starting:
-            item.stop_reason = item.stop_reason or "work_cancelled"
+            item.request_stop("work_cancelled")
         # A cancelled request may have handed its not-yet-returned process to
         # compensating cleanup. Keep that exact reservation until handoff ends.
         await asyncio.gather(*(asyncio.shield(item.handoff) for item in starting))

@@ -9,12 +9,697 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { useLayoutEffect, useRef } from "react";
 
 import fileChange from "../../../tests/fixtures/codex-file-change-result.json";
 import { MessageBubble } from "./MessageBubble";
 import { useSessionStore } from "../stores/sessionStore";
+import agyOutcomes from "../lib/agyAnswerOutcomeReplay.json";
+import { applyTranscript } from "../lib/transcript";
+import { nativeChatMessages } from "../lib/nativeOutput";
 
 afterEach(cleanup);
+
+it.each([
+  ["bg", "bg:task-id", "[bg-task-result]\nBackground result"],
+  ["delegation", "agent-terminal:work-id", "[agent-reply:Vera delegation=child-id]\nReview result"],
+] as const)("reads the original %s receipt while the parent settles and after reload", async (source, deliveryId, content) => {
+  const sessionId = "managed-return-session";
+  const clientId = source + ":" + deliveryId;
+  const requestId = "input-request-id";
+  let state = "running";
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+    session_id: sessionId, client_request_id: clientId, request_id: requestId, operation: "message", accepted: true,
+    execution: { state, delivery_state: "confirmed", execution_owner_request_id: "parent-id" },
+  }));
+  const message = { role: "user" as const, type: "text", content, seq: 4,
+    tool_input: { request_context: { source, request_id: requestId, delivery_id: deliveryId, return_client_id: clientId } } };
+  const card = <MessageBubble sessionId={sessionId} message={message} />;
+  try {
+    const view = render(card);
+    expect(await view.findByText("Native input accepted · awaiting parent turn")).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/submissions/${encodeURIComponent(clientId)}`), expect.anything());
+
+    state = "done";
+    act(() => useSessionStore.setState({ dispatchStates: { [sessionId]: {
+      generation: "runtime", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [],
+    } } }));
+    expect(await view.findByText("Native input accepted · parent turn settled")).toBeInTheDocument();
+    view.unmount();
+
+    const restored = render(card);
+    expect(await restored.findByText("Native input accepted · parent turn settled")).toBeInTheDocument();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("shows a recovered standalone return with unknown execution after reload", async () => {
+  const sessionId = "recovered-session";
+  const requestId = "original-background-result";
+  const clientId = "bg:bg:task";
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+    session_id: sessionId, client_request_id: clientId, request_id: requestId, operation: "message", accepted: true,
+    execution: { state: "unknown", delivery_state: "none", execution_owner_request_id: requestId },
+  }));
+  const card = <MessageBubble sessionId={sessionId} message={{
+    role: "user", type: "text", seq: 0, content: "[bg-task-result]\nOriginal output",
+    tool_input: { request_context: { source: "bg", request_id: requestId, return_client_id: clientId } },
+  }} />;
+  try {
+    const initial = render(card);
+    expect(await initial.findByText("Return execution unconfirmed")).toBeInTheDocument();
+    initial.unmount();
+    expect(await render(card).findByText("Return execution unconfirmed")).toBeInTheDocument();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each([
+  ["unknown", "confirmed", "Native input accepted · parent turn unconfirmed"],
+  ["done", "confirmed", "Native input accepted · parent turn settled"],
+  ["unknown", "unknown", "Native delivery unconfirmed"],
+])("uses copied return evidence (%s, %s) without querying the fork", (state, deliveryState, label) => {
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  const fetch = vi.spyOn(globalThis, "fetch");
+  try {
+    const view = render(<MessageBubble sessionId="forked-session" message={{
+      role: "user", type: "text", seq: 0, content: "[bg-task-result]\nOriginal output",
+      tool_input: { request_context: {
+        source: "bg", request_id: "original-background-result",
+        copied_return: { state, delivery_state: deliveryState },
+      } },
+    }} />);
+    expect(view.getByText(label)).toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each(["first", "later"] as const)("loads the %s compaction preview by its saved sequence", async (position) => {
+  const sessionId = "saved-compaction";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root",
+      connection_generation: "generation" },
+  } };
+  const base = { role: "system" as const, type: "native_compaction", runtime_metadata };
+  const content = { mode: "update", compaction_id: "compact", during_resume: false, status: "completed" };
+  const seq = position === "first" ? 1 : 8;
+  const ref = `/api/sessions/${sessionId}/messages/${seq}`;
+  const preview = { ...base, seq, body_state: "preview" as const, detail_ref: ref,
+    content: { ...content, summary: [{ type: "text", text: "Retained summary available" }] } };
+  const first = position === "first" ? preview : { ...base, seq: 1,
+    content: { ...content, summary: [{ type: "text", text: "Previous summary" }] } };
+  const latest = { ...base, seq: 9, content: { ...content, mode: "append", block: { type: "text", text: "Later append" } } };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: position === "first" ? [latest] : [preview, latest],
+    oldest_loaded_seq: position === "first" ? 9 : 8, has_more_messages: true, next_message_seq: 10 });
+  const store = useSessionStore.getState();
+  store.prependMessages(sessionId, [first], 1, false, {
+    window: store.messageWindows[sessionId], beforeSeq: position === "first" ? 9 : 8,
+  });
+  const fullText = "Saved summary beyond the preview. ".repeat(1000);
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    ...base, seq, content: { ...content, summary: [{ type: "text", text: fullText }] },
+  }));
+  try {
+    const [message] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+    expect(message.seq).toBe(1);
+    const view = render(<MessageBubble sessionId={sessionId} message={message} />);
+    fireEvent.click(view.getByText("Context compaction completed"));
+    fireEvent.click(view.getByRole("button", { name: `View full saved compaction at message ${seq}` }));
+    const body = await view.findByText(fullText.trim());
+    expect(body.nextElementSibling).toHaveTextContent("Later append");
+    expect(view.queryByText("Previous summary")).toBeNull();
+    expect(fetch).toHaveBeenCalledWith(`${ref}?view=browser`, expect.anything());
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("keeps compaction status unknown on an append-only page", () => {
+  const sessionId = "compaction-append-page";
+  applyTranscript(sessionId, { messages: [{
+    role: "system", type: "native_compaction", seq: 2,
+    runtime_metadata: { request_id: "r", attempt_id: "a", record: {
+      version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root" },
+    } },
+    content: { compaction_id: "compaction", during_resume: false, mode: "append", block: { type: "text", text: "Tail only" } },
+  }], oldest_loaded_seq: 2, has_more_messages: true, next_message_seq: 3 });
+  const [message] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  const view = render(<MessageBubble sessionId={sessionId} message={message} />);
+  expect(view.getByText("Context compaction")).toBeInTheDocument();
+  expect(view.queryByText("Compacting context")).toBeNull();
+});
+
+it("hides saved compaction detail on the first commit of a replacement message window", async () => {
+  const sessionId = "compaction-window";
+  const detail_ref = `/api/sessions/${sessionId}/messages/1`;
+  const record = {
+    role: "system" as const, type: "native_compaction", seq: 1,
+    runtime_metadata: { request_id: "r", attempt_id: "a", record: {
+      version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+    } },
+  };
+  const patch = { compaction_id: "compact", during_resume: false, mode: "update", status: "completed" };
+  const preview = (text: string) => ({ ...record, body_state: "preview" as const, detail_ref,
+    content: { ...patch, summary: [{ type: "text", text }] } });
+  const commits: string[] = [];
+  function Observed({ newer = false }: { newer?: boolean }) {
+    const node = useRef<HTMLDivElement>(null);
+    const [message] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+    useLayoutEffect(() => {
+      if (newer) commits.push(node.current?.textContent ?? "");
+    }, [newer]);
+    return <div ref={node}><MessageBubble sessionId={sessionId} message={message} /></div>;
+  }
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [preview("Old preview")], next_message_seq: 2 });
+  const initialWindow = useSessionStore.getState().messageWindows[sessionId];
+  const full = "Original window full text";
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    ...record, content: { ...patch, summary: [{ type: "text", text: full }] },
+  }));
+  try {
+    const view = render(<Observed />);
+    fireEvent.click(view.getByText("Context compaction completed"));
+    fireEvent.click(view.getByRole("button", { name: "View full saved compaction at message 1" }));
+    await view.findByText(full);
+    act(() => {
+      applyTranscript(sessionId, { messages: [preview("New preview")], next_message_seq: 2 });
+      useSessionStore.setState((state) => ({
+        messageWindows: { ...state.messageWindows, [sessionId]: Symbol() },
+      }));
+      view.rerender(<Observed newer />);
+    });
+    expect(useSessionStore.getState().messageWindows[sessionId]).not.toBe(initialWindow);
+    expect(commits[0]).toContain("New preview");
+    expect(commits[0]).not.toContain(full);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each(["current", "prior"])("shows saved Antigravity form replies from %s with the other array absent", (location) => {
+  const original = { method: "elicitation/create", connection_generation: "generation", delivery: "drained",
+    protocol_action: "cancel" };
+  const replies = [
+    { ...original, rpc_key: "a", local_choice: "unsupported", reason: "unsupported_schema" },
+    { ...original, rpc_key: "b", local_choice: "accept", question_id: "form-1", reason: "parent_stopped" },
+  ];
+  const evidence = { version: 1, [location]: location === "current" ? replies : [{ replies }] };
+  const view = render(<MessageBubble sessionId="session" formPrompts={new Map([["form-1", "Choose a test value."]])}
+    message={{ role: "system", type: "result", outcome: { operation: "message", status: "interrupted", recovery: {} },
+      tool_input: { native_response_evidence: evidence } }} />);
+  const rows = view.getAllByRole("listitem");
+  expect(rows[0]).toHaveTextContent("The form could not be presented without losing information.");
+  expect(rows[0]).toHaveTextContent("Cancel was written to Antigravity.");
+  expect(rows[1]).toHaveTextContent("Choose a test value.");
+  expect(rows[1]).toHaveTextContent("Your Accept choice was saved.");
+  expect(rows[1]).toHaveTextContent("Cancel was written to Antigravity.");
+});
+
+it("replays a live tool patch after an older opening body arrives", async () => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const sessionId = "tool-full-opening";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root", input_group_id: "group" },
+  } };
+  const original = { role: "assistant" as const, type: "tool_use", seq: 2, tool_name: "Original call",
+    tool_input: { OldArgument: "Old value", command: "old command" }, runtime_metadata };
+  const ref = `/api/sessions/${sessionId}/messages/2`;
+  let resolve!: (response: Response) => void;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((done) => { resolve = done; }));
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [{ ...original, body_state: "preview", detail_ref: ref }], next_message_seq: 3 });
+  const displayed = () => nativeChatMessages(useSessionStore.getState().messages[sessionId])[0];
+  const view = render(<MessageBubble sessionId={sessionId} message={displayed()} />);
+  try {
+    fireEvent.click(view.getByRole("button", { name: /Original call/ }));
+    expect(fetch).toHaveBeenCalledWith(`${ref}?view=browser`, expect.anything());
+    act(() => handleWsMessage({ type: "tool_patch", session_id: sessionId, seq: 3, runtime_metadata,
+      content: { mode: "update", name: "Current call", raw_input: false } }));
+    view.rerender(<MessageBubble sessionId={sessionId} message={displayed()} />);
+    expect(view.getByText("false")).toBeVisible();
+    expect(view.queryByText("old command")).toBeNull();
+    await act(async () => { resolve(Response.json(original)); });
+    expect(view.getByRole("button", { name: /Current call/ })).toBeVisible();
+    expect(view.getByText("false")).toBeVisible();
+    expect(view.queryByText(/OldArgument/)).toBeNull();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("completes a saved late patch in the same tool card", async () => {
+  const sessionId = "tool-full-update";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const detail_ref = `/api/sessions/${sessionId}/messages/4`;
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 4, runtime_metadata };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [
+    { type: "tool_use", role: "assistant", seq: 2, tool_name: "Inspect file", runtime_metadata },
+    { type: "tool_result", role: "tool", seq: 3, content: "Old result", runtime_metadata },
+    { ...patch, content: { mode: "update" }, detail_ref, body_state: "preview", tool_patch_omitted: ["raw_output"] },
+  ], next_message_seq: 5 });
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    ...patch, content: { mode: "update", raw_output: "Full saved output" },
+  }));
+  try {
+    const [call] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+    const view = render(<MessageBubble sessionId={sessionId} message={call} />);
+    fireEvent.click(view.getByRole("button", { name: /Inspect file/ }));
+    expect(view.getByRole("button", { name: /^Result/ })).toHaveTextContent("available in the saved update");
+    fireEvent.click(view.getByRole("button", { name: "View full message" }));
+    await waitFor(() => expect(view.getByRole("button", { name: /^Result/ })).toHaveTextContent("Full saved output"));
+    expect(fetch).toHaveBeenCalledWith(`${detail_ref}?view=browser`, expect.anything());
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("clears a stored tool name, arguments and independent output on explicit null", () => {
+  const sessionId = "clear-tool";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [
+    { type: "tool_use", role: "assistant", seq: 2, tool_name: "Old name", tool_input: { argument: 1 }, runtime_metadata },
+    { type: "tool_result", role: "tool", seq: 3, content: "Old result", runtime_metadata, tool_input: { acp_output: "raw_output" } },
+    { type: "tool_patch", role: "tool", seq: 4, runtime_metadata,
+      content: { mode: "update", name: null, raw_input: null, raw_output: null } },
+  ], next_message_seq: 5 });
+  const [call] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  const view = render(<MessageBubble sessionId={sessionId} message={call} />);
+  fireEvent.click(view.getByRole("button", { name: /ACP tool/ }));
+  expect(view.queryByText("Old name")).toBeNull();
+  expect(view.container.querySelector(".msg-tool .tool-detail")).toBeNull();
+  expect(view.getByRole("button", { name: /^Result/ })).not.toHaveTextContent(/null|Old result/);
+});
+
+it("reconstructs a sparse cold tool and keeps it open as the original history is loaded", () => {
+  const sessionId = "cold-tool-history";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { type: "tool_use", role: "assistant" as const, seq: 2, tool_name: "Original name", runtime_metadata };
+  const result = { type: "tool_result", role: "tool" as const, seq: 3, content: "Old result", runtime_metadata };
+  const firstPatch = { type: "tool_patch", role: "tool" as const, seq: 4, runtime_metadata,
+    content: { mode: "update", name: "Inspect file", raw_input: [0, false, ""], raw_output: false } };
+  const lastPatch = { type: "tool_patch", role: "tool" as const, seq: 15, runtime_metadata,
+    content: { mode: "update", content: [] }, tool_context: [opening, result, firstPatch] };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [{ type: "text", role: "assistant", seq: 14, content: "Later text" }, lastPatch],
+    oldest_loaded_seq: 14, next_message_seq: 16, has_more_messages: true });
+  const display = () => nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  expect(display().map((row) => row.seq)).toEqual([2, 14]);
+  const call = () => display()[0];
+  const view = render(<MessageBubble sessionId={sessionId} message={call()} />);
+  fireEvent.click(view.getByRole("button", { name: /Inspect file/ }));
+  expect(view.container.querySelector(".msg-tool .tool-detail")).toHaveTextContent("false");
+  expect(view.getByRole("button", { name: /^Result/ })).toHaveTextContent("false");
+  const state = useSessionStore.getState();
+  expect(state.oldestSeq[sessionId]).toBe(14);
+  expect(state.lastAppliedSeq[sessionId]).toBe(15);
+  act(() => state.prependMessages(sessionId, [opening, result, firstPatch], 2, false,
+    { window: state.messageWindows[sessionId], beforeSeq: 14 }));
+  view.rerender(<MessageBubble sessionId={sessionId} message={call()} />);
+  expect(view.getByRole("button", { name: /Inspect file/ })).toHaveAttribute("aria-expanded", "true");
+  expect(useSessionStore.getState().messages[sessionId].map((row) => row.seq)).toEqual([2, 3, 4, 14, 15]);
+});
+
+it.each([false, true])("fills in a live late patch whose opening preceded the window, preview=%s", async (clipped) => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const sessionId = "cold-live-tool";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 16, runtime_metadata,
+    content: { mode: "update", ...(!clipped && { name: "Current name" }) },
+    ...(clipped && { body_state: "preview" as const, detail_ref: `/api/sessions/${sessionId}/messages/16`,
+      tool_patch_omitted: ["raw_output"] as const }),
+  };
+  const opening = { role: "assistant", type: "tool_use", seq: 2, runtime_metadata, tool_name: "Earlier name",
+    tool_input: { retained: 0 } };
+  const result = { role: "tool", type: "tool_result", seq: 3, runtime_metadata, content: "Earlier saved output" };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [{ type: "text", role: "assistant", seq: 15, content: "Current window" }],
+    oldest_loaded_seq: 15, next_message_seq: 16, has_more_messages: true });
+  handleWsMessage({ ...patch, session_id: sessionId });
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    message: patch, predecessors: [opening, result], references: [],
+  }));
+  try {
+    const call = nativeChatMessages(useSessionStore.getState().messages[sessionId]).find((row) => row.type === "tool_use")!;
+    const view = render(<MessageBubble sessionId={sessionId} message={call} />);
+    fireEvent.click(clipped ? await view.findByRole("button", { name: /Earlier name/ })
+      : view.getByRole("button", { name: /Current name/ }));
+    expect(await view.findByText(/"retained": 0/, { selector: ".tool-detail" })).toBeVisible();
+    expect(view.getByRole("button", { name: /^Result/ })).toHaveTextContent(clipped ? "available in the saved update" : "Earlier saved output");
+    expect(useSessionStore.getState().messages[sessionId].map((row) => row.seq)).toEqual([15, 16]);
+    await waitFor(() => expect(nativeChatMessages(useSessionStore.getState().messages[sessionId])
+      .map((row) => row.seq)).toEqual([2, 15]));
+    expect(fetch).toHaveBeenCalledWith(`/api/sessions/${sessionId}/messages/16/tool-context`, expect.anything());
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("recovers a live settlement and displays a structured result from a cold window", async () => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const sessionId = "cold-settlement";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 2, runtime_metadata, tool_name: "Earlier name" };
+  const result = { role: "tool" as const, type: "tool_result", seq: 9, runtime_metadata, content: { structured: false } };
+  const text = { role: "assistant" as const, type: "text", seq: 8, content: "Later text" };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [text], oldest_loaded_seq: 8, next_message_seq: 9, has_more_messages: true });
+  const unavailable = { role: "tool", type: "notice", seq: 9, identity_unavailable: true };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ message: unavailable }))
+    .mockResolvedValueOnce(Response.json({ message: result, predecessors: [opening], references: [] }));
+  try {
+    handleWsMessage({ type: "tool_result", session_id: sessionId, seq: result.seq, output: result.content, runtime_metadata });
+    const display = () => nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+    const view = render(<MessageBubble sessionId={sessionId} message={display()[1]} />);
+    expect(await view.findByRole("alert")).toHaveTextContent(/saved tool opening/i);
+    fireEvent.click(view.getByRole("button", { name: "Retry saved tool history" }));
+    await waitFor(() => expect(display().map((row) => row.seq)).toEqual([2, 8]));
+    expect(view.getByRole("button", { name: /Earlier name/ })).toBeVisible();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    applyTranscript(sessionId, { messages: [text, { role: "tool", type: "tool_patch", seq: 10, runtime_metadata,
+      content: { mode: "update", name: "Cold tool" }, tool_context: [opening, result] }],
+    oldest_loaded_seq: 8, next_message_seq: 11, has_more_messages: true });
+    view.rerender(<MessageBubble sessionId={sessionId} message={display()[0]} />);
+    fireEvent.click(view.getByRole("button", { name: /Cold tool/ }));
+    expect(view.getByRole("button", { name: /^Result/ })).toHaveTextContent('"structured": false');
+    expect(useSessionStore.getState().messages[sessionId].map((row) => row.seq)).toEqual([8, 10]);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("keeps an observed tool field when an equal-sequence snapshot omits it", async () => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const sessionId = "equal-tool-snapshot";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Inspect" };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 2, runtime_metadata };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [opening], oldest_loaded_seq: 1, next_message_seq: 2 });
+  handleWsMessage({ ...patch, session_id: sessionId, content: { mode: "update", raw_input: { preserved: false } } });
+  const show = () => nativeChatMessages(useSessionStore.getState().messages[sessionId])[0];
+  const view = render(<MessageBubble sessionId={sessionId} message={show()} />);
+  fireEvent.click(view.getByRole("button", { name: /Inspect/ }));
+  expect(view.getByText(/"preserved": false/)).toBeVisible();
+  act(() => applyTranscript(sessionId, { messages: [opening, { ...patch, body_state: "preview",
+    detail_ref: `/api/sessions/${sessionId}/messages/2`, tool_patch_omitted: ["raw_input"], content: { mode: "update" } }],
+  oldest_loaded_seq: 1, next_message_seq: 3 }));
+  view.rerender(<MessageBubble sessionId={sessionId} message={show()} />);
+  expect(view.getByText(/"preserved": false/)).toBeVisible();
+  expect(useSessionStore.getState().lastAppliedSeq[sessionId]).toBe(2);
+});
+
+it.each([false, true])("keeps a result in an equal-sequence snapshot that clips structured=%s output and arguments", async (structured) => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const sessionId = "equal-result-snapshot";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Inspect" };
+  const ref = `/api/sessions/${sessionId}/messages/211`;
+  const longer = structured ? { saved: "x".repeat(600) } : "x".repeat(600) + "kept result body…";
+  const shorter = structured ? "Structured content omitted from preview. Open the full saved message." : "x".repeat(507) + "…";
+  const expected = typeof longer === "string" ? longer : JSON.stringify(longer, null, 2);
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [{ seq: 210, type: "text", role: "assistant", content: "Later text" }],
+    oldest_loaded_seq: 210, next_message_seq: 211 });
+  handleWsMessage({ type: "tool_result", session_id: sessionId, seq: 211, runtime_metadata,
+    output: longer, body_state: "preview", detail_ref: ref, tool_input: { preserved: false } });
+  expect(useSessionStore.getState().messages[sessionId].at(-1)?.content).toBe(expected);
+  applyTranscript(sessionId, { messages: [{ seq: 211, type: "tool_result", role: "tool", runtime_metadata,
+    content: shorter, body_state: "preview", detail_ref: ref, tool_context: [opening], tool_input: { preview: "Open full" },
+    tool_preview_omitted: structured ? ["content", "tool_input"] : ["tool_input"] }],
+    oldest_loaded_seq: 211, next_message_seq: 212, has_more_messages: true });
+  const [call] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  expect(call.seq).toBe(1);
+  expect(call.tool_output_message?.content).toBe(expected);
+  expect(call.tool_output_message?.tool_input).toEqual({ preserved: false });
+  expect(useSessionStore.getState().oldestSeq[sessionId]).toBe(210);
+  expect(useSessionStore.getState().lastAppliedSeq[sessionId]).toBe(211);
+});
+
+it("keeps a real preview parameter when both observations omit other input", async () => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const sessionId = "overlapping-tool-previews";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const ref = `/api/sessions/${sessionId}/messages/4`;
+  const preview = { body_state: "preview" as const, detail_ref: ref, tool_preview_omitted: ["tool_input" as const] };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [], oldest_loaded_seq: null, next_message_seq: 4 });
+  handleWsMessage({ type: "tool_use", session_id: sessionId, seq: 4, runtime_metadata,
+    tool: "Read", input: { preview: "real argument", retained: false }, ...preview });
+  expect(useSessionStore.getState().messages[sessionId][0]?.tool_input).toEqual({ preview: "real argument", retained: false });
+  applyTranscript(sessionId, { messages: [{ seq: 4, type: "tool_use", role: "assistant", runtime_metadata,
+    tool_name: "Read", tool_input: { preview: "Structured content omitted from preview. Open the full saved message." },
+    ...preview }], oldest_loaded_seq: 4, next_message_seq: 5 });
+  expect(useSessionStore.getState().messages[sessionId][0]?.tool_input).toEqual({ preview: "real argument", retained: false });
+});
+
+it("reads deferred context after a narrower snapshot loses a previously loaded update", async () => {
+  const sessionId = "tool-context-after-window";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Read",
+    tool_input: { file_path: "/old-read" } };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 2, runtime_metadata,
+    content: { mode: "update", raw_input: { file_path: "/new-read" } } };
+  const result = { role: "tool" as const, type: "tool_result", seq: 4, content: "Saved result", runtime_metadata };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  // The retained historical prefix has a gap and cannot span the new window.
+  applyTranscript(sessionId, { messages: [patch, { ...result, tool_context: [opening] }],
+    oldest_loaded_seq: 2, next_message_seq: 5 });
+  const show = () => nativeChatMessages(useSessionStore.getState().messages[sessionId])[0];
+  expect(show().tool_raw_input).toEqual({ file_path: "/new-read" });
+  let resolve!: (response: Response) => void;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((done) => { resolve = done; }));
+  try {
+    applyTranscript(sessionId, { messages: [{ ...result, tool_context_deferred: true }],
+      oldest_loaded_seq: 4, next_message_seq: 5, has_more_messages: true });
+    const view = render(<MessageBubble sessionId={sessionId} message={show()} />);
+    expect(view.queryByText(/old-read/)).toBeNull();
+    expect(fetch).toHaveBeenCalledWith(`/api/sessions/${sessionId}/messages/4/tool-context`, expect.anything());
+    await act(async () => resolve(Response.json({ message: result, predecessors: [opening, patch], references: [] })));
+    expect(view.getByRole("button", { name: /Read/ })).toHaveTextContent("/new-read");
+    expect(useSessionStore.getState().oldestSeq[sessionId]).toBe(4);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("preserves known fields only for predecessors the narrower snapshot still identifies", () => {
+  const sessionId = "narrowed-tool-predecessors";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const name = `Read ${"long ".repeat(300).trimEnd()}`;
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: name,
+    tool_input: { file_path: "/observed-path", preview: "Known argument" },
+    tool_preview_omitted: ["tool_input" as const], body_state: "preview" as const,
+    detail_ref: `/api/sessions/${sessionId}/messages/1` };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 2, runtime_metadata,
+    content: { mode: "update", raw_output: false } };
+  const result = { role: "tool" as const, type: "tool_result", seq: 4, content: "Saved result", runtime_metadata };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [patch, { ...result, tool_context: [opening] }],
+    oldest_loaded_seq: 2, next_message_seq: 5 });
+  applyTranscript(sessionId, { messages: [{ ...result, tool_context: [{ ...opening, tool_input: {},
+    tool_name: `${name.slice(0, 507)}…` }],
+    tool_context_refs: [{ type: "tool_patch", seq: 2, patch_mode: "update", tool_patch_omitted: ["raw_output"],
+      detail_ref: `/api/sessions/${sessionId}/messages/2` }] }],
+    oldest_loaded_seq: 4, next_message_seq: 5, has_more_messages: true });
+  const [shown] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  const view = render(<MessageBubble sessionId={sessionId} message={shown} />);
+  expect(view.getByRole("button", { name: /Read/ })).toHaveTextContent("/observed-path");
+  expect(shown.tool_name).toBe(name);
+  expect(shown.tool_output_message?.tool_raw_output).toBe(false);
+  expect(useSessionStore.getState().messages[sessionId].map(({ seq }) => seq)).toEqual([4]);
+  expect(useSessionStore.getState().oldestSeq[sessionId]).toBe(4);
+});
+
+it.each(["new service", "same service"])("restarts pending tool context after a batched reconnect to %s", async (service) => {
+  const sessionId = "retired-tool-history";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Old service" };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 8, runtime_metadata, content: { mode: "update", name: "Inspect" } };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned", connected: true, dispatchGeneration: "old" });
+  applyTranscript(sessionId, { messages: [patch], oldest_loaded_seq: 8, next_message_seq: 9, has_more_messages: true });
+  const window = useSessionStore.getState().messageWindows[sessionId];
+  let resolveOld!: (value: unknown) => void;
+  const json = vi.fn(() => new Promise((resolve) => { resolveOld = resolve; }));
+  let resolveCurrent!: (response: Response) => void;
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({ ok: true, json } as unknown as Response)
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveCurrent = resolve; }));
+  try {
+    const show = () => nativeChatMessages(useSessionStore.getState().messages[sessionId])[0];
+    render(<MessageBubble sessionId={sessionId} message={show()} />);
+    await waitFor(() => expect(json).toHaveBeenCalledTimes(1));
+    const signal = fetch.mock.calls[0][1]!.signal;
+    act(() => {
+      useSessionStore.setState({ connected: false });
+      useSessionStore.setState({ connected: true, dispatchGeneration: service === "new service" ? "new" : "old" });
+    });
+    await act(async () => resolveOld({ message: patch, predecessors: [opening], references: [] }));
+    expect(signal?.aborted).toBe(true);
+    expect(useSessionStore.getState().messageWindows[sessionId]).toBe(window);
+    expect(show().seq).toBe(8);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await act(async () => resolveCurrent(Response.json({ message: patch, predecessors: [
+      { ...opening, tool_name: "Current saved opening" },
+    ], references: [] })));
+    expect(show().seq).toBe(1);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("withholds earlier tool fields during deferred history, then shows the saved update", async () => {
+  const sessionId = "deferred-tool-history";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Read",
+    tool_input: { file_path: "/old-read" } };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 2, runtime_metadata,
+    content: { mode: "update", raw_input: { file_path: "/new-read" } } };
+  const result = { role: "tool" as const, type: "tool_result", seq: 3, content: "Saved result", runtime_metadata };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [opening, { ...result, tool_context_deferred: true }],
+    oldest_loaded_seq: 1, next_message_seq: 4 });
+  let resolve!: (response: Response) => void;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((done) => { resolve = done; }));
+  try {
+    const show = () => nativeChatMessages(useSessionStore.getState().messages[sessionId])[0];
+    const view = render(<MessageBubble sessionId={sessionId} message={show()} />);
+    fireEvent.click(view.getByRole("button", { name: /ACP tool/ }));
+    expect(view.getByRole("status")).toHaveTextContent("Loading earlier saved tool fields");
+    expect(view.queryByText(/old-read/)).toBeNull();
+    await act(async () => resolve(Response.json({ message: result, predecessors: [opening, patch], references: [] })));
+    expect(view.getByRole("button", { name: /Read/ })).toHaveTextContent("/new-read");
+    expect(view.queryByText(/old-read/)).toBeNull();
+    expect(useSessionStore.getState().lastAppliedSeq[sessionId]).toBe(3);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each([false, true])("loads only the matching original body behind a compact tool reference (conflict=%s)", async (conflict) => {
+  const sessionId = "compact-tool-context";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const ref = `/api/sessions/${sessionId}/messages/3`;
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Inspect" };
+  const result = { role: "tool" as const, type: "tool_result", seq: 2, runtime_metadata, content: "Saved settlement" };
+  const detailed = { role: "tool", type: "tool_patch", seq: 3,
+    runtime_metadata: conflict ? { ...runtime_metadata, attempt_id: "different" } : runtime_metadata,
+    content: { mode: "update", raw_input: { recovered: false }, raw_output: "Earlier output" } };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { oldest_loaded_seq: 5, next_message_seq: 6, has_more_messages: true, messages: [
+    { role: "tool", type: "tool_patch", seq: 5, runtime_metadata, content: { mode: "update", raw_output: "Newest output" },
+      tool_context: [opening, result], tool_context_refs: [{ type: "tool_patch", seq: 3, detail_ref: ref,
+        patch_mode: "update", tool_patch_omitted: ["raw_input", "raw_output"] }] },
+  ] });
+  const [call] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  expect(call.seq).toBe(1);
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(detailed))
+    .mockResolvedValueOnce(Response.json({ ...detailed, runtime_metadata }));
+  try {
+    const view = render(<MessageBubble sessionId={sessionId} message={call} />);
+    fireEvent.click(view.getByRole("button", { name: /Inspect/ }));
+    fireEvent.click(view.getByRole("button", { name: "View full message" }));
+    if (conflict) {
+      expect(await view.findByRole("alert")).toHaveTextContent("does not match this call");
+      expect(view.queryByText(/"recovered": false/, { selector: ".tool-detail" })).toBeNull();
+      fireEvent.click(view.getByRole("button", { name: "Retry full message" }));
+    }
+    expect(await view.findByText(/"recovered": false/, { selector: ".tool-detail" })).toBeVisible();
+    expect(view.getByRole("button", { name: /^Result/ })).toHaveTextContent("Newest output");
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(Array(conflict ? 2 : 1).fill(`${ref}?view=browser`));
+    expect(useSessionStore.getState().oldestSeq[sessionId]).toBe(5);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each([
+  { replacement: [], expected: "[]" },
+  { replacement: [{ type: "content", content: { type: "text", text: "New body" } }], expected: "New body" },
+  { replacement: [], raw: false, expected: "false" },
+  { replacement: [], raw: "Independent raw result", expected: "Independent raw result" },
+  { replacement: [], savedRaw: "Independent earlier output", expected: "Independent earlier output" },
+])("renders the current ACP output after replacing content with $replacement", ({ replacement, raw, savedRaw, expected }) => {
+  const sessionId = "cold-acp-output";
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root", input_group_id: "group" },
+  } };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  const result = { type: "tool_result", role: "tool" as const, seq: 5, content: savedRaw ?? "Old body", runtime_metadata,
+    tool_input: { acp_output: savedRaw ? "raw_output" : "content" } };
+  const patch = { type: "tool_patch", role: "tool" as const, seq: 6, runtime_metadata,
+    content: { mode: "update", name: "Inspect cold", content: replacement, raw_input: [0, ""],
+      ...(raw !== undefined && { raw_output: raw }) } };
+  applyTranscript(sessionId, { messages: [result, patch], next_message_seq: 7, oldest_loaded_seq: 5, has_more_messages: true });
+  const [call] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  const view = render(<MessageBubble sessionId={sessionId} message={call} />);
+  const button = view.getByRole("button", { name: /Inspect cold/ });
+  fireEvent.click(button);
+  expect(view.container.querySelector(".msg-tool .tool-detail")?.textContent).toBe('[\n  0,\n  ""\n]');
+  expect(view.getByRole("button", { name: /^Result/ })).toHaveTextContent(expected);
+  expect(view.queryByText("Old body")).toBeNull();
+});
+
+it.each([
+  ["unproven", "Done", "The reply is unavailable."],
+  ["empty", "Done", ""],
+  ["refusal", "Failed", "Antigravity prompt ended: refusal"],
+] as const)("renders the original AGY %s result live and after reload", async (key, label, note) => {
+  const { handleWsMessage } = await import("../hooks/useWebSocket");
+  const sample = agyOutcomes[key];
+  const sid = sample.event.session_id;
+  useSessionStore.setState({ messages: {}, lastAppliedSeq: {} });
+  handleWsMessage(sample.event);
+  const live = useSessionStore.getState().messages[sid][0];
+  const view = render(<MessageBubble sessionId={sid} message={live} />);
+  const checkResult = () => {
+    expect(view.getByText(label)).toBeVisible();
+    if (note) expect(view.getByText(note, { exact: false })).toBeVisible();
+    if (key !== "unproven") expect(view.queryByText("The reply is unavailable.")).toBeNull();
+  };
+  checkResult();
+  act(() => {
+    useSessionStore.setState({ messages: {}, lastAppliedSeq: {} });
+    expect(applyTranscript(sid, { messages: [sample.message], next_message_seq: sample.next_message_seq })).toBe(true);
+  });
+  const restored = useSessionStore.getState().messages[sid][0];
+  view.rerender(<MessageBubble sessionId={sid} message={restored} />);
+  checkResult();
+});
 
 const nativeRuntime = (item_id: string) => ({ request_id: "request", attempt_id: "attempt", native: {
   thread_id: "root", turn_id: "turn", root_thread_id: "root", root_turn_id: "turn", item_id } });
@@ -357,6 +1042,23 @@ it.each(["live", "history"])("keeps compact effect separate from an interrupted 
   expect(view.queryByText("Model output was saved.")).not.toBeInTheDocument();
 });
 
+it.each(["complete", "incomplete"])("presents an unconfirmed compact return with %s records", async (integrity) => {
+  const { normalizeMessage } = await import("../lib/turnOutcome");
+  const msg = normalizeMessage({
+    role: "system", type: "result", seq: 3, is_error: true,
+    content: { kind: "outcome", operation: "compact", status: "failed", code: "compact_unconfirmed",
+      request_id: "compact-original", native_status: "completed", recording_integrity: integrity,
+      compact: { effect: "unknown", request_returned: true } },
+  });
+  const view = render(<MessageBubble sessionId="compact" message={msg} />);
+  if (integrity === "complete") {
+    const result = view.getByText("Compaction request returned. Effect unconfirmed.");
+    expect(result).not.toHaveClass("text-destructive");
+  } else {
+    expect(view.getByText("Compaction failed")).toHaveClass("text-destructive");
+  }
+});
+
 it.each(["live", "history"].flatMap((path) => [
   { path, status: "success", supplement: "adopted", label: "已纳入后续批次范围" },
   { path, status: "success", supplement: "not_applied", label: "补充未纳入" },
@@ -659,6 +1361,21 @@ it("keeps recovery details expandable while showing its attempt count", () => {
   expect(getByText("Recovering · attempt 1/2")).toBeTruthy();
   expect(getByText("Provider temporarily unavailable")).toBeTruthy();
   expect(container.querySelector("details")?.hasAttribute("open")).toBe(false);
+});
+
+it("shows a saved resume restriction and offers a new conversation in the directory", () => {
+  const start = vi.fn();
+  const message = "Octopus HTTP MCP tools are restricted for this resumed conversation. An earlier input is unconfirmed.";
+  useSessionStore.getState().setMessages("restricted", [{
+    role: "system", type: "recovery", content: {
+      kind: "recovery", phase: "diagnostic", code: "resume_tools_restricted", message,
+    },
+  }]);
+  const { getByRole } = render(<MessageBubble sessionId="restricted" onStartNewConversation={start}
+    message={useSessionStore.getState().messages.restricted[0]} />);
+  expect(getByRole("status")).toHaveTextContent(message);
+  fireEvent.click(getByRole("button", { name: "New chat in this directory" }));
+  expect(start).toHaveBeenCalledOnce();
 });
 
 it.each(["[bg-task-result]", "[wiki-maintenance-result]"])("honors human metadata for a typed %s marker", (marker) => {

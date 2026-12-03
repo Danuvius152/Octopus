@@ -25,6 +25,7 @@ from tests.native_app_server import (
     start_output,
     terminal,
     until,
+    wait_until,
 )
 from tests.session_runtime import wait_dispatch_idle
 
@@ -293,21 +294,40 @@ async def test_metrics_pressure_does_not_fill_business_output(native_runtime, me
 
 
 async def test_usage_notifications_and_rollout_polls_cannot_extend_idle(native_runtime, metrics, tmp_path, monkeypatch):
-    manager, _, session, mode, starts, _ = native_runtime
+    import time
+    from types import SimpleNamespace
+
+    from server.harness import run as run_module
+    from server.sessions import owner_runtime, runtime_types
+
+    clock = SimpleNamespace(offset=0.0, time=time.time)
+    clock.monotonic = lambda: time.monotonic() + clock.offset
+    for module in (owner_runtime, runtime_types, run_module):
+        monkeypatch.setattr(module, "time", clock)
+    manager, _, session, mode, starts, events = native_runtime
     mode[0] = "control_output"
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     receipt = await manager.start_message(session.id, "Keep the original idle clock")
     await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .15)
     progress = item(ROOT, "turn-1", "progress", "Work started")
     progress["params"]["item"]["phase"] = "commentary"
     inject(tmp_path, progress)
-    for index in range(8):
-        inject(tmp_path, response(ROOT, "turn-1", f"response-{index}", 10),
-               {"method": "thread/tokenUsage/updated", "params": {"threadId": ROOT,
-                "turnId": "turn-1", "tokenUsage": {"total": {"totalTokens": 10}, "last": {}}}})
-        await asyncio.sleep(.04)
+    await until(lambda: any(event.get("content") == "Work started" for event in events))
+
+    async def received_noise():
+        await metrics.drain()
+        return (sum(row["responses"] for row in await query.codex(metrics.conn)) == 1
+                and len(await query.codex_native_usage(metrics.conn)) == 1)
+
+    clock.offset = 6
+    inject(tmp_path, response(ROOT, "turn-1", "metered-response", 10),
+           {"__rollout": {"thread": ROOT, "type": "response_item", "payload": {"type": "function_call_output"}}},
+           {"method": "thread/tokenUsage/updated", "params": {"threadId": ROOT,
+            "turnId": "turn-1", "tokenUsage": {"total": {"totalTokens": 10}, "last": {}}}})
+    await wait_until(received_noise)
+    clock.offset = 12
+    manager._session_owners[id(session)].wake()
     completion = await asyncio.wait_for(receipt.wait(), 3)
     assert completion.outcome.status == "failed" and completion.outcome.code == "turn_timeout"
     assert len(starts) == 1

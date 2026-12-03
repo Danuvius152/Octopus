@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 
 from ..diagnostics import COOKIE_HEADER_NAME, COOKIE_HEADER_VALUE, URL_USERINFO_PATTERN
@@ -48,10 +49,36 @@ _HEADER = re.compile(rf"(?i)(?P<header>(?:proxy[-_ ]?)?authorization\b)|(?P<cook
 _SPACES = re.compile(r"[ \t]*")
 _WHITESPACE = re.compile(r"\s*")
 _TEXT_TYPES = {"thinking", "text_delta"}
+_OMITTED_TEXT_CHARS = 2048
 
 
 def sensitive_field(name: str) -> bool:
     return re.sub(r"[-_\s]", "", name).casefold() in _SENSITIVE_FIELDS
+
+
+@dataclass
+class AcpTextFrame:
+    """Reassemble the safe pieces of one wire frame within its display allowance."""
+
+    limit: int
+    parts: list[str] = field(default_factory=list)
+    size: int = 0
+    truncated: bool = False
+
+    def append(self, fragment: str) -> None:
+        take = min(self.limit - self.size, len(fragment))
+        if take:
+            self.parts.append(fragment[:take])
+            self.size += take
+        self.truncated |= take < len(fragment)
+
+    def publish(self, event: HarnessEvent, output: list[HarnessEvent], *, truncated: bool = False) -> None:
+        content = "".join(self.parts)
+        if self.truncated or truncated:
+            input_fields = {**(event.tool_input or {}), "text_truncated": True}
+            output.append(replace(event, content=content + "…", tool_input=input_fields))
+        elif content:
+            output.append(replace(event, content=content))
 
 
 @dataclass
@@ -60,11 +87,19 @@ class _Fragment:
     size: int
     offset: int = 0
     visible: list[str] = field(default_factory=list)
+    frame: AcpTextFrame | None = None
+    final_piece: bool = True
+    retain: bool = True
 
     def publish(self, output: list[HarnessEvent]) -> None:
-        if self.visible:
-            output.append(replace(self.event, content="".join(self.visible)))
-            self.visible.clear()
+        visible = "".join(self.visible)
+        if self.frame is not None:
+            self.frame.append(visible)
+            if self.final_piece:
+                self.frame.publish(self.event, output)
+        elif visible:
+            output.append(replace(self.event, content=visible))
+        self.visible.clear()
 
 
 class AcpOutputRedactor:
@@ -74,33 +109,60 @@ class AcpOutputRedactor:
     credential is suppressed through its delimiter without buffering its value.
     """
 
-    def __init__(self, secrets: tuple[str, ...]) -> None:
-        self._secrets = tuple(sorted(set(secrets) - {""}, key=len, reverse=True))
-        known = "|".join(map(re.escape, self._secrets))
-        self._markers = re.compile(f"(?P<known>{known})|{_MARKERS}" if known else _MARKERS)
+    def __init__(self, secrets: tuple[str, ...], *, max_events: int = EVENT_BUFFER_COUNT,
+                 max_bytes: int = EVENT_BUFFER_BYTES) -> None:
+        self._set_secrets(secrets)
+        self._max_events = max_events
+        self._max_bytes = max_bytes
         self._queue: deque[_Fragment] = deque()
         self._bytes = 0
         self._pending = ""
+        self._pending_before_seal = 0
         self._previous = " "
         self._value_start: str | None = None
         self._value: re.Pattern[str] | None = None
         self._quote = ""
 
-    def feed(self, event: HarnessEvent) -> list[HarnessEvent] | None:
+    def _set_secrets(self, secrets: tuple[str, ...]) -> None:
+        self._secrets = tuple(sorted(set(secrets) - {""}, key=len, reverse=True))
+        known = "|".join(map(re.escape, self._secrets))
+        self._markers = re.compile(f"(?P<known>{known})|{_MARKERS}" if known else _MARKERS)
+
+    def add_secret(self, secret: str) -> None:
+        self._set_secrets((*self._secrets, secret))
+
+    def feed(
+        self, event: HarnessEvent, *, frame: AcpTextFrame | None = None, final_piece: bool = True,
+        retain: bool = True,
+    ) -> list[HarnessEvent] | None:
         size = event_payload_size(event)
-        if len(self._queue) >= EVENT_BUFFER_COUNT or self._bytes + size > EVENT_BUFFER_BYTES:
+        if len(self._queue) >= self._max_events or self._bytes + size > self._max_bytes:
             return None
         if event.type in _TEXT_TYPES:
             assert event.content
             self._pending += event.content
-        self._queue.append(_Fragment(event, size))
+        self._queue.append(_Fragment(event, size, frame=frame, final_piece=final_piece, retain=retain))
         self._bytes += size
         return self._drain()
 
-    def finish(self, *, complete: bool) -> list[HarnessEvent]:
+    def seal_answer(self) -> None:
+        self._pending_before_seal = len(self._pending)
+
+    def scan_omitted_text(self, text: str) -> Iterator[list[HarnessEvent] | None]:
+        """Advance across omitted text under the same bound on either side of resume."""
+        for offset in range(0, len(text), _OMITTED_TEXT_CHARS):
+            piece = HarnessEvent(type="text_delta", content=text[offset:offset + _OMITTED_TEXT_CHARS])
+            safe = self.feed(piece, retain=False)
+            yield safe
+            if safe is None:
+                return
+
+    def finish(self, *, complete: bool, answer_complete: bool = False) -> list[HarnessEvent]:
         if complete:
             return self._drain(final=True)
-        events: list[HarnessEvent] = []
+        # Match the entire observed tail before resolving text from the
+        # completed prefix. Only the remaining late ambiguity is masked.
+        events = self._drain(complete_prefix=self._pending_before_seal) if answer_complete else []
         self._consume(len(self._pending), events, "[redacted]")
         self._pending = ""
         return events
@@ -115,7 +177,7 @@ class AcpOutputRedactor:
                 assert event.content
                 end = min(fragment.offset + count, len(event.content))
                 visible = event.content[fragment.offset:end] if replacement is None else replacement
-                if visible:
+                if visible and fragment.retain:
                     fragment.visible.append(visible)
                 if replacement is not None:
                     replacement = ""
@@ -143,11 +205,11 @@ class AcpOutputRedactor:
                 return len(text) - size
         return boundary
 
-    def _drain(self, *, final: bool = False) -> list[HarnessEvent]:
+    def _drain(self, *, final: bool = False, complete_prefix: int = 0) -> list[HarnessEvent]:
         output: list[HarnessEvent] = []
         text = self._previous + self._pending
         cursor = 1
-        safe = len(text) if final else self._uncertain_start(text, cursor)
+        safe = len(text) if final else max(1 + complete_prefix, self._uncertain_start(text, cursor))
         self._consume(0, output)
         while cursor < len(text):
             if self._value_start is not None:
@@ -216,9 +278,11 @@ class AcpOutputRedactor:
                 break
         self._previous = text[cursor - 1]
         self._pending = text[cursor:]
+        self._pending_before_seal = max(0, self._pending_before_seal - cursor + 1)
         if self._queue:
             fragment = self._queue[0]
-            fragment.publish(output)
+            if fragment.frame is None:
+                fragment.publish(output)
             if fragment.offset:
                 event = fragment.event
                 assert event.content

@@ -190,12 +190,8 @@ def create_schedule(
             body[key] = value
 
     try:
-        r = httpx.post(
-            f"{api}/api/sessions/{sid}/schedules",
-            json=body,
-            headers=hdrs,
-            timeout=_TIMEOUT,
-        )
+        with _host.observe_write() as observe:
+            r = observe(httpx.post(f"{api}/api/sessions/{sid}/schedules", json=body, headers=hdrs, timeout=_TIMEOUT))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to create the schedule: {e}"
     if r.status_code not in (200, 201):
@@ -312,12 +308,10 @@ def update_schedule(
         )
 
     try:
-        r = httpx.patch(
-            f"{api}/api/sessions/{sid}/schedules/{schedule_id.strip()}",
-            json=body,
-            headers=hdrs,
-            timeout=_TIMEOUT,
-        )
+        with _host.observe_write() as observe:
+            r = observe(httpx.patch(
+                f"{api}/api/sessions/{sid}/schedules/{schedule_id.strip()}", json=body, headers=hdrs, timeout=_TIMEOUT,
+            ))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to update the schedule: {e}"
     if r.status_code != 200:
@@ -348,11 +342,10 @@ def delete_schedule(schedule_id: str) -> str:
         return "Error: `schedule_id` is required — call mcp__schedule__list first."
 
     try:
-        r = httpx.delete(
-            f"{api}/api/sessions/{sid}/schedules/{schedule_id.strip()}",
-            headers=hdrs,
-            timeout=_TIMEOUT,
-        )
+        with _host.observe_write() as observe:
+            r = observe(httpx.delete(
+                f"{api}/api/sessions/{sid}/schedules/{schedule_id.strip()}", headers=hdrs, timeout=_TIMEOUT,
+            ))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to delete the schedule: {e}"
     if r.status_code not in (200, 204):

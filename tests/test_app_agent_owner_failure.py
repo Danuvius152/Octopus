@@ -12,6 +12,7 @@ from server.app_agent import AppAgentError
 from server.applications import app_scope_token
 from server.harness import HarnessEvent
 from server.routers import applications as routes
+from server.runtime_records import ClaudeAnswerSource
 from server.sessions.owner import SessionOwnerUnavailable
 from tests import test_app_agent as app_fixtures
 from tests.fake_run import FakeRunBase, model_run_factory
@@ -117,8 +118,11 @@ async def test_app_chat_response_detaches_observation_while_original_execution_k
 
         async def _stream(self):
             await stream_release.wait()
-            yield HarnessEvent(type="text", content="Original SSE reply")
-            yield HarnessEvent(type="result", is_error=False)
+            source = ClaudeAnswerSource(kind="claude", session_id="app-chat-stream", message_id="native-reply")
+            yield HarnessEvent(type="session_started", session_id=source.session_id)
+            yield HarnessEvent(type="text", content="Original SSE reply", answer_source=source, answer_group=1)
+            yield HarnessEvent(type="result", is_error=False, session_id=source.session_id,
+                               answer_source=source, answer_group=1)
 
         async def interrupt(self):
             stream_release.set()

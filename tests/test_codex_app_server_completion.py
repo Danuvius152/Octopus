@@ -3,6 +3,7 @@
 import asyncio
 import json
 import signal
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -133,7 +134,7 @@ async def test_root_terminal_uses_retirement_grace_instead_of_active_budget(nati
 
     manager, database, session, mode, starts, events = native_runtime
     mode[0] = "control_group"
-    monkeypatch.setattr(settings, "turn_max_seconds", 1)
+    monkeypatch.setattr(settings, "turn_max_seconds", 5)
     entered, release = asyncio.Event(), asyncio.Event()
     wait_group = run_module.wait_group_exit
 
@@ -144,15 +145,25 @@ async def test_root_terminal_uses_retirement_grace_instead_of_active_budget(nati
 
     monkeypatch.setattr(run_module, "wait_group_exit", hold_exit_proof)
     receipt = await submit_client_message(manager, session.id, "Finish the root", [], "completion", wiki_mode=None)
-    await until(lambda: (tmp_path / "native-group-ready").exists())
-    run = session._run.backend
     try:
+        async with asyncio.timeout(3):
+            while not (tmp_path / "native-group-ready").exists():
+                await asyncio.sleep(.01)
+        run = session._run.backend
+        assert run is not None
+        active_deadline = run._turn_deadline
+        assert active_deadline is not None
+        # Give the native child time to start, then exercise retirement
+        # across the original active deadline within the collection grace.
+        await asyncio.sleep(max(0, active_deadline - time.monotonic() - 1))
         inject(tmp_path, child_start(), item(ROOT, "turn-1", "answer", "Root final"), terminal(),
                item("child", "child-turn", "partial", "Late child partial"))
         await asyncio.wait_for(entered.wait(), 3)
         assert run.active_turn is None and not run.question_admission_open
+        assert run.admission_closed_at is not None and run.admission_closed_at < active_deadline
         assert run.retirement_state == "pending"
-        await asyncio.sleep(1.05)
+        await asyncio.sleep(max(0, active_deadline - time.monotonic()) + .05)
+        assert run.retirement_state == "pending"
         assert not any(event.get("terminal") for event in events)
     finally:
         (tmp_path / "native-group-release").touch()
@@ -229,7 +240,8 @@ async def test_summary_requires_its_own_saved_final_after_the_bounded_tail(nativ
     saved = await database.read_session_result(session.id, receipt["request_id"])
     assert saved.outcome.status == ("success" if tail else "failed")
     assert saved.outcome.native_status == "completed"
-    assert saved.fragments == (("Old final", "New final") if tail else ("Old final",))
+    assert saved.fragments == (("Old final", "New final") if tail else ())
+    assert saved.missing == ("answer_reference_missing" if not tail else None)
     assert bool(saved.outcome.recording_issues.get("native_final_missing")) == (not tail)
 
 
@@ -414,12 +426,13 @@ async def test_terminal_references_only_ordered_bound_root_final_items(native_ru
     assert result.fragments == ("First final", "Second final")
     rows = await database.load_messages(session.id)
     expected = [row["seq"] for row in rows if row["content"] in ("First final", "Second final")]
-    assert result.outcome.final_answer.model_dump() == {
-        "thread_id": ROOT, "turn_id": "turn-1", "message_seqs": expected,
-    }
+    answer = result.outcome.final_answer
+    assert answer.message_seqs == expected
+    assert answer.source.kind == "codex"
+    assert (answer.source.thread_id, answer.source.turn_id) == (ROOT, "turn-1")
     assert len(starts) == 1
     assert len([event for event in events if event.get("terminal")]) == 1
-    live = LiveReply(receipt["request_id"])
+    live = LiveReply(receipt["request_id"], session_id=session.id, backend=session.backend)
     for event in events:
         live.observe(event)
     assert live.text() == "First final\n\nSecond final"
@@ -445,7 +458,7 @@ async def test_stop_selects_status_before_collecting_and_recording_final_referen
     assert result.outcome.status == "interrupted"
     assert result.fragments == (("First final", "Late final") if first_final else ("Late final",))
     assert result.outcome.final_answer is not None
-    live = LiveReply(receipt["request_id"])
+    live = LiveReply(receipt["request_id"], backend=session.backend)
     for event in events:
         live.observe(event)
     assert live.text() == "\n\n".join(result.fragments)
@@ -516,14 +529,13 @@ async def test_native_retirement_failure_ends_completion_and_reaches_existing_fa
 async def test_native_wait_and_duplicate_notifications_cannot_renew_idle_or_drop_shutdown_records(native_runtime, tmp_path, monkeypatch, noise):
     manager, database, session, mode, starts, _ = native_runtime
     mode[0] = "control_stop_tail"
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     # This test owns activity/late collection, not continuation eligibility.
     # Native recovery has separate accepted-input and budget regressions.
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", 3)
     receipt = await manager.start_message(session.id, "Wait within the original budget", source="human")
     await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .2)
     wait = {"method": "item/started", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
         "type": "collabAgentToolCall", "id": "wait", "tool": "wait", "receiverThreadIds": ["child"],
         "senderThreadId": ROOT, "agentsStates": {}, "status": "inProgress"}}}
@@ -533,7 +545,7 @@ async def test_native_wait_and_duplicate_notifications_cannot_renew_idle_or_drop
     ]))
     inject(tmp_path, child_start(), wait)
     repeated = child_start() if noise == "started" else child_end()
-    for _ in range(10):
+    for _ in range(18):
         inject(tmp_path, repeated, wait)
         await asyncio.sleep(.04)
     assert not session._run.backend or not session._run.backend.question_admission_open
@@ -564,7 +576,7 @@ async def test_legal_empty_root_answer_never_borrows_progress_or_optional_child_
     assert saved.outcome.status == "success" and saved.missing is None
     assert saved.fragments == (("",) if empty_item else ())
     assert saved.outcome.final_answer is not None and saved.reply_text() == ""
-    live = LiveReply(receipt["request_id"])
+    live = LiveReply(receipt["request_id"], session_id=session.id, backend=session.backend)
     for event in events:
         live.observe(event)
     assert live.text() == "" and live.missing is None

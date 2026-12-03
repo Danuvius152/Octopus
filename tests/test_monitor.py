@@ -163,6 +163,21 @@ class TestReports:
         assert rows[0]["p50_ms"] == 30.0
         assert rows[0]["p99_ms"] == 1000.0, "the tail must not be averaged away"
 
+    async def test_antigravity_attempt_report_keeps_the_selected_timeout_reason(self, store, conn):
+        detail = {"request_id": "r", "attempt_id": "a", "request_source": "schedule", "end_reason": "idle",
+                  "idle_limit_ms": 900_000, "timeout_limit_seconds": 900, "last_activity_scope": "child",
+                  "acp_child_observation_enabled": True, "activity_coverage_limited": True, "resource_state": "failed",
+                  "owner_failed": True, "native_stop_reason": "max_tokens"}
+        store.record(Event(kind="antigravity_attempt", session_id="agy", backend="antigravity-cli",
+                           ok=False, error_code="turn_timeout", detail=detail))
+        store.record(Event(kind="turn", session_id="legacy-agy", backend="antigravity-cli",
+                           duration_ms=100, ok=True))
+        store.record(Event(kind="turn", session_id="codex", backend="codex", detail=detail))
+        await store.drain()
+        row, = await query.REPORTS["antigravity_attempts"](conn, "24h")
+        assert row["session_id"] == "agy"
+        assert all(row[key] == value for key, value in detail.items())
+
     @pytest.mark.parametrize("durations,expected", [
         ([], None),
         ([None], (None, None, None)),

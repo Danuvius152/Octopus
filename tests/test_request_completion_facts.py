@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -298,11 +299,12 @@ async def test_owner_failure_does_not_assign_a_terminal_to_an_unconfirmed_steer(
     session = await runtime.manager.create_session(agent["id"], "Unconfirmed correction", str(runtime.root), backend="codex")
     correction = "Keep this correction unknown while its original write has no result."
     sent, cancelled, release_write = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    send = HarnessRun.send_input
+    write = HarnessRun.write_business_input
     original_writes = []
 
-    async def hold_original_write(backend, text, **kwargs):
-        result = await send(backend, text, **kwargs)
+    async def hold_original_write(backend, scope, data, **kwargs):
+        await write(backend, scope, data, **kwargs)
+        text = json.loads(data)["message"]["content"]
         original_writes.append(text)
         if text == correction:
             sent.set()
@@ -312,7 +314,6 @@ async def test_owner_failure_does_not_assign_a_terminal_to_an_unconfirmed_steer(
                 cancelled.set()
                 await release_write.wait()
                 raise
-        return result
 
     read = database.has_delivery_notice
 
@@ -322,7 +323,7 @@ async def test_owner_failure_does_not_assign_a_terminal_to_an_unconfirmed_steer(
             raise RuntimeError("Original correction writer ended before its write result")
         return exists
 
-    monkeypatch.setattr(HarnessRun, "send_input", hold_original_write)
+    monkeypatch.setattr(HarnessRun, "write_business_input", hold_original_write)
     try:
         initial = await runtime.manager.start_message(session.id, "Continue until interrupted.")
         async with asyncio.timeout(2):
@@ -516,10 +517,14 @@ async def test_failed_owner_keeps_an_unsent_correction_on_its_own_request(notifi
         release_fault.set()
         with pytest.raises(SessionOwnerUnavailable):
             await fault
+        for scope, _context in runtime.starts:
+            (runtime.root / f"{scope.run_lease_id}.result").touch()
         completion = await asyncio.wait_for(correction.wait(), 2)
         assert completion.state == "withdrawn" and completion.outcome is None
         assert completion.input_request_id == completion.request_id == correction.request_id
         assert completion.request_id != initial.request_id
+        saved = await database.get_submission_for_request(session.id, correction.request_id)
+        assert (saved["execution_state"], saved["delivery_state"]) == ("withdrawn", "none")
         assert not [event for event in runtime.frames if event.get("type") == "steered"]
         assert len(runtime.starts) == 1
         assert await database.get_committed_terminal(session.id, correction.request_id) is None

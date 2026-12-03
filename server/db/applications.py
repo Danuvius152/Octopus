@@ -13,7 +13,8 @@ import sqlite3
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 
-from .base import DatabaseBase
+from ..runtime_record_reads import FACT_COLUMNS, saved_terminal_outcome
+from .base import DatabaseBase, DatabaseLockAdmission
 from .transaction import Transaction
 from .users import owner_is_available
 
@@ -26,6 +27,19 @@ _INPUT_TERMINAL = (
     "m.session_id=i.session_id AND m.terminal_request_id=COALESCE(i.execution_owner,i.request_id) "
     "AND (i.execution_owner IS NULL OR i.execution_owner=i.request_id OR i.delivery_state<>'none')"
 )
+# The disposition changes when a steer becomes a separate input, either by
+# independent claim or by requeue after native rejection. Active inputs are
+# checked independently of this order.
+_INDEPENDENT_BUILD_INPUT = (
+    "(i.execution_owner IS NULL OR i.execution_owner=i.request_id) "
+    "AND json_extract(i.receipt,'$.disposition') IS NOT 'steered'"
+)
+_LATEST_INDEPENDENT_BUILD = (
+    "SELECT i.request_id FROM client_submissions i WHERE i.session_id=? AND " + _MESSAGE_INPUT
+    + " AND " + _INDEPENDENT_BUILD_INPUT + " ORDER BY i.rowid DESC LIMIT 1"
+)
+_BUILD_TERMINAL = (f"SELECT {FACT_COLUMNS},m.cost,s.backend FROM messages m JOIN sessions s ON s.id=m.session_id "
+                   "WHERE m.session_id=? AND m.type='result' AND m.terminal_request_id=")
 
 
 class ApplicationDeleting(ValueError):
@@ -192,11 +206,12 @@ class ApplicationsMixin(DatabaseBase):
             return [self._row_to_application(r) for r in rows]
 
     async def get_application(
-        self, app_id: str, user_id: str | None = None
+        self, app_id: str, user_id: str | None = None, *,
+        lock_admission: DatabaseLockAdmission | None = None,
     ) -> dict[str, Any] | None:
         """One application, scoped when a scope is given — `None` for "belongs
         to someone else" as well as "does not exist"."""
-        async with self.transaction(write=False) as tx:
+        async with self.transaction(write=False, lock_admission=lock_admission) as tx:
             sql = f"SELECT {self._APPLICATION_COLS} FROM applications WHERE id = ?"
             params: list[Any] = [app_id]
             if user_id is not None:
@@ -205,6 +220,51 @@ class ApplicationsMixin(DatabaseBase):
             cursor = await tx.execute(sql, params)
             row = await cursor.fetchone()
             return self._row_to_application(row) if row else None
+
+    async def get_applications_for_session(
+        self, session_id: str, *, lock_admission: DatabaseLockAdmission | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return all applications bound to this build session."""
+        async with self.transaction(write=False, lock_admission=lock_admission) as tx:
+            rows = await tx.fetch_all(
+                f"SELECT {self._APPLICATION_COLS} FROM applications WHERE session_id=?", (session_id,),
+            )
+            return [self._row_to_application(row) for row in rows]
+
+    async def get_application_build_projection(
+        self, app_id: str, session_id: str, *, unconfirmed_request_id: str | None,
+        recover_original_terminal: bool, lock_admission: DatabaseLockAdmission,
+    ) -> tuple[dict[str, Any], tuple[str, dict[str, Any]] | None] | None:
+        """Read the current build and the committed result that can settle it."""
+        async with self.transaction(write=False, lock_admission=lock_admission) as tx:
+            row = await tx.fetch_one(
+                f"SELECT {self._APPLICATION_COLS} FROM applications "
+                "WHERE id=? AND session_id=? AND deletion IS NULL AND status='building'", (app_id, session_id),
+            )
+            if row is None:
+                return None
+            terminal = None
+            if unconfirmed_request_id is not None:
+                withdrawn_steer = await tx.fetch_one(
+                    "SELECT 1 FROM client_submissions WHERE session_id=? AND request_id=? "
+                    "AND execution_state='withdrawn' AND delivery_state='none' "
+                    "AND json_extract(receipt,'$.disposition')='steered'", (session_id, unconfirmed_request_id),
+                )
+                if withdrawn_steer is not None:
+                    # Only a stored terminal can settle the previously blocked
+                    # root. The withdrawn steer supplies no build outcome.
+                    terminal = await tx.fetch_one(
+                        _BUILD_TERMINAL + f"({_LATEST_INDEPENDENT_BUILD})", (session_id, session_id),
+                    )
+                    if terminal is None or terminal[3] is None:
+                        return None
+            if terminal is None and recover_original_terminal and unconfirmed_request_id is not None:
+                terminal = await tx.fetch_one(
+                    _BUILD_TERMINAL + "?", (session_id, unconfirmed_request_id),
+                )
+            outcome = saved_terminal_outcome(terminal[:-1], terminal[-1]) if terminal is not None else None
+            result = (terminal[6], outcome) if terminal is not None and outcome is not None else None
+            return self._row_to_application(row), result
 
     async def update_application(self, app_id: str, **fields: Any) -> None:
         """Patch any of: name, description, icon, icon_src, agent_id,
@@ -235,6 +295,7 @@ class ApplicationsMixin(DatabaseBase):
         self, expected: dict[str, Any], fields: dict[str, Any],
         *, completion: RequestCompletion | None = None,
         preparation_failure: bool = False, unavailable_request_id: str | None = None,
+        lock_admission: DatabaseLockAdmission | None = None,
     ) -> dict[str, Any] | None:
         """Commit an evaluation or preparation diagnostic while it still owns the projection.
 
@@ -242,7 +303,7 @@ class ApplicationsMixin(DatabaseBase):
         a new input cannot slip between the final check and this projection.
         Filesystem I/O and backend retirement belong outside this transaction.
         """
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(write=True, lock_admission=lock_admission) as tx:
             raw = await tx.fetch_one(
                 f"SELECT {self._APPLICATION_COLS} FROM applications WHERE id=?", (expected["id"],),
             )
@@ -257,15 +318,7 @@ class ApplicationsMixin(DatabaseBase):
             binding = await tx.fetch_one("SELECT user_id,app_id FROM sessions WHERE id=?", (sid,))
             if binding is not None and (binding[0] != row["user_id"] or binding[1] not in {None, row["id"]}):
                 return None
-            latest = await tx.fetch_one(
-                "SELECT i.request_id,COALESCE(i.execution_owner,i.request_id),m.content "
-                "FROM client_submissions i LEFT JOIN messages m ON " + _INPUT_TERMINAL +
-                " WHERE i.session_id=? AND " + _MESSAGE_INPUT +
-                " AND (i.execution_owner IS NULL OR i.execution_owner=i.request_id OR i.delivery_state='none') "
-                "ORDER BY i.rowid DESC LIMIT 1", (sid,),
-            )
-            # A delivered steer belongs to its carrier's admission. Its later
-            # row must not supersede an independently queued execution.
+            latest = await tx.fetch_one(_LATEST_INDEPENDENT_BUILD, (sid,))
             if preparation_failure and unavailable_request_id is None and latest is not None:
                 return None  # Admission transfers projection ownership, even before its observer runs.
             diagnostic_request = unavailable_request_id
@@ -273,26 +326,27 @@ class ApplicationsMixin(DatabaseBase):
             ended_inputs: tuple[str, ...] = ()
             if completion is not None:
                 if (completion.input_request_id != completion.request_id or row["status"] != "building"
-                        or latest is None or latest[1] != completion.request_id):
+                        or latest is None or latest[0] != completion.request_id):
                     return None
+                if completion.ended_owner_inputs:
+                    if completion.input_request_id not in completion.ended_owner_inputs:
+                        return None
+                    # This exact set stopped with the original Owner. Carrier
+                    # links cannot add inputs to it.
+                    ended_inputs = completion.ended_owner_inputs
                 if completion.recording_state == "committed" and completion.outcome is not None:
-                    if latest[2] is None or json.loads(latest[2]) != completion.outcome.model_dump(mode="json"):
+                    terminal = await tx.fetch_one(
+                        _BUILD_TERMINAL + "?", (sid, completion.request_id),
+                    )
+                    if (terminal is None or saved_terminal_outcome(terminal[:-1], terminal[-1])
+                            != completion.outcome.model_dump(mode="json")):
                         return None
                 else:
-                    diagnostic_request = completion.input_request_id
-                    if completion.state == "unavailable":
-                        if completion.ended_owner_inputs:
-                            if completion.input_request_id not in completion.ended_owner_inputs:
-                                return None
-                            # Ended Owner receipts are no longer live work even
-                            # when their saved execution state is still running.
-                            # Do not expand this exact set through carrier links.
-                            ended_inputs = completion.ended_owner_inputs
-                            diagnostic_request = None
-                            unavailable_execution = None
-                        else:
+                    if not ended_inputs:
+                        diagnostic_request = completion.input_request_id
+                        if completion.state == "unavailable":
                             unavailable_execution = completion.request_id
-            if unavailable_request_id is not None and (latest is None or latest[1] != unavailable_request_id):
+            if unavailable_request_id is not None and (latest is None or latest[0] != unavailable_request_id):
                 return None
             active = await tx.fetch_one(
                 "SELECT 1 FROM client_submissions i LEFT JOIN messages m ON " + _INPUT_TERMINAL +

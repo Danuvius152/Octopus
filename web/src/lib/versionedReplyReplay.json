@@ -1,0 +1,632 @@
+{
+  "empty": {
+    "events": [
+      {
+        "body_state": "preview",
+        "content": "Next original input",
+        "detail_ref": "/api/sessions/browser-session/messages/0",
+        "identity_unavailable": false,
+        "runtime_metadata": null,
+        "seq": 0,
+        "session_id": "browser-session",
+        "tool_input": {
+          "request_context": {
+            "request_id": "browser-request",
+            "source": "human",
+            "work_id": null
+          }
+        },
+        "type": "user_message"
+      },
+      {
+        "attempt_id": "browser-attempt",
+        "request_id": "browser-request",
+        "session_id": "browser-session",
+        "type": "attempt_started"
+      },
+      {
+        "attempt_id": "browser-attempt",
+        "content": "Live preview",
+        "request_id": "browser-request",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "session_id": "browser-session",
+        "type": "assistant_delta",
+        "work_id": null
+      },
+      {
+        "attempt_id": "browser-attempt",
+        "body_state": "inline",
+        "claude_session_id": "exact-claude-session",
+        "code": null,
+        "content": {
+          "code": null,
+          "compact": null,
+          "final_answer": {
+            "attempt_id": "browser-attempt",
+            "message_seqs": [],
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "kind": "outcome",
+          "message": null,
+          "native_status": null,
+          "operation": "message",
+          "provider_code": null,
+          "recording_integrity": "complete",
+          "recording_issues": {},
+          "recording_locations": [],
+          "recovery": {
+            "idle": 0,
+            "premature_exit": 0,
+            "stale_session": 0,
+            "transient": 0
+          },
+          "request_id": "browser-request",
+          "status": "success"
+        },
+        "cost": null,
+        "detail_ref": null,
+        "identity_unavailable": false,
+        "is_error": false,
+        "message": null,
+        "request_id": "browser-request",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "seq": 1,
+        "session_id": "browser-session",
+        "terminal": true,
+        "tool_input": {
+          "attempt_context": {
+            "attempt_id": "browser-attempt",
+            "request_id": "browser-request"
+          }
+        },
+        "turns": null,
+        "type": "result",
+        "work_id": null
+      }
+    ],
+    "messages": [
+      {
+        "attachments": [],
+        "body_state": "preview",
+        "content": "Next original input",
+        "cost": null,
+        "detail_ref": "/api/sessions/browser-session/messages/0",
+        "identity_unavailable": false,
+        "is_error": null,
+        "role": "user",
+        "runtime_metadata": null,
+        "seq": 0,
+        "session_id": null,
+        "tool_input": {
+          "request_context": {
+            "request_id": "browser-request",
+            "source": "human",
+            "work_id": null
+          }
+        },
+        "tool_name": null,
+        "tool_use_id": null,
+        "type": "text"
+      },
+      {
+        "attachments": [],
+        "body_state": "inline",
+        "content": {
+          "code": null,
+          "compact": null,
+          "final_answer": {
+            "attempt_id": "browser-attempt",
+            "message_seqs": [],
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "kind": "outcome",
+          "message": null,
+          "native_status": null,
+          "operation": "message",
+          "provider_code": null,
+          "recording_integrity": "complete",
+          "recording_issues": {},
+          "recording_locations": [],
+          "recovery": {
+            "idle": 0,
+            "premature_exit": 0,
+            "stale_session": 0,
+            "transient": 0
+          },
+          "request_id": "browser-request",
+          "status": "success"
+        },
+        "cost": null,
+        "detail_ref": null,
+        "identity_unavailable": false,
+        "is_error": false,
+        "role": "system",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "seq": 1,
+        "session_id": "exact-claude-session",
+        "tool_input": {
+          "attempt_context": {
+            "attempt_id": "browser-attempt",
+            "request_id": "browser-request"
+          }
+        },
+        "tool_name": null,
+        "tool_use_id": null,
+        "type": "result"
+      }
+    ],
+    "next_message_seq": 2
+  },
+  "promoted": {
+    "before_terminal": {
+      "has_more_messages": false,
+      "messages": [
+        {
+          "attachments": [],
+          "body_state": "preview",
+          "content": "Next original input",
+          "cost": null,
+          "detail_ref": "/api/sessions/browser-session/messages/0",
+          "identity_unavailable": false,
+          "is_error": null,
+          "role": "user",
+          "runtime_metadata": null,
+          "seq": 0,
+          "session_id": null,
+          "tool_input": {
+            "request_context": {
+              "request_id": "browser-request",
+              "source": "human",
+              "work_id": null
+            }
+          },
+          "tool_name": null,
+          "tool_use_id": null,
+          "type": "text"
+        },
+        {
+          "attachments": [],
+          "body_state": "inline",
+          "content": "Verified answer",
+          "cost": null,
+          "detail_ref": null,
+          "identity_unavailable": false,
+          "is_error": null,
+          "role": "assistant",
+          "runtime_metadata": {
+            "attempt_id": "browser-attempt",
+            "native": null,
+            "receipt": null,
+            "record": {
+              "source": {
+                "agent_id": null,
+                "kind": "claude",
+                "message_id": "root-message",
+                "session_id": "exact-claude-session"
+              },
+              "text_purpose": "progress",
+              "version": 1
+            },
+            "request_id": "browser-request",
+            "tool_call_id": null
+          },
+          "seq": 1,
+          "session_id": null,
+          "tool_input": {
+            "attempt_context": {
+              "attempt_id": "browser-attempt",
+              "request_id": "browser-request"
+            }
+          },
+          "tool_name": null,
+          "tool_use_id": null,
+          "type": "text"
+        }
+      ],
+      "next_message_seq": 2,
+      "oldest_loaded_seq": 0
+    },
+    "events": [
+      {
+        "body_state": "preview",
+        "content": "Next original input",
+        "detail_ref": "/api/sessions/browser-session/messages/0",
+        "identity_unavailable": false,
+        "runtime_metadata": null,
+        "seq": 0,
+        "session_id": "browser-session",
+        "tool_input": {
+          "request_context": {
+            "request_id": "browser-request",
+            "source": "human",
+            "work_id": null
+          }
+        },
+        "type": "user_message"
+      },
+      {
+        "attempt_id": "browser-attempt",
+        "request_id": "browser-request",
+        "session_id": "browser-session",
+        "type": "attempt_started"
+      },
+      {
+        "attempt_id": "browser-attempt",
+        "content": "Live preview",
+        "request_id": "browser-request",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "session_id": "browser-session",
+        "type": "assistant_delta",
+        "work_id": null
+      },
+      {
+        "attempt_id": "browser-attempt",
+        "body_state": "inline",
+        "content": "Verified answer",
+        "detail_ref": null,
+        "identity_unavailable": false,
+        "request_id": "browser-request",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "agent_id": null,
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "text_purpose": "progress",
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "seq": 1,
+        "session_id": "browser-session",
+        "tool_input": null,
+        "type": "assistant_text",
+        "work_id": null
+      },
+      {
+        "answer_promotions": [
+          1
+        ],
+        "attempt_id": "browser-attempt",
+        "body_state": "inline",
+        "claude_session_id": "exact-claude-session",
+        "code": null,
+        "content": {
+          "code": null,
+          "compact": null,
+          "final_answer": {
+            "attempt_id": "browser-attempt",
+            "message_seqs": [
+              1
+            ],
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "kind": "outcome",
+          "message": null,
+          "native_status": null,
+          "operation": "message",
+          "provider_code": null,
+          "recording_integrity": "complete",
+          "recording_issues": {},
+          "recording_locations": [],
+          "recovery": {
+            "idle": 0,
+            "premature_exit": 0,
+            "stale_session": 0,
+            "transient": 0
+          },
+          "request_id": "browser-request",
+          "status": "success"
+        },
+        "cost": null,
+        "detail_ref": null,
+        "identity_unavailable": false,
+        "is_error": false,
+        "message": null,
+        "request_id": "browser-request",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "seq": 2,
+        "session_id": "browser-session",
+        "terminal": true,
+        "tool_input": {
+          "attempt_context": {
+            "attempt_id": "browser-attempt",
+            "request_id": "browser-request"
+          }
+        },
+        "turns": null,
+        "type": "result",
+        "work_id": null
+      }
+    ],
+    "messages": [
+      {
+        "attachments": [],
+        "body_state": "preview",
+        "content": "Next original input",
+        "cost": null,
+        "detail_ref": "/api/sessions/browser-session/messages/0",
+        "identity_unavailable": false,
+        "is_error": null,
+        "role": "user",
+        "runtime_metadata": null,
+        "seq": 0,
+        "session_id": null,
+        "tool_input": {
+          "request_context": {
+            "request_id": "browser-request",
+            "source": "human",
+            "work_id": null
+          }
+        },
+        "tool_name": null,
+        "tool_use_id": null,
+        "type": "text"
+      },
+      {
+        "attachments": [],
+        "body_state": "inline",
+        "content": "Verified answer",
+        "cost": null,
+        "detail_ref": null,
+        "identity_unavailable": false,
+        "is_error": null,
+        "role": "assistant",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "agent_id": null,
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "text_purpose": "final_answer",
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "seq": 1,
+        "session_id": null,
+        "tool_input": {
+          "attempt_context": {
+            "attempt_id": "browser-attempt",
+            "request_id": "browser-request"
+          }
+        },
+        "tool_name": null,
+        "tool_use_id": null,
+        "type": "text"
+      },
+      {
+        "attachments": [],
+        "body_state": "inline",
+        "content": {
+          "code": null,
+          "compact": null,
+          "final_answer": {
+            "attempt_id": "browser-attempt",
+            "message_seqs": [
+              1
+            ],
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "kind": "outcome",
+          "message": null,
+          "native_status": null,
+          "operation": "message",
+          "provider_code": null,
+          "recording_integrity": "complete",
+          "recording_issues": {},
+          "recording_locations": [],
+          "recovery": {
+            "idle": 0,
+            "premature_exit": 0,
+            "stale_session": 0,
+            "transient": 0
+          },
+          "request_id": "browser-request",
+          "status": "success"
+        },
+        "cost": null,
+        "detail_ref": null,
+        "identity_unavailable": false,
+        "is_error": false,
+        "role": "system",
+        "runtime_metadata": {
+          "attempt_id": "browser-attempt",
+          "native": null,
+          "receipt": null,
+          "record": {
+            "source": {
+              "kind": "claude",
+              "message_id": "root-message",
+              "session_id": "exact-claude-session"
+            },
+            "version": 1
+          },
+          "request_id": "browser-request",
+          "tool_call_id": null
+        },
+        "seq": 2,
+        "session_id": "exact-claude-session",
+        "tool_input": {
+          "attempt_context": {
+            "attempt_id": "browser-attempt",
+            "request_id": "browser-request"
+          }
+        },
+        "tool_name": null,
+        "tool_use_id": null,
+        "type": "result"
+      }
+    ],
+    "next_message_seq": 3,
+    "older_page": {
+      "has_more_messages": false,
+      "messages": [
+        {
+          "attachments": [],
+          "body_state": "preview",
+          "content": "Next original input",
+          "cost": null,
+          "detail_ref": "/api/sessions/browser-session/messages/0",
+          "identity_unavailable": false,
+          "is_error": null,
+          "role": "user",
+          "runtime_metadata": null,
+          "seq": 0,
+          "session_id": null,
+          "tool_input": {
+            "request_context": {
+              "request_id": "browser-request",
+              "source": "human",
+              "work_id": null
+            }
+          },
+          "tool_name": null,
+          "tool_use_id": null,
+          "type": "text"
+        },
+        {
+          "attachments": [],
+          "body_state": "inline",
+          "content": "Verified answer",
+          "cost": null,
+          "detail_ref": null,
+          "identity_unavailable": false,
+          "is_error": null,
+          "role": "assistant",
+          "runtime_metadata": {
+            "attempt_id": "browser-attempt",
+            "native": null,
+            "receipt": null,
+            "record": {
+              "source": {
+                "agent_id": null,
+                "kind": "claude",
+                "message_id": "root-message",
+                "session_id": "exact-claude-session"
+              },
+              "text_purpose": "progress",
+              "version": 1
+            },
+            "request_id": "browser-request",
+            "tool_call_id": null
+          },
+          "seq": 1,
+          "session_id": null,
+          "tool_input": {
+            "attempt_context": {
+              "attempt_id": "browser-attempt",
+              "request_id": "browser-request"
+            }
+          },
+          "tool_name": null,
+          "tool_use_id": null,
+          "type": "text"
+        }
+      ],
+      "oldest_loaded_seq": 0
+    }
+  }
+}

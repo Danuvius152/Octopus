@@ -44,16 +44,23 @@ exposing us to the CLI's premature-exit bug at large context scale.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
 
+from ..acp_form import (
+    AcpFormAccept,
+    AcpFormAnswer,
+    AcpFormDismiss,
+    validate_form_answer_numbers,
+)
 from ..auth import verify_token
 from ..deps import ScopeUser, SessionMgr, resolve_principal
 from ..mcp_identity import verify
-from ..question_resolution import QuestionAnswerInvalid
+from ..question_resolution import AccountQuestionDeleteReason, QuestionAnswerInvalid
 from ..sessions.questions import QuestionClosedError
+from .request_validation import SafeInputValidationRoute
 
 router = APIRouter(prefix="/api/sessions", tags=["questions"])
 
@@ -74,7 +81,7 @@ class AnswerItem(BaseModel):
 
 
 class SubmitAnswerRequest(BaseModel):
-    answers: list[AnswerItem]
+    answers: list[AnswerItem] | AcpFormAnswer
 
 
 @router.post(
@@ -151,8 +158,8 @@ async def wait_for_answer(
     return {"answer": answer}
 
 
-@router.post("/{session_id}/questions/{question_id}/answer")
 async def submit_answer(
+    request: Request,
     session_manager: SessionMgr,
     session_id: str,
     question_id: str,
@@ -169,9 +176,13 @@ async def submit_answer(
     principal = await resolve_principal(_)
     if principal is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
+    answers = (req.answers.model_dump() if isinstance(req.answers, (AcpFormAccept, AcpFormDismiss))
+               else [answer.model_dump() for answer in req.answers])
     try:
+        if isinstance(req.answers, AcpFormAccept):
+            validate_form_answer_numbers(await request.body())
         ok = await session_manager.answer_question(
-            session_id, question_id, [a.model_dump() for a in req.answers], source=principal.answer_source(),
+            session_id, question_id, answers, source=principal.answer_source(),
         )
     except QuestionAnswerInvalid as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
@@ -181,6 +192,10 @@ async def submit_answer(
             "Question not found or already answered",
         )
     return {"ok": True}
+
+
+router.add_api_route("/{session_id}/questions/{question_id}/answer", submit_answer, methods=["POST"],
+                     route_class_override=SafeInputValidationRoute)
 
 
 @router.get("/{session_id}/questions/{question_id}/result")
@@ -210,7 +225,7 @@ async def close_question(
     session_manager: SessionMgr,
     session_id: str,
     question_id: str,
-    reason: Literal["cancelled", "communication_failure"] = Query("cancelled"),
+    reason: AccountQuestionDeleteReason = Query("cancelled"),
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ) -> dict[str, bool]:

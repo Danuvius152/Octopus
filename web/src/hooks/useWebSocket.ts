@@ -6,6 +6,7 @@ import {
   confirmAuxiliaryTask,
 } from "../lib/hydrateSession";
 import { decodeWsEvent, type WsEvent } from "../lib/wsEvents";
+import type { QuestionAnswerPayload } from "../lib/questionDrafts";
 import { schedules } from "../lib/scheduleList";
 import { sessions as sessionList } from "../lib/sessionList";
 import { refreshKnownAgents } from "../lib/refreshAgents";
@@ -98,6 +99,8 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
     addMessageRaw(sid, {
       ...msg,
       body_state: msg.body_state ?? data.body_state, detail_ref: msg.detail_ref ?? data.detail_ref,
+      tool_preview_omitted: msg.tool_preview_omitted ?? data.tool_preview_omitted,
+      tool_receipt_deferred: msg.tool_receipt_deferred ?? data.tool_receipt_deferred,
       identity_unavailable: msg.identity_unavailable ?? data.identity_unavailable,
       runtime_metadata: msg.runtime_metadata ?? data.runtime_metadata ?? readAttemptIdentity(data),
       seq: msg.seq ?? seq ?? undefined,
@@ -164,7 +167,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
 
     case "assistant_text":
       addMessage(sessionId, {
-        role: "assistant",
+        role: data.tool_input?.acp_session_message ? "system" : "assistant",
         type: "text",
         content: data.content,
         tool_input: data.tool_input ?? undefined,
@@ -176,13 +179,19 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         tool_input: data.tool_input ?? undefined });
       break;
 
+    case "assistant_thinking_delta":
+      appendStreamingText(sessionId, data.content, data.runtime_metadata, data.tool_input.thinking_block_id);
+      break;
+
     // A sub-agent the model spawned inside this turn (native-subagents.md).
     // Live state only — the Task / collab tool call in `messages` is the
     // durable record, so nothing is added to the transcript here.
     case "subagent":
       if (typeof data.card_id === "string") addMessage(sessionId, {
-        role: "system", type: "native_subagent", tool_input: Object.fromEntries(Object.entries(data).filter(([key]) =>
-          !["type", "session_id", "seq", "created_at", "runtime_metadata", "summary", "prompt"].includes(key))),
+        role: "system", type: "native_subagent",
+        acp_subagent_invocation: data.acp_subagent_invocation === true ? true : undefined,
+        tool_input: Object.fromEntries(Object.entries(data).filter(([key]) =>
+          !["type", "session_id", "seq", "created_at", "runtime_metadata", "summary", "prompt", "acp_subagent_invocation"].includes(key))),
       });
       upsertSubagent(sessionId, {
         task_id: data.task_id,
@@ -234,6 +243,16 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       });
       break;
 
+    case "tool_patch":
+      addMessage(sessionId, { role: "tool", type: "tool_patch", content: data.content,
+        tool_name: data.tool ?? undefined, tool_patch_omitted: data.tool_patch_omitted,
+        tool_use_id: data.tool_use_id ?? undefined, tool_input: data.tool_input ?? undefined });
+      break;
+
+    case "native_compaction":
+      addMessage(sessionId, { role: "system", type: "native_compaction", compaction: data.content });
+      break;
+
     case "question_request": {
       const questionId = data.question_id;
       if (seq === null && getState().closedQuestionIds[sessionId]?.[questionId]) break;
@@ -242,7 +261,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         role: "assistant",
         type: "question_request",
         tool_name: "AskUserQuestion",
-        tool_input: { questions, deadline: data.deadline ?? null,
+        tool_input: { questions, ...(data.form ? { form: data.form } : {}), deadline: data.deadline ?? null,
           request_id: data.request_id, attempt_id: data.attempt_id,
           interaction_policy: data.interaction_policy, wait_mode: data.wait_mode, snoozed: data.snoozed },
         tool_use_id: questionId,
@@ -251,6 +270,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         body_state: data.body_state, detail_ref: data.detail_ref, message_seq: data.message_seq,
         question_id: questionId,
         questions,
+        ...(data.form ? { form: data.form } : {}),
         deadline: data.deadline,
         request_id: data.request_id,
         attempt_id: data.attempt_id,
@@ -302,13 +322,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
 
     case "result": {
       const identity = readAttemptIdentity(data);
-      if (sameAttempt(getState().activeAttempts[sessionId], identity) ||
-          !identity && getState().activeAttempts[sessionId]?.request_id === data.request_id) getState().setActiveAttempt(sessionId, null);
-      // A turn can end with no completed text block at all — an interrupt, a
-      // failure, or a turn that only ran tools. Whatever was streaming is not
-      // going to be superseded by a real message, so drop it here.
-      if (!identity) clearStreamingText(sessionId);
-      addMessage(sessionId, {
+      if (!addMessage(sessionId, {
         role: "system",
         type: "result",
         content: data.content ?? data.message,
@@ -316,7 +330,16 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         tool_input: identity ? { ...data.tool_input, attempt_context: identity } : data.tool_input ?? undefined,
         cost: data.cost ?? undefined,
         session_id: data.claude_session_id ?? undefined,
-      });
+      })) {
+        console.warn("Ignored result that contradicts the loaded transcript", { type: data.type });
+        break;
+      }
+      if (sameAttempt(getState().activeAttempts[sessionId], identity) ||
+          !identity && getState().activeAttempts[sessionId]?.request_id === data.request_id) getState().setActiveAttempt(sessionId, null);
+      // A turn can end with no completed text block at all — an interrupt, a
+      // failure, or a turn that only ran tools. Whatever was streaming is not
+      // going to be superseded by a real message, so drop it here.
+      if (!identity) clearStreamingText(sessionId);
       if (data.code === "auth_expired") {
         void modelCredentials.authenticationExpired();
       }
@@ -708,7 +731,7 @@ export function useWebSocket() {
     (
       sessionId: string,
       questionId: string,
-      answers: { selected?: string[]; text?: string }[],
+      answers: QuestionAnswerPayload,
       target?: import("../lib/submission").QuestionCommandTarget
     ) => {
       if (target && (target.accountGeneration !== getState().accountGeneration || target.generation !== getState().dispatchGeneration)) {

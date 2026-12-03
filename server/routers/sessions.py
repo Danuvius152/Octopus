@@ -1,35 +1,42 @@
 from dataclasses import asdict
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
 
 from ..agent_configuration import AgentConfigurationError
 from ..auth import verify_token
-from ..browser_messages import native_view, page_view, record_view, session_view
+from ..browser_messages import (
+    native_view,
+    page_view,
+    record_view,
+    session_view,
+    tool_history_view,
+)
 from ..credential_bindings import CredentialBindingError
 from ..db.base import DatabaseBusy
+from ..db.delegation_evidence import DelegationAdmissionConflict
 from ..db.native_details import NativeDetailError
 from ..db.sessions import MessageExportError, SessionImportContentError
 from ..deps import CurrentUser, ScopeUser, SessionMgr, resolve_principal
 from ..harness import BackendForkNotSupported
-from ..harness.model_settings import SESSION_OVERRIDE_FIELDS
 from ..models import (
     BrowserMessagePage,
     BrowserNativeDetailPage,
     BrowserSessionDetail,
+    BrowserToolHistory,
     CreateAgentSessionRequest,
     CreateSessionRequest,
     DispatchState,
     DuplicateSessionRequest,
     ForkSessionRequest,
     ImportSessionRequest,
-    MessageContent,
     MessageExportPage,
     MessageExportSnapshot,
     MessagePage,
+    MessageRead,
     NativeDetailPage,
     PendingQuestionInfo,
     SessionArchiveResult,
@@ -41,9 +48,15 @@ from ..models import (
     SessionUpdate,
     SubagentRun,
 )
+from ..runtime_record_reads import (
+    RuntimeRecordError,
+    SavedToolContext,
+    history_message,
+    validate_typed_transcript_json,
+)
 from ..session_manager import ForkError
 from ..sessions import Session, SessionManager
-from ..sessions.configuration import SessionConfigurationError
+from ..sessions.configuration import CONFIGURATION_FIELDS, SessionConfigurationError
 from ..sessions.lifecycle import SessionArchiveFailed
 from ..sessions.presentation import session_info
 from ..sessions.restoration import RestoreRefused
@@ -113,7 +126,7 @@ async def update_session(
     """Save settings under the engine and configuration the client observed."""
     fields = req.model_dump(exclude_unset=True, mode="json")
     if (req.expected_backend is None or req.expected_configuration_version is None) and (
-        {"backend", *SESSION_OVERRIDE_FIELDS} & fields.keys()
+        CONFIGURATION_FIELDS & fields.keys()
     ):
         _own_session(session_manager, session_id, user_id)
         raise HTTPException(428, "Reload the conversation before changing its settings.")
@@ -152,6 +165,7 @@ async def create_owned_session(
             req.working_dir,
             credential_id=req.credential_id,
             backend=req.backend.value if req.backend is not None else None,
+            defaults_source=req.defaults_source,
             model=req.model,
             reasoning_effort=req.reasoning_effort,
             service_tier=req.service_tier,
@@ -196,11 +210,14 @@ async def resume_dispatch(
 async def import_session(
     session_manager: SessionMgr,
     req: ImportSessionRequest,
+    request: Request,
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ):
     assert session_manager.db is not None
     try:
+        if req.typed_transcript:
+            validate_typed_transcript_json(await request.body())
         agent_id = req.agent_id
         if agent_id is None:
             sys_agent = await session_manager.db.get_system_agent(user_id)
@@ -215,6 +232,7 @@ async def import_session(
             messages=req.messages,
             agent_id=agent_id,
             backend=req.backend.value,
+            typed_transcript=req.typed_transcript,
         )
     except DatabaseBusy as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Session storage is busy") from exc
@@ -374,17 +392,19 @@ async def get_session(
     view: Literal["full", "browser"] = Query("full"),
     _: str = Depends(verify_token),
 ):
+    tool_context: SavedToolContext | None = {} if view == "browser" else None
+    acp_invocations: set[int] | None = set() if view == "browser" else None
     # Live session: read straight from the in-memory state (includes
     # pending queue / pending questions / live status).
     s = session_manager.get_session(session_id, user_id)
     if s is not None:
         assert session_manager.db is not None
         messages_raw = await session_manager.db.load_messages(
-            s.id, limit=MESSAGE_WINDOW, newest_first=True
+            s.id, limit=MESSAGE_WINDOW, newest_first=True, tool_context=tool_context, acp_invocations=acp_invocations,
         )
         if session_manager.get_session(session_id, user_id) is not s:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
-        messages = [MessageContent(**m) for m in messages_raw]
+        messages = [history_message(row) for row in messages_raw]
         message_count, _next_sequence, duplicates = await session_manager.db.message_sequence_state(s.id)
         if duplicates:
             # Sequence-keyed clients cannot represent these rows faithfully.
@@ -393,6 +413,9 @@ async def get_session(
         oldest = messages[0].seq if messages else None
         context_state, context_pending = await session_manager.context_snapshot(s)
         has_inputs = bool(message_count or await session_manager.db.session_has_inputs(s.id))
+        thinking = [preview for preview in s._run.thinking_previews.values() if s._run.request is not None
+                    and preview.runtime_metadata.request_id == s._run.request.request_id
+                    and preview.runtime_metadata.attempt_id == s._run.question_attempt_id]
         detail = SessionDetail(
             **session_info(s, message_count, transcript_integrity="duplicate_seq" if duplicates else "ok",
                            has_inputs=has_inputs).model_dump(),
@@ -402,10 +425,12 @@ async def get_session(
             messages=messages,
             active_attempt={"request_id": s._run.request.request_id, "attempt_id": s._run.question_attempt_id}
             if s._run.request and s._run.question_attempt_id else None,
+            thinking_previews=thinking,
             dispatch_state=DispatchState(**session_manager.dispatch_snapshot(s.id)),
             pending_questions=[
                 PendingQuestionInfo(
                     question_id=q.question_id, questions=q.questions, deadline=q.deadline,
+                    form=q.form,
                     message_seq=q.message_seq,
                     request_id=q.request_id, attempt_id=q.attempt_id,
                     interaction_policy=q.interaction_policy, wait_mode=q.wait_mode, snoozed=q.snoozed,
@@ -421,16 +446,18 @@ async def get_session(
             # describe these exact rows, never the in-memory allocator.
             next_message_seq=max((m.seq for m in messages if m.seq is not None), default=-1) + 1,
         )
-        return session_view(detail) if view == "browser" else detail
+        return session_view(detail, tool_context, acp_invocations=acp_invocations) if view == "browser" else detail
 
     # Archived session: not in memory; read history straight from DB.
-    archived_detail = await session_manager.load_archived_session_detail(session_id, user_id)
+    archived_detail = await session_manager.load_archived_session_detail(
+        session_id, user_id, tool_context=tool_context, acp_invocations=acp_invocations,
+    )
     if archived_detail is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
-    return session_view(archived_detail) if view == "browser" else archived_detail
+    return session_view(archived_detail, tool_context, acp_invocations=acp_invocations) if view == "browser" else archived_detail
 
 
-@router.get("/{session_id}/messages/{seq}", response_model=MessageContent)
+@router.get("/{session_id}/messages/{seq}", response_model=MessageRead)
 async def message_detail(
     session_manager: SessionMgr, session_id: str, seq: int, user_id: ScopeUser = None,
     view: Literal["full", "browser"] = Query("full"),
@@ -447,6 +474,24 @@ async def message_detail(
     if view == "browser":
         message = record_view(message)
     return Response(message.model_dump_json(), media_type="application/json", headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/{session_id}/messages/{seq}/tool-context", response_model=BrowserToolHistory)
+async def message_tool_context(
+    session_manager: SessionMgr, session_id: str, seq: int, response: Response, user_id: ScopeUser = None,
+    _: str = Depends(verify_token),
+):
+    """Resolve the original tool's predecessors outside the preview row budget."""
+    assert session_manager.db is not None
+    context: SavedToolContext = {}
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        message = await session_manager.db.read_message_detail(session_id, user_id, seq, tool_context=context)
+    except MessageExportError as error:
+        code = str(error)
+        raise HTTPException(404 if code == "not_found" else 409, {"code": code}, headers=headers) from error
+    response.headers.update(headers)
+    return tool_history_view(session_id, message, context)
 
 
 @router.get("/{session_id}/message-export", response_model=MessageExportPage)
@@ -490,15 +535,18 @@ async def export_transcript(
 async def native_child_details(
     session_manager: SessionMgr, session_id: str, anchor_seq: int,
     user_id: ScopeUser = None, after_seq: int | None = Query(None, ge=0),
+    audit_through_seq: int | None = Query(None, ge=0),
     view: Literal["full", "browser"] = Query("full"),
     limit: int = Query(50, ge=1, le=100), _: str = Depends(verify_token),
 ):
     """Read only saved items; the original host and its lease are untouched."""
     assert session_manager.db is not None
     try:
-        page = await session_manager.db.read_native_details(session_id, user_id, anchor_seq, after_seq=after_seq, limit=limit)
-        return native_view(session_id, page) if view == "browser" else page
-    except NativeDetailError as error:
+        tool_context: SavedToolContext | None = {} if view == "browser" else None
+        page = await session_manager.db.read_native_details(session_id, user_id, anchor_seq,
+            after_seq=after_seq, audit_through_seq=audit_through_seq, limit=limit, tool_context=tool_context)
+        return native_view(session_id, page, tool_context) if view == "browser" else page
+    except (NativeDetailError, RuntimeRecordError) as error:
         code = str(error)
         raise HTTPException(404 if code == "not_found" else 409, {"code": code}) from error
 
@@ -537,17 +585,20 @@ async def older_messages(
         return MessagePage(messages=[], oldest_loaded_seq=None, has_more_messages=False)
     if (await session_manager.db.message_sequence_state(session_id))[2]:
         raise HTTPException(409, {"code": "duplicate_message_sequences", "message": "Export and review the original transcript rows before paging"})
+    tool_context: SavedToolContext | None = {} if view == "browser" else None
+    acp_invocations: set[int] | None = set() if view == "browser" else None
     raw = await session_manager.db.load_messages(
-        session_id, limit=limit, max_seq=before_seq - 1, newest_first=True
+        session_id, limit=limit, max_seq=before_seq - 1, newest_first=True, tool_context=tool_context,
+        acp_invocations=acp_invocations,
     )
-    messages = [MessageContent(**m) for m in raw]
+    messages = [history_message(row) for row in raw]
     oldest = messages[0].seq if messages else None
     page = MessagePage(
         messages=messages,
         oldest_loaded_seq=oldest,
         has_more_messages=await session_manager.db.has_messages_before(session_id, oldest),
     )
-    return page_view(session_id, page) if view == "browser" else page
+    return page_view(session_id, page, tool_context, acp_invocations=acp_invocations) if view == "browser" else page
 
 
 @router.get("/{session_id}/presence", response_model=SessionPresence)
@@ -577,6 +628,11 @@ async def delete_session(
         else:
             session = _own_session(session_manager, session_id, user_id)
             deleted = await session_manager.delete_session(session_id, expected_session=session)
+    except DelegationAdmissionConflict as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail={
+            "reason": "delegation_admission_conflict",
+            "message": "The session has unresolved delegation caller evidence and cannot be deleted.",
+        }) from error
     except ForkError as error:
         raise HTTPException(error.status_code, detail={"reason": error.reason, "message": str(error)})
     if not deleted:

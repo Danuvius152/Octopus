@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from dataclasses import dataclass
@@ -28,6 +29,10 @@ class NativeRpcError(NativeProtocolError):
         details = error.get("data")
         self.provider_error = {**(details if isinstance(details, dict) else {}), "message": error.get("message")}
         super().__init__(json.dumps(error))
+
+
+def frame_fingerprint(frame: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(frame, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def encode_frame(identifier: str, method: str, params: dict[str, Any]) -> bytes:

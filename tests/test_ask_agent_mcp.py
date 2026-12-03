@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import httpx
 from mcp.server.fastmcp import Context
 
+from server.delegations import DELEGATION_ADMISSION_HEADER
 from server.mcp_servers.ask_agent import ask_agent
 
 
@@ -311,11 +312,8 @@ async def test_ask_agent_continue_404_nudges_to_fresh(monkeypatch):
     monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
 
-    class R:
-        status_code = 404
-        text = ""
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=R()))
+    response = httpx.Response(404, headers={DELEGATION_ADMISSION_HEADER: "rejected"})
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=response))
     out = await ask_agent(ctx=Context(), delegation_id="ghost", request="r")
     assert "No delegation" in out
     # Nudges the model to retry with `name` instead.
@@ -328,11 +326,9 @@ async def test_ask_agent_continue_409_still_running(monkeypatch):
     monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
 
-    class R:
-        status_code = 409
-        text = "Delegation 'd1' is still running; wait for its reply"
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=R()))
+    response = httpx.Response(409, headers={DELEGATION_ADMISSION_HEADER: "rejected"},
+                              text="Delegation 'd1' is still running; wait for its reply")
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=response))
     out = await ask_agent(ctx=Context(), delegation_id="d1", request="round 2")
     assert "Cannot continue" in out
     assert "still running" in out

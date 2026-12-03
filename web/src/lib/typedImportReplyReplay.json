@@ -1,0 +1,163 @@
+{
+  "has_more_messages": false,
+  "messages": [
+    {
+      "attachments": [],
+      "body_state": "inline",
+      "content": "legacy",
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": null,
+      "role": "assistant",
+      "runtime_metadata": {
+        "attempt_id": "attempt",
+        "native": {
+          "item_id": "legacy-item",
+          "parent_thread_id": null,
+          "phase": "final_answer",
+          "root_thread_id": "thread",
+          "root_turn_id": "legacy",
+          "thread_id": "thread",
+          "turn_id": "legacy"
+        },
+        "receipt": null,
+        "request_id": "legacy",
+        "tool_call_id": null
+      },
+      "seq": 4,
+      "session_id": null,
+      "tool_input": null,
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "text"
+    },
+    {
+      "attachments": [],
+      "body_state": "inline",
+      "content": {
+        "final_answer": {
+          "message_seqs": [
+            4
+          ],
+          "thread_id": "thread",
+          "turn_id": "legacy"
+        },
+        "kind": "outcome",
+        "request_id": "legacy",
+        "status": "success"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": null,
+      "role": "system",
+      "runtime_metadata": null,
+      "seq": 5,
+      "session_id": null,
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "attempt",
+          "request_id": "legacy"
+        }
+      },
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "result"
+    },
+    {
+      "attachments": [],
+      "body_state": "inline",
+      "content": "versioned",
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": null,
+      "role": "assistant",
+      "runtime_metadata": {
+        "attempt_id": "attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "item_id": "versioned-item",
+            "kind": "codex",
+            "phase": "final_answer",
+            "root_thread_id": "thread",
+            "root_turn_id": "versioned",
+            "thread_id": "thread",
+            "turn_id": "versioned"
+          },
+          "text_purpose": "final_answer",
+          "version": 1
+        },
+        "request_id": "versioned",
+        "tool_call_id": null
+      },
+      "seq": 12,
+      "session_id": null,
+      "tool_input": null,
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "text"
+    },
+    {
+      "attachments": [],
+      "body_state": "inline",
+      "content": {
+        "final_answer": {
+          "attempt_id": "attempt",
+          "message_seqs": [
+            12
+          ],
+          "source": {
+            "kind": "codex",
+            "root_thread_id": "thread",
+            "root_turn_id": "versioned",
+            "thread_id": "thread",
+            "turn_id": "versioned"
+          },
+          "version": 1
+        },
+        "kind": "outcome",
+        "request_id": "versioned",
+        "status": "success"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": null,
+      "role": "system",
+      "runtime_metadata": {
+        "attempt_id": "attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "kind": "codex",
+            "root_thread_id": "thread",
+            "root_turn_id": "versioned",
+            "thread_id": "thread",
+            "turn_id": "versioned"
+          },
+          "version": 1
+        },
+        "request_id": "versioned",
+        "tool_call_id": null
+      },
+      "seq": 13,
+      "session_id": null,
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "attempt",
+          "request_id": "versioned"
+        }
+      },
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "result"
+    }
+  ],
+  "next_message_seq": 14,
+  "oldest_loaded_seq": 4
+}

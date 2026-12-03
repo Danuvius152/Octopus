@@ -3,24 +3,54 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+import os
+import stat
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from .codex_items import NATIVE_LINE_BYTES
 
+def read_complete_records(
+    path: Path, line_limit: int, *, tail_bytes: int | None = None, should_stop: Callable[[], bool] | None = None,
+) -> Iterator[dict[str, Any]]:
+    def open_nonblocking(path: str, flags: int) -> int:
+        return os.open(path, flags | os.O_NONBLOCK)
 
-def _records(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open("rb") as handle:
-        while raw := handle.readline(NATIVE_LINE_BYTES + 1):
-            if len(raw) > NATIVE_LINE_BYTES or not raw.endswith(b"\n"):
+    with open(path, "rb", opener=open_nonblocking if tail_bytes is not None else None) as handle:
+        remaining = None
+        if tail_bytes is not None:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Native input history is not a regular file")
+            remaining = min(info.st_size, tail_bytes)
+            offset = info.st_size - remaining
+            if offset:
+                handle.seek(offset - 1)
+                if handle.read(1) != b"\n":
+                    while remaining > 0:
+                        if should_stop is not None and should_stop():
+                            return
+                        partial = handle.readline(min(remaining, 64 * 1024))
+                        remaining -= len(partial)
+                        if not partial or partial.endswith(b"\n"):
+                            break
+        while (remaining is None or remaining > 0) and (should_stop is None or not should_stop()):
+            size = line_limit + 1 if remaining is None else min(line_limit + 1, remaining)
+            raw = handle.readline(size)
+            if not raw:
+                break
+            if len(raw) > line_limit or not raw.endswith(b"\n"):
                 raise ValueError("Incomplete native input history")
+            if remaining is not None:
+                remaining -= len(raw)
             yield json.loads(raw)
 
 
 def codex_input_installed(path: str, thread_id: str, turn_id: str, text: str) -> bool:
+    from .codex_items import NATIVE_LINE_BYTES
+
     try:
-        records = _records(Path(path))
+        records = read_complete_records(Path(path), NATIVE_LINE_BYTES)
         first = next(records)
         if first.get("type") != "session_meta" or first.get("payload", {}).get("id") != thread_id:
             return False
@@ -37,14 +67,4 @@ def codex_input_installed(path: str, thread_id: str, turn_id: str, text: str) ->
                     installed = True
         return installed
     except (OSError, ValueError, StopIteration, TypeError, AttributeError):
-        return False
-
-
-def claude_input_installed(path: Path, session_id: str, input_id: str, text: str) -> bool:
-    try:
-        return any(row.get("type") == "user" and row.get("uuid") == input_id
-            and row.get("sessionId") == session_id and row.get("isSidechain") is False
-            and row.get("message") == {"role": "user", "content": text}
-            for row in _records(path))
-    except (OSError, ValueError, TypeError, AttributeError):
         return False

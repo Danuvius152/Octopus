@@ -7,10 +7,12 @@
 Steering follows the selected `RuntimeProfile.can_steer`, independently of
 `reusable` and tool-policy support. Claude declares steering and reuse; Codex
 App Server declares steering without process reuse; the independent Research
-exec leaf declares neither. Antigravity ACP keeps steering disabled. AGY 1.5.20
-correlates concurrent prompt responses by RPC ID and emits session-level output
-without a prompt identity. Individual acceptance, explicit refusal, and successful
-replacement of the main prompt remain unverified.
+exec leaf declares neither. Antigravity ACP keeps production steering disabled.
+AGY 1.5.20 correlates concurrent prompt responses by RPC ID and emits
+session-level output with no prompt identity. Enabling a production recipe
+requires near-boundary traces, settlement and tool-authorization evidence for
+that recipe. The recipe must isolate unverified child MCP access or pass the
+applicable child checks with the same credentials and tool configuration.
 Session API views use the same transport selection as run creation. Owner
 dispatch also checks the active phase and input eligibility. A native stdin
 channel grants no capability by itself.
@@ -35,10 +37,14 @@ primary request cannot silently prove successful delivery of another input.
 
 Ordinary Stop pauses dispatch and preserves its backlog. New human correction can
 run while that backlog remains paused; explicit resume restores queued dispatch.
-BG, Research and delegation returns remain separate inputs in successful-admission
-order. They are not automatically batched or converted to native steer. Current
-boundaries are maintained in the
-[execution contract](input-reliability.md#原请求完成与失败交接).
+Each managed return retains its own receipt in successful-admission order.
+The return admission policy determines when BG and delegation results can
+enter their original running attempt or wait for independent dispatch.
+An unconfirmed write keeps its own delivery state while the original carrier
+finishes. A committed late native rejection withdraws a timed-out return
+through the retained-input recovery path.
+Forked transcripts display the evidence included at each copied boundary. See the
+[return admission contract](input-reliability.md#公共返回接管).
 
 ## Bound Codex root and queue qualification
 
@@ -50,8 +56,8 @@ its return leave the target eligible while that same root remains active.
 Validated root terminal and Stop close eligibility immediately, before resource
 retirement or receipt publication.
 
-Only human text without attachments, with compatible automatic Wiki constraints
-and configuration, can steer. Explicit read/maintenance inputs, attachments,
+Human text can steer without attachments when automatic Wiki constraints
+and configuration are compatible. Explicit read/maintenance inputs, attachments,
 preparation, no target and retirement use ordinary queue dispatch. Compatibility
 uses the actual run configuration, connector assembly and existing spawn
 signature; request instructions retain their separate steering semantics. Free
@@ -59,9 +65,9 @@ text is not parsed for model or setting changes, and steering cannot replace
 spawn-time configuration or extend authorization.
 
 The pending budget is eight inputs including the current write. Overflow enters
-the ordinary queue, and a later human input cannot overtake older queued human
-work. The existing paused-backlog exception still permits a new human request
-and corrections to that request; it does not resume the old backlog.
+the ordinary queue. While a Codex target is eligible, queued human work and
+managed results retain their relative admission order. While a backlog is
+paused, a new human request and corrections to that request can still run.
 
 The writer runs from input admission, independently of stdout and subscriber
 progress. Complete business and control frames share a write lock. After the
@@ -149,20 +155,56 @@ still renders its recovery notice.
 The delayed-ACK cases also verify that both timely and late acceptance preserve
 the Git anchor captured before the write.
 
+## Antigravity ACP input groups
+
 The controlled ACP peer in `tests/test_antigravity_acp.py` exercises concurrent
-prompts with a test profile. Each write keeps its own RPC identity and possible-send
-marker. The main response closes new steering; the original deadline and ordered
-output collection continue until all registered prompts and pre-write reservations
-settle. Clean stdout EOF closes outstanding RPCs with their acceptance still
-unknown. An authenticated MCP call carrying the opening input's nonce before
-any overlapping write supplies independent proof for that input's matching
-response, including a cancelled response. The matching response starts its
-proof commit even while other prompts await responses or Stop closes the host.
-A submitted correction is saved with
-its original Git anchor and remains in order across disconnection or refusal.
-A confirmed pre-write failure can return
-the correction to the queue. Pending RPCs and the local sending slot share the
-eight-input admission budget, with each input counted once.
+prompts with a test profile. The target is scoped to the original connection,
+session and attempt. A written steer awaiting its response keeps the target
+eligible after the opening response. A reservation keeps settlement pending
+while its writer completes the final target and lease checks. A correction
+proved unsent can return to its original queue position and Git anchor.
+Unresolved steer RPCs and pre-write reservations share an eight-input budget.
+Each execution retains at most 256 inputs including the opening. At the
+retention limit the adapter refuses further inline writes before reaching stdin.
+Both limits move the affected unsent inputs to ordinary dispatch under their
+original request IDs and in queue order. Each pending submission and queue
+entry exposes `steer_pending_limit` or `steer_retention_limit` until the next
+execution claims that input.
+If the Owner ends during the queue transaction, takeover confirms those original
+submissions before settling the remaining steering inputs, retrying the
+confirmation if the database is busy. Committed entries retain their order
+and reason in the paused queue. Waiting steers whose transfer did not commit
+are withdrawn under their original IDs when storage confirms they were
+unclaimed and unsent. They appear in saved inputs, including after archive
+and restore. An already committed withdrawal keeps its original reason when
+takeover finishes the receipt and removes the queue entry.
+
+The adapter retains the last possible write order and the matching response
+on each original submission. The last eligible write supplies the root's
+native result, including on clean EOF if no later possible write remains
+unanswered. A dispatcher method rejection with no conflicting evidence excludes
+that input from the tail. A generic RPC error supplies a failed result. A newer
+possible write with no response leaves the native outcome unknown. Stop and the
+original deadline still govern product settlement through SessionOwner.
+Session-only text from overlapping prompts remains available as observation.
+Live results, saved results and delegated replies use only the saved, reliably
+attributed answer, including a proved empty answer.
+
+The HTTP gate registers one challenge per authorized input after the final
+admission checks and before writing to the pipe. The exact account and run
+lease authorize calls, including before an ACP response. An earlier input's
+challenge stays available while the original scope permits it, including
+after its RPC returns. Known active foreground child work can keep that scope
+open after all root prompt RPCs return.
+A steer classified as definitively rejected has its own challenge revoked.
+Stop revokes all of the original run's challenges before awaiting the writer.
+Runtime output and diagnostics redact all registered challenges, including
+split chunks. The HTTP audit identifies the input whose challenge authorized
+a call. Establishing native child origin requires independent evidence.
+The controlled fixture exercises a separately scoped caller and a caller
+inheriting the root bearer. Their outcomes establish the HTTP gate's behavior
+under those two configurations. Child capabilities in ACP negotiation control
+observation and supply no MCP isolation guarantee.
 
 The [original experiments and rationale](https://github.com/Danuvius152/Octopus/blob/a8abac5ae0a9e3b98b7e71df003cfcd88c211571/docs/plans/inline-steering.md)
 retain their tested CLI version and conditions. Current test policy is in

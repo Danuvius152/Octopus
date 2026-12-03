@@ -65,9 +65,59 @@ work; neither a late old wait nor duplicate terminal evidence completes it. The
 existing single output writer owns these updates, without a second completion
 ledger or lock.
 
-The Claude parser keeps a `task_id → (tool_use_id, name)` map for the life of
-the run, because `task_updated` arrives with only a `task_id` — the one event
-that can't identify itself.
+Codex exec can observe an original child in both stdout and the verified
+rollout. A verified fresh child identity links the original tool call and card
+in either arrival order. Both sources use the normal bounded stream. The
+adapter's start and result pair together without consuming a pending stdout
+call. If the raw IDs collide while a stdout start is pending, the synthesized
+pair gets a distinct record ID. If rollout arrives first with the same raw ID,
+the later stdout pair keeps its own record identity and any verified update
+goes to the original card. A complete stdout pair with a confirmed child lets
+the tracker omit the equivalent synthesized rollout pair. A receiver first
+reported in a stdout update can bind the original card before rollout confirms
+the running state. A lone stdout start still allows the rollout pair and its
+verified work status. A stdout update that omits child status keeps the last
+known status of the bound work and can still supply the prompt.
+Rollout can supply an immediate tool anchor, with later stdout records carrying
+their own prompt and result. The first tool row with the card's call ID in the
+loaded transcript anchors the card. If the child is confirmed after the stdout
+start is published, that tool pair keeps its existing identity. A verified
+stdout spawn completion can refine the original card even if its start was
+never observed or a follow-up has since opened. Conflicting receiver evidence
+leaves the tool result readable and does not change the card's child. A result
+received before any matching spawn evidence remains a standalone tool record.
+
+An accepted follow-up can open its own card once the preceding work stops.
+An accepted stdout continuation without evidence of preceding work starts
+with an unknown status. Previously unobserved original work can be verified
+between the start and completion of the continuation. A stdout successor is
+settled by evidence tied to its round, such as a wait captured against it.
+For a successor opened by rollout, rollout can settle it when the preceding
+child turn's completion was already observed before the follow-up. An
+interrupt identifies the child and the interrupt call. After an interrupt
+without a confirmed child-turn boundary, settlement needs evidence tied to
+the successor. A wait can update matching targets in their original
+work rounds even if it reports other targets in the same result. A replay
+keeps the first capture. A completion-only observation that a child is
+unavailable or has stopped can update its original card while it is current.
+The tracker checks each child tool frame against the captured call before
+applying its child state or opening work. Conflicting frames keep their tool
+output readable without updating a card. A result from a different tool or
+with wholly disjoint targets in its recipients or reported states leaves the
+captured call open. Only the recipient list supplies targets for card updates.
+A matching completion closes the observation scope, including an empty
+result. A completed ordinary tool occupies its ID for the attempt, including
+when only its result was observed. Later copies keep their tool output.
+Streams without a tool context preserve the first reported status and
+deduplicate repeated completions. The tracker owns accepted child state and
+verifies the original targets and work rounds.
+
+The Claude parser keeps a bounded connection-local map scoped by the original
+attempt binding, task ID and native run ID when available. A `task_updated`
+with only a short task ID can refine an already identified task. If a later
+frame first supplies its run ID, the parser binds it to the existing task
+identity and keeps its spawning tool card. Reused short IDs need independent
+evidence such as the parent tool or the native run ID.
 
 <a id="4-progress-is-broadcast-state-is-remembered"></a>
 ## Progress is broadcast, state is remembered
@@ -108,8 +158,6 @@ is not stable: this CLI version advertises `Task` in its init event and then
 emits the call as `Agent`, and Codex's is `subagent:<tool>`. A card that
 matched names would have quietly stopped rendering on a CLI upgrade — the
 worst failure mode available, because everything else would keep working.
-Every tool call mounts a card; the ones with no sub-agent behind them render
-nothing.
 
 App Server renders one card for each observed child work round. Only the display
 projection hides child text from main chat; raw transcript rows, original seq,
@@ -144,21 +192,95 @@ If an item's original association could not fit the preview, expansion displays
 the full readonly saved record, including runtime metadata, without changing the
 live helper or restoring an input form.
 Within one read transaction, the server checks the exact account/session,
-resolves request/attempt/root and child thread/turn, and reads only matching
-saved rows. Archived sessions use the same reader. A spawn observation can
-precede its child turn; resolution follows that same card's saved binding,
-without falling back to all turns on the child thread. Conflicting identities
-or duplicate sequences fail the query. A window with only child body or tools
-can supply its own real saved reference. A snapshot alone cannot manufacture one.
+resolves the saved work, and reads matching rows. Versioned records use the
+original request, attempt, product card and verified native source. ACP work
+uses its native session identity. Older App Server records use their saved
+root and child threads and turns. A spawn observation can precede its child
+turn. The detail follows the binding saved for that work. Conflicting
+identities or duplicate sequences fail the query. A child body or tool row
+can supply its own saved reference. Archived sessions use the same reader.
+
+### ACP session trees
+
+An ACP announcement binds a child to its original parent on that connection.
+A tool belongs to the outer session and its call ID. A tool's session reference
+stays with the tool record. Inter-session messages follow their own transcript
+identity and can replace or append content at the original display position.
+An open detail reader waits for the remaining saved pages before attaching a
+live append. Other live details can appear while those pages are unread.
+
+Announcements during load can identify the owners of new requests. Load starts
+with unconfirmed current state and capabilities. The original closing observation
+keeps its saved disposition. Resume publishes its bounded prefix when the
+matching response succeeds, including current frames before the first prompt.
+Tools and communications retain the observation scope of their first record.
+A newly current detail after load first records any missing ancestor card.
+Child cancellation requires
+the current connection's declaration at the write point. Parent cancellation
+leaves an independent child's original request eligible for its own disposition.
+
+Collection and control have separate bounded capacity. Child tool details draw
+from their own allowance. When collection closes, the original writer retains
+known dispositions and records unfinished work as closed and unknown. The
+cutoff freezes the card observations even if the original pipe is still open.
+The writer commits the accepted prefix before handing a failed retirement to the
+Manager, even when a subscriber is blocked. Controlled ACP fixtures cover this
+receiver. Production
+advertisement and child cancellation require evidence from the target runtime.
+
+### Antigravity native commands
+
+Antigravity assigns a saved work card to an observed structured command ID
+within one ACP connection, native root, outer session and input group. A
+child's observed foreground work segment further scopes its commands.
+Calls opened while a child is idle or before an input group binds stay in
+the original tool audit. Late patches keep the opening's scope. A reopened
+connection keeps its own command cards. Each launch and status query keeps
+its original tool call, patches and result. A completed query with a
+structured target can link once a launch or another query reports the
+same structured ID in the same scope. This includes queries saved before
+the ID was reported. The writer checks whether a newer launch opened
+before the query. An unconfirmed launch leaves the query in its original audit
+until its name or ID establishes which command can own the query. Queries
+opened before a later launch stay outside that launch's card. The writer's
+bounded association index keeps accepting updates for tracked calls after
+reaching capacity. Further calls retain their independent audit.
+
+Command disposition comes from a structured exit code on a completed,
+associated invocation. A completed query alone leaves the result unknown.
+Stop, EOF and ordinary retirement close observation. Closure retains a
+verified exit code and leaves the disposition unknown when no exit was
+observed. Commands run by Antigravity have a command label and read-only
+saved calls. Octopus background task and delegation controls require their
+own typed tool receipts.
+
+### Paging and collection
 
 Each page rechecks ownership and its original target. `after_seq` must belong
-to that precise child work. Detail reads preserve the chat high water,
-display cache, usage and saved messages. The browser's paging and read
-lifetime are defined in [the transcript contract](frontend-transcript-view.md).
+to that precise work. Command details hold the linked-call membership fixed
+for one paging pass. A new committed link refreshes through the user's current
+cursor while the existing rows and expanded details stay visible. Detail reads
+preserve the chat high water, display cache, usage and saved messages. The
+browser's paging and read lifetime are defined in
+[the transcript contract](frontend-transcript-view.md).
 
 Available items, uncollected history and query errors are distinct. Saved
 partial output remains readable with the helper's actual status and stop
 reason; neither helper completion nor a readable body proves parent consumption.
+Closed ACP observations with partial coverage show the saved ACP items and
+report that local transcript supplementation is unavailable, including when
+no child items were collected. For an unbound ACP subagent call, the browser
+card reports the missing child relation when the message budget allows.
+Its invocation provenance follows the validated original tool call across
+transcript pages. Each status row
+uses the scoped call opening and tool name established before its own sequence.
+Tool bodies and attachments are outside that lookup. The provenance
+is a display projection and does not grant any child operation or file access.
+When a work observation records truncation, the detail view shows it alongside
+any collected items. The open reader applies live observations for the same
+work. A scope-matched closure can advance an open saved detail, and a live
+open observation cannot replace the state already returned by the detail read.
+Refresh reads the persisted coverage from the original card.
 Large live prompt/summary hints are marked as truncated. They are not saved in
 the native card row, so its seq must not promise a full-message read of those
 omitted hints. Only collected child items have saved body references; an
@@ -248,6 +370,12 @@ profiles and `SubagentCard`. Current regression entry points are
 `tests/test_subagents.py`, `tests/test_subagents_real.py` and the UI card tests.
 Live provider selection follows [testing.md](../testing.md); the presence of a
 Claude test is not evidence of current local Claude validation.
+
+[Codex exec stream regressions](../../tests/test_native_subagent_stream.py)
+exercise mixed stdout and rollout arrival, call provenance, and readable tool
+output through Harness and the session surfaces. The [chat projection tests](../../web/src/components/ChatView.projection.test.tsx)
+exercise one visible card for two source records with the same call identity
+in live and reloaded transcripts.
 
 App Server regressions in `tests/test_codex_app_server_output.py` and
 `tests/test_codex_app_server_questions.py` cover multi-receiver/multi-turn

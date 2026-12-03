@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from server.database import Database
+from server.db.base import DatabaseLockAdmission, DatabaseLockAdmissionClosed
 
 
 async def test_every_acknowledged_message_and_token_touch_releases_the_writer(tmp_path):
@@ -40,6 +41,98 @@ async def test_close_lock_timeout_keeps_the_transaction_owner_and_connection(tmp
         assert (await database.get_invite("owner"))["code"] == "owner"
     finally:
         await database.close()
+
+
+async def test_observer_seal_wins_when_the_transaction_lock_has_just_become_free(tmp_path):
+    database = Database(str(tmp_path / "observer-seal.db"))
+    await database.initialize()
+    admission = DatabaseLockAdmission()
+    waiting = asyncio.Event()
+
+    async def observe():
+        waiting.set()
+        async with database.transaction(write=False, lock_admission=admission):
+            pytest.fail("The observer started SQL after sealing")
+
+    try:
+        async with database.transaction():
+            observer = asyncio.create_task(observe())
+            await waiting.wait()
+        # Release has woken the waiter, but sealing happens in this task
+        # before the waiter gets its turn to take the lock.
+        admission.close()
+        with pytest.raises(DatabaseLockAdmissionClosed):
+            await observer
+        async with database.transaction(write=False) as tx:
+            assert (await tx.fetch_one("SELECT 1"))[0] == 1
+    finally:
+        await database.close()
+
+
+@pytest.mark.parametrize("driver_error", [False, True], ids=["slow-read", "unconfirmed-read"])
+@pytest.mark.parametrize("shared_budget", [False, True], ids=["one-read", "shutdown-lock-budget"])
+def test_terminal_read_short_lock_wait_preserves_the_storage_deadline(tmp_path, driver_error, shared_budget):
+    program = """
+import asyncio
+import sqlite3
+import sys
+from server.database import Database
+from server.db.base import DatabaseLockAdmission
+
+async def main():
+    database = Database(sys.argv[1])
+    await database.initialize()
+    try:
+        await database.save_session("s", "transcript", ".", "2026-10-20")
+        outcome = {"kind": "outcome", "request_id": "root", "status": "success"}
+        await database.record_terminal(session_id="s", seq=0, role="system", type="result",
+                                       content=outcome, request_id="root", created_at="2026-10-20")
+        execute = database.conn.execute
+        reads = 0
+
+        async def slow_read(sql, parameters=()):
+            nonlocal reads
+            cursor = await execute(sql, parameters)
+            if parameters == ("s", "root"):
+                reads += 1
+                await asyncio.sleep(.12)
+                if sys.argv[2] == "error":
+                    error = sqlite3.OperationalError("lost SQL acknowledgment")
+                    error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+                    raise error
+            return cursor
+
+        database.conn.execute = slow_read
+        entered = asyncio.Event()
+
+        async def briefly_hold_lock():
+            async with database.transaction(write=False):
+                entered.set()
+                await asyncio.sleep(.01)
+
+        holder = asyncio.create_task(briefly_hold_lock())
+        await entered.wait()
+        if sys.argv[3] == "shared":
+            async with database.transaction(write=False, lock_admission=DatabaseLockAdmission(wait_budget=.04)) as tx:
+                row = await tx.fetch_one("SELECT content FROM messages WHERE session_id=? AND terminal_request_id=? "
+                                         "AND type='result'", ("s", "root"))
+                assert '"success"' in row[0]
+        else:
+            assert await database.get_committed_terminal("s", "root", lock_timeout=.04) == outcome
+        await holder
+        assert reads == 1
+        database.health.require_healthy()
+    finally:
+        await database.close()
+
+asyncio.run(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path / "terminal.db"), "error" if driver_error else "slow",
+         "shared" if shared_budget else "single"],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == (70 if driver_error else 0), result.stderr
 
 
 @pytest.mark.parametrize("stage", ["before", "after", "hung"])

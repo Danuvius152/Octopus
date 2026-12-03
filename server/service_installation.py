@@ -548,6 +548,14 @@ def _verify_service(profile: ServiceProfile) -> GitWriterScope | None:
     return GitWriterScope(sha256(installation.encode()).hexdigest(), invocation)
 
 
+def _sync_directory(path: Path) -> None:
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _publish(path: Path, text: str, *, health: ServiceHealth | None = None) -> None:
     with file_effect(health) if health is not None else nullcontext():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -560,11 +568,7 @@ def _publish(path: Path, text: str, *, health: ServiceHealth | None = None) -> N
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
             temporary = None
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _sync_directory(path.parent)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -753,6 +757,24 @@ def main() -> int:
         return 78
 
 
+def publication_start_path(database: Path) -> Path:
+    return database.with_name(database.name + ".publication-start")
+
+
+def _publication_database_stamp(database: Path) -> tuple[list[int], list[int] | None]:
+    def stamp(path: Path) -> list[int]:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise InstallationError("Publication storage must use regular SQLite files")
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    try:
+        wal = stamp(database.with_name(database.name + "-wal"))
+    except FileNotFoundError:
+        wal = None
+    return stamp(database), wal
+
+
 class InstallationOwner:
     def __init__(self, config: Settings):
         self.config = config
@@ -776,6 +798,42 @@ class InstallationOwner:
         if not self._offline or self._lock is None or self.db_path is None:
             raise InstallationError("An offline owner of the persistent database is required")
         return self.db_path
+
+    def prepare_publication_start(self, release: Path, verification_digest: str) -> None:
+        database = self.offline_database()
+        record = {
+            "release": str(release.resolve(strict=True)),
+            "verification_digest": verification_digest,
+            "database_files": _publication_database_stamp(database),
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "writer_started": False,
+        }
+        _publish(publication_start_path(database), json.dumps(record))
+
+    def confirm_publication_start(self) -> None:
+        if self.db_path is None or self._lock is None:
+            return
+        path = publication_start_path(self.db_path)
+        try:
+            record = json.loads(path.read_text())
+        except FileNotFoundError:
+            return
+        # Only a service holding the installation lock can cross this boundary.
+        if (self._offline or self.profile is None
+                or record["release"] != str(Path(__file__).resolve().parents[1])):
+            raise InstallationError("Publication requires its verified managed release")
+        current_files = _publication_database_stamp(self.db_path)
+        if record["database_files"][0][:2] != current_files[0][:2]:
+            raise InstallationError("Publication is bound to a different database file")
+        if record["writer_started"] is True:
+            # A prior rename could have become visible before directory sync failed.
+            _sync_directory(path.parent)
+            return
+        if (record["writer_started"] is not False
+                or record["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                or record["database_files"] != list(current_files)):
+            raise InstallationError("Publication storage changed before its first writer started")
+        _publish(path, json.dumps(record | {"writer_started": True}))
 
     def _acquire(self, *, service_process: bool) -> None:
         self._acquire_lock()

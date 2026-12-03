@@ -80,12 +80,8 @@ def deep_research(question: str) -> str:
 
     url = f"{api}/api/sessions/{sid}/research"
     try:
-        r = httpx.post(
-            url,
-            json={"question": question},
-            headers={"Authorization": f"Bearer {tok}"},
-            timeout=15.0,
-        )
+        with _host.observe_write() as observe:
+            r = observe(httpx.post(url, json={"question": question}, headers={"Authorization": f"Bearer {tok}"}, timeout=15.0))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to start research: {e}"
     if r.status_code == 409:

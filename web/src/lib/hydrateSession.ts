@@ -8,6 +8,7 @@ import { observeDelegations } from "./delegationReads";
 import { qualifyPairedSnapshot, SessionSnapshotFlights, type DetailGeneration, type DetailPair, type SnapshotStart } from "./sessionSnapshotFlights";
 import { SnapshotReads, TaskSnapshotReads } from "./snapshotReads";
 import { isResearchJob } from "./researchProjection";
+import { decodeWsEvent } from "./wsEvents";
 import type { BgTaskResponse } from "../api";
 import type { BgTask, PendingQuestion, ResearchJob, SessionAuxiliaryKind, SubagentRun } from "../stores/sessionStore";
 
@@ -208,6 +209,16 @@ export function observeBgTaskOutput(task: BgTask) {
 const pendingBackgroundLists = new Map<string, SessionObservation>();
 const bgTaskWindows = new Map<string, { observation: SessionObservation; covered: Set<string> }>();
 const mountedBgCards = new Map<string, Map<string, number>>();
+const bgCardListeners = new Set<() => void>();
+
+export function subscribeMountedBgCards(listener: () => void) {
+  bgCardListeners.add(listener);
+  return () => { bgCardListeners.delete(listener); };
+}
+
+export function hasMountedBgCard(sessionId: string, taskId: string) {
+  return mountedBgCards.get(sessionId)?.has(taskId) ?? false;
+}
 
 function currentBgTaskObservation(observation: SessionObservation) {
   return sessions.current(observation) || sessions.initialGenerationCurrent(observation);
@@ -252,12 +263,14 @@ export function observeBgTaskCard(sessionId: string, taskId: string) {
   if (!mountedBgCards.has(sessionId)) mountedBgCards.set(sessionId, cards);
   const existing = cards.get(taskId) ?? 0;
   cards.set(taskId, existing + 1);
+  if (!existing) bgCardListeners.forEach((listener) => listener());
   reconcileBgTaskCards(sessionId, [taskId]);
   return () => {
     const users = cards.get(taskId) ?? 0;
     if (users > 1) cards.set(taskId, users - 1);
     else {
       cards.delete(taskId);
+      bgCardListeners.forEach((listener) => listener());
       const pending = taskConfirmations.get(confirmationKey("background", sessionId, taskId));
       if (pending && !pending.independent) pending.finish();
     }
@@ -560,6 +573,16 @@ export function applySessionSnapshot(
   if (!applied) return null;
   advanceOnly ||= applied.needsExecutionConfirmation;
   const transcriptApplied = applyTranscript(sessionId, detail, streamingBasis);
+  if (transcriptApplied && Array.isArray(detail.thinking_previews)) {
+    for (const candidate of detail.thinking_previews) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const preview = decodeWsEvent({ ...candidate, type: "assistant_thinking_delta", session_id: sessionId });
+      if (preview.kind === "event" && preview.event.type === "assistant_thinking_delta") {
+        const { content, runtime_metadata, tool_input } = preview.event;
+        useSessionStore.getState().appendStreamingText(sessionId, content, runtime_metadata, tool_input.thinking_block_id);
+      }
+    }
+  }
   advanceOnly ||= !transcriptApplied;
   const store = useSessionStore.getState();
   const snapshotMessages = (detail.messages as { seq?: number }[]) || [];

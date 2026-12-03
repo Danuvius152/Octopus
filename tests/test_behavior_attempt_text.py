@@ -12,7 +12,7 @@ from tests.completion_models import CompletionModels
 
 async def test_app_recovery_replaces_failed_text_and_tells_stream_consumer():
     manager = AppAgentManager()
-    turn = _Turn(session_id="child", app_id="app", request_id="r1", stream=_SSEObservation())
+    turn = _Turn(session_id="child", app_id="app", backend="claude-code", request_id="r1", stream=_SSEObservation())
     manager._turns["child"] = turn
     async def emit(kind, attempt, **fields):
         await manager._on_broadcast({"type": kind, "session_id": "child", "request_id": "r1",

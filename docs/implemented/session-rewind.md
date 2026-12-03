@@ -278,6 +278,8 @@ paths without parent traversal or NUL. Reused IDs, failed or unfinished calls,
 relative paths and inferred shell writes are disclosed without Git authority.
 New paths from nonterminal ACP updates are saved against the original call for
 disclosure. They remain available even when no tool result arrives.
+If the first observation already reports completion, its tool snapshot and
+result disclose the paths without establishing an independent opening.
 ACP read, search and think calls are excluded from side-effect disclosure.
 
 The operation stashes before restoring attributable files and records its outcome

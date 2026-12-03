@@ -35,8 +35,11 @@ async def test_root_and_child_same_item_survive_storage_and_ws(native_runtime, t
     assert child["runtime_metadata"]["attempt_id"] == root["runtime_metadata"]["attempt_id"]
     assert child["runtime_metadata"].get("tool_call_id") is None
     assert child["runtime_metadata"]["native"]["thread_id"] == "child"
-    assert root["runtime_metadata"]["native"]["thread_id"] == ROOT
+    source = root["runtime_metadata"]["record"]["source"]
+    assert (source["thread_id"], source["turn_id"], source["item_id"]) == (ROOT, "turn-1", "same")
     assert child["seq"] < root["seq"]
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.fragments == ("Root answer",)
     wire = [event for event in events if event.get("type") == "assistant_text"]
     assert [event["runtime_metadata"] for event in wire] == [row["runtime_metadata"] for row in rows]
     assert session.claude_session_id == ROOT

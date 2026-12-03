@@ -446,6 +446,25 @@ def open_session_working_directory(
         yield fd
 
 
+def session_working_directory_path(
+    fd: int, original: str, workspace: Path, extra_roots: Sequence[str],
+) -> str:
+    """Find the current physical name of an already authorized directory."""
+    try:
+        path = os.readlink(_fd_path(fd))
+        if path != original:
+            try:
+                os.lstat(original)
+            except FileNotFoundError:
+                pass
+            else:
+                raise WorkingDirectoryUnavailable()
+        with open_session_working_directory(path, workspace, extra_roots, expected=os.fstat(fd)):
+            return path
+    except OSError as error:
+        raise WorkingDirectoryUnavailable() from error
+
+
 def file_sources(
     working_dir: str | Path, *, paths: UserPaths, extra_roots: Sequence[str] = (),
     applications: Sequence[ApplicationDataRecord] = (),

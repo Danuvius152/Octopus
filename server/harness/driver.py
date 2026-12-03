@@ -8,15 +8,19 @@ I/O and owns cancellation/retirement even when its caller has gone away.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..session_operations import CompactResult
-from .profile import ParseOutput, RuntimeProfile, TurnContext
+from .driver_host import DriverHost
+from .profile import EventParser, ParseOutput, RuntimeProfile, TurnContext
 
 if TYPE_CHECKING:
-    from .events import HarnessEvent, NativeQuestionRef
-    from .run import HarnessRun
+    from ..mcp_identity import McpInputBinding
+    from ..runtime_records import AcpResumeExit
+    from .driver_host import NativeReply, NativeRequest
+    from .events import HarnessEvent, NativeQuestionRef, QuestionCleanupTarget
 
 MAX_PENDING_STEERS = 8
 
@@ -30,22 +34,12 @@ class ActiveTurnRef:
 
 
 @dataclass(frozen=True)
-class CodexTurnTarget:
-    thread_id: str
-    turn_id: str
-
-
-@dataclass(frozen=True)
-class AcpSessionTarget:
-    session_id: str
-
-
-@dataclass(frozen=True)
 class InputTarget:
     owner_request_id: str
     attempt_id: str
     connection_generation: str
-    provider: CodexTurnTarget | AcpSessionTarget
+    provider: object
+    guarantee: Literal["active_turn_checked", "session_scoped"]
 
 
 @dataclass(frozen=True)
@@ -58,9 +52,10 @@ class InputDispatch:
 class SteerNotAccepted(RuntimeError):
     """Proof that this input was not sent or was explicitly refused."""
 
-    def __init__(self, message: str, *, submitted: bool = False) -> None:
+    def __init__(self, message: str, *, submitted: bool = False, reason_code: str | None = None) -> None:
         super().__init__(message)
         self.submitted = submitted
+        self.reason_code = reason_code
 
 
 class RunDriver(ABC):
@@ -69,16 +64,20 @@ class RunDriver(ABC):
     input_in_argv: bool
     multiplexed = False
     retire_on_result = False
+    requests_process_hold = False
+    accepts_retirement_requests = False
     strict_json = False
     strict_event_budget = False
     # Some JSONL runtimes also report irreversible history changes while
     # retiring. Their finite reader must outlive Stop without adopting RPC.
     retains_retirement_output = False
+    closes_observations_without_exit_proof = False
     stdout_line_limit_bytes: int | None = None
+    requires_live_history_commit = False
+    mcp_input_binding: McpInputBinding | None = None
 
     def __init__(self, profile: RuntimeProfile) -> None:
         self.profile = profile
-        self.parser = profile.new_event_parser()
 
     def build_argv(self, context: TurnContext) -> tuple[list[str], dict[str, Any]]:
         return self.profile.build_turn_argv(context)
@@ -91,7 +90,7 @@ class RunDriver(ABC):
         """
         return None
 
-    def installed_input_history(self) -> str | None:
+    def installed_input_history(self, *, should_stop: Callable[[], bool] | None = None) -> str | None:
         """Return the exact resumable identity only with saved opening-input proof."""
         return None
 
@@ -104,18 +103,18 @@ class RunDriver(ABC):
         """
         return None
 
-    async def begin_input(self, io: HarnessRun, resume_id: str | None) -> None:
+    async def begin_input(self, io: DriverHost, resume_id: str | None, *, operation: Literal["message", "compact"]) -> None:
         """Register original input facts before fallible command preparation."""
         return None
 
-    async def prepare(self, io: HarnessRun, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
+    async def prepare(self, io: DriverHost, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
         if context.resume_id and self.profile.prepare_resume is not None:
             await self.profile.prepare_resume(context, argv, kwargs)
 
     @abstractmethod
-    async def start_input(self, io: HarnessRun, context: TurnContext) -> None: ...
+    async def start_input(self, io: DriverHost, context: TurnContext) -> None: ...
 
-    async def start_compact(self, io: HarnessRun, context: TurnContext) -> None:
+    async def start_compact(self, io: DriverHost, context: TurnContext) -> None:
         raise RuntimeError(f"{self.profile.backend} does not support native compaction")
 
     @property
@@ -126,7 +125,7 @@ class RunDriver(ABC):
     def compact_result(self) -> CompactResult:
         return CompactResult(effect="not_applied", reason="No native compaction was sent")
 
-    async def send_input(self, io: HarnessRun, text: str, *, input_id: str | None = None) -> str:
+    async def send_input(self, io: DriverHost, text: str, *, input_id: str | None = None) -> str:
         raise RuntimeError(f"{self.profile.backend} does not take input on stdin")
 
     @property
@@ -146,6 +145,36 @@ class RunDriver(ABC):
     def native_terminal_status(self) -> str | None:
         return None
 
+    def resume_exit(self, *, observations_complete: bool, host_dispatched: bool,
+                    host_effects_settled: bool) -> AcpResumeExit | None:
+        return None
+
+    @property
+    def in_flight_work(self) -> str | None:
+        return None
+
+    @property
+    def activity_scope(self) -> str | None:
+        return None
+
+    def activity_observation(self) -> dict[str, Any]:
+        return {}
+
+    @property
+    def completion_candidate(self) -> bool:
+        return False
+
+    def complete_candidate(self, io: DriverHost) -> ParseOutput:
+        raise RuntimeError("This protocol does not have Owner-approved completion")
+
+    def end_candidate_questions(self, io: DriverHost) -> None:
+        """Retire questions whose target ended at the observed completion prefix."""
+        return None
+
+    @property
+    def can_seal_retirement_prefix_when_idle(self) -> bool:
+        return True
+
     @property
     def steering_open(self) -> bool:
         return True
@@ -155,25 +184,33 @@ class RunDriver(ABC):
         """Original inputs still owned by an asynchronous steer writer or RPC."""
         return frozenset()
 
-    async def steer(self, io: HarnessRun, text: str, *, input_id: str | None,
+    async def steer(self, io: DriverHost, text: str, *, input_id: str | None,
                     target: InputTarget | None) -> InputDispatch:
-        return InputDispatch(await io.send_input(text, input_id=input_id), None, "accepted")
+        return InputDispatch(await self.send_input(io, text, input_id=input_id), None, "accepted")
 
     def begin_turn(self) -> None:
-        self.parser.begin_turn()
+        return None
 
     def receive(self, obj: dict[str, Any]) -> ParseOutput:
         """Consume one frame without waiting on I/O or product recording."""
-        return self.parser.parse(obj)
+        raise NotImplementedError
 
-    def receive_frame(self, io: HarnessRun, obj: dict[str, Any]) -> ParseOutput:
-        """Dispatch with the original run's controlled I/O available."""
+    def recover_json_number_overflow(self, obj: dict[str, Any]) -> dict[str, Any] | None:
+        """Return a bounded dispatch object when a payload needs an ordinary refusal."""
+        return None
+
+    def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
+        """Dispatch with the original run's I/O and JSON spelling available."""
         return self.receive(obj)
 
     def diagnostic_secrets(self, context: TurnContext) -> tuple[str, ...]:
         return ()
 
-    async def interrupt(self, io: HarnessRun) -> None:
+    def begin_retirement(self) -> None:
+        """Cancel provisional local work while keeping established evidence."""
+        return None
+
+    async def interrupt(self, io: DriverHost) -> None:
         """Existing JSONL transports retire by EOF and process-group signals."""
         return None
 
@@ -181,8 +218,8 @@ class RunDriver(ABC):
         """Release protocol waiters and return any final reader observations."""
         return None
 
-    def connection_eof(self, io: HarnessRun, *, clean: bool) -> ParseOutput:
-        """Release reader-owned protocol observations when its stream ends."""
+    def connection_eof(self, io: DriverHost, *, clean: bool) -> ParseOutput:
+        """Release observations at reader exit; clean marks unbroken stdout EOF."""
         return ParseOutput(self.connection_closed() or [])
 
     async def finish_observations(self) -> None:
@@ -192,6 +229,10 @@ class RunDriver(ABC):
     async def close_observations(self, *, retired: bool) -> None:
         """Retirement closes supplementary readers even when process cleanup fails."""
         return None
+
+    def flush_retirement_output(self) -> list[HarnessEvent]:
+        """Seal already accepted parser output at the original collection cutoff."""
+        return []
 
     def retirement_events(self, reason: str, *, reconcile: bool = False) -> list[Any]:
         return []
@@ -203,18 +244,41 @@ class RunDriver(ABC):
     def question_open(self, ref: NativeQuestionRef) -> bool:
         return False
 
-    async def answer_question(self, io: HarnessRun, ref: NativeQuestionRef,
+    async def answer_question(self, io: DriverHost, ref: NativeQuestionRef,
                               answers: list[dict[str, Any]] | None) -> None:
         raise RuntimeError("This protocol has no native question response")
 
     def question_sent(self, ref: NativeQuestionRef) -> None:
         return None
 
+    def encode_form_reply(self, request: NativeRequest, result: dict[str, Any]) -> NativeReply:
+        raise RuntimeError("This protocol has no native form response")
 
-class ArgvDriver(RunDriver):
+    def mcp_question_cleanup_target(self, identity: dict[str, Any], attempt_id: str) -> QuestionCleanupTarget | None:
+        return None
+
+    def mcp_question_cleanup_gaps(self, location: dict[str, Any]) -> tuple[QuestionCleanupTarget, ...]:
+        return ()
+
+
+class StreamJsonDriver(RunDriver):
+    """Line-oriented runtimes with a dedicated event parser per host."""
+
+    def __init__(self, profile: RuntimeProfile, parser: EventParser) -> None:
+        super().__init__(profile)
+        self.parser = parser
+
+    def begin_turn(self) -> None:
+        self.parser.begin_turn()
+
+    def receive(self, obj: dict[str, Any]) -> ParseOutput:
+        return self.parser.parse(obj)
+
+
+class ArgvDriver(StreamJsonDriver):
     """Existing exec protocol: spawning can submit input; stdin must get EOF."""
 
     input_in_argv = True
 
-    async def start_input(self, io: HarnessRun, context: TurnContext) -> None:
+    async def start_input(self, io: DriverHost, context: TurnContext) -> None:
         io.close_stdin()

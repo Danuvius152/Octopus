@@ -150,7 +150,13 @@ async def test_native_app_reply_stream_and_refresh_use_the_same_final(native_run
         saved = await app_agent.get_request_status(app_row["id"], conversation, request)
         assert saved["state"] == "completed" and saved["reply"] == reply["reply"]
         history = await app_agent.get_conversation(app_row["id"], conversation)
-        assert [message["text"] for message in history["messages"] if message["role"] == "assistant"] == ["First final", "Second final"]
+        replies = [message for message in history["messages"] if message["role"] == "assistant"]
+        fragments = await database.load_messages(conversation)
+        assert [message["text"] for message in replies] == ["First final", "Second final"]
+        assert [message["seq"] for message in replies] == [
+            row["seq"] for row in fragments
+            if row["type"] == "text" and row["role"] == "assistant" and row["content"] in {"First final", "Second final"}
+        ]
         assert len(starts) == (2 if recovery else 1)
     finally:
         app_agent.shutdown()

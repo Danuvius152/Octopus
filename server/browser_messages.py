@@ -7,6 +7,9 @@ from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote
 
+from pydantic import BaseModel
+from pydantic_core import to_json
+
 from .harness.codex_items import COMMAND_OUTPUT_NOTICE
 from .models import (
     BrowserMessageContent,
@@ -15,6 +18,8 @@ from .models import (
     BrowserPendingQuestionInfo,
     BrowserSessionDetail,
     BrowserSubagentRun,
+    BrowserToolContextRef,
+    BrowserToolHistory,
     MessageContent,
     MessagePage,
     MessageRole,
@@ -23,11 +28,19 @@ from .models import (
     SessionDetail,
     SubagentRun,
 )
+from .runtime_record_reads import (
+    RuntimeRecordReadBudgetExceeded,
+    SavedToolContext,
+    claims_acp_resume_exit,
+)
+from .session_operations import is_managed_terminal_return, source_submission_client_id
 
 MESSAGE_BYTES = 64 * 1024
 EVENT_BYTES = 256 * 1024
 COLLECTION_BYTES = 2 * 1024 * 1024
 _STRUCTURED = "Structured content omitted from preview. Open the full saved message."
+_TOOL_TYPES = {"tool_use", "tool_result", "tool_patch"}
+_TOOL_PATCH_FIELDS = ("name", "raw_input", "raw_output", "content")
 
 
 def _control_note(kind: str | None, body: Any) -> str:
@@ -38,8 +51,36 @@ def _control_note(kind: str | None, body: Any) -> str:
     return ""
 
 
+def _patch_omissions(source: Any, preview: Any) -> list[str] | None:
+    if not isinstance(source, dict):
+        return None
+    fields = [key for key in _TOOL_PATCH_FIELDS
+              if key in source and (not isinstance(preview, dict) or key not in preview)]
+    return fields or None
+
+
 def encoded_size(value: Any) -> int:
-    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+    # FastAPI serializes typed responses with Pydantic's JSON encoder.
+    return len(to_json(value))
+
+
+def encode_browser_event(value: dict[str, Any]) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _message_size(message: BaseModel) -> int:
+    return len(message.model_dump_json().encode("utf-8"))
+
+
+def _without_tool_audit_id(session_id: str, view: BrowserMessageContent) -> BrowserMessageContent:
+    metadata = view.runtime_metadata
+    if (view.type not in _TOOL_TYPES or view.tool_use_id is None or view.seq is None or not metadata
+            or not metadata.record or metadata.record.source.kind not in {"acp", "agy_transcript"}):
+        return view
+    # The scoped product identity still binds the call. The redundant
+    # protocol ID stays available in the exact, authorized saved record.
+    return view.model_copy(update={"tool_use_id": None, "body_state": "preview",
+        "detail_ref": f"/api/sessions/{quote(session_id, safe='')}/messages/{view.seq}"})
 
 
 def text_preview(value: str, budget: int) -> str:
@@ -68,6 +109,30 @@ def _body_view(body: Any, kind: str, *, minimal: bool = False) -> Any:
         return text_preview(body, 512 if minimal else 24 * 1024)
     if not minimal and encoded_size(body) <= 24 * 1024:
         return body
+    if isinstance(body, dict) and kind == "tool_patch":
+        display = _small_fields({key: body[key] for key in _TOOL_PATCH_FIELDS if key in body},
+                                512 if minimal else 23 * 1024)
+        if body.get("mode") in ("update", "snapshot"):
+            return {"mode": body.get("mode"), **display}
+    if isinstance(body, dict) and kind == "native_compaction":
+        limit = 512 if minimal else 8 * 1024
+        preview = {key: body[key] for key in ("compaction_id", "during_resume", "mode", "status") if key in body}
+        if "error" in body:
+            preview["error"] = text_preview(body["error"], limit) if isinstance(body["error"], str) else None
+        if "summary" in body:
+            summary = body["summary"]
+            preview["summary"] = (summary if encoded_size(summary) <= limit else
+                                  [{"type": "text", "text": "Retained summary is available in the saved message."}])
+        if body.get("summary_incomplete") is True:
+            preview["summary_incomplete"] = True
+        if isinstance(block := body.get("block"), dict):
+            block_type = block.get("type")
+            preview["block"] = {"type": block_type}
+            if block_type == "text":
+                preview["block"]["text"] = text_preview(block.get("text", ""), limit)
+            elif encoded_size(block) <= limit:
+                preview["block"] = block
+        return preview
     if isinstance(body, dict) and kind in {"result", "recovery"}:
         # Preserve the control structure, including future fields. Only these
         # known diagnostics are externalizable; size never selects the facts.
@@ -89,6 +154,17 @@ _CARD_TEXT = ("name", "description", "prompt", "summary", "stop_reason")
 _CONTROL_INPUT_TYPES = {"result", "recovery", "question_request", "question_answer", "question_closed", "question_snoozed", "native_subagent"}
 
 
+def _has_form_replies(evidence: Any) -> bool:
+    if not isinstance(evidence, dict) or type(version := evidence.get("version")) is not int or version != 1:
+        return False
+    current, prior = evidence.get("current", []), evidence.get("prior", [])
+    if not isinstance(current, list) or not isinstance(prior, list):
+        return False
+    groups = [current, *(attempt.get("replies") for attempt in prior if isinstance(attempt, dict))]
+    return any(isinstance(reply, dict) and reply.get("method") == "elicitation/create"
+               for group in groups if isinstance(group, list) for reply in group)
+
+
 def _card_display(values: dict[str, Any], *, minimal: bool = False) -> dict[str, Any]:
     result = dict(values)
     for key in _CARD_TEXT:
@@ -99,19 +175,41 @@ def _card_display(values: dict[str, Any], *, minimal: bool = False) -> dict[str,
     return result
 
 
-def _input_parts(value: dict[str, Any] | None, kind: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+def _input_parts(
+    value: dict[str, Any] | None, kind: str, *, acp: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Separate control facts once; later passes only spend display bytes."""
     if value is None:
         return None, {}
+    if acp and kind == "tool_use":
+        # ACP openers carry arbitrary business arguments. Their association
+        # is in runtime_metadata, even for keys used by other message kinds.
+        return {}, value
     result = dict(value)
     if isinstance(result.get("request_context"), dict):
         context = result["request_context"]
-        result["request_context"] = {key: context[key] for key in ("source", "request_id", "attempt_id", "work_id") if key in context}
+        public_context = result["request_context"] = {key: context[key] for key in (
+            "source", "request_id", "attempt_id", "work_id", "delivery_id",
+        ) if key in context}
+        source, delivery_id, request = (context.get(key) for key in ("source", "delivery_id", "request_id"))
+        if (kind == "text" and isinstance(request, str) and isinstance(source, str)
+                and isinstance(delivery_id, str) and is_managed_terminal_return(source, delivery_id)):
+            copied = result.get("copied_input")
+            if isinstance(copied, dict) and copied.get("request_id") == request:
+                public_context["copied_return"] = {
+                    "state": copied.get("execution_state", "unknown"), "delivery_state": copied.get("delivery_state"),
+                }
+            else:
+                public_context["return_client_id"] = source_submission_client_id(source, delivery_id)
     if isinstance(result.get("native_item"), dict):
         result["native_item"] = {key: item for key, item in result["native_item"].items()
             if key not in {"text", "content", "arguments", "output", "aggregatedOutput", "result"}}
     if kind in _CONTROL_INPUT_TYPES:
-        display_keys = (*_CARD_TEXT, "steps") if kind == "native_subagent" else ("questions", "rejected_input")
+        display_keys: tuple[str, ...] = (
+            (*_CARD_TEXT, "steps") if kind == "native_subagent" else ("questions", "rejected_input")
+        )
+        if kind == "result" and _has_form_replies(result.get("native_response_evidence")):
+            display_keys += ("native_response_evidence",)
         display = {key: result.pop(key) for key in display_keys if key in result}
         controls = result
         if isinstance(controls.get("question_resolution"), dict):
@@ -119,7 +217,11 @@ def _input_parts(value: dict[str, Any] | None, kind: str) -> tuple[dict[str, Any
             # remains complete even when its duplicate answer body is large.
             controls["question_resolution"] = {key: item for key, item in controls["question_resolution"].items() if key != "answers"}
     else:
-        controls = {key: result.pop(key) for key in ("request_context", "attempt_context", "native_steer", "async_questions_preview") if key in result}
+        controls = {key: result.pop(key) for key in (
+            "request_context", "attempt_context", "native_steer", "async_questions_preview",
+        ) if key in result}
+        if acp and kind == "tool_result" and result.get("acp_output") in ("raw_output", "content"):
+            controls["acp_output"] = result.pop("acp_output")
         display = result
     native = value.get("native_item")
     questions = native.get("questions") if isinstance(native, dict) and native.get("type") == "agentMessage" else None
@@ -131,6 +233,7 @@ def _input_parts(value: dict[str, Any] | None, kind: str) -> tuple[dict[str, Any
 
 def _input_view(
     controls: dict[str, Any] | None, display: dict[str, Any], kind: str, body: Any, *, minimal: bool = False,
+    versioned_tool: bool = False,
 ) -> dict[str, Any] | None:
     if controls is None:
         return None
@@ -138,16 +241,25 @@ def _input_view(
         shown = _card_display(display, minimal=minimal)
         return {**shown, **controls, "display_truncated": shown != display or bool(controls.get("display_truncated"))}
     budget = 512 if minimal else 16 * 1024
-    shown = display if encoded_size(display) <= budget else {**_small_fields(display, budget - 256), "preview": _STRUCTURED}
+    shown = display
+    if encoded_size(display) > budget:
+        shown = _small_fields(display, budget if versioned_tool else budget - 256)
+        if not versioned_tool:
+            shown["preview"] = _STRUCTURED
     if (kind == "result" and isinstance(body, dict) and body.get("status") == "failed"
             and "rejected_input" in display and "rejected_input" not in shown):
         shown["rejected_input_preview"] = True
+    if "native_response_evidence" in display and "native_response_evidence" not in shown:
+        shown["form_replies_deferred"] = True
     return {**shown, **controls}
 
 
 def record_view(message: MessageContent) -> MessageContent:
     """Derive browser-only text/arguments before spending preview bytes."""
     inputs = message.tool_input
+    if message.type == "result" and inputs and claims_acp_resume_exit(message.type, message.terminal_request_id, inputs):
+        return message.model_copy(update={"tool_input": {key: value for key, value in inputs.items()
+                                                        if key != "acp_resume_exit"} or None})
     capture = inputs.get("output_capture") if inputs else None
     if (message.type == "tool_result" and isinstance(capture, dict) and capture.get("state") == "head_tail"
             and isinstance(message.content, str) and message.content.startswith(COMMAND_OUTPUT_NOTICE)):
@@ -162,17 +274,21 @@ def record_view(message: MessageContent) -> MessageContent:
     return message
 
 
-def message_view(session_id: str, message: MessageContent) -> BrowserMessageContent:
+def message_view(session_id: str, message: MessageContent, *, minimal: bool = False) -> BrowserMessageContent:
     if message.type == "tool_progress":
         # Keep the sequence for paging and the type for chat filtering. The
         # browser has no display or detail entry point for this observation.
         return BrowserMessageContent(role=message.role, type=message.type, seq=message.seq, body_state="inline")
-    message = record_view(message)
-    source = message.model_dump(mode="json")
+    source = record_view(message).model_dump(mode="json")
     values = dict(source)
-    input_parts = _input_parts(source["tool_input"], message.type)
-    values["content"] = _body_view(values["content"], message.type)
-    values["tool_input"] = _input_view(*input_parts, message.type, source["content"])
+    record = message.runtime_metadata.record if message.runtime_metadata else None
+    versioned_tool = message.type in _TOOL_TYPES and record is not None
+    input_parts = _input_parts(source["tool_input"], message.type, acp=record is not None and record.source.kind == "acp")
+    values["content"] = _body_view(values["content"], message.type, minimal=minimal)
+    values["tool_input"] = _input_view(*input_parts, message.type, source["content"],
+                                     minimal=minimal, versioned_tool=versioned_tool)
+    if message.type in _TOOL_TYPES and message.tool_name is not None:
+        values["tool_name"] = text_preview(message.tool_name, 512 if minimal else 4 * 1024)
     compared = dict(values)
     if values["tool_input"] is not None:
         compared["tool_input"] = dict(values["tool_input"])
@@ -181,6 +297,15 @@ def message_view(session_id: str, message: MessageContent) -> BrowserMessageCont
                 compared["tool_input"].pop(derived, None)
     preview = compared != source
     values.update(body_state="preview" if preview else "inline", detail_ref=None)
+    if message.type == "tool_patch":
+        values["tool_patch_omitted"] = _patch_omissions(source["content"], values["content"])
+    elif versioned_tool:
+        omitted = []
+        if not isinstance(source["content"], str) and values["content"] == _STRUCTURED:
+            omitted.append("content")
+        if compared["tool_input"] != source["tool_input"]:
+            omitted.append("tool_input")
+        values["tool_preview_omitted"] = omitted or None
     native = message.runtime_metadata.native if message.runtime_metadata else None
     item = message.tool_input.get("native_item") if message.tool_input else None
     if (message.type == "tool_result" and native and native.item_id and isinstance(item, dict)
@@ -191,42 +316,187 @@ def message_view(session_id: str, message: MessageContent) -> BrowserMessageCont
     if preview and message.seq is not None:
         values["detail_ref"] = f"/api/sessions/{quote(session_id, safe='')}/messages/{message.seq}"
     view = BrowserMessageContent.model_validate(values)
-    if encoded_size(view.model_dump(mode="json")) > MESSAGE_BYTES:
-        # Spend display bytes only after the original associations fit. This
-        # second, smaller body can rescue a large but representable identity.
-        values["content"] = _body_view(source["content"], message.type, minimal=True)
-        values["tool_input"] = _input_view(*input_parts, message.type, source["content"], minimal=True)
-        values["body_state"] = "preview"
-        values["detail_ref"] = f"/api/sessions/{quote(session_id, safe='')}/messages/{message.seq}" if message.seq is not None else None
-        view = BrowserMessageContent.model_validate(values)
-    # Original provider IDs have no size invariant. Never truncate an ID and
-    # pretend its associations survived; retain the full row behind the ref.
-    if encoded_size(view.model_dump(mode="json")) > MESSAGE_BYTES:
-        view = BrowserMessageContent(role=message.role, type="notice", seq=message.seq,
-            body_state="preview", identity_unavailable=True,
-            content="This message's identity exceeds browser capacity. Open the full saved message to inspect it."
-                + _control_note(message.type, message.content),
-            detail_ref=f"/api/sessions/{quote(session_id, safe='')}/messages/{message.seq}" if message.seq is not None else None)
-    return view
+    if _message_size(view) <= MESSAGE_BYTES:
+        return view
+    if not minimal:
+        return message_view(session_id, message, minimal=True)
+    reduced = _without_tool_audit_id(session_id, view)
+    if reduced is not view and _message_size(reduced) <= MESSAGE_BYTES:
+        return reduced
+    if view.type == "tool_result" and versioned_tool and view.seq is not None:
+        for candidate in (view, reduced):
+            metadata = candidate.runtime_metadata
+            if metadata and metadata.receipt:
+                deferred = candidate.model_copy(update={"runtime_metadata": metadata.model_copy(update={"receipt": None}),
+                    "tool_receipt_deferred": True, "body_state": "preview",
+                    "detail_ref": f"/api/sessions/{quote(session_id, safe='')}/messages/{view.seq}"})
+                if _message_size(deferred) <= MESSAGE_BYTES:
+                    return deferred
+    return _unavailable_message(session_id, message)
 
 
-def _window(session_id: str, messages: Sequence[MessageContent], *, newest: bool) -> tuple[list[BrowserMessageContent], bool]:
-    result: list[BrowserMessageContent] = []
-    size = 2  # The JSON array's brackets, plus commas between members below.
+def _unavailable_message(session_id: str, message: MessageContent) -> BrowserMessageContent:
+    # Provider IDs have no size invariant. Retain the original saved reference
+    # when its associations cannot fit within the browser message budget.
+    return BrowserMessageContent(role=message.role, type="notice", seq=message.seq,
+        body_state="preview", identity_unavailable=True,
+        content="This message's identity exceeds browser capacity. Open the full saved message to inspect it."
+            + _control_note(message.type, message.content),
+        detail_ref=f"/api/sessions/{quote(session_id, safe='')}/messages/{message.seq}" if message.seq is not None else None)
+
+
+def _with_tool_context(
+    session_id: str, message: MessageContent, view: BrowserMessageContent, dependencies: Sequence[MessageContent],
+) -> BrowserMessageContent:
+    if not dependencies:
+        return view
+    rows = [message_view(session_id, row) for row in dependencies]
+    full = view.model_copy(update={"tool_context": rows})
+    if all(not row.identity_unavailable for row in rows) and _message_size(full) <= MESSAGE_BYTES:
+        return full
+    context = [message_view(session_id, row, minimal=True) for row in dependencies]
+    minimal = message_view(session_id, message, minimal=True)
+    for primary in (view, minimal):
+        compact = primary.model_copy(update={"tool_context": context})
+        if (not compact.identity_unavailable and all(not row.identity_unavailable for row in context)
+                and _message_size(compact) <= MESSAGE_BYTES):
+            return compact
+    # Partial dependencies can expose an older value as current. Reserve the
+    # whole set of references before spending bytes on any saved preview.
+    refs = [_tool_context_ref(session_id, source) for source in dependencies]
+    opening = refs[0] if refs[0].type == "tool_use" or refs[0].patch_mode == "snapshot" else None
+    best: BrowserMessageContent | None = None
+    for primary in (view, minimal):
+        if primary.identity_unavailable:
+            continue
+        projected = primary.model_copy(update={"tool_context_refs": refs})
+        if _message_size(projected) > MESSAGE_BYTES:
+            continue
+        remaining = list(refs)
+        included: list[BrowserMessageContent] = []
+        for row, ref in zip(context, refs, strict=True):
+            if row.identity_unavailable:
+                continue
+            pending = [item for item in remaining if item is not ref]
+            candidate = primary.model_copy(update={"tool_context": [*included, row], "tool_context_refs": pending or None})
+            if _message_size(candidate) <= MESSAGE_BYTES:
+                included.append(row)
+                remaining = pending
+                projected = candidate
+        if opening is None or opening not in remaining:
+            return projected
+        if best is None:
+            best = projected
+    if best is not None:
+        return best
+    for primary in (view, minimal, _without_tool_audit_id(session_id, minimal)):
+        deferred = primary.model_copy(update={"tool_context_deferred": True})
+        if not deferred.identity_unavailable and _message_size(deferred) <= MESSAGE_BYTES:
+            return deferred
+    return _unavailable_message(session_id, message)
+
+
+def _tool_context_ref(session_id: str, row: MessageContent) -> BrowserToolContextRef:
+    patch = row.model_dump(mode="json")["content"] if row.type == "tool_patch" else {}
+    reference = BrowserToolContextRef.model_validate({
+        "seq": row.seq, "type": row.type, "detail_ref": f"/api/sessions/{quote(session_id, safe='')}/messages/{row.seq}",
+        "patch_mode": patch.get("mode"), "tool_patch_omitted": _patch_omissions(patch, {}),
+        **({"is_error": row.is_error, "receipt": row.runtime_metadata.receipt if row.runtime_metadata else None}
+           if row.type == "tool_result" else {}),
+    })
+    if _message_size(reference) <= MESSAGE_BYTES:
+        return reference
+    if reference.receipt:
+        reference = reference.model_copy(update={"receipt": None, "receipt_deferred": True})
+        if _message_size(reference) <= MESSAGE_BYTES:
+            return reference
+    raise RuntimeRecordReadBudgetExceeded()
+
+
+def tool_history_view(session_id: str, message: MessageContent, tool_context: SavedToolContext) -> BrowserToolHistory:
+    metadata = message.runtime_metadata
+    dependencies = tool_context.get((metadata.request_id, metadata.attempt_id, metadata.tool_call_id), []) \
+        if metadata and metadata.tool_call_id else []
+    predecessors = []
+    references = []
+    for row in dependencies:
+        if row.seq == message.seq:
+            continue
+        shown = message_view(session_id, row)
+        if shown.identity_unavailable:
+            references.append(_tool_context_ref(session_id, row))
+        else:
+            predecessors.append(shown)
+    # The anchor is only used to verify the context's original source.
+    history = BrowserToolHistory(
+        message=message_view(session_id, message.model_copy(update={"tool_use_id": None}), minimal=True),
+        predecessors=predecessors, references=references,
+    )
+    if _message_size(history) > COLLECTION_BYTES:
+        raise RuntimeRecordReadBudgetExceeded()
+    return history
+
+
+def _window(
+    session_id: str, messages: Sequence[MessageContent], *, newest: bool,
+    tool_context: SavedToolContext | None = None,
+    acp_invocations: set[int] | None = None,
+) -> tuple[list[BrowserMessageContent], bool]:
+    candidates: list[tuple[MessageContent, BrowserMessageContent, int]] = []
+    size = 1  # One bracket, plus one comma or final bracket per row.
     for message in reversed(messages) if newest else messages:
         view = message_view(session_id, message)
-        cost = encoded_size(view.model_dump(mode="json")) + bool(result)
+        message_size = _message_size(view)
+        if acp_invocations and view.seq in acp_invocations:
+            marked = view.model_copy(update={"acp_subagent_invocation": True})
+            marked_size = _message_size(marked)
+            if marked_size <= MESSAGE_BYTES:
+                view, message_size = marked, marked_size
+        cost = message_size + 1
         if size + cost > COLLECTION_BYTES:
             break
         size += cost
-        result.append(view)
+        candidates.append((message, view, cost))
+
+    # Select contiguous actual rows first. Only charge dependencies that stay
+    # outside that page. If an edge leaves the page, it can become a dependency.
+    cache: dict[tuple[int, tuple[int | None, ...]], tuple[BrowserMessageContent, int]] = {}
+    while candidates:
+        visible = {view.seq for _, view, _ in candidates if view.type in _TOOL_TYPES}
+        calls: set[tuple[str, str, str]] = set()
+        result: list[BrowserMessageContent] = []
+        page_size = size
+        for message, view, cost in candidates:
+            metadata = view.runtime_metadata
+            if (tool_context and view.type in _TOOL_TYPES and view.seq is not None and metadata is not None
+                    and metadata.record is not None and metadata.tool_call_id is not None):
+                key = metadata.request_id, metadata.attempt_id, metadata.tool_call_id
+                if key not in calls and (dependencies := tool_context.get(key)):
+                    calls.add(key)
+                    missing = [row for row in dependencies if row.seq is not None and row.seq < view.seq and row.seq not in visible]
+                    if missing:
+                        cache_key = view.seq, tuple(row.seq for row in missing)
+                        if cache_key not in cache:
+                            projected = _with_tool_context(session_id, message, view, missing)
+                            cache[cache_key] = projected, _message_size(projected) + 1
+                        view, cost_with_context = cache[cache_key]
+                        page_size += cost_with_context - cost
+            result.append(view)
+        if page_size <= COLLECTION_BYTES:
+            break
+        size -= candidates.pop()[2]
+    else:
+        return [], bool(messages)
     if newest:
         result.reverse()
     return result, len(result) < len(messages)
 
 
-def session_view(detail: SessionDetail) -> BrowserSessionDetail:
-    messages, clipped = _window(detail.id, detail.messages, newest=True)
+def session_view(
+    detail: SessionDetail, tool_context: SavedToolContext | None = None, *, acp_invocations: set[int] | None = None,
+) -> BrowserSessionDetail:
+    messages, clipped = _window(detail.id, detail.messages, newest=True, tool_context=tool_context,
+                                acp_invocations=acp_invocations)
     return BrowserSessionDetail(**{**detail.model_dump(), "messages": messages,
         "pending_questions": [question_view(detail.id, question) for question in detail.pending_questions],
         "subagents": [subagent_view(child) for child in detail.subagents],
@@ -248,14 +518,20 @@ def subagent_view(child: SubagentRun) -> BrowserSubagentRun:
     return BrowserSubagentRun.model_validate(values)
 
 
-def page_view(session_id: str, page: MessagePage) -> BrowserMessagePage:
-    messages, clipped = _window(session_id, page.messages, newest=True)
+def page_view(
+    session_id: str, page: MessagePage, tool_context: SavedToolContext | None = None, *,
+    acp_invocations: set[int] | None = None,
+) -> BrowserMessagePage:
+    messages, clipped = _window(session_id, page.messages, newest=True, tool_context=tool_context,
+                                acp_invocations=acp_invocations)
     return BrowserMessagePage(messages=messages, oldest_loaded_seq=messages[0].seq if messages else None,
         has_more_messages=page.has_more_messages or clipped)
 
 
-def native_view(session_id: str, page: NativeDetailPage) -> BrowserNativeDetailPage:
-    messages, clipped = _window(session_id, page.messages, newest=False)
+def native_view(
+    session_id: str, page: NativeDetailPage, tool_context: SavedToolContext | None = None,
+) -> BrowserNativeDetailPage:
+    messages, clipped = _window(session_id, page.messages, newest=False, tool_context=tool_context)
     return BrowserNativeDetailPage(**{**page.model_dump(), "messages": messages,
         "child": subagent_view(page.child),
         "next_after_seq": messages[-1].seq if messages else None, "has_more": page.has_more or clipped})
@@ -273,7 +549,7 @@ def unavailable_event(event: dict[str, Any], detail_ref: str | None = None) -> d
         "message": "Some event data could not fit this browser view. Read the saved message or refresh session state; unsaved live data is unavailable."
             + _control_note(event.get("type"), event.get("content")),
         "detail_ref": detail_ref, "identity_unavailable": True}
-    if encoded_size(result) > EVENT_BYTES:
+    if len(encode_browser_event(result).encode("utf-8")) > EVENT_BYTES:
         return {"type": "error", "message": "Event identity exceeds browser capacity. Refresh session state to inspect saved data."}
     return result
 
@@ -281,7 +557,7 @@ def unavailable_event(event: dict[str, Any], detail_ref: str | None = None) -> d
 def event_view(event: dict[str, Any]) -> dict[str, Any]:
     """Called only by the browser subscription, never by the shared bus."""
     result = _event_view(event)
-    if encoded_size(result) <= EVENT_BYTES:
+    if len(encode_browser_event(result).encode("utf-8")) <= EVENT_BYTES:
         return result
     if event.get("type") == "session_created":
         return {"type": "session_created", "session_id": event["session_id"]}
@@ -289,6 +565,8 @@ def event_view(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _event_view(event: dict[str, Any]) -> dict[str, Any]:
+    if event.get("_dispatch_observation"):
+        return {key: value for key, value in event.items() if key != "_dispatch_observation"}
     if event.get("type") == "assistant_delta":
         return {**event, "content": text_preview(event.get("content", ""), 32 * 1024)}
     if event.get("type") == "question_snoozed":
@@ -301,16 +579,20 @@ def _event_view(event: dict[str, Any]) -> dict[str, Any]:
     if event.get("type") == "subagent":
         result = _card_display(event)
         result["display_truncated"] = result != event
+        if event.get("seq") is None:
+            result.pop("acp_subagent_invocation", None)
         # Prompt/summary are live hints, not part of the saved card at seq.
         # No detail_ref can claim to recover their omitted bytes.
         return result
     shapes = {
         "assistant_text": (MessageRole.assistant, "text", "content", "tool_input"),
         "assistant_thinking": (MessageRole.assistant, "thinking", "content", "tool_input"),
+        "native_compaction": (MessageRole.system, "native_compaction", "content", "tool_input"),
         "user_message": (MessageRole.user, "text", "content", "tool_input"),
         "steered": (MessageRole.user, "text", "content", "tool_input"),
         "tool_use": (MessageRole.assistant, "tool_use", "content", "input"),
         "tool_result": (MessageRole.tool, "tool_result", "output", "tool_input"),
+        "tool_patch": (MessageRole.tool, "tool_patch", "content", "tool_input"),
         "result": (MessageRole.system, "result", "content", "tool_input"),
         "recovery": (MessageRole.system, "recovery", "content", "tool_input"),
         "question_answer": (MessageRole.user, "question_answer", "content", "tool_input"),
@@ -331,8 +613,18 @@ def _event_view(event: dict[str, Any]) -> dict[str, Any]:
     projected = {**event, body_field: view.content, input_field: view.tool_input,
         "runtime_metadata": view.runtime_metadata.model_dump() if view.runtime_metadata else None,
         "body_state": view.body_state, "detail_ref": view.detail_ref, "identity_unavailable": view.identity_unavailable}
+    if "tool" in event:
+        projected["tool"] = view.tool_name
+    if "tool_use_id" in event:
+        projected["tool_use_id"] = view.tool_use_id
     if view.native_item_type is None:
         projected.pop("native_item_type", None)
     else:
         projected["native_item_type"] = view.native_item_type
+    if view.tool_patch_omitted:
+        projected["tool_patch_omitted"] = view.tool_patch_omitted
+    if view.tool_preview_omitted:
+        projected["tool_preview_omitted"] = view.tool_preview_omitted
+    if view.tool_receipt_deferred:
+        projected["tool_receipt_deferred"] = True
     return projected

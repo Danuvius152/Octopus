@@ -270,8 +270,13 @@ thread/turn和观察序号；独立revision表达完整替换顺序，binding re
 仍是原生运行时样本的唯一持久写者，纯读不制造revision或采样时间，历史诊断读取
 不依赖其命令推进。
 
-聊天和归档详情按会话的 `can_observe_context` 展示表盘。Antigravity 的 usage
-更新尚无经验证的当前根窗口口径，表盘保持关闭。
+聊天和归档详情按会话的 `can_observe_context` 展示表盘。Antigravity 普通 ACP 配方
+保持关闭。AGY 1.5.22 的 `usage_update` 只有会话归属。冷 `session/load` 应答已报告
+当前模型时仍可重发上一模型的读数。普通输入和单块 `/compact` 都可在成功返回前
+发出同形读数，`used` 都可等于各自 RPC 的单次用量。接收顺序、当前控件和数值
+相等不足以验证根窗口，也无法区分压缩过程中的样本。开放需要同版本和配方验证的
+实际模型、原生根、连接和采样阶段关联规则，并覆盖迟到、切换和压缩。当前这些帧
+不产生实时或持久的窗口样本，也不参与单次用量和累计费用统计。
 
 Codex App Server使用精确绑定根turn的`last.totalTokens`和同通知有效window，
 排除child、旧turn/连接、resume replay和重复通知，不将累计total作为采样序号。

@@ -1,5 +1,7 @@
 """Knowledge request contracts at the admission/derive/return/edit seam."""
 
+from dataclasses import replace
+
 import pytest
 
 from server.knowledge import (
@@ -58,9 +60,12 @@ def test_web_subtask_returns_to_the_direct_parent_with_its_full_source_contract(
 
 def test_owned_contract_round_trip_survives_parent_end_and_unknown_versions_are_not_tasks():
     parent = admit(session_id="parent", request_id="request", user_id="reader", prompt="/wiki Explain X.")
-    task = derive(AdmittedRequest(parent.origin, parent), "Read the external source.")
+    caller = AdmittedRequest(parent.origin, parent, attempt_id="active-attempt")
+    task = derive(caller, "Read the external source.")
+    independent = replace(task, return_binding=replace(caller, attempt_id=None))
 
     restored = decode_owned(encode(task))
+    assert encode(task) == encode(independent) and restored == independent
     assert receive_return(restored, session_id="parent", user_id="reader", work_id=None) == parent
     assert decode_owned('{"version":999,"value":{}}') is None
 

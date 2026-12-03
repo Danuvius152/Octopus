@@ -17,10 +17,11 @@ from typing import TYPE_CHECKING, Literal
 from fastapi import WebSocket, WebSocketDisconnect
 
 from . import deps
-from .browser_messages import EVENT_BYTES
+from .browser_messages import EVENT_BYTES, encode_browser_event
 
 if TYPE_CHECKING:
     from .sessions import SessionManager
+    from .sessions.publication import DispatchClearance
 
 logger = logging.getLogger(__name__)
 MAX_PENDING_FRAMES = 256
@@ -36,6 +37,8 @@ class _Frame:
     text: str
     size: int
     session_id: str | None
+    warning_revision: tuple[str, int] | None
+    warning_source: DispatchClearance | None
 
 
 class SocketDelivery:
@@ -62,14 +65,14 @@ class SocketDelivery:
         _connections.add(self)
         self._writer = asyncio.create_task(self._write(), name=f"websocket-writer:{self.key}")
 
-    def offer(self, message: dict, *, session_scoped: bool = True) -> None:
+    def offer(
+        self, message: dict, *, session_scoped: bool = True, warning_source: DispatchClearance | None = None,
+    ) -> None:
         """Bounded, synchronous admission; never awaits a socket or database."""
         if self._closing:
             return
         try:
-            text = json.dumps(
-                message, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-            )
+            text = encode_browser_event(message)
         except (TypeError, ValueError):
             logger.exception("WebSocket frame could not be encoded")
             self.request_close(1011, "Reconnect to synchronize")
@@ -81,7 +84,10 @@ class SocketDelivery:
             self.request_close(1013, "Reconnect to synchronize")
             return
         sid = (message.get("session_id") or message.get("old_session_id")) if session_scoped else None
-        self._queue.append(_Frame(text, size, sid if isinstance(sid, str) else None))
+        snapshot = message.get("dispatch_state")
+        warning_revision = (snapshot["generation"], snapshot["revision"]) if snapshot and snapshot.get("idle_warning") else None
+        self._queue.append(_Frame(text, size, sid if isinstance(sid, str) else None,
+                                  warning_revision, warning_source if warning_revision is not None else None))
         self._pending_frames += 1
         self._pending_bytes += size
         self._wake.set()
@@ -123,6 +129,24 @@ class SocketDelivery:
             return "drop"
         return "send"
 
+    def _current_warning_frame(self, frame: _Frame) -> str | None:
+        if frame.warning_revision is None or frame.warning_source is None:
+            return frame.text
+        generation, revision = frame.warning_revision
+        clearance = frame.warning_source.snapshot
+        if clearance is None or clearance["generation"] != generation or clearance["revision"] <= revision:
+            return frame.text
+        # Use the actual committed clearance, with its own revision. The
+        # enclosing event still reports its original admission or transition.
+        message = json.loads(frame.text)
+        message["dispatch_state"] = clearance
+        text = encode_browser_event(message)
+        size = len(text.encode("utf-8"))
+        if size > EVENT_BYTES or self._pending_bytes - frame.size + size > MAX_PENDING_BYTES:
+            self.request_close(1013, "Reconnect to synchronize")
+            return None
+        return text
+
     async def record_activity(self) -> None:
         if self.principal.credential_kind != "account" or deps._user_manager is None:
             return
@@ -161,8 +185,8 @@ class SocketDelivery:
                     decision = await self._delivery_decision(frame)
                     if decision == "close":
                         return
-                    if decision == "send":
-                        await asyncio.wait_for(self.ws.send_text(frame.text), SEND_TIMEOUT_SECONDS)
+                    if decision == "send" and (text := self._current_warning_frame(frame)) is not None:
+                        await asyncio.wait_for(self.ws.send_text(text), SEND_TIMEOUT_SECONDS)
                     # request_close owns the complete reset when it interrupts
                     # an in-flight operation. Otherwise this frame releases once.
                     if not self._closing:

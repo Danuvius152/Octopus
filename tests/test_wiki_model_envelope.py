@@ -12,8 +12,8 @@ from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult
 from server import mcp_http
 from server.database import Database
 from server.mcp_identity import (
-    ACP_INPUT_FIELD,
-    AcpMcpInput,
+    McpInputBinding,
+    McpInputGate,
     mint,
     register_run,
     reset_current_scope,
@@ -82,38 +82,44 @@ async def test_mounted_wiki_keeps_the_final_result_budget():
     app = FastAPI()
     mcp_http.mount_all(app, servers)
     await db.initialize()
-    admission = AcpMcpInput(authorize)
-    admission.open = True
+    binding = McpInputBinding("octopus_input_token", "fixture-input-token")
+    admission = McpInputGate(binding, authorize)
     session = "mounted-wiki"
     lease = "mounted-wiki-lease"
     try:
         owner, _ = await create_account(db)
-        register_run(lease, session, owner["id"], None, acp_input=admission)
+        register_run(lease, session, owner["id"], None, input_gate=admission)
         async with mcp_http.lifespan(app, servers), AsyncClient(
             transport=ASGITransport(app=app), base_url="http://127.0.0.1:8001",
             headers={"Accept": "application/json, text/event-stream"},
         ) as client:
-            async def call(arguments, *, run_lease_id=None):
+            async def call(arguments, *, run_lease_id=None, expected_status=200):
                 bearer = mint(session, user_id=owner["id"], run_lease_id=run_lease_id)
                 response = await asyncio.wait_for(client.post("/mcp/wiki/mcp", json={
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {"name": "oversized", "arguments": arguments},
                 }, headers={"Authorization": f"Bearer {bearer}"}), 3)
-                assert response.status_code == 200, response.text[:120]
+                assert response.status_code == expected_status, response.text[:120]
+                if expected_status != 200:
+                    return None
                 body = response.json()
                 assert "error" not in body, body.get("error")
                 return CallToolResult.model_validate(body["result"])
 
             legacy = await call({})
+            await call({binding.field: binding.challenge}, run_lease_id="unregistered-lease", expected_status=401)
             denied = await call({}, run_lease_id=lease)
             assert denied.isError and calls == ["oversized"]
+            premature = await call({binding.field: binding.challenge}, run_lease_id=lease)
+            assert premature.isError and not admission.opening_input_seen and calls == ["oversized"]
+            admission.input_written("opening", "attempt", "opening")
             contend = True
-            busy = await call({ACP_INPUT_FIELD: admission.challenge}, run_lease_id=lease)
+            busy = await call({binding.field: binding.challenge}, run_lease_id=lease)
             assert busy.isError and "transaction lock" in busy.content[0].text
             assert not admission.opening_input_seen and calls == ["oversized"]
             assert db.health.cause is None
             contend = False
-            acp = await call({ACP_INPUT_FIELD: admission.challenge}, run_lease_id=lease)
+            acp = await call({binding.field: binding.challenge}, run_lease_id=lease)
             assert admission.opening_input_seen and calls == ["oversized", "oversized"]
             for result in (legacy, acp):
                 assert result.isError

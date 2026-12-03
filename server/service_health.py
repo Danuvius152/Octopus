@@ -48,7 +48,7 @@ class ServiceHealth:
             if self._cause is not None:
                 raise ServiceUnavailable("Service storage is unavailable; this process is stopping") from self._cause
 
-    def fail(self, cause: BaseException) -> NoReturn:
+    def fail(self, cause: BaseException, *, diagnostic: tuple[str, str] | None = None) -> NoReturn:
         with self._lock:
             first = self._cause is None
             if first:
@@ -65,8 +65,13 @@ class ServiceHealth:
                 name = type(cause).__name__.replace("\n", "_").replace("\r", "_")[:128]
                 record = (f"PRIORITY=2\nSYSLOG_IDENTIFIER=octopus\nOCTOPUS_CAUSE={name}\n"
                           f"MESSAGE=Authoritative storage failed at {location} ({name}); exit=70\n")
-                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as diagnostic:
-                    diagnostic.sendto(record.encode(), _JOURNAL_SOCKET)
+                if diagnostic is not None:
+                    key, value = diagnostic
+                    if (key.isascii() and key.isidentifier() and key.startswith("OCTOPUS_")
+                            and value.isascii() and value.isprintable() and len(value) <= 2048):
+                        record += f"{key}={value}\n"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as journal:
+                    journal.sendto(record.encode(), _JOURNAL_SOCKET)
             except (OSError, ValueError):
                 pass
         # Never depend on a business lock, cleanup, logging flush or the event

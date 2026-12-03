@@ -3,18 +3,20 @@ import { IconHelpCircle } from "@tabler/icons-react";
 import type { PendingQuestion } from "../stores/sessionStore";
 import { newSubmissionId, type QuestionCommandTarget, type SubmissionReply } from "../lib/submission";
 import { useSessionStore } from "../stores/sessionStore";
-import { beginQuestionTransmission, finishQuestionTransmission, questionDraftKey, saveQuestionDraft, type AnswerPayload } from "../lib/questionDrafts";
+import { beginQuestionTransmission, finishQuestionTransmission, questionDraftKey, saveQuestionDraft, type AnswerPayload, type QuestionAnswerPayload } from "../lib/questionDrafts";
+import { formContent, initialFormDraft, isAcpForm, type AcpFormDraft } from "../lib/acpForms";
+import { AcpFormFields } from "./AcpFormFields";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { useMessageDetail } from "./MessageDetails";
 
-export type { AnswerPayload } from "../lib/questionDrafts";
+export type { AnswerPayload, QuestionAnswerPayload } from "../lib/questionDrafts";
 
 interface Props {
   question: PendingQuestion;
   sessionId: string;
   agentLabel?: string;
-  onSubmit: (questionId: string, answers: AnswerPayload[], target: QuestionCommandTarget) => void | Promise<SubmissionReply>;
+  onSubmit: (questionId: string, answers: QuestionAnswerPayload, target: QuestionCommandTarget) => void | Promise<SubmissionReply>;
   onSnooze?: (questionId: string, target: QuestionCommandTarget) => void | Promise<SubmissionReply>;
 }
 
@@ -31,6 +33,8 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
         option && typeof option === "object" && "label" in option && typeof option.label === "string")));
   const needsFull = question.body_state === "preview" && !complete;
   const questions: PendingQuestion["questions"] = complete ? savedItems : question.questions;
+  const originalForm = complete ? saved.tool_input?.form ?? question.form : question.form;
+  const form = isAcpForm(originalForm) ? originalForm : undefined;
   // For each sub-question, hold either selected option labels or a free-text
   // "Other" answer. `selected` is an array even for single-select so the
   // submit serializer is uniform.
@@ -72,8 +76,12 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
   }, []);
   const draft = useSessionStore((state) => state.questionDrafts[key]);
   const answers = draft?.answers ?? questions.map(() => ({ selected: [] }));
+  const formValues = form ? draft?.formValues ?? initialFormDraft(form) : undefined;
   const setAnswers = (update: (previous: AnswerPayload[]) => AnswerPayload[]) => {
     saveQuestionDraft({ ...draft, sessionId, accountGeneration, question: { ...question, questions }, answers: update(answers) });
+  };
+  const setFormValues = (values: AcpFormDraft) => {
+    saveQuestionDraft({ ...draft, sessionId, accountGeneration, question: { ...question, form }, answers, formValues: values });
   };
 
   const setSelected = (i: number, labels: string[]) => {
@@ -98,23 +106,28 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
     setSelected(i, exists ? cur.filter((l) => l !== label) : [...cur, label]);
   };
 
-  const canSubmit = !needsFull && questions.length > 0 && answers.every((a) => {
+  const content = form && formValues ? formContent(form, formValues) : null;
+  const canSubmit = !needsFull && (form ? content !== null : questions.length > 0 && answers.every((a) => {
     if (a.text && a.text.trim()) return true;
     return (a.selected?.length || 0) > 0;
-  });
+  }));
 
-  const handleSubmit = async () => {
-    if (!canSubmit) return;
+  const handleSubmit = async (action: "accept" | "decline" | "cancel" = "accept") => {
+    if (action === "accept" ? !canSubmit : !form || needsFull) return;
     const pending = useSessionStore.getState().pendingQuestions[sessionId]?.find((current) =>
       current.question_id === question.question_id && current.request_id === question.request_id && current.attempt_id === question.attempt_id);
     if (!pending) { setError("This question is no longer pending."); return; }
     let id: string;
     try { id = newSubmissionId(); }
     catch (failure) { setError(String(failure)); return; }
-    if (!beginQuestionTransmission(key, { kind: "answer", id, answers, state: "pending" })) return;
+    const submitted: QuestionAnswerPayload = !form ? answers : action === "accept"
+      ? { version: 1, kind: "acp_form", action, content: content! }
+      : { version: 1, kind: "acp_form", action };
+    if (formValues && !draft) setFormValues(formValues);
+    if (!beginQuestionTransmission(key, { kind: "answer", id, answers, formValues, state: "pending" })) return;
     const state = useSessionStore.getState();
     try {
-      finishQuestionTransmission(key, id, await onSubmit(question.question_id, answers, {
+      finishQuestionTransmission(key, id, await onSubmit(question.question_id, submitted, {
         clientCommandId: id, accountGeneration, generation: state.dispatchGeneration,
         requestId: question.request_id ?? null, attemptId: question.attempt_id ?? null,
       }));
@@ -132,10 +145,12 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
       onFocusCapture={() => { if (tabPressed.current) requestSnooze(); }}>
       <div className="question-header flex items-center gap-2.5 px-3 py-2 bg-primary-50 text-sm text-foreground">
         <IconHelpCircle size={18} className="text-primary shrink-0" />
-        <strong>{agentLabel} is asking</strong>
+        <strong>{form?.source.label ?? agentLabel} is asking</strong>
       </div>
       {question.interaction_policy === "human" && question.wait_mode === "blocking" &&
-        <p className="px-3 pt-2 text-sm text-muted-foreground">Waiting for your answer · no automatic question deadline</p>}
+        <p className="px-3 pt-2 text-sm text-muted-foreground">{question.deadline
+          ? `Answer by ${new Date(question.deadline).toLocaleString()}`
+          : "Waiting for your answer · no automatic question deadline"}</p>}
       {question.wait_mode === "mcp" && <p className="px-3 pt-2 text-sm text-muted-foreground">
         {question.deadline ? `MCP compatibility deadline: ${question.deadline}` : "MCP compatibility question · automatic deadline disabled"}
       </p>}
@@ -152,7 +167,9 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
           {(detail.error || saved && !complete) && <p role="alert">{detail.error || "The saved question does not match this pending question."}</p>}
           <button type="button" className="underline" aria-expanded={false} disabled={detail.busy} onClick={() => void detail.load()}>Load full question</button>
         </div>}
-        {!needsFull && questions.map((q, i) => {
+        {!needsFull && form && formValues && <AcpFormFields form={form} draft={formValues} setDraft={setFormValues}
+          disabled={submitting || uncertain} />}
+        {!needsFull && !form && questions.map((q, i) => {
           const multi = !!q.multiSelect;
           const selected = answers[i]?.selected || [];
           const inputName = `q-${question.question_id}-${i}`;
@@ -216,10 +233,15 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
         })}
       </div>
       <div className="question-actions flex justify-end gap-2 px-3 py-2 border-t border-border">
-        {error && <p role="alert">{error}</p>}
+        {(error || draft?.transmission?.state === "rejected" && draft.transmission.message) &&
+          <p role="alert">{error || draft?.transmission?.message}</p>}
+        {form && <>
+          <Button variant="ghost" onClick={() => void handleSubmit("cancel")} disabled={needsFull || submitting || uncertain}>Cancel</Button>
+          <Button variant="outline" onClick={() => void handleSubmit("decline")} disabled={needsFull || submitting || uncertain}>Decline</Button>
+        </>}
         <Button
           className="btn btn-approve"
-          onClick={handleSubmit}
+          onClick={() => void handleSubmit()}
           disabled={!canSubmit || submitting || uncertain}
         >
           {submitting ? "Confirming…" : "Submit"}

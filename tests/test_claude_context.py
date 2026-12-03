@@ -2,12 +2,22 @@
 
 import asyncio
 import json
+import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
+from server.applications import ApplicationManager
+from server.config import settings
+from server.harness.run import HarnessRun
+from server.mcp_identity import McpScope, scope_is_live
 from server.routers.sessions import get_session, get_submission_status
-from server.sessions import SessionManager
+from server.session_results import LiveReply
+from server.sessions import SessionManager, owner_runtime
 from server.sessions.client_submissions import submit_client_message
+from server.sessions.owner import SessionOwner
+from server.sessions.runtime_types import PreviousWriterUnconfirmed
 from tests.claude_runtime import MODEL, SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.session_runtime import wait_dispatch_idle
@@ -21,8 +31,9 @@ def assistant(input_id, mid="sample", used=200, *, model=MODEL, **extra):
             "content": []}, **extra}
 
 
-def terminal(input_id, models=None):
+def terminal(input_id, models=None, *, reply=None):
     return {"type": "result", "subtype": "success", "is_error": False, "session_id": SID,
+        **({"result": reply} if reply is not None else {}),
         "user_message_uuid": input_id, "modelUsage": models if models is not None else {
             "wrong-first": {"contextWindow": 1000000}, MODEL: {"contextWindow": 200000}}}
 
@@ -107,6 +118,1949 @@ async def test_held_opening_ignores_old_results_children_replays_and_duplicate_b
     assert state.sample.source.observation_seq == 2
     records = await inputs(tmp_path, 2)
     assert records[0]["pid"] == records[1]["pid"] == previous["pid"]
+
+
+@pytest.mark.parametrize(("retries", "budget_consumed"), [(0, False), (1, False), (1, True)])
+async def test_late_claude_terminal_retires_the_process_before_another_input(
+    claude_runtime, tmp_path, monkeypatch, retries, budget_consumed,
+):
+    from types import SimpleNamespace
+
+    from server.sessions import turns
+
+    manager, _, session, _, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 60)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", retries)
+    monkeypatch.setattr(settings, "turn_max_seconds", 120 if budget_consumed else 0)
+    collecting, release = asyncio.Event(), asyncio.Event()
+    handle = manager._handle_stream_event
+
+    async def hold_observation(session, attempt, event):
+        if event.content == "Hold the original Owner":
+            collecting.set()
+            await release.wait()
+        return await handle(session, attempt, event)
+
+    monkeypatch.setattr(manager, "_handle_stream_event", hold_observation)
+    receipt, original_input = await hold_next(manager, session, tmp_path, 1)
+    original = session._run.backend
+    owner = manager._session_owners[id(session)]
+    execution = owner.runtime.current
+    stop = original._stop_process
+
+    async def retire():
+        await stop()
+        # Move the retry decision's observation time across the original
+        # request deadline only after the backend's close has been captured.
+        deadline = execution.settlement.overall_deadline
+        assert deadline is not None and execution.attempt.clock.closed_at < deadline
+        monkeypatch.setattr(turns, "time", SimpleNamespace(monotonic=lambda: deadline + 1, time=time.time))
+
+    if budget_consumed:
+        monkeypatch.setattr(original, "_stop_process", retire)
+    text = assistant(original_input)
+    text["message"]["content"] = [{"type": "text", "text": "Hold the original Owner"}]
+    try:
+        inject(tmp_path, text)
+        await asyncio.wait_for(collecting.wait(), 3)
+        attempt = owner.runtime.current.attempt
+        assert attempt.backend is original
+        attempt.clock.baseline = time.monotonic() - 61
+        inject(tmp_path, terminal(original_input))
+        async with asyncio.timeout(3):
+            while original.native_attempt_ended_at is None:
+                await asyncio.sleep(.01)
+        assert attempt.clock.idle_expired_at(attempt.clock.closed_at)
+        release.set()
+
+        if budget_consumed:
+            result = await asyncio.wait_for(receipt.wait(), 3)
+            assert result.outcome.code == "turn_timeout"
+            assert result.outcome.recovery["idle"] == 0 and attempt.timeout == ("idle", 60)
+            assert original.retirement_state == "proven" and len(await inputs(tmp_path, 1)) == 1
+            return
+        if not retries:
+            result = await asyncio.wait_for(receipt.wait(), 3)
+            assert result.outcome.code == "turn_timeout"
+            next_receipt = await manager.start_message(session.id, "Work after the original timeout")
+        else:
+            next_receipt = receipt
+        first, second = await inputs(tmp_path, 2)
+        assert first["pid"] != second["pid"]
+        assert original.retirement_state == "proven"
+        inject(tmp_path, terminal(second["input"]["uuid"]))
+        assert (await asyncio.wait_for(next_receipt.wait(), 3)).outcome.status == "success"
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("cross_before_close", [False, True])
+async def test_claude_timeout_uses_actual_close_before_first_write(
+    claude_runtime, tmp_path, monkeypatch, cross_before_close,
+):
+    from types import SimpleNamespace
+
+    from server.harness import run as run_module
+    from server.sessions import runtime_types, turns
+
+    manager, _, session, _, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    monkeypatch.setattr(settings, "turn_max_seconds", 30)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
+    clock = SimpleNamespace(offset=0.0, time=time.time)
+    clock.monotonic = lambda: time.monotonic() + clock.offset
+    for module in (owner_runtime, run_module, runtime_types, turns):
+        monkeypatch.setattr(module, "time", clock)
+    writing = asyncio.Event()
+    stop_on_timeout = owner_runtime.OwnerRuntime._stop_timed_out_attempt
+    close_admission = HarnessRun.close_admission
+    watchdog = []
+
+    async def block_write(run, scope, data, **kwargs):
+        writing.set()
+        await asyncio.Event().wait()
+
+    async def observe_watchdog(runtime, execution, reason):
+        watchdog.append(reason)
+        await stop_on_timeout(runtime, execution, reason)
+
+    def move_clock_at_seal(run, **kwargs):
+        if run is not attempt.backend or run.admission_closed_at is not None:
+            return close_admission(run, **kwargs)
+        beyond_overall = execution.settlement.overall_deadline + 1 - time.monotonic()
+        if cross_before_close:
+            clock.offset = beyond_overall
+        close_admission(run, **kwargs)
+        if not cross_before_close:
+            clock.offset = beyond_overall
+
+    monkeypatch.setattr(HarnessRun, "write_business_input", block_write)
+    monkeypatch.setattr(owner_runtime.OwnerRuntime, "_stop_timed_out_attempt", observe_watchdog)
+    receipt = await manager.start_message(session.id, "Do not write after the original deadline")
+    await asyncio.wait_for(writing.wait(), 3)
+    owner = manager._session_owners[id(session)]
+    execution = owner.runtime.current
+    attempt = execution.attempt
+    assert not attempt.backend.input_may_have_run
+    monkeypatch.setattr(HarnessRun, "close_admission", move_clock_at_seal)
+    clock.offset = attempt.clock.idle_deadline + 1 - time.monotonic()
+    owner.wake()
+    result = await asyncio.wait_for(receipt.wait(), 4)
+    assert watchdog == [("idle", 10)]
+    assert result.outcome.code == "turn_timeout"
+    assert attempt.backend.retirement_state == "proven"
+    assert not (tmp_path / "claude-inputs.jsonl").exists()
+    assert (attempt.backend.admission_closed_at > execution.settlement.overall_deadline) == cross_before_close
+    assert attempt.timeout == (("overall", 30) if cross_before_close else ("idle", 10))
+    reported = "30s maximum duration" if cross_before_close else "10s without validated activity"
+    assert reported in result.outcome.message
+
+
+@pytest.mark.parametrize("eof_after_deadline", [False, True])
+@pytest.mark.parametrize("cross_deadline_during", ["retirement", "owner_wait"])
+async def test_claude_eof_records_the_close_before_delayed_retirement(
+    claude_runtime, tmp_path, monkeypatch, eof_after_deadline, cross_deadline_during,
+):
+    from types import SimpleNamespace
+
+    from server.harness import run as run_module
+    from server.sessions import runtime_types, turns
+
+    manager, _, session, _, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_max_seconds", 30)
+    clock = SimpleNamespace(offset=0.0, time=time.time)
+    clock.monotonic = lambda: time.monotonic() + clock.offset
+    for module in (owner_runtime, run_module, runtime_types, turns):
+        monkeypatch.setattr(module, "time", clock)
+
+    receipt, current = await hold_next(manager, session, tmp_path, 1)
+    owner = manager._session_owners[id(session)]
+    execution = owner.runtime.current
+    attempt = execution.attempt
+    backend = attempt.backend
+    deadline = execution.settlement.overall_deadline
+    retire = owner.runtime.retire
+    read_line = backend._read_stdout_line
+    handle = manager._handle_stream_event
+    entered, release, eof_read = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    eof_times: list[float] = []
+
+    async def hold_owner(session, attempt, event):
+        if event.content == "Hold the Owner before EOF":
+            entered.set()
+            await release.wait()
+        return await handle(session, attempt, event)
+
+    async def read_at_eof(stream):
+        line = await read_line(stream)
+        if not line:
+            clock.offset = deadline + (1 if eof_after_deadline else -1) - time.monotonic()
+            eof_times.append(clock.monotonic())
+            eof_read.set()
+        return line
+
+    def retire_after_deadline(run, reason):
+        assert run is backend and run.connection is None
+        clock.offset = deadline + 2 - time.monotonic()
+        return retire(run, reason)
+
+    monkeypatch.setattr(backend, "_read_stdout_line", read_at_eof)
+    monkeypatch.setattr(owner.runtime, "retire", retire_after_deadline)
+    try:
+        if cross_deadline_during == "owner_wait":
+            monkeypatch.setattr(manager, "_handle_stream_event", hold_owner)
+            note = assistant(current)
+            note["message"]["content"] = [{"type": "text", "text": "Hold the Owner before EOF"}]
+            inject(tmp_path, note)
+            await asyncio.wait_for(entered.wait(), 3)
+            inject(tmp_path, {"__exit": True})
+            await asyncio.wait_for(eof_read.wait(), 3)
+            assert backend.connection is None and attempt.clock.closed_at is not None
+            clock.offset = deadline + 2 - time.monotonic()
+        else:
+            # Wake the current read so the next read captures the actual EOF.
+            inject(tmp_path, assistant(current), {"__exit": True})
+    finally:
+        release.set()
+    result = await asyncio.wait_for(receipt.wait(), 4)
+    original_eof, = eof_times
+    assert (original_eof >= deadline) == eof_after_deadline
+    assert backend.retirement_state == "proven" and backend.admission_closed_at > deadline
+    assert result.outcome.status == "failed"
+    if eof_after_deadline:
+        assert result.outcome.code == "turn_timeout" and attempt.timeout == ("overall", 30)
+    else:
+        assert result.outcome.code != "turn_timeout" and attempt.timeout is None
+        assert "terminal result" in result.outcome.message
+
+
+@pytest.mark.parametrize(
+    ("overall", "retry", "blocked_stdin"),
+    [(0, False, True), (30, False, True), (30, True, False), (30, True, True)],
+    ids=["no-overall", "overall", "retry-written", "retry-backpressure"],
+)
+async def test_claude_eof_retires_the_original_process(
+    claude_runtime, tmp_path, monkeypatch, overall, retry, blocked_stdin,
+):
+    import fcntl
+
+    manager, _, session, launches, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10 if retry else 0)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", int(retry))
+    monkeypatch.setattr(settings, "turn_max_seconds", overall)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    if blocked_stdin and not retry:
+        (tmp_path / "claude-hold-stdin").touch()
+    write = HarnessRun.write_business_input
+
+    async def use_small_pipe(run, scope, data, **kwargs):
+        transport = run._process.stdin.transport
+        fcntl.fcntl(transport.get_extra_info("pipe").fileno(), fcntl.F_SETPIPE_SZ, 4096)
+        transport.set_write_buffer_limits(high=1024)
+        # A continuation prompt can be short. JSON whitespace gives its
+        # original frame the same real pipe backpressure as the first input.
+        frame = data.removesuffix(b"\n").ljust(16 * 1024) + b"\n"
+        await write(run, scope, frame, **kwargs)
+
+    monkeypatch.setattr(HarnessRun, "write_business_input", use_small_pipe)
+    receipt = await manager.start_message(session.id, "Large input " * 3000)
+    try:
+        owner = manager._session_owners[id(session)]
+        previous = None
+        if retry:
+            await inputs(tmp_path, 1)
+            async with asyncio.timeout(3):
+                while not (execution := owner.runtime.current).start_ended or session.claude_session_id != SID:
+                    await asyncio.sleep(.01)
+            previous = execution.attempt.backend
+            first_process = previous._process
+            if blocked_stdin:
+                (tmp_path / "claude-hold-stdin").touch()
+            monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+            execution.attempt.clock.baseline = time.monotonic() - 11
+            owner.wake()
+        async with asyncio.timeout(3):
+            while ((backend := session._run.backend) is None or backend is previous or backend._process is None):
+                await asyncio.sleep(.01)
+            process = backend._process
+            while blocked_stdin and process.stdin.transport.get_write_buffer_size() <= 1024:
+                await asyncio.sleep(.01)
+            while not blocked_stdin and not owner.runtime.current.start_ended:
+                await asyncio.sleep(.01)
+        execution = owner.runtime.current
+        start = execution.operation
+        assert backend.input_may_have_run and start.done() == (not blocked_stdin)
+        if retry:
+            assert previous.retirement_state == "proven" and first_process.returncode is not None
+            assert first_process.pid != process.pid and launches[1].resume_id == SID
+        inject(tmp_path, {"__close_stdout": True})
+        async with asyncio.timeout(3):
+            while backend.connection is not None:
+                await asyncio.sleep(.01)
+        if overall:
+            assert execution.attempt.clock.closed_at < execution.settlement.overall_deadline
+
+        completion = await asyncio.wait_for(receipt.wait(), 4)
+        assert completion.request_id == receipt.request_id and completion.recording_state == "committed"
+        assert completion.outcome.status == "failed" and "terminal result" in completion.outcome.message
+        assert completion.outcome.recovery["idle"] == int(retry) and len(launches) == 1 + int(retry)
+        assert execution.attempt.timeout is None
+        assert start.done() and backend.retirement_state == "proven" and process.returncode is not None
+        await wait_dispatch_idle(manager, session.id)
+        wire_inputs = tmp_path / "claude-inputs.jsonl"
+        assert len(wire_inputs.read_text().splitlines() if wire_inputs.exists() else ()) == int(retry) + int(not blocked_stdin)
+    finally:
+        if session._run.backend is not None:
+            await asyncio.wait_for(manager.interrupt(session.id), 5)
+
+
+async def test_held_late_text_keeps_original_history_without_joining_either_reply(claude_runtime, tmp_path):
+    manager, database, session, starts, events = claude_runtime
+    first = await manager.start_message(session.id, "Open the first attempt")
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    original = await database.read_session_result(session.id, first.request_id)
+    previous = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    second, current = await hold_next(manager, session, tmp_path, 2)
+
+    late = assistant(previous, "late-first")
+    late["message"]["content"] = [{"type": "text", "text": "Late observation from the first attempt"}]
+    answer = assistant(current, "answer-second")
+    answer["message"]["content"] = [{"type": "text", "text": "Reply for the second input"}]
+    mixed = {**terminal(current), "user_message_uuids": [previous, current], "is_error": True}
+    inject(tmp_path, late, terminal(previous), mixed, answer, terminal(current, reply="Reply for the second input"))
+
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    saved, = [row for row in detail.messages if row.content == "Late observation from the first attempt"]
+    frame, = [event for event in events if event.get("seq") == saved.seq and event["type"] == "assistant_text"]
+    assert (frame["request_id"], frame["attempt_id"]) == (first.request_id, original.attempt_id)
+    assert saved.runtime_metadata is not None
+    assert (saved.runtime_metadata.request_id, saved.runtime_metadata.attempt_id) == (first.request_id, original.attempt_id)
+    assert await database.read_session_result(session.id, first.request_id) == original
+    reopened = await database.read_session_result(session.id, second.request_id)
+    assert reopened.fragments == ("Reply for the second input",)
+    first_input, second_input = await inputs(tmp_path, 2)
+    assert len(starts) == 1 and first_input["pid"] == second_input["pid"]
+
+
+@pytest.mark.parametrize("reply", ["Saved Claude answer", "", None], ids=["saved", "empty", "unconfirmed"])
+async def test_versioned_claude_root_terminal_verifies_current_body(claude_runtime, tmp_path, reply):
+    manager, db, session, starts, events = claude_runtime
+    first = await manager.start_message(session.id, "Establish the bound native result")
+    assert (await first.wait()).outcome.status == "success"
+    assert (await db.read_session_result(session.id, first.request_id)).reply_text() == "Native answer"
+    await wait_dispatch_idle(manager, session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+
+    def block(mid, content, **fields):
+        frame = assistant(current, mid, **fields)
+        frame["message"]["content"] = content
+        return frame
+
+    def text(value):
+        return {"type": "text", "text": value}
+
+    progress = block("progress", [text("Checking the task"), {"type": "tool_use", "name": "Read", "id": "inspect", "input": {}}])
+    late = {**terminal(None), "uuid": "new-id-on-an-old-unbound-callback", "result": "Saved Claude answer"}
+    answer = block("final", [text("Saved Claude answer" if reply is None else reply)])
+    child = block("child", [text("Child text")], parent_tool_use_id="inspect")
+    inject(tmp_path, late, progress, child, answer, {**terminal(current), "result": "Mismatched summary" if reply is None else reply})
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    saved = await db.read_session_result(session.id, second.request_id)
+    live = LiveReply(second.request_id, session_id=session.id, backend=session.backend)
+    for event in events:
+        live.observe(event)
+    assert live.missing == saved.missing == ("answer_reference_missing" if reply is None else None)
+    assert live.text() == saved.reply_text() == (reply or "")
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize("claims_current_input", [False, True], ids=["late-message", "conflicting-input"])
+async def test_versioned_claude_root_answer_from_captured_unlabelled_message(claude_runtime, tmp_path, claims_current_input):
+    manager, db, session, starts, events = claude_runtime
+    path = Path(__file__).resolve().parents[1] / "docs/reference/claude-context-compact-2.1.319.json"
+    capture = next(item for item in json.loads(path.read_text())["captures"] if item["scenario"] == "forwarded_child_usage")
+    records = capture["intervals"][0]["records"]
+    first = next(index for index, row in enumerate(records) if row["frame"].get("uuid") == "13eed936-d2ef-43ce-919e-fce9f11cbdd7")
+    native_frames = [row["frame"] for row in records[first:first + 8]]
+    assert native_frames[-2]["event"]["type"] == "message_stop"
+    assert native_frames[-1]["type"] == "result"
+    summary = native_frames[-1]["result"]
+    receipt, current = await hold_next(manager, session, tmp_path, 1)
+    frames = [{**frame, "session_id": SID} for frame in native_frames]
+    frames[-1].update(user_message_uuid=current, user_message_uuids=[current])
+    inject(tmp_path, *frames)
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    saved = await db.read_session_result(session.id, receipt.request_id)
+    assert saved.missing is None and saved.reply_text() == summary
+    live = LiveReply(receipt.request_id, session_id=session.id, backend=session.backend)
+    for event in events:
+        live.observe(event)
+    assert live.missing is None and live.text() == summary
+
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    stale = [{**frame, "uuid": f"late-{index}"} for index, frame in enumerate(frames[:-1])]
+    message = next(frame for frame in stale if frame["type"] == "assistant")
+    if claims_current_input:
+        message["user_message_uuid"] = current
+    inject(tmp_path, *stale, {**terminal(current), "result": summary})
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    assert (await db.read_session_result(session.id, second.request_id)).missing == "answer_reference_missing"
+    assert len(starts) == 1
+    assert saved.outcome.final_answer.source.message_id == message["message"]["id"]
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["promoted", "empty"])
+async def test_claude_versioned_browser_reply_roundtrip(claude_runtime, tmp_path, request, empty):
+    from server.users import UserManager
+    from tests.session_api import session_client
+    from tests.websocket_client import connection, frame
+
+    manager, db, session, _, _ = claude_runtime
+    bearer = await UserManager(db).issue_token(session.user_id)
+    async with connection(manager, bearer) as browser:
+        receipt, current = await hold_next(manager, session, tmp_path, 1)
+        answer = assistant(current, "root-message")
+        body = "" if empty else "Verified answer"
+        answer["message"]["content"] = [{"type": "text", "text": body}] if body else []
+        inject(tmp_path, {
+            "type": "stream_event", "session_id": SID, "api_message_id": "root-message",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Live preview"}},
+        }, answer)
+        events = []
+        before_terminal = None
+        before_page = None
+        if body:
+            while not events or events[-1]["type"] != "assistant_text":
+                event = await frame(browser[1])
+                if event["type"] in {"user_message", "attempt_started", "assistant_delta", "assistant_text"}:
+                    events.append(event)
+            async with session_client(manager, bearer=bearer) as client:
+                response = await client.get(f"/api/sessions/{session.id}?view=browser")
+                assert response.status_code == 200, response.text
+                before_terminal = response.json()
+                page = await client.get(f"/api/sessions/{session.id}/messages", params={
+                    "before_seq": before_terminal["next_message_seq"], "view": "browser",
+                })
+                assert page.status_code == 200, page.text
+                before_page = page.json()
+                assert before_page["messages"] == before_terminal["messages"]
+        inject(tmp_path, {**terminal(current), "result": body})
+        while True:
+            event = await frame(browser[1])
+            if event["type"] in {"user_message", "attempt_started", "assistant_delta", "assistant_text", "result"}:
+                events.append(event)
+            if event["type"] == "result" and event.get("terminal"):
+                break
+    assert (await receipt.wait()).outcome.status == "success"
+    async with session_client(manager, bearer=bearer) as client:
+        response = await client.get(f"/api/sessions/{session.id}?view=browser")
+        assert response.status_code == 200, response.text
+    snapshot = response.json()
+    result = events[-1]
+    scope = {session.id: "browser-session", receipt.request_id: "browser-request", result["attempt_id"]: "browser-attempt"}
+
+    def stable(value):
+        if isinstance(value, dict):
+            return {key: stable(item) for key, item in value.items() if key not in {"created_at", "duration_ms"}}
+        if isinstance(value, list):
+            return [stable(item) for item in value]
+        if isinstance(value, str):
+            return scope.get(value, value.replace(f"/api/sessions/{session.id}/", "/api/sessions/browser-session/"))
+        return value
+
+    actual = stable({
+        "events": events,
+        "messages": snapshot["messages"],
+        "next_message_seq": snapshot["next_message_seq"],
+    })
+    if before_terminal is not None:
+        actual["before_terminal"] = stable({key: before_terminal[key] for key in (
+            "messages", "next_message_seq", "oldest_loaded_seq", "has_more_messages",
+        )})
+        actual["older_page"] = stable(before_page)
+    path = Path(__file__).resolve().parents[1] / "web/src/lib/versionedReplyReplay.json"
+    samples = json.loads(path.read_text()) if path.exists() else {}
+    key = "empty" if empty else "promoted"
+    if request.config.getoption("--update-ws-fixtures"):
+        samples[key] = actual
+        path.write_text(json.dumps(samples, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    assert actual == samples[key]
+
+
+@pytest.mark.parametrize("unlabelled", [None, "delta", "text", "result", "result-input"],
+                         ids=["identified", "delta", "text", "result", "result-input"])
+async def test_app_chat_uses_only_proved_claude_root_reply(claude_runtime, tmp_path, monkeypatch, unlabelled):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from server.app_agent import AppAgentManager
+    from server.applications import app_scope_token
+    from server.routers import applications
+
+    manager, db, seed, _, _ = claude_runtime
+    app_manager = ApplicationManager()
+    app_manager.bind(manager, db)
+    app_agent = AppAgentManager()
+    app_agent.bind(manager, db, app_manager)
+    monkeypatch.setattr(applications, "_manager", app_manager)
+    monkeypatch.setattr(applications, "app_agent_manager", app_agent)
+    app_id = "claude-preview"
+    await db.save_application(app_id=app_id, name="Claude preview", app_dir=str(tmp_path), created_at=seed.created_at,
+        updated_at=seed.created_at, user_id=seed.user_id, agent_id=seed.agent_id, status="ready")
+    conversation = await manager.create_session(seed.agent_id, "Preview", str(tmp_path), origin="app", app_id=app_id)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    api = FastAPI()
+    api.include_router(applications.static_router)
+    prefix = f"/apps/{app_id}/agent"
+    headers = {"X-Octopus-App-Token": app_scope_token(app_id)}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test", headers=headers) as client:
+            stream = asyncio.create_task(client.post(f"{prefix}/chat", json={
+                "conversation_id": conversation.id, "message": "Check the file",
+            }))
+            try:
+                current = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+                preview = {"type": "stream_event", "api_message_id": "before-tool",
+                    "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Checking the file"}}}
+                if unlabelled != "delta":
+                    preview["session_id"] = SID
+                tool = assistant(current, "before-tool")
+                tool["message"]["content"] = [{"type": "tool_use", "id": "inspect", "name": "Read", "input": {}}]
+                final = assistant(current, "final")
+                result = {**terminal(current), "result": ""}
+                frames = [preview, tool]
+                if unlabelled == "text":
+                    progress = assistant(current, "unscoped-progress")
+                    progress["message"]["content"] = [{"type": "text", "text": "Unconfirmed provider text"}]
+                    for name in ("session_id", "user_message_uuid"):
+                        progress.pop(name)
+                    frames.append(progress)
+                elif unlabelled in {"result", "result-input"}:
+                    final["message"]["content"] = [{"type": "text", "text": "Unconfirmed provider text"}]
+                    result["result"] = "Unconfirmed provider text"
+                    result.pop("user_message_uuid")
+                    if unlabelled == "result":
+                        result.pop("session_id")
+                inject(tmp_path, *frames, final, result)
+                response = await asyncio.wait_for(stream, 5)
+            finally:
+                if not stream.done():
+                    stream.cancel()
+                    await asyncio.gather(stream, return_exceptions=True)
+            assert response.status_code == 200, response.text
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+            assert any(event["type"] == "progress" and event["text"] == "Checking the file" for event in events)
+            assert not {event["type"] for event in events} & {"delta", "message"}
+            request_id = response.headers["X-Octopus-Request-Id"]
+            url = f"{prefix}/conversations/{conversation.id}"
+            saved = await client.get(f"{url}/requests/{request_id}")
+            if unlabelled in {"result", "result-input"}:
+                assert events[-1]["type"] == "error" and events[-1]["code"] == "answer_reference_missing"
+                assert saved.status_code == 409 and "answer_reference_missing" in saved.text
+                committed = await db.read_session_result(conversation.id, request_id)
+                assert committed.outcome.status == "success" and committed.missing == "answer_reference_missing"
+                if unlabelled == "result":
+                    assert committed.outcome.recording_integrity == "incomplete"
+                    assert committed.outcome.recording_issues == {"native_answer_source_missing": 1}
+            else:
+                assert events[-1]["type"] == "done" and events[-1]["reply"] == ""
+                assert saved.status_code == 200 and saved.json()["reply"] == ""
+            history = await client.get(url)
+            assert history.status_code == 200, history.text
+            message, = history.json()["messages"]
+            assert message["role"] == "user" and message["text"].endswith("Check the file")
+            if unlabelled == "text":
+                assert all(row["content"] != "Unconfirmed provider text" for row in await db.load_messages(conversation.id))
+    finally:
+        app_agent.shutdown()
+        app_manager.shutdown()
+
+
+async def test_held_exact_unlabelled_replay_does_not_enter_the_next_reply(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, starts, events = claude_runtime
+    source = Path(__file__).resolve().parents[1] / "docs/reference/claude-context-compact-2.1.319.json"
+    captured = {record["frame"].get("uuid"): record["frame"]
+                for capture in json.loads(source.read_text())["captures"]
+                for interval in capture["intervals"] for record in interval["records"]}
+    replay = {**captured["31519cb7-55e7-4713-8751-870df7be3074"], "session_id": SID}
+    preview = {**captured["6b746c15-41fb-40c4-91fb-028a4dc2935e"], "session_id": SID}
+    start = {**captured["13eed936-d2ef-43ce-919e-fce9f11cbdd7"], "session_id": SID}
+    stop = {**captured["d3b928a5-74c5-4098-b9a5-ae8c248a3b49"], "session_id": SID}
+    assert "user_message_uuid" not in replay and "user_message_uuids" not in replay
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    first = await manager.start_message(session.id, "Open the first reply")
+    opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    inject(tmp_path, start, preview, replay, stop, terminal(opening, reply="G0_CLAUDE_SEED_2"))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    stale = {**replay, "uuid": "different-block-frame", "message": {**replay["message"],
+        "content": [{"type": "text", "text": "Another block with the same message ID"}]}}
+    answer = assistant(current, "fresh-answer")
+    answer["message"]["content"] = [{"type": "text", "text": "New input answer"}]
+    live = LiveReply(second.request_id, backend=session.backend)
+
+    async def observe(event):
+        live.observe(event)
+
+    preview_seen, replay_seen = asyncio.Event(), asyncio.Event()
+    distinct = {**preview, "uuid": "another-delta-fresh-message", "api_message_id": "fresh-answer", "event": {
+        **preview["event"], "delta": {"type": "text_delta", "text": "Another preview"}}}
+    processed = HarnessRun._handle_line
+
+    async def witness_replay(run, line):
+        await processed(run, line)
+        frame_id = json.loads(line).get("uuid")
+        if frame_id == distinct["uuid"]:
+            preview_seen.set()
+        if frame_id == preview["uuid"]:
+            replay_seen.set()
+
+    manager.on_broadcast("exact-claude-replay", observe)
+    owner = manager._session_owners[id(session)]
+    async with asyncio.timeout(2):
+        while owner.runtime.current.phase != "stream":
+            await asyncio.sleep(.01)
+    clock = owner.runtime.current.attempt.clock
+    monkeypatch.setattr(HarnessRun, "_handle_line", witness_replay)
+    inject(tmp_path, distinct)
+    await asyncio.wait_for(preview_seen.wait(), 2)
+    last = clock.baseline
+    inject(tmp_path, preview)
+    await asyncio.wait_for(replay_seen.wait(), 2)
+    assert clock.baseline == last
+    inject(tmp_path, replay, stale, answer, terminal(current, reply="New input answer"))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    assert len(starts) == 1
+    assert (await database.read_session_result(session.id, first.request_id)).fragments == ("G0_CLAUDE_SEED_2",)
+    assert (await database.read_session_result(session.id, second.request_id)).reply_text() == live.text() == "New input answer"
+    stale_frames = [event for event in events if event.get("content") == "Another block with the same message ID"]
+    assert [event.get("request_id") for event in stale_frames] == [first.request_id]
+    previews = [(event.get("request_id"), event.get("content")) for event in events if event["type"] == "assistant_delta"]
+    assert previews == [(first.request_id, "G0_CLAUDE_SEED_2"), (second.request_id, "Another preview")]
+    assert sum(event.get("type") == "assistant_text" and event.get("content") == "G0_CLAUDE_SEED_2"
+               for event in events) == 1
+
+
+async def test_held_routes_old_message_and_task_while_new_input_is_waiting(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, starts, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    first = await manager.start_message(session.id, "Open original task")
+    original_input = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    task = assistant(original_input, "old-message", uuid="old-task-frame")
+    task["message"]["content"] = [
+        {"type": "tool_use", "id": "old-task", "name": "Agent", "input": {}},
+        {"type": "tool_use", "id": "old-read", "name": "Read", "input": {}},
+    ]
+    original_terminal = {"type": "result", "session_id": SID, "subtype": "success", "uuid": "first-terminal"}
+    inject(tmp_path, task,
+        {"type": "system", "subtype": "task_started", "task_id": "child", "run_id": "first-child-run",
+         "tool_use_id": "old-task", "session_id": SID}, original_terminal)
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+
+    waiting, release, observed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    write = HarnessRun.write_business_input
+    read = HarnessRun._handle_line
+
+    async def hold_second(run, scope, data, **kwargs):
+        waiting.set()
+        await release.wait()
+        await write(run, scope, data, **kwargs)
+
+    monkeypatch.setattr(HarnessRun, "write_business_input", hold_second)
+
+    retry = {"type": "system", "session_id": SID, "subtype": "api_retry", "error_status": 401}
+    late_terminal = {**original_terminal, "uuid": "late-first-terminal"}
+    idle_terminal = {"type": "result", "subtype": "success", "uuid": "idle-first-terminal"}
+    idle_observed = asyncio.Event()
+    owner = manager._session_owners[id(session)]
+    activity_changes = []
+
+    async def confirm_old_result(run, line):
+        native = json.loads(line)
+        if native.get("uuid") == "conflict-only":
+            clock = owner.runtime.current.attempt.clock
+            previous_activity = clock.baseline
+            await read(run, line)
+            activity_changes.append(clock.baseline - previous_activity)
+            return
+        await read(run, line)
+        if native == retry:
+            observed.set()
+        if native == idle_terminal:
+            idle_observed.set()
+
+    monkeypatch.setattr(HarnessRun, "_handle_line", confirm_old_result)
+    inject(tmp_path, idle_terminal)
+    await asyncio.wait_for(idle_observed.wait(), 3)
+    second = await manager.start_message(session.id, "Write new input after the old result")
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        inject(tmp_path, terminal(original_input), late_terminal, retry)
+        await asyncio.wait_for(observed.wait(), 3)
+    finally:
+        release.set()
+    current = (await inputs(tmp_path, 2))[-1]["input"]["uuid"]
+    call = assistant(current, "new-message")
+    call["message"]["content"] = [
+        {"type": "tool_use", "id": "new-tool", "name": "Read", "input": {}},
+        {"type": "tool_use", "id": "old-task", "name": "Read", "input": {}},
+    ]
+    answer = assistant(current, "new-answer")
+    answer["message"]["content"] = [{"type": "text", "text": "The second reply"}]
+    inject(tmp_path, original_terminal, late_terminal, idle_terminal, call,
+        {key: value for key, value in task.items() if key != "user_message_uuid"},
+        {"type": "stream_event", "session_id": SID, "api_message_id": "old-message", "parent_tool_use_id": None,
+         "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "old preview"}}},
+        {"type": "system", "subtype": "task_notification", "task_id": "child", "run_id": "first-child-run",
+         "tool_use_id": "old-task", "status": "completed", "session_id": SID},
+        {"type": "user", "uuid": "conflict-only", "session_id": SID, "user_message_uuid": current,
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "old-read", "content": "Conflicting alone"}]}},
+        {"type": "user", "session_id": SID, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "old-read", "content": "old tool result"},
+            {"type": "tool_result", "tool_use_id": "new-tool", "content": "new tool result"},
+            {"type": "tool_result", "tool_use_id": "unmatched-tool", "content": "unmatched tool result"}]}},
+        {"type": "user", "session_id": SID, "user_message_uuid": current, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "old-task", "content": "Result for the reused raw ID"},
+            {"type": "tool_result", "tool_use_id": "old-read", "content": "Conflicting tool result"}]}},
+        answer, {**terminal(current, reply="The second reply"), "uuid": "second-terminal"})
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+
+    assert len(starts) == 1
+    assert not any(event.get("content") == "old preview" for event in events)
+    original = await database.read_session_result(session.id, first.request_id)
+    old_tool = next(event for event in events if event["type"] == "tool_use" and event.get("tool_use_id") == "old-task")
+    updates = [event for event in events if event["type"] == "subagent"]
+    assert [event["status"] for event in updates] == ["running", "completed"]
+    assert all((event["request_id"], event["attempt_id"]) == (first.request_id, original.attempt_id) for event in updates)
+    assert all(event["tool_call_id"] == old_tool["runtime_metadata"]["tool_call_id"] for event in updates)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    for raw_id, content, request_id in [("old-read", "old tool result", first.request_id),
+                                        ("new-tool", "new tool result", second.request_id)]:
+        tool, tool_result = [row for row in detail.messages if row.tool_use_id == raw_id
+                             and row.content not in {"Conflicting tool result", "Conflicting alone"}]
+        assert tool_result.content == content
+        assert tool.runtime_metadata.tool_call_id == tool_result.runtime_metadata.tool_call_id
+        assert tool_result.runtime_metadata.request_id == request_id
+    unmatched, = [row for row in detail.messages if row.tool_use_id == "unmatched-tool"]
+    assert unmatched.runtime_metadata is None or unmatched.runtime_metadata.request_id == second.request_id
+    reused_call, reused_result = [row for row in detail.messages if row.tool_use_id == "old-task"
+                                 and row.runtime_metadata.request_id == second.request_id]
+    assert reused_call.runtime_metadata.tool_call_id == reused_result.runtime_metadata.tool_call_id
+    conflict, = [row for row in detail.messages if row.content == "Conflicting tool result"]
+    assert conflict.runtime_metadata is None
+    conflict_frame, = [event for event in events if event.get("seq") == conflict.seq]
+    assert conflict_frame.get("request_id") is None and conflict_frame.get("attempt_id") is None
+    assert activity_changes == [0]
+    assert (await database.read_session_result(session.id, second.request_id)).reply_text() == "The second reply"
+
+
+@pytest.mark.parametrize("reuse_parent_id", [True, False], ids=["reused-parent", "reused-task"])
+async def test_held_child_run_and_agent_body_survive_reused_aliases(claude_runtime, tmp_path, reuse_parent_id):
+    manager, database, session, _, events = claude_runtime
+    source = Path(__file__).resolve().parents[1] / "docs/reference/claude-context-compact-2.1.319.json"
+    capture = next(item for item in json.loads(source.read_text())["captures"]
+                   if item["scenario"] == "forwarded_child_usage")
+    observed = [item["frame"] for item in capture["intervals"][0]["records"] if item["direction"] == "server"]
+    late_body = next(frame for frame in observed if frame.get("type") == "assistant" and frame.get("agent_id"))
+    wire_start = next(frame for frame in observed if frame.get("subtype") == "task_started"
+                      and frame["task_id"] == late_body["agent_id"])
+    raw_id, task_id = wire_start["tool_use_id"], wire_start["task_id"]
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    first = await manager.start_message(session.id, "Open child in first request")
+    previous = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    first_call = assistant(previous, "captured-first-call")
+    first_call["message"]["content"] = [
+        {"type": "tool_use", "id": raw_id, "name": "Agent", "input": {}},
+        {"type": "tool_use", "id": "large-read", "name": "Read", "input": {}},
+    ]
+    inject(tmp_path, first_call, {**wire_start, "session_id": SID}, terminal(previous))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    second_call = assistant(current, "captured-second-call")
+    second_call["message"]["content"] = [{"type": "tool_use", "id": "second-child-tool", "name": "Agent", "input": {}}]
+    if reuse_parent_id:
+        second_call["message"]["content"].insert(0, {"type": "tool_use", "id": raw_id, "name": "Read", "input": {}})
+    large = "x" * 550000
+    old_body = {**late_body, "session_id": SID}
+    new_body = {**old_body, "uuid": "second-child-answer", "parent_tool_use_id": "second-child-tool",
+                "message": {**old_body["message"], "id": "second-child-answer",
+                            "content": [{"type": "text", "text": "Second child body"}]}}
+    new_start = {**wire_start, "session_id": SID, "user_message_uuid": current, "uuid": "second-child-start",
+                 "run_id": "second-child-run", "tool_use_id": "second-child-tool"}
+    inject(tmp_path, second_call, *([old_body, new_start] if reuse_parent_id else [new_start, old_body]), new_body,
+        {"type": "user", "session_id": SID, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "large-read", "content": large}]}},
+        {"type": "system", "subtype": "task_notification", "task_id": task_id, "session_id": SID,
+         "run_id": "second-child-run", "status": "completed", "summary": "Second child completed"},
+        {"type": "system", "subtype": "task_notification", "task_id": task_id, "session_id": SID,
+         "run_id": wire_start["run_id"], "status": "failed", "summary": "Original child failed"},
+        terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    original_body, = [row for row in rows if row["content"] == "G0_CHILD_RETURN"]
+    current_body, = [event for event in events if event.get("content") == "Second child body"]
+    assert current_body["request_id"] == second.request_id
+    large_tool, = [row for row in rows if row["content"] == large]
+    assert original_body["runtime_metadata"]["request_id"] == large_tool["runtime_metadata"]["request_id"] == first.request_id
+    assert "G0_CHILD_RETURN" not in (await database.read_session_result(session.id, first.request_id)).reply_text()
+    first_call_id = next(row["runtime_metadata"]["tool_call_id"] for row in rows if row["tool_use_id"] == raw_id)
+    second_call_id = next(row["runtime_metadata"]["tool_call_id"] for row in rows if row["tool_use_id"] == "second-child-tool")
+    cards = {card.tool_call_id: card for card in (await get_session(manager, session.id, user_id=session.user_id)).subagents}
+    assert (cards[first_call_id].status, cards[first_call_id].summary) == ("failed", "Original child failed")
+    assert (cards[second_call_id].status, cards[second_call_id].summary) == ("completed", "Second child completed")
+    assert any(event.get("summary") == "Second child completed" and event.get("request_id") == second.request_id
+               for event in events)
+
+
+async def test_held_task_later_run_id_updates_the_existing_card(claude_runtime, tmp_path):
+    manager, _, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    first = await manager.start_message(session.id, "Open a task before its run ID arrives")
+    previous = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    call = assistant(previous, "legacy-child-call")
+    call["message"]["content"] = [{"type": "tool_use", "id": "legacy-parent", "name": "Agent", "input": {}}]
+    task = {"type": "system", "subtype": "task_started", "task_id": "legacy-child", "session_id": SID}
+    inject(tmp_path, call, {**task, "tool_use_id": "legacy-parent"}, terminal(previous))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    started, = (await get_session(manager, session.id, user_id=session.user_id)).subagents
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    inject(tmp_path, {**task, "subtype": "task_notification", "run_id": "revealed-run", "status": "completed"},
+           terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    completed, = (await get_session(manager, session.id, user_id=session.user_id)).subagents
+    assert completed.status == "completed" and completed.tool_call_id == started.tool_call_id
+    ending, = [event for event in events if event["type"] == "subagent" and event["status"] == "completed"]
+    assert ending["request_id"] == first.request_id
+
+
+async def test_held_unattributed_tool_observations_use_the_connection_across_writes(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, starts, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    first = await manager.start_message(session.id, "Use an original tool ID")
+    previous = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+
+    def call(input_id, message):
+        frame = assistant(input_id, message)
+        frame["message"]["content"] = [{"type": "tool_use", "id": "repeated", "name": "Read", "input": {}}]
+        return frame
+
+    inject(tmp_path, call(previous, "first-use"), terminal(previous))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    inject(tmp_path, call(current, "reused-tool"), terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+
+    waiting, release = asyncio.Event(), asyncio.Event()
+    write = HarnessRun.write_business_input
+    read = HarnessRun._handle_line
+    owner = manager._session_owners[id(session)]
+    seen, activity_changes = asyncio.Queue(), []
+
+    async def hold_write(run, scope, data, **kwargs):
+        waiting.set()
+        await release.wait()
+        await write(run, scope, data, **kwargs)
+
+    async def observe_tool_result(run, line):
+        frame = json.loads(line)
+        if frame.get("type") != "user" or "message" not in frame:
+            return await read(run, line)
+        execution = owner.runtime.current
+        attempt = execution.attempt if execution is not None else None
+        before = attempt.clock.baseline if attempt is not None else None
+        await read(run, line)
+        if attempt is not None:
+            activity_changes.append((before, attempt.clock.baseline))
+        seen.put_nowait(frame["message"]["content"][0]["content"])
+
+    async def observe_at(label):
+        inject(tmp_path, {"type": "user", "session_id": SID, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "repeated", "content": label}]}})
+        assert await asyncio.wait_for(seen.get(), 3) == label
+
+    monkeypatch.setattr(HarnessRun, "write_business_input", hold_write)
+    monkeypatch.setattr(HarnessRun, "_handle_line", observe_tool_result)
+    labels = ["Between attempts", "Before the third write", "After the third write"]
+    await observe_at(labels[0])
+    third = await manager.start_message(session.id, "Reuse the connection again")
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        await observe_at(labels[1])
+    finally:
+        release.set()
+    opening = (await inputs(tmp_path, 3))[-1]["input"]["uuid"]
+    await observe_at(labels[2])
+    inject(tmp_path, terminal(opening))
+    assert (await asyncio.wait_for(third.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert len(starts) == 1
+    assert len(activity_changes) == 2 and all(before == after for before, after in activity_changes)
+    rows = [row for row in await database.load_messages(session.id) if row["content"] in labels]
+    assert [row["content"] for row in rows] == labels
+    assert all(row["runtime_metadata"] is None for row in rows)
+    assert all(event.get("request_id") is None and event.get("attempt_id") is None
+               for event in events if event.get("content") in labels)
+
+
+async def test_held_observation_cannot_extend_live_reply_before_its_business_terminal(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    sent, release, late_published = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    write = HarnessRun.write_business_input
+    live = LiveReply("original", backend=session.backend)
+
+    async def hold_write(run, scope, data, **kwargs):
+        await write(run, scope, data, **kwargs)
+        sent.set()
+        await release.wait()
+
+    async def consume(frame):
+        live.observe(frame)
+        if frame.get("content") == "Observation after the native result":
+            late_published.set()
+
+    monkeypatch.setattr(HarnessRun, "write_business_input", hold_write)
+    manager.on_broadcast("live-claude-reply", consume)
+    receipt = await manager.start_message(session.id, "Original request", request_id=live.request_id)
+    try:
+        await asyncio.wait_for(sent.wait(), 3)
+        current = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        answer = assistant(current, "root-answer")
+        answer["message"]["content"] = [{"type": "text", "text": "Original answer"}]
+        late = assistant(current, "late-body")
+        late["message"]["content"] = [{"type": "text", "text": "Observation after the native result"}]
+        child = assistant(current, "child-body", parent_tool_use_id="child-tool")
+        child["message"]["content"] = [{"type": "text", "text": "Child observation"}]
+        inject(tmp_path, answer, child, terminal(current, reply="Original answer"), late)
+        await asyncio.wait_for(late_published.wait(), 3)
+        assert not any(event.get("terminal") for event in events)
+        assert live.text() == ""
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    result = await database.read_session_result(session.id, receipt.request_id)
+    assert result.reply_text() == live.text() == "Original answer"
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(row.content == "Observation after the native result" for row in detail.messages)
+    assert any(row.content == "Child observation" for row in detail.messages)
+
+
+@pytest.mark.parametrize("body_size,notification_limit", [(24, None), (600_000, None), (24, 2)],
+                         ids=["small", "large", "exhausted"])
+async def test_held_observation_backpressure_preserves_current_root_before_deadline(
+    claude_runtime, tmp_path, monkeypatch, body_size, notification_limit,
+):
+    manager, database, session, _, events = claude_runtime
+    first = await manager.start_message(session.id, "Establish held history")
+    assert (await first.wait()).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    previous = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    monkeypatch.setattr(settings, "turn_max_seconds", 2)
+    if notification_limit is not None:
+        monkeypatch.setattr(owner_runtime, "_MAX_DEFERRED_STREAM_FRAMES", notification_limit)
+    second, current = await hold_next(manager, session, tmp_path, 2)
+    publishing, release = asyncio.Event(), asyncio.Event()
+
+    async def block_publication(event):
+        if (event.get("tool_input") or {}).get("delivery_id") == "deadline-barrier":
+            publishing.set()
+            await release.wait()
+
+    manager.on_broadcast("held-deadline-publication", block_publication)
+    try:
+        assert await manager.retain_result_notice(session.id, "deadline-barrier", "X" * 1024**2)
+        await asyncio.wait_for(publishing.wait(), 3)
+        late = assistant(previous, "old-while-publisher-blocked")
+        late["message"]["content"] = [{"type": "text", "text": "Original late observation"}]
+        fragments = [str(index) * body_size for index in range(4)]
+        answers = [assistant(current, "current-while-publisher-blocked", uuid=f"root-block-{index}")
+                   for index in range(len(fragments))]
+        for answer, fragment in zip(answers, fragments, strict=True):
+            answer["message"]["content"] = [{"type": "text", "text": fragment}]
+        later = assistant(previous, "later-while-publisher-blocked")
+        later["message"]["content"] = [{"type": "text", "text": "Another original observation"}]
+        owner = manager._session_owners[id(session)]
+        deadline = owner.runtime.current.settlement.overall_deadline
+        inject(tmp_path, late, *answers, terminal(current, reply="\n\n".join(fragments)))
+        async with asyncio.timeout(3):
+            while (outcome := await database.get_committed_terminal(session.id, second.request_id)) is None:
+                await asyncio.sleep(.01)
+        assert outcome["status"] == "success"
+        await manager.await_session_execution(session.id, timeout=.5)
+        assert second.completion is None
+        assert not any(event.get("terminal") and event.get("request_id") == second.request_id for event in events)
+        inject(tmp_path, later)
+        async with asyncio.timeout(3):
+            while not any(row["content"] == "Another original observation"
+                          for row in await database.load_messages(session.id)):
+                await asyncio.sleep(.01)
+        await asyncio.sleep(max(0, deadline - time.monotonic()) + .02)
+    finally:
+        release.set()
+    completion = await asyncio.wait_for(second.wait(), 3)
+    assert completion.outcome.status == "success"
+    assert (await database.read_session_result(session.id, second.request_id)).fragments == tuple(fragments)
+    await wait_dispatch_idle(manager, session.id)
+    published = []
+    for event in events:
+        if event.get("terminal") and event.get("request_id") == second.request_id:
+            published.append("terminal")
+        elif event.get("content") in ["Original late observation", *fragments, "Another original observation"]:
+            published.append(event["content"])
+    if notification_limit is None:
+        assert completion.notification_state == "delivered"
+        assert published == ["Original late observation", *fragments, "terminal", "Another original observation"]
+    else:
+        assert completion.notification_state == "failed"
+        assert published == ["Original late observation", *fragments[:notification_limit], "Another original observation"]
+
+
+@pytest.mark.parametrize("turn_limit,code", [(1, "turn_timeout"), (0, "native_collection_incomplete")],
+                         ids=["overall", "collection"])
+async def test_claude_root_result_keeps_deadline_for_pending_stdin_drain(
+    claude_runtime, tmp_path, monkeypatch, turn_limit, code,
+):
+    manager, database, session, _, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_max_seconds", turn_limit)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    drain = asyncio.StreamWriter.drain
+    release, cancelled, parsed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    read = HarnessRun._handle_line
+
+    async def hold_drain(writer):
+        await drain(writer)
+        backend = session._run.backend
+        if backend is not None and backend._process is not None and writer is backend._process.stdin:
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    async def observe_result(run, line):
+        await read(run, line)
+        if json.loads(line)["type"] == "result":
+            parsed.set()
+
+    monkeypatch.setattr(asyncio.StreamWriter, "drain", hold_drain)
+    monkeypatch.setattr(HarnessRun, "_handle_line", observe_result)
+    receipt = await manager.start_message(session.id, "Write without confirming drain")
+    try:
+        current = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        run = session._run.backend
+        inject(tmp_path, terminal(current))
+        await asyncio.wait_for(parsed.wait(), 1)
+        await asyncio.wait_for(cancelled.wait(), 3)
+        completion = await asyncio.wait_for(receipt.wait(), 3)
+        assert completion.outcome.status == "failed" and completion.outcome.code == code
+        assert (await database.get_committed_terminal(session.id, receipt.request_id))["code"] == code
+        await asyncio.wait_for(run.wait_retirement(), 3)
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("operation", ["drain", "history"])
+@pytest.mark.parametrize("late", [False, True], ids=["on-time", "late"])
+async def test_claude_completion_deadline_uses_original_io_time_with_owner_paused(
+    claude_runtime, tmp_path, monkeypatch, operation, late,
+):
+    manager, database, session, _, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_max_seconds", 1)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    io_entered, release_io, owner_paused, release_owner = (asyncio.Event() for _ in range(4))
+    drain = asyncio.StreamWriter.drain
+    record = HarnessRun.record_installed_input
+    deadline = owner_runtime.OwnerRuntime._deadline
+
+    async def pause_drain(writer):
+        await drain(writer)
+        backend = session._run.backend
+        if backend is not None and backend._process is not None and writer is backend._process.stdin:
+            io_entered.set()
+            await release_io.wait()
+
+    async def pause_history(run, **kwargs):
+        if run.native_attempt_ended_at is not None:
+            io_entered.set()
+            await release_io.wait()
+        await record(run, **kwargs)
+
+    async def pause_owner(runtime, execution):
+        if runtime.owner.session is session and execution.attempt is not None and (
+                execution.attempt.backend.native_attempt_ended_at is not None):
+            owner_paused.set()
+            await release_owner.wait()
+        await deadline(runtime, execution)
+
+    monkeypatch.setattr(owner_runtime.OwnerRuntime, "_deadline", pause_owner)
+    if operation == "drain":
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", pause_drain)
+    else:
+        monkeypatch.setattr(HarnessRun, "record_installed_input", pause_history)
+    receipt = await manager.start_message(session.id, "Delay the Owner past the deadline")
+    try:
+        current = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        run = session._run.backend
+        execution = manager._session_owners[id(session)].runtime.current
+        cap = execution.settlement.overall_deadline
+        inject(tmp_path, terminal(current))
+        if operation == "history":
+            await asyncio.wait_for(io_entered.wait(), 2)
+            manager._session_owners[id(session)].wake()
+        await asyncio.wait_for(owner_paused.wait(), 2)
+        await asyncio.wait_for(io_entered.wait(), 2)
+        assert run.native_attempt_ended_at < cap
+        if late:
+            await asyncio.sleep(max(0, cap - time.monotonic()) + .02)
+        release_io.set()
+        async with asyncio.timeout(2):
+            while not run._stream_closed or not execution.operation.done():
+                await asyncio.sleep(.005)
+        assert (time.monotonic() > cap) == late
+        if not late:
+            await asyncio.sleep(max(0, cap - time.monotonic()) + .02)
+    finally:
+        release_io.set()
+        release_owner.set()
+    result = await asyncio.wait_for(receipt.wait(), 3)
+    saved = await database.get_committed_terminal(session.id, receipt.request_id)
+    assert result.outcome.status == saved["status"] == ("failed" if late else "success")
+    if late:
+        assert saved["code"] == "turn_timeout"
+
+
+async def test_claude_preparing_steer_does_not_delay_a_completed_root(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, starts, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_max_seconds", 1)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    preparing, release_preparation, preparation_exited, owner_paused, release_owner = (asyncio.Event() for _ in range(5))
+    prepare = owner_runtime.OwnerRuntime._prepare_steer
+    deadline = owner_runtime.OwnerRuntime._deadline
+
+    async def pause_preparation(runtime, *args):
+        prepared = await prepare(runtime, *args)
+        preparing.set()
+        try:
+            await release_preparation.wait()
+            return prepared
+        finally:
+            preparation_exited.set()
+
+    async def pause_owner(runtime, execution):
+        if runtime.owner.session is session and execution.attempt is not None and (
+                execution.attempt.backend.native_attempt_ended_at is not None):
+            owner_paused.set()
+            await release_owner.wait()
+        await deadline(runtime, execution)
+
+    monkeypatch.setattr(owner_runtime.OwnerRuntime, "_prepare_steer", pause_preparation)
+    monkeypatch.setattr(owner_runtime.OwnerRuntime, "_deadline", pause_owner)
+    first = await manager.start_message(session.id, "Complete the original root")
+    try:
+        opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        owner = manager._session_owners[id(session)]
+        execution = owner.runtime.current
+        async with asyncio.timeout(2):
+            while not session._steer_open:
+                await asyncio.sleep(.01)
+        steer = await manager.start_message(session.id, "Send as the successor", steerable=True)
+        assert steer.disposition == "steered"
+        await asyncio.wait_for(preparing.wait(), 2)
+        inject(tmp_path, terminal(opening))
+        await asyncio.wait_for(owner_paused.wait(), 2)
+        cap = execution.settlement.overall_deadline
+        run = execution.attempt.backend
+        async with asyncio.timeout(2):
+            while run.native_output_collected_at is None:
+                await asyncio.sleep(.005)
+        assert run.native_output_collected_at < cap
+        await asyncio.sleep(max(0, cap - time.monotonic()) + .02)
+        release_owner.set()
+        original = await asyncio.wait_for(first.wait(), 3)
+        assert original.outcome.status == "success"
+        assert (await database.get_committed_terminal(session.id, first.request_id))["status"] == "success"
+        assert preparation_exited.is_set()
+        successor = (await inputs(tmp_path, 2))[1]["input"]
+        assert successor["message"]["content"] == "Send as the successor"
+        inject(tmp_path, terminal(successor["uuid"]))
+        assert (await asyncio.wait_for(steer.wait(), 3)).outcome.status == "success"
+        assert len(starts) == 1
+    finally:
+        release_preparation.set()
+        release_owner.set()
+
+
+async def test_claude_requeued_steer_can_be_withdrawn_before_terminal_delivery(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, _, _ = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    preparing, terminal_waiting, release_preparation, release_terminal = (asyncio.Event() for _ in range(4))
+    prepare = owner_runtime.OwnerRuntime._prepare_steer
+
+    async def hold_preparation(runtime, *args):
+        prepared = await prepare(runtime, *args)
+        preparing.set()
+        await release_preparation.wait()
+        return prepared
+
+    async def hold_terminal(event):
+        if event.get("terminal") and event.get("request_id") == first.request_id:
+            terminal_waiting.set()
+            await release_terminal.wait()
+
+    monkeypatch.setattr(owner_runtime.OwnerRuntime, "_prepare_steer", hold_preparation)
+    first = await manager.start_message(session.id, "Complete while a correction is preparing")
+    manager.on_broadcast("withdraw-requeued-claude-input", hold_terminal)
+    try:
+        opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        async with asyncio.timeout(2):
+            while not session._steer_open:
+                await asyncio.sleep(.01)
+        steer = await manager.start_message(session.id, "Withdraw this unsent correction", steerable=True)
+        assert steer.disposition == "steered"
+        await asyncio.wait_for(preparing.wait(), 2)
+        claimed = await database.get_submission_for_request(session.id, steer.request_id)
+        assert (claimed["execution_state"], claimed["execution_owner"]) == ("running", first.request_id)
+        inject(tmp_path, terminal(opening))
+        await asyncio.wait_for(terminal_waiting.wait(), 2)
+        assert first.completion is None
+        requeued = await database.get_submission_for_request(session.id, steer.request_id)
+        assert await manager.cancel_request(session.id, steer.request_id)
+        withdrawn = await asyncio.wait_for(steer.wait(), 2)
+        assert withdrawn.state == "withdrawn" and withdrawn.request_id == steer.request_id
+    finally:
+        release_preparation.set()
+        release_terminal.set()
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    await manager.stop_all_held_processes()
+    restarted = SessionManager()
+    try:
+        await restarted.initialize(database, previous_writers_retired=True)
+        stored = await database.get_submission_for_request(session.id, steer.request_id)
+        assert (stored["execution_state"], stored["delivery_state"], stored["execution_owner"]) == (
+            "withdrawn", "none", steer.request_id)
+        assert (requeued["execution_state"], requeued["delivery_state"], requeued["execution_owner"]) == (
+            "pending", "none", None)
+        assert len(await inputs(tmp_path, 1)) == 1
+    finally:
+        await restarted.close_session_owners()
+
+
+@pytest.mark.parametrize("case", [
+    "withdraw_before_result", "withdraw_after_stop", "owner_failure",
+    "owner_failure_with_queued_steer", "withdraw_during_retirement",
+])
+async def test_claude_unsent_steer_does_not_own_build_projection(claude_runtime, tmp_path, monkeypatch, case):
+    from server.app_backends import backend_supervisor
+
+    retiring = case == "withdraw_during_retirement"
+    owner_failure = retiring or case.startswith("owner_failure")
+    manager, database, session, _, _ = claude_runtime
+    app = ApplicationManager()
+    app_dir = tmp_path / "build"
+    app_dir.mkdir()
+    (app_dir / "index.html").write_text("<p>The root build</p>")
+    now = datetime.now(UTC).isoformat()
+    await database.save_application(app_id="root-build", name="Root build", app_dir=str(app_dir),
+                                    created_at=now, updated_at=now, user_id=session.user_id, session_id=session.id)
+    app.bind(manager, database)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    prepared, release, terminal_committed, release_commit, projected, withdrew = (asyncio.Event() for _ in range(6))
+    stopping, release_stop, release_withdrawal, release_root_observer, rebuilt = (asyncio.Event() for _ in range(5))
+    prepare_steer = owner_runtime.OwnerRuntime._prepare_steer
+    record_terminal, commit = database.record_terminal, database.conn.commit
+    stop = HarnessRun.stop
+    committing_root = False
+
+    async def hold_steer(runtime, *args):
+        result = await prepare_steer(runtime, *args)
+        prepared.set()
+        await release.wait()
+        return result
+
+    async def fail_after_output_closed(reader, stream, wake):
+        # Fail the product reader after the native prefix has been consumed.
+        async for _ in stream:
+            pass
+        raise RuntimeError("Controlled reader error after native output")
+
+    async def mark_terminal(**message):
+        nonlocal committing_root
+        committing_root = message["request_id"] == root.request_id
+        try:
+            return await record_terminal(**message)
+        finally:
+            committing_root = False
+
+    async def hold_commit():
+        await commit()
+        if committing_root and database._write_owner is owner.task:
+            terminal_committed.set()
+            await release_commit.wait()
+
+    async def observe_completion(session_id, completion):
+        if retiring:
+            if completion.input_request_id == root.request_id:
+                await release_root_observer.wait()
+            elif completion.input_request_id == steer.request_id:
+                await release_withdrawal.wait()
+        await app._on_completion(session_id, completion)
+        if completion.input_request_id == root.request_id:
+            projected.set()
+        if completion.input_request_id == steer.request_id:
+            withdrew.set()
+
+    async def hold_original_stop(run):
+        if run is backend:
+            stopping.set()
+            await release_stop.wait()
+        await stop(run)
+
+    async def observe_rebuild(*args, **kwargs):
+        assert not rebuilt.is_set()
+        rebuilt.set()
+
+    manager.on_request_complete(app.BROADCAST_KEY, observe_completion)
+    monkeypatch.setattr(owner_runtime.OwnerRuntime, "_prepare_steer", hold_steer)
+    if owner_failure:
+        if retiring:
+            monkeypatch.setattr(HarnessRun, "stop", hold_original_stop)
+            monkeypatch.setattr(backend_supervisor, "on_rebuild", observe_rebuild)
+        else:
+            monkeypatch.setattr(owner_runtime.RuntimeReader, "read", fail_after_output_closed)
+        monkeypatch.setattr(database, "record_terminal", mark_terminal)
+        monkeypatch.setattr(database.conn, "commit", hold_commit)
+    try:
+        root = await manager.start_message(session.id, "Build the application")
+        opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        backend = session._run.backend
+        async with asyncio.timeout(3):
+            while not session._steer_open:
+                await asyncio.sleep(.01)
+        steer = await manager.start_message(session.id, "Correction to withdraw", steerable=True)
+        assert steer.disposition == "steered"
+        await asyncio.wait_for(prepared.wait(), 3)
+        owner = manager._session_owners[id(session)]
+        queued = None
+        if case == "owner_failure_with_queued_steer":
+            queued = await manager.start_message(session.id, "Wait behind the preparing correction", steerable=True)
+            assert queued.disposition == "steered"
+            saved = await database.get_submission_for_request(session.id, queued.request_id)
+            assert (saved["execution_state"], saved["delivery_state"], saved["execution_owner"]) == ("pending", "none", None)
+        if case == "withdraw_before_result" or retiring:
+            assert await manager.cancel_request(session.id, steer.request_id)
+            release.set()
+            if not retiring:
+                await asyncio.wait_for(withdrew.wait(), 3)
+                assert (await database.get_application("root-build"))["status"] == "building"
+        if case == "withdraw_after_stop":
+            assert await manager.interrupt(session.id)
+            release.set()
+            await asyncio.wait_for(projected.wait(), 3)
+            assert (await database.get_application("root-build"))["status"] == "building"
+            assert await manager.cancel_request(session.id, steer.request_id)
+        else:
+            inject(tmp_path, terminal(opening))
+        if owner_failure:
+            await asyncio.wait_for(terminal_committed.wait(), 3)
+            owner.task.cancel()
+            await asyncio.sleep(0)
+            release_commit.set()
+        if retiring:
+            await asyncio.wait_for(stopping.wait(), 3)
+            assert backend._process.returncode is None
+            assert (await database.get_committed_terminal(session.id, root.request_id))["status"] == "success"
+            release_withdrawal.set()
+            await asyncio.wait_for(withdrew.wait(), 3)
+            assert (await database.get_application("root-build"))["status"] == "building"
+            assert not rebuilt.is_set()
+            release_root_observer.set()
+            release_stop.set()
+        root_done, steer_done = await asyncio.wait_for(asyncio.gather(root.wait(), steer.wait()), 3)
+        assert root_done.recording_state == "committed"
+        expected_outcome = {
+            "withdraw_after_stop": "interrupted", "withdraw_before_result": "success", "withdraw_during_retirement": "success",
+        }.get(case, "failed")
+        assert root_done.outcome.status == expected_outcome
+        assert steer_done.state == "withdrawn"
+        if owner_failure and not retiring:
+            assert steer.request_id in root_done.ended_owner_inputs
+            assert root_done.notification_state == "unavailable"
+        if queued is not None:
+            queued_done = await asyncio.wait_for(queued.wait(), 3)
+            assert queued_done.state == "withdrawn"
+            assert queued_done.notification_state == "unavailable"
+            assert queued.request_id in root_done.ended_owner_inputs
+            stored_queued = await database.get_submission_for_request(session.id, queued.request_id)
+            assert (stored_queued["execution_state"], stored_queued["delivery_state"], stored_queued["terminal"]) == (
+                "withdrawn", "none", None)
+        stored = await database.get_submission_for_request(session.id, steer.request_id)
+        assert (stored["execution_state"], stored["delivery_state"]) == ("withdrawn", "none")
+        if case != "withdraw_after_stop":
+            assert stored["execution_owner"] == root.request_id
+        assert stored["terminal"] is None
+        await asyncio.wait_for(projected.wait(), 3)
+        await asyncio.wait_for(withdrew.wait(), 3)
+        assert (await database.get_application("root-build"))["status"] == "ready"
+        if retiring:
+            await asyncio.wait_for(rebuilt.wait(), 3)
+        assert len(await inputs(tmp_path, 1)) == 1
+    finally:
+        release_commit.set()
+        release.set()
+        release_stop.set()
+        release_withdrawal.set()
+        release_root_observer.set()
+        app.shutdown()
+
+
+@pytest.mark.parametrize("wait_at,writes,delivery", [
+    ("process_note", 1, "none"), ("delivery_reserved", 1, "none"), ("before_stdin", 1, "none"),
+    ("stdin_drain", 2, "unknown"), ("delivery_confirmed", 2, "confirmed"),
+])
+async def test_claude_overall_timeout_cancels_original_steer_write(
+    claude_runtime, tmp_path, monkeypatch, wait_at, writes, delivery,
+):
+    manager, database, session, _, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_max_seconds", 1)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    waiting, cancelled, release = (asyncio.Event() for _ in range(3))
+    drain = asyncio.StreamWriter.drain
+    first = await manager.start_message(session.id, "Complete while the inline writer is waiting")
+    initial = (await inputs(tmp_path, 1))[0]["input"]
+    async with asyncio.timeout(2):
+        while not session._steer_open:
+            await asyncio.sleep(.01)
+    run = session._run.backend
+    execution = manager._session_owners[id(session)].runtime.current
+    writer = run._process.stdin
+    note_process = database.note_submission_process
+    set_delivery = database.set_steer_delivery
+    authorize = HarnessRun.authorize_input
+
+    async def wait_for_retirement():
+        waiting.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def pause_process_note(session_id, owner, group):
+        if owner == first.request_id:
+            await wait_for_retirement()
+        await note_process(session_id, owner, group)
+
+    async def pause_stdin_drain(stream):
+        await drain(stream)
+        if stream is writer:
+            await wait_for_retirement()
+
+    async def pause_before_stdin(backend):
+        if backend is run:
+            await wait_for_retirement()
+        await authorize(backend)
+
+    async def pause_after_delivery_commit(session_id, request_id, *, confirmed):
+        available = await set_delivery(session_id, request_id, confirmed=confirmed)
+        if confirmed == (wait_at == "delivery_confirmed"):
+            await wait_for_retirement()
+        return available
+
+    if wait_at == "process_note":
+        monkeypatch.setattr(database, "note_submission_process", pause_process_note)
+    elif wait_at == "stdin_drain":
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", pause_stdin_drain)
+    elif wait_at == "before_stdin":
+        monkeypatch.setattr(HarnessRun, "authorize_input", pause_before_stdin)
+    else:
+        monkeypatch.setattr(database, "set_steer_delivery", pause_after_delivery_commit)
+    steer = await manager.start_message(session.id, "Inline input with a waiting writer", steerable=True)
+    assert steer.disposition == "steered"
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        await inputs(tmp_path, writes)
+        inject(tmp_path, terminal(initial["uuid"]))
+        await asyncio.wait_for(run.wait_retirement(), 3)
+        assert run.native_attempt_ended_at < execution.settlement.overall_deadline
+        await asyncio.wait_for(cancelled.wait(), .5)
+        result = await asyncio.wait_for(first.wait(), 3)
+        assert (result.outcome.status, result.outcome.code) == ("failed", "turn_timeout")
+        assert (await database.get_committed_terminal(session.id, first.request_id))["code"] == "turn_timeout"
+        inline = await asyncio.wait_for(steer.wait(), 2)
+        stored = await database.get_submission_for_request(session.id, steer.request_id)
+        status = await get_submission_status(manager, session.id, steer.request_id, user_id=session.user_id)
+        assert stored["delivery_state"] == delivery
+        assert status["execution"]["delivery_state"] == delivery
+        if delivery == "none":
+            assert (inline.state, inline.reason, inline.request_id) == ("withdrawn", "steer_not_sent", steer.request_id)
+            assert stored["execution_state"] == "withdrawn"
+            assert status["execution"]["state"] == "withdrawn" and "outcome" not in status
+        elif delivery == "confirmed":
+            assert inline.state == "completed" and inline.request_id == first.request_id
+            assert inline.outcome.code == "turn_timeout" and stored["execution_state"] == "done"
+            assert status["outcome"]["code"] == "turn_timeout"
+        else:
+            assert (inline.state, inline.reason) == ("unavailable", "steer_delivery_unknown")
+            assert stored["execution_state"] == "unknown"
+        assert len(await inputs(tmp_path, writes)) == writes
+        next_request = await manager.start_message(session.id, "Start with the original writer retired")
+        successor = (await inputs(tmp_path, writes + 1))[-1]["input"]
+        assert successor["message"]["content"] == "Start with the original writer retired"
+        inject(tmp_path, terminal(successor["uuid"]))
+        assert (await asyncio.wait_for(next_request.wait(), 3)).outcome.status == "success"
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("wait_at,writes,delivery,state", [
+    ("preparing", 1, "none", "withdrawn"),
+    ("message_committed", 1, "none", "withdrawn"),
+    ("delivery_reserved", 1, "none", "withdrawn"),
+    ("stdin_drain", 2, "unknown", "unknown"),
+    ("delivery_confirmed", 2, "confirmed", "unknown"),
+    ("terminal_committed", 2, "confirmed", "done"),
+])
+async def test_failed_claude_owner_settles_original_steer_before_receipt(
+    claude_runtime, tmp_path, monkeypatch, wait_at, writes, delivery, state,
+):
+    manager, database, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    root = await manager.start_message(session.id, "Start the carrier")
+    opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    async with asyncio.timeout(3):
+        while not session._steer_open:
+            await asyncio.sleep(.01)
+    owner = manager._session_owners[id(session)]
+    run = session._run.backend
+    writer = run._process.stdin
+    entered, cancelled, release = (asyncio.Event() for _ in range(3))
+    set_delivery = database.set_steer_delivery
+    drain = asyncio.StreamWriter.drain
+    record_terminal = database.record_terminal
+    record_request = database.record_request
+    commit = database.conn.commit
+    prepare_steer = owner_runtime.OwnerRuntime._prepare_steer
+    committing_terminal = False
+
+    async def hold_writer():
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+            raise
+
+    async def hold_delivery(session_id, request_id, *, confirmed):
+        available = await set_delivery(session_id, request_id, confirmed=confirmed)
+        if confirmed == (wait_at == "delivery_confirmed"):
+            await hold_writer()
+        return available
+
+    async def hold_drain(stream):
+        await drain(stream)
+        if stream is writer:
+            await hold_writer()
+
+    async def hold_preparation(runtime, *args):
+        prepared = await prepare_steer(runtime, *args)
+        entered.set()
+        await release.wait()
+        return prepared
+
+    async def mark_terminal(**message):
+        nonlocal committing_terminal
+        committing_terminal = message["request_id"] == root.request_id
+        try:
+            return await record_terminal(**message)
+        finally:
+            committing_terminal = False
+
+    async def hold_terminal_commit():
+        await commit()
+        if committing_terminal:
+            entered.set()
+            await release.wait()
+
+    async def mark_steer_message(**message):
+        nonlocal committing_terminal
+        committing_terminal = message["content"] == "Captured correction"
+        try:
+            return await record_request(**message)
+        finally:
+            committing_terminal = False
+
+    if wait_at == "terminal_committed":
+        monkeypatch.setattr(database, "record_terminal", mark_terminal)
+        monkeypatch.setattr(database.conn, "commit", hold_terminal_commit)
+    elif wait_at == "preparing":
+        monkeypatch.setattr(owner_runtime.OwnerRuntime, "_prepare_steer", hold_preparation)
+    elif wait_at == "message_committed":
+        monkeypatch.setattr(database, "record_request", mark_steer_message)
+        monkeypatch.setattr(database.conn, "commit", hold_terminal_commit)
+    elif wait_at == "stdin_drain":
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", hold_drain)
+    else:
+        monkeypatch.setattr(database, "set_steer_delivery", hold_delivery)
+    steer = await manager.start_message(session.id, "Captured correction", steerable=True)
+    try:
+        assert steer.disposition == "steered"
+        if wait_at == "terminal_committed":
+            async with asyncio.timeout(3):
+                while not any(event.get("type") == "steered" for event in events):
+                    await asyncio.sleep(.01)
+            inject(tmp_path, terminal(opening))
+            await asyncio.wait_for(entered.wait(), 3)
+            owner.task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            root_receipt = await asyncio.wait_for(root.wait(), 3)
+            assert root_receipt.input_request_id == root_receipt.request_id == root.request_id
+            assert (root_receipt.state, root_receipt.recording_state, root_receipt.notification_state) == (
+                "completed", "committed", "unavailable",
+            )
+            assert root_receipt.outcome.status == "success"
+        elif wait_at == "preparing":
+            await asyncio.wait_for(entered.wait(), 3)
+            row = await database.get_submission_for_request(session.id, steer.request_id)
+            assert (row["execution_state"], row["execution_owner"]) == ("running", root.request_id)
+            assert owner.runtime.steer.write is None
+            owner.task.cancel()
+            async with asyncio.timeout(3):
+                while owner.resource_cleanup is None:
+                    await asyncio.sleep(0)
+            assert steer.completion is None
+            release.set()
+        elif wait_at == "message_committed":
+            await asyncio.wait_for(entered.wait(), 3)
+            assert owner.runtime.steer.write is None
+            owner.task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            done, _ = await asyncio.wait({owner.task}, timeout=3)
+            if not done:
+                inject(tmp_path, terminal(opening))
+            assert done and owner.failed
+        else:
+            await asyncio.wait_for(entered.wait(), 3)
+            await inputs(tmp_path, writes)
+            owner.task.cancel()
+            await asyncio.wait_for(cancelled.wait(), 3)
+            assert steer.completion is None
+            release.set()
+        receipt = await asyncio.wait_for(steer.wait(), 3)
+        assert receipt.input_request_id == steer.request_id
+        if state == "withdrawn":
+            reason = "session_owner_ended" if wait_at in {"preparing", "message_committed"} else "steer_not_sent"
+            assert (receipt.state, receipt.request_id, receipt.reason) == ("withdrawn", steer.request_id, reason)
+            assert all(item["request_id"] != steer.request_id for item in manager.dispatch_snapshot(session.id)["items"])
+        elif state == "done":
+            assert (receipt.state, receipt.request_id, receipt.recording_state) == ("completed", root.request_id, "committed")
+            assert receipt.outcome == root_receipt.outcome and receipt.notification_state == "unavailable"
+            assert not any(event.get("terminal") for event in events)
+        else:
+            assert receipt.state == "unavailable" and receipt.request_id == root.request_id and receipt.outcome is None
+            assert (receipt.reason == "steer_delivery_unknown") is (delivery == "unknown")
+        saved = await database.get_submission_for_request(session.id, steer.request_id)
+        assert (saved["execution_state"], saved["delivery_state"], saved["execution_owner"]) == (state, delivery, root.request_id)
+        assert len(await inputs(tmp_path, writes)) == writes
+        if wait_at == "message_committed":
+            messages = await database.load_messages(session.id)
+            assert [row["content"] for row in messages if row["role"] == "user"] == [
+                "Start the carrier", "Captured correction",
+            ]
+    finally:
+        release.set()
+        await manager.await_session_execution(session.id, timeout=5)
+    assert owner.failed
+    await asyncio.wait_for(asyncio.shield(owner.cleanup), 3)
+    restarted = SessionManager()
+    try:
+        await restarted.initialize(database, previous_writers_retired=True)
+        restored = await get_submission_status(restarted, session.id, steer.request_id, user_id=session.user_id)
+        assert restored["request_id"] == steer.request_id
+        assert (restored["execution"]["state"], restored["execution"]["delivery_state"]) == (state, delivery)
+        if state == "done":
+            assert restored["outcome"]["status"] == "success"
+        else:
+            assert "outcome" not in restored
+    finally:
+        await restarted.close_session_owners()
+
+
+async def test_stop_after_terminal_delivery_preserves_accepted_observation(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, _, events = claude_runtime
+    owner = manager._session_owner(session)
+    entered, release = asyncio.Event(), asyncio.Event()
+    confirm = owner.runtime._confirm_retired
+    may_finish = False
+
+    def hold_completion(execution):
+        return may_finish and confirm(execution)
+
+    async def block_publication(event):
+        if (event.get("tool_input") or {}).get("delivery_id") == "after-terminal":
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(owner.runtime, "_confirm_retired", hold_completion)
+    manager.on_broadcast("after-terminal", block_publication)
+    receipt = await manager.start_message(session.id, "Deliver the original terminal first")
+    try:
+        opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        run = session._run.backend
+        async with asyncio.timeout(3):
+            while not any(event.get("terminal") and event.get("request_id") == receipt.request_id for event in events):
+                await asyncio.sleep(.01)
+        assert await manager.retain_result_notice(session.id, "after-terminal", "X" * 1024**2)
+        await asyncio.wait_for(entered.wait(), 3)
+        late = assistant(opening, "notice-after-terminal")
+        late["message"]["content"] = [{"type": "text", "text": "Accepted after the terminal"}]
+        inject(tmp_path, late)
+        async with asyncio.timeout(3):
+            while not any(row["content"] == "Accepted after the terminal" for row in await database.load_messages(session.id)):
+                await asyncio.sleep(.01)
+        assert owner._observation_output.count == 1
+        await manager.interrupt(session.id)
+        await asyncio.wait_for(run.wait_retirement(), 3)
+        may_finish = True
+        owner.wake()
+        assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+    finally:
+        may_finish = True
+        release.set()
+        owner.wake()
+    await asyncio.wait_for(owner.wait_idle(), 3)
+    assert owner._observation_output.count == owner._observation_output.size == 0
+    terminal_index = next(index for index, event in enumerate(events)
+                          if event.get("terminal") and event.get("request_id") == receipt.request_id)
+    observed_index, = [index for index, event in enumerate(events) if event.get("content") == "Accepted after the terminal"]
+    assert terminal_index < observed_index and events[observed_index]["request_id"] == receipt.request_id
+
+
+async def test_held_associates_late_steer_observation_without_confirming_lost_drain(claude_runtime, tmp_path, monkeypatch):
+    manager, database, session, starts, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    original = await manager.start_message(session.id, "Original request")
+    opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    ready = assistant(opening, "ready")
+    ready["message"]["content"] = [{"type": "text", "text": "Ready for inline input"}]
+    inject(tmp_path, ready)
+    async with asyncio.timeout(3):
+        while not any(event.get("content") == "Ready for inline input" for event in events):
+            await asyncio.sleep(.01)
+
+    drain = asyncio.StreamWriter.drain
+    run = session._run.backend
+    assert run is not None and run._process is not None
+    original_stdin = run._process.stdin
+
+    async def lose_drain(writer):
+        await drain(writer)
+        if writer is original_stdin:
+            raise OSError("Lost local stdin drain result")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.StreamWriter, "drain", lose_drain)
+        steer = await manager.start_message(session.id, "Original inline input", steerable=True)
+        assert steer.disposition == "steered"
+        inline = (await inputs(tmp_path, 2))[-1]["input"]["uuid"]
+        uncertain = await asyncio.wait_for(steer.wait(), 3)
+        assert uncertain.state == "unavailable" and uncertain.reason == "steer_delivery_unknown"
+    inject(tmp_path, terminal(opening, reply="Ready for inline input"))
+    assert (await asyncio.wait_for(original.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+
+    with pytest.raises(PreviousWriterUnconfirmed):
+        await manager.start_message(session.id, "Wait for the uncertain writer")
+    late = assistant(inline, "late-inline", user_message_uuids=[opening, inline])
+    late["message"]["content"] = [{"type": "text", "text": "Late inline observation"}]
+    inject(tmp_path, late)
+    async with asyncio.timeout(3):
+        while not any(event.get("content") == "Late inline observation" for event in events):
+            await asyncio.sleep(.01)
+    assert len(starts) == 1
+    assert await steer.wait() == uncertain
+    result = await database.read_session_result(session.id, original.request_id)
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    row, = [row for row in detail.messages if row.content == "Late inline observation"]
+    assert row.runtime_metadata.request_id == original.request_id
+    assert result.reply_text() == "Ready for inline input"
+    await manager.interrupt(session.id)
+    await asyncio.wait_for(run.wait_retirement(), 3)
+    second, current = await hold_next(manager, session, tmp_path, 3)
+    inject(tmp_path, terminal(current))
+    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    assert len(starts) == 2
+
+
+@pytest.mark.parametrize("next_attempt", [False, True], ids=["held", "active"])
+async def test_stop_retires_held_process_while_admitted_observations_wait_for_publication(
+    claude_runtime, tmp_path, monkeypatch, next_attempt,
+):
+    manager, database, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    first = await manager.start_message(session.id, "Open first attempt")
+    previous = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+    calls = assistant(previous, "two-agents")
+    calls["message"]["content"] = [
+        {"type": "tool_use", "id": f"tool-{task_id}", "name": "Agent", "input": {}}
+        for task_id in ("unfinished", "completed")
+    ]
+    inject(tmp_path, calls, *[
+        {"type": "system", "subtype": "task_started", "task_id": task_id,
+         "tool_use_id": f"tool-{task_id}", "session_id": SID}
+        for task_id in ("unfinished", "completed")
+    ], terminal(previous))
+    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    second = None
+    if next_attempt:
+        second, current = await hold_next(manager, session, tmp_path, 2)
+        call = assistant(current, "active-agent")
+        call["message"]["content"] = [{"type": "tool_use", "id": "active-tool", "name": "Agent", "input": {}}]
+        inject(tmp_path, call, {"type": "system", "subtype": "task_started", "task_id": "active-child",
+                               "tool_use_id": "active-tool", "session_id": SID})
+        async with asyncio.timeout(3):
+            while not any(event.get("task_id") == "active-child" for event in events):
+                await asyncio.sleep(.01)
+    original = session._run.backend
+    assert original is not None
+    original_scope = McpScope(session.id, user_id=session.user_id, run_lease_id=original.run_lease_id)
+    publishing, release_publication, card_closed = (asyncio.Event() for _ in range(3))
+    saving, release_storage, admitted, overflow_read, current_completion = (asyncio.Event() for _ in range(5))
+    observe = SessionOwner.offer_observation
+    read_notice = database.has_delivery_notice
+    read = HarnessRun._handle_line
+    bodies = [f"Late observation {index:02}" for index in range(64)]
+    omitted = "First omitted late observation"
+    remaining = set(bodies)
+    task_updates = {"unfinished", "completed"}
+
+    async def hold_publication(event):
+        if event["type"] == "delivery_notice" and event.get("content", "").startswith("Publisher barrier"):
+            publishing.set()
+            await release_publication.wait()
+        if event.get("task_id") == "unfinished" and event.get("status") == "interrupted":
+            card_closed.set()
+
+    async def hold_owner(session_id, delivery_id):
+        if delivery_id == "held-writer-barrier":
+            saving.set()
+            await release_storage.wait()
+        return await read_notice(session_id, delivery_id)
+
+    def observe_admission(owner, command):
+        accepted = observe(owner, command)
+        if accepted:
+            remaining.discard(command.event.content)
+            if command.event.subagent is not None:
+                task_updates.discard(command.event.subagent.task_id)
+            if not remaining and not task_updates:
+                admitted.set()
+        return accepted
+
+    async def observe_overflow(run, line):
+        await read(run, line)
+        frame_id = json.loads(line).get("uuid")
+        if frame_id == "overflow":
+            overflow_read.set()
+        if frame_id == "active-completion":
+            current_completion.set()
+
+    manager.on_broadcast("held-observation-publication", hold_publication)
+    monkeypatch.setattr(database, "has_delivery_notice", hold_owner)
+    monkeypatch.setattr(SessionOwner, "offer_observation", observe_admission)
+    monkeypatch.setattr(HarnessRun, "_handle_line", observe_overflow)
+    assert await manager.retain_result_notice(session.id, "held-publisher-barrier", "Publisher barrier" + "X" * 1024**2)
+    barrier = asyncio.create_task(manager.retain_result_notice(session.id, "held-writer-barrier", "Writer barrier"))
+    stop = None
+    try:
+        await asyncio.wait_for(publishing.wait(), 3)
+        await asyncio.wait_for(saving.wait(), 3)
+        for index, text in enumerate(bodies):
+            late = assistant(previous, "same-native-message", uuid=f"late-block-{index}")
+            late["message"]["content"] = [{"type": "text", "text": text}]
+            inject(tmp_path, late)
+        overflow = assistant(previous, "late-overflow", uuid="overflow")
+        overflow["message"]["content"] = [{"type": "text", "text": omitted}]
+        inject(tmp_path, overflow)
+        await asyncio.wait_for(overflow_read.wait(), 3)
+        if second is not None:
+            assert original.capture_business_input().identity[0] == second.request_id
+        else:
+            assert original.can_reuse
+        inject(tmp_path,
+            {"type": "system", "subtype": "task_progress", "task_id": "unfinished", "session_id": SID,
+             "description": "Progress before Stop"},
+            {"type": "system", "subtype": "task_notification", "task_id": "completed", "session_id": SID,
+             "status": "completed", "summary": "Native completion"})
+        await asyncio.wait_for(admitted.wait(), 3)
+        if next_attempt:
+            inject(tmp_path, {"type": "system", "subtype": "task_notification", "task_id": "active-child",
+                "session_id": SID, "status": "completed", "uuid": "active-completion"})
+            await asyncio.wait_for(current_completion.wait(), 3)
+        assert scope_is_live(original_scope)
+        stop = asyncio.create_task(manager.interrupt(session.id))
+        await asyncio.sleep(0)
+        assert not stop.done() and not scope_is_live(original_scope)
+        release_storage.set()
+        assert await asyncio.wait_for(stop, 3) is next_attempt
+        await asyncio.wait_for(original.wait_retirement(), 3)
+        original_result = await database.read_session_result(session.id, first.request_id)
+        async with asyncio.timeout(3):
+            while True:
+                rows = await database.load_messages(session.id)
+                late = [row for row in rows if row["content"] in bodies]
+                if len(late) == len(bodies):
+                    break
+                await asyncio.sleep(.01)
+        assert original.retirement_state == "proven"
+        assert [row["content"] for row in late] == bodies
+        assert all((row["runtime_metadata"]["request_id"], row["runtime_metadata"]["attempt_id"])
+                   == (first.request_id, original_result.attempt_id) for row in late)
+    finally:
+        release_storage.set()
+        release_publication.set()
+        await asyncio.gather(barrier, *(task for task in [stop] if task is not None), return_exceptions=True)
+    if second is not None:
+        outcome = (await asyncio.wait_for(second.wait(), 3)).outcome
+        assert outcome.status == "interrupted" and outcome.recording_integrity == "complete"
+    await wait_dispatch_idle(manager, session.id)
+    await asyncio.wait_for(card_closed.wait(), 3)
+    assert [event["content"] for event in events if event.get("content") in bodies] == bodies
+    assert not any(event.get("content") == omitted for event in events)
+    gap, = [event for event in events if event.get("type") == "delivery_notice"
+            and (event.get("tool_input") or {}).get("reason") == "native_observations_truncated"]
+    assert gap["request_id"] == first.request_id and gap["attempt_id"] == original_result.attempt_id
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    assert any(row.seq == gap["seq"] and row.runtime_metadata.request_id == first.request_id for row in detail.messages)
+    cards = {card.task_id: card for card in detail.subagents}
+    assert (cards["unfinished"].status, cards["unfinished"].description) == ("interrupted", "Progress before Stop")
+    assert (cards["completed"].status, cards["completed"].summary) == ("completed", "Native completion")
+    if next_attempt:
+        assert cards["active-child"].status == "completed"
+        assert [event["status"] for event in events if event.get("task_id") == "active-child"] == ["running", "completed"]
+    assert [event["status"] for event in events if event.get("task_id") == "unfinished"] == [
+        "running", "running", "interrupted"]
 
 
 async def test_replacing_held_claude_resumes_history_committed_during_preparation(claude_runtime, tmp_path, monkeypatch):

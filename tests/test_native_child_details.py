@@ -37,7 +37,10 @@ async def detail_client(native_runtime):
         app.dependency_overrides.pop(get_session_manager, None)
 
 
-async def test_spawn_reference_binds_its_original_child_round_and_survives_retirement(native_runtime, detail_client, tmp_path):
+async def test_spawn_reference_binds_its_original_child_round_and_survives_retirement(
+    native_runtime, detail_client, tmp_path,
+):
+
     manager, database, session, _, starts, _ = native_runtime
     receipt = await start_output(native_runtime)
     run = session._run.backend
@@ -67,6 +70,14 @@ async def test_spawn_reference_binds_its_original_child_round_and_survives_retir
     assert live.status_code == 200
     assert live.json()["availability"] == "available"
     assert [row["content"] for row in live.json()["messages"]] == ["Saved helper body"]
+    body_seq = live.json()["messages"][0]["seq"]
+    body_page = await detail_client.get(f"/api/sessions/{session.id}/native-details/{body_seq}")
+    assert body_page.status_code == 200 and body_page.json()["messages"] == live.json()["messages"]
+    browser = await detail_client.get(f"/api/sessions/{session.id}?view=browser")
+    assert browser.status_code == 200
+    browser_rows = {row["content"]: row for row in browser.json()["messages"] if row["type"] == "text"}
+    assert browser_rows["Saved helper body"]["runtime_metadata"]["native"]["thread_id"] == "child"
+    assert "record" in browser_rows["Root only"]["runtime_metadata"]
     assert live.json()["child"]["status"] == "completed"
     assert run.question_admission_open and len(starts) == 1
     inject(tmp_path, terminal())
@@ -119,8 +130,10 @@ async def test_detail_pages_keep_tool_call_and_result_and_reject_other_work_curs
     await wait_dispatch_idle(manager, session.id)
     rows = await database.load_messages(session.id)
     anchor = next(row["seq"] for row in rows if row["type"] == "native_subagent")
-    expected = [row for row in rows if row["type"] != "native_subagent" and
-                (row["runtime_metadata"] or {}).get("native", {}).get("thread_id") == "child"]
+    expected = [row for row in rows if row["type"] != "native_subagent" and (
+        ((row["runtime_metadata"] or {}).get("native") or {}).get("thread_id") == "child"
+        or row["content"] == "Saved partial"
+    )]
     url = f"/api/sessions/{session.id}/native-details/{anchor}"
     collected, after = [], None
     for _ in range(3):

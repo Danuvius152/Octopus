@@ -3,14 +3,42 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from math import isfinite
 
+from .. import monitor
 from ..config import settings
+from ..db.base import DatabaseBusy
 from ..diagnostics import exception_diagnostic
 from ..fork_git import git_executions_pending
 from ..service_health import ServiceHealth
 from .base import _BACKEND_RETIRE_TIMEOUT, Session, SessionManagerBase, logger
 from .owner import SessionOwner, SessionOwnerUnavailable
-from .owner_runtime import ReleaseArchive, ReserveFork
+from .owner_runtime import EndedOwnerInputs, ReleaseArchive, ReserveFork
+
+
+def _agy_fatal_diagnostic(event: monitor.Event) -> tuple[str, str]:
+    details = {"session_id": event.session_id, "error_code": event.error_code, **(event.detail or {})}
+    record = {}
+    # Bound the encoded values separately so a provider error cannot crowd
+    # the original identities and retirement evidence out of the datagram.
+    for key in (
+        "session_id", "request_id", "attempt_id", "error_code", "end_reason", "native_stop_reason",
+        "resource_state", "owner_failed", "idle_policy_source", "idle_limit_ms", "idle_warning_ms",
+        "overall_limit_ms", "idle_suspended", "timeout_limit_seconds", "last_activity_scope",
+        "last_activity_age_ms", "observations_intact", "activity_coverage_limited",
+        "acp_session_observed", "acp_child_observation_enabled",
+    ):
+        if key not in details:
+            continue
+        value = details[key]
+        if (isinstance(value, str) and len(value) > 62
+                or isinstance(value, int) and value.bit_length() > 190
+                or isinstance(value, float) and not isfinite(value)
+                or value is not None and not isinstance(value, (str, int, float))):
+            value = "oversized"
+        record[key] = value if len(json.dumps(value)) <= 64 else "oversized"
+    return "OCTOPUS_AGY_ATTEMPT", json.dumps(record, separators=(",", ":"))
 
 
 class OwnershipMixin(SessionManagerBase):
@@ -81,6 +109,10 @@ class OwnershipMixin(SessionManagerBase):
         session._admission_closed = True
         session._dispatch_paused = True
         session._steer_open = False
+        session._run.idle_warning = None
+        if self.sessions.get(session.id) is session:
+            projection = owner.manager._dispatch_event(session, observation="owner_failed")
+            owner.publisher.offer_dispatch_observation(projection, session.user_id)
         error = SessionOwnerUnavailable("Session owner failed; retained input requires review")
         ended_inputs = owner.runtime.end_completions()
         for question in session._questions.values():
@@ -106,7 +138,9 @@ class OwnershipMixin(SessionManagerBase):
         logger.error("Session owner failed session=%s error=%s\n%s", session.id, type(cause).__name__, detail)
         owner.resource_cleanup = asyncio.create_task(self._retire_failed_owner(owner), name=f"owner-resources-{session.id}")
         self._own_task(owner.resource_cleanup)
-        owner.cleanup = asyncio.create_task(self._cleanup_failed_owner(owner, ended_inputs), name=f"owner-cleanup-{session.id}")
+        owner.state_cleanup = asyncio.create_task(self._settle_failed_owner_state(owner, ended_inputs),
+                                                  name=f"owner-state-{session.id}")
+        owner.cleanup = asyncio.create_task(self._cleanup_failed_owner(owner), name=f"owner-cleanup-{session.id}")
         self._own_task(owner.cleanup)
 
     def _session_removed(self, session: Session) -> None:
@@ -114,21 +148,24 @@ class OwnershipMixin(SessionManagerBase):
         if owner is not None:
             owner.seal()
 
-    async def _join_session_owner_commands(self, session: Session) -> None:
+    async def _join_session_owner_commands(self, session: Session, *, timeout: float | None = _BACKEND_RETIRE_TIMEOUT) -> None:
         owner = self._session_owners.get(id(session))
         if owner is not None:
-            async with asyncio.timeout(_BACKEND_RETIRE_TIMEOUT):
-                retirement = await self._failed_owner_retirement(owner)
-                if retirement is not None:
-                    await asyncio.shield(retirement)
+            async with asyncio.timeout(timeout):
+                if owner.failed:
+                    await self._join_failed_owner_state(owner)
                 else:
                     try:
                         await owner.wait_commands()
                     except SessionOwnerUnavailable:
-                        retirement = await self._failed_owner_retirement(owner)
-                        if retirement is None:
+                        if not owner.failed:
                             raise
-                        await asyncio.shield(retirement)
+                        await self._join_failed_owner_state(owner)
+
+    async def _join_failed_owner_state(self, owner: SessionOwner) -> None:
+        await self._failed_owner_retirement(owner)
+        assert owner.state_cleanup is not None
+        await asyncio.shield(owner.state_cleanup)
 
     async def _failed_owner_retirement(self, owner: SessionOwner) -> asyncio.Task[None] | None:
         if not owner.failed:
@@ -141,12 +178,26 @@ class OwnershipMixin(SessionManagerBase):
         return owner.resource_cleanup
 
     async def _retire_failed_owner(self, owner: SessionOwner) -> None:
+        failure = None
         try:
             async with asyncio.timeout(_BACKEND_RETIRE_TIMEOUT):
                 await owner.runtime.cleanup()
         except BaseException as error:
-            health = self.db.health if self.db else ServiceHealth()
-            health.fail(error)
+            failure = error
+        if failure is None:
+            if (event := owner.runtime.failed_attempt_event()) is not None:
+                monitor.record(event)
+            return
+        health = self.db.health if self.db else ServiceHealth()
+        diagnostic = None
+        try:
+            if (event := owner.runtime.failed_attempt_event()) is not None:
+                diagnostic = _agy_fatal_diagnostic(event)
+        finally:
+            if diagnostic is None:
+                health.fail(failure)
+            else:
+                health.fail(failure, diagnostic=diagnostic)
 
     async def _release_session_reservation(
         self, owner: SessionOwner, command: ReleaseArchive | ReserveFork,
@@ -170,24 +221,50 @@ class OwnershipMixin(SessionManagerBase):
         # Failure admission stays closed; releasing the original claim does
         # not create a writer or discard any unconfirmed resource.
 
-    async def _cleanup_failed_owner(self, owner: SessionOwner, ended_inputs: tuple[str, ...]) -> None:
-        # Resource uncertainty already has the fatal deadline above. Slow
-        # subscribers instead remain owned by external publication drain;
-        # they must not turn confirmed retirement into a resource failure.
+    async def _settle_failed_owner_state(self, owner: SessionOwner, ended_inputs: EndedOwnerInputs) -> None:
+        """Publish the confirmed state before lifecycle can remove this session."""
         assert owner.resource_cleanup is not None
         session = owner.session
-        final_event = None
+        recover_terminal = False
         try:
-            await asyncio.shield(owner.resource_cleanup)
-            if await owner.runtime.record_ended_native_steers(ended_inputs):
-                final_event = owner.manager._dispatch_event(session)
+            try:
+                await owner.runtime.confirm_ended_terminal(ended_inputs)
+            except DatabaseBusy:
+                recover_terminal = True
+            finally:
+                await asyncio.shield(owner.resource_cleanup)
+            requeued = await owner.runtime.recover_ended_steer_requeue(ended_inputs)
+            try:
+                if recover_terminal:
+                    await owner.runtime.confirm_ended_terminal(ended_inputs, lock_timeout=5.0)
+                settled = await owner.runtime.settle_ended_inputs(ended_inputs, requeued)
+            except DatabaseBusy:
+                settled = False
+                logger.warning("Original input settlement remains unconfirmed after lock contention session=%s", session.id)
+            while True:
+                try:
+                    reconciled = await owner.runtime.reconcile_ended_queue(ended_inputs, requeued)
+                    break
+                except DatabaseBusy:
+                    # A timed-out lock acquisition ran no SQL. Keep the same
+                    # takeover responsible for both the read and its revision.
+                    logger.warning("Original queue is awaiting storage session=%s", session.id)
+                    await asyncio.sleep(.1)
+            if (settled or reconciled) and self.sessions.get(session.id) is session:
+                owner.publisher.seal_with_final(owner.manager._dispatch_event(session), session.user_id)
+        finally:
+            owner.runtime.finish_unconfirmed_ended_requests(ended_inputs)
+
+    async def _cleanup_failed_owner(self, owner: SessionOwner) -> None:
+        # A subscriber can be waiting for archive or deletion. The lifecycle
+        # joins the original committed facts, leaving subscriber I/O here.
+        assert owner.state_cleanup is not None
+        try:
+            await asyncio.shield(owner.state_cleanup)
             operation = owner.runtime._auto_archive_operation
             if operation is not None:
                 await asyncio.shield(operation)
         finally:
-            owner.runtime.finish_unconfirmed_ended_steer(ended_inputs)
-            if final_event is not None:
-                owner.publisher.seal_with_final(final_event, session.user_id)
             await owner.publisher.close()
 
     async def close_session_owners(self) -> None:

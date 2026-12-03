@@ -12,8 +12,16 @@ from typing import TYPE_CHECKING, Any, cast
 from ..config import settings
 from ..diagnostics import exception_diagnostic
 from ..harness import BackendForkNotSupported, HarnessRun
+from ..harness.events import event_payload_size
 from ..models import MessageContent, MessageRole
-from .base import BackendRetirement, ForkError, Session, SessionManagerBase, logger
+from .base import (
+    BackendRetirement,
+    ForkError,
+    PendingInput,
+    Session,
+    SessionManagerBase,
+    logger,
+)
 from .commands import CorrelatedControl, command_digest
 from .owner_questions import (
     CreateQuestion,
@@ -24,7 +32,9 @@ from .owner_questions import (
     question_command_bytes,
 )
 from .owner_runtime import (
+    AdmittedStop,
     ApplyTicketBatchInstruction,
+    CancelRequest,
     Execution,
     IdleEvent,
     IdlePublication,
@@ -66,11 +76,19 @@ class _RuntimeCommand:
     command: RuntimeCommand
     reply: asyncio.Future
     size: int
+    stop: AdmittedStop | None = None
 
 
 @dataclass(frozen=True)
 class _NoticeDiagnostic:
     backend: HarnessRun | None
+
+
+@dataclass
+class _ObservationCapacity:
+    limit: int
+    count: int = 0
+    size: int = 0
 
 
 class SessionOwner:
@@ -84,7 +102,12 @@ class SessionOwner:
         self._commands: deque[_NoticeCommand | _QuestionCommand | _RuntimeCommand] = deque()
         self._command_bytes = 0
         self._controls: deque[_QuestionCommand | _RuntimeCommand] = deque()
-        self._control_bytes = 0
+        self._control_count = self._control_bytes = 0
+        self._observation_output = _ObservationCapacity(64)
+        self._observation_progress = _ObservationCapacity(16)
+        self._observation_ends = _ObservationCapacity(32)
+        self._observation_tool_results = _ObservationCapacity(32)
+        self._observation_notices = _ObservationCapacity(16)
         self._control_space = asyncio.Event()
         self._control_space.set()
         self._control_burst = 0
@@ -100,6 +123,7 @@ class SessionOwner:
         self.task = asyncio.create_task(self._run(), name=f"session-owner-{session.id}")
         self.cleanup: asyncio.Task[None] | None = None
         self.resource_cleanup: asyncio.Task[None] | None = None
+        self.state_cleanup: asyncio.Task[None] | None = None
 
     @property
     def failed(self) -> bool:
@@ -142,7 +166,7 @@ class SessionOwner:
             if len(self._commands) >= 256 or (self._commands and self._command_bytes + size > 1024 * 1024):
                 raise SessionMailboxFull("Session command capacity is full; retry this question later")
         else:
-            while len(self._controls) >= 256 or (self._controls and self._control_bytes + size > 1024 * 1024):
+            while self._control_full(size):
                 self._control_space.clear()
                 await self._control_space.wait()
                 self.require_available()
@@ -159,6 +183,7 @@ class SessionOwner:
             self._command_bytes += size
         else:
             self._controls.append(envelope)
+            self._control_count += 1
             self._control_bytes += size
         self._idle.clear()
         self._commands_drained.clear()
@@ -191,7 +216,7 @@ class SessionOwner:
 
     async def call_runtime(self, command: RuntimeCommand) -> Any:
         if asyncio.current_task() is self.task:
-            return await self.runtime.handle(command)
+            return await self.runtime.handle(command, stop=self.runtime.admit_stop(command))
         self.require_available()
         size = ((len(command.request.prompt.encode("utf-8")) + len(command.request.attachment_ids) * 64
                  if command.request.operation == "message" else 128)
@@ -209,7 +234,7 @@ class SessionOwner:
             if len(self._commands) >= 256 or (self._commands and self._command_bytes + size > 1024 * 1024):
                 raise SessionMailboxFull("Session command capacity is full; retry this input later")
         else:
-            while len(self._controls) >= 256 or (self._controls and self._control_bytes + size > 1024 * 1024):
+            while self._control_full(size):
                 self._control_space.clear()
                 await self._control_space.wait()
                 self.require_available()
@@ -221,17 +246,77 @@ class SessionOwner:
             self._command_bytes += size
         else:
             self._controls.append(envelope)
+            self._control_count += 1
             self._control_bytes += size
-            self.runtime.freeze_native_control(command)
+            envelope.stop = self.runtime.admit_stop(command)
         self._idle.clear()
         self._commands_drained.clear()
         self._wake.set()
         return await asyncio.shield(reply)
 
+    def offer_observation(self, command: IdleEvent) -> bool:
+        """Accept a captured observation without making the native reader await publication."""
+        if self._closing or self.task.done():
+            return False
+        capacity = self._observation_capacity(command)
+        if capacity.count >= capacity.limit:
+            return False
+        size = event_payload_size(command.event)
+        # A single bounded native frame can occupy an empty slot on its own.
+        if capacity.count and capacity.size + size > 1024 * 1024:
+            return False
+        reply = asyncio.get_running_loop().create_future()
+        reply.add_done_callback(self._observe_reply)
+        self._controls.append(_RuntimeCommand(command, reply, size))
+        capacity.count += 1
+        capacity.size += size
+        self._idle.clear()
+        self._commands_drained.clear()
+        self._wake.set()
+        return True
+
+    def _control_full(self, size: int) -> bool:
+        return self._control_count >= 256 or bool(self._control_count and self._control_bytes + size > 1024 * 1024)
+
+    def _observation_capacity(self, command: IdleEvent) -> _ObservationCapacity:
+        event = command.event
+        if event.type == "delivery_notice":
+            return self._observation_notices
+        if event.subagent is not None and event.subagent.status in {"running", "unknown"}:
+            return self._observation_progress
+        if event.subagent is not None:
+            return self._observation_ends
+        if event.type == "tool_result":
+            return self._observation_tool_results
+        return self._observation_output
+
+    def release_observation(self, command: IdleEvent, size: int) -> None:
+        capacity = self._observation_capacity(command)
+        capacity.count -= 1
+        capacity.size -= size
+
+    def has_queued_observations(self, backend: HarnessRun) -> bool:
+        return any(isinstance(entry, _RuntimeCommand) and isinstance(entry.command, IdleEvent)
+                   and entry.command.captured and entry.command.backend is backend for entry in self._controls)
+
     @staticmethod
     def _observe_reply(reply: asyncio.Future) -> None:
         if not reply.cancelled():
             reply.exception()
+
+    def _admitted_stop(self) -> _RuntimeCommand | None:
+        return next((entry for entry in self._controls if isinstance(entry, _RuntimeCommand) and entry.stop is not None), None)
+
+    @property
+    def stop_waiting(self) -> bool:
+        return self._admitted_stop() is not None
+
+    def input_claim_blocked(self, pending: PendingInput) -> bool:
+        return any(isinstance(entry, _RuntimeCommand) and (
+            entry.stop is not None or isinstance(entry.command, CancelRequest)
+            and entry.command.request_id == pending.request_id
+            and (not entry.command.pending_only or pending.operation == "compact")
+        ) for entry in self._controls)
 
     def seal(self) -> None:
         """Close is independent of ordinary capacity and drains handed-off work."""
@@ -254,11 +339,12 @@ class SessionOwner:
     def drain_blockers(self) -> tuple[str, ...]:
         """Observe this original writer; a held idle host retires at shutdown."""
         session = self.session
+        live = self.manager.sessions.get(session.id) is session
         if self.questions.mcp_calls:
             return ("MCP question call cleanup",)
-        if session._pending_queue or session._steer_queue:
+        if live and (session._pending_queue or session._steer_queue):
             return ("retained input",)
-        if session._forking or session._archive_reservation is not None:
+        if live and (session._forking or session._archive_reservation is not None):
             return ("session lifecycle",)
         if self.failed:
             cleanup = self.cleanup
@@ -338,30 +424,35 @@ class SessionOwner:
                             self.session.id, type(publication.error).__name__,
                             detail,
                         )
-                native_stop = next((entry for entry in self._controls if isinstance(entry, _RuntimeCommand)
-                                    and self.runtime.native_control_matches(entry.command)), None)
-                # The accepted Stop already sealed this native host. Apply its
+                # The accepted Stop already sealed this host. Apply its
                 # original control before interpreting responses caused by that
                 # retirement; otherwise an early EOF/refusal can steal outcome
                 # selection while the Owner was recording an answer.
-                if native_stop is None:
+                if not self.stop_waiting:
                     if self._context_refresh.is_set():
                         self._context_refresh.clear()
                         await self.manager._read_context_owned(self.session)
-                    await self.questions.deadlines()
-                    self.questions.flush_notifications()
-                    await self.runtime.advance()
+                    if not self.stop_waiting:
+                        await self.questions.deadlines()
+                        self.questions.flush_notifications()
+                        await self.runtime.advance()
                 self.questions.flush_notifications()
                 self.runtime.flush_ready()
-                control = native_stop or next((entry for entry in self._controls
+                admitted_stop = self._admitted_stop()
+                control = admitted_stop or next((entry for entry in self._controls
                                 if not isinstance(entry, _RuntimeCommand) or self.runtime.can_handle(entry.command)), None)
                 if control is not None or self._commands:
                     current: _NoticeCommand | _QuestionCommand | _RuntimeCommand
-                    if control is not None and (native_stop is not None or not self._commands or self._control_burst < 8):
+                    captured_observation = False
+                    if control is not None and (admitted_stop is not None or not self._commands or self._control_burst < 8):
                         self._controls.remove(control)
                         current = self._current = control
-                        self._control_bytes -= current.size
-                        self._control_space.set()
+                        captured_observation = (isinstance(current, _RuntimeCommand)
+                            and isinstance(current.command, IdleEvent) and current.command.captured)
+                        if not captured_observation:
+                            self._control_count -= 1
+                            self._control_bytes -= current.size
+                            self._control_space.set()
                         self._control_burst += 1
                     else:
                         current = self._current = self._commands.popleft()
@@ -370,13 +461,16 @@ class SessionOwner:
                     try:
                         if isinstance(current, _RuntimeCommand):
                             try:
-                                result = await self.runtime.handle(current.command)
+                                result = await self.runtime.handle(current.command, stop=current.stop)
                             except (ValueError, BackendForkNotSupported, ForkError, QuotaExceeded) as error:
                                 if not current.reply.done():
                                     current.reply.set_exception(error)
                             else:
                                 if isinstance(result, IdlePublication):
                                     result.reply = current.reply
+                                    if captured_observation:
+                                        result.observation_bytes = current.size
+                                        captured_observation = False  # The pending publication now retains the budget.
                                 elif not current.reply.done():
                                     current.reply.set_result(result)
                         elif isinstance(current, _QuestionCommand):
@@ -395,6 +489,9 @@ class SessionOwner:
                     except SessionMailboxFull as error:
                         if not current.reply.done():
                             current.reply.set_exception(error)
+                    if captured_observation:
+                        assert isinstance(current, _RuntimeCommand) and isinstance(current.command, IdleEvent)
+                        self.release_observation(current.command, current.size)
                     self._current = None
                     if not self._commands and not self._controls:
                         self._commands_drained.set()
@@ -420,4 +517,4 @@ class SessionOwner:
             self._commands.clear()
             self._controls.clear()
             self._command_bytes = 0
-            self._control_bytes = 0
+            self._control_count = self._control_bytes = 0

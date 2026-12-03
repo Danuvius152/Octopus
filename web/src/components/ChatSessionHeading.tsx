@@ -3,29 +3,52 @@ import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 import { selectSession } from "../lib/selectSession";
 import { Button } from "./ui/button";
 import { backendLabel } from "../hooks/useBackendCatalog";
-import type { RuntimeModelDefault } from "../hooks/useModelSettings";
+import { modelOption, useModelSettings, type RuntimeModelDefault } from "../hooks/useModelSettings";
 import { PageHeader } from "./PageHeader";
 
-export function ChatSessionHeading({ session: activeSession, connected, runtimeModelDefaults, onOpenModel, onToggleSidebar }: {
+export function ChatSessionHeading({ session: activeSession, connected, runtimeModelDefaults, modelCatalogRevision, onOpenModel, onToggleSidebar }: {
   session?: SessionInfo;
   connected: boolean;
   runtimeModelDefaults?: RuntimeModelDefault[];
+  modelCatalogRevision?: number;
   onOpenModel?: () => void;
   onToggleSidebar: () => void;
 }) {
   const activeAgent = useSessionStore((state) => state.agents.find((agent) => agent.id === activeSession?.agent_id));
+  const idleWarning = useSessionStore((state) => {
+    if (!activeSession) return undefined;
+    const warning = state.dispatchStates[activeSession.id]?.idle_warning;
+    return warning?.attempt_id === state.activeAttempts[activeSession.id]?.attempt_id ? warning : undefined;
+  });
+  const warningLabel = idleWarning
+    ? [`No new activity for ${idleWarning.after_seconds}s`, idleWarning.in_flight].filter(Boolean).join(" · ")
+    : null;
   const defaults = activeSession?.defaults_source !== "backend" ? activeAgent : undefined;
-  const credential = activeSession?.credential_id || defaults?.credential_id || null;
   const backend = activeSession?.backend ?? "claude-code";
+  const antigravity = backend === "antigravity-cli";
+  const { catalog: agyCatalog } = useModelSettings(backend, null,
+    antigravity && !!activeSession && !activeSession.archived, [],
+    antigravity && activeSession ? {
+      sessionId: activeSession.id, agentRevision: JSON.stringify([
+        activeAgent?.updated_at, activeSession.claude_session_id, activeSession.status, modelCatalogRevision,
+      ]),
+      preview: { mode: "saved", settings: {
+        expected_backend: backend, expected_configuration_version: activeSession.configuration_version,
+      } },
+    } : undefined,
+  );
+  const agy = agyCatalog?.effective_configuration;
+  const credential = activeSession?.credential_id || defaults?.credential_id || null;
   const defaultsKnown = activeSession?.defaults_source === "backend" || !activeSession?.agent_id || !!activeAgent;
   const explicitModel = activeSession?.model || defaults?.model || null;
-  const observedDefault = defaultsKnown ? runtimeModelDefaults
-    ?.find((entry) => entry.backend === backend && entry.credential === credential
-      && (backend !== "antigravity-cli" || (entry.sessionId === activeSession?.id && entry.model === explicitModel))) : undefined;
-  const model = explicitModel || observedDefault?.name || "Default";
-  const effortValue = activeSession?.reasoning_effort || defaults?.reasoning_effort || observedDefault?.defaultEffort;
-  const effort = effortValue && (observedDefault?.effortLabels?.[effortValue] ?? effortValue);
-  const speed = activeSession?.service_tier || defaults?.service_tier;
+  const observedDefault = defaultsKnown && !antigravity
+    ? runtimeModelDefaults?.find((entry) => entry.backend === backend && entry.credential === credential) : undefined;
+  const nativeModel = modelOption(agyCatalog, agy?.model.value);
+  const model = (agy?.model.source === "host" ? nativeModel?.name || agy.model.value : agy?.model.value)
+    || explicitModel || observedDefault?.name || "Default";
+  const effortValue = agy ? agy.reasoning_effort.value : activeSession?.reasoning_effort || defaults?.reasoning_effort;
+  const effort = effortValue && (nativeModel?.reasoning_effort_labels?.[effortValue] ?? effortValue);
+  const speed = antigravity ? agy?.service_tier.value : activeSession?.service_tier || defaults?.service_tier;
   const engine = backendLabel(backend);
   const settingsLabel = [engine, model, effort, speed === "fast" && "Fast"].filter(Boolean).join(" · ");
   const renderStatusBadge = (status: string | undefined) => {
@@ -71,13 +94,22 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
           ? [activeAgent?.name ?? "Agent", activeSession.name || "Session"]
           : ["Octopus"]
       }
-      meta={activeSession ? renderStatusBadge(activeSession.status) : undefined}
+      meta={activeSession ? (
+        <span className="inline-flex flex-wrap items-center gap-x-2">
+          {renderStatusBadge(activeSession.status)}
+          {activeSession.status === "running" && warningLabel && (
+            <span role="status" className="max-w-[36vw] truncate text-xs text-muted-foreground" title={warningLabel}>
+              {warningLabel}
+            </span>
+          )}
+        </span>
+      ) : undefined}
       actions={
         <>
           {activeSession && onOpenModel && !activeSession.archived && (
             <Button
               className="btn-model-settings" variant="ghost" size="sm"
-              title={settingsLabel} aria-label={`Conversation settings: ${settingsLabel}`}
+              title={agy?.issue?.message ?? settingsLabel} aria-label={`Conversation settings: ${settingsLabel}`}
               onClick={onOpenModel}
             >
               <IconCpu size={16} className="shrink-0" />

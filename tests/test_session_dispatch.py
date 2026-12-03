@@ -634,6 +634,36 @@ async def test_withdrawn_queued_receipt_has_no_model_outcome(dispatch):
     assert completion.outcome is None
 
 
+async def test_cancel_request_withdraws_input_while_owner_loads_it(dispatch, monkeypatch):
+    manager, session, started, _ = dispatch
+    loading, release = asyncio.Event(), asyncio.Event()
+    database = manager.input_database()
+    read = database.get_submission_for_request
+    await manager.interrupt(session.id)
+    receipt = await manager.start_message(session.id, "queued request to withdraw", source="bg")
+
+    async def hold_read(session_id, request_id):
+        if request_id == receipt.request_id and not loading.is_set():
+            loading.set()
+            await release.wait()
+        return await read(session_id, request_id)
+
+    monkeypatch.setattr(database, "get_submission_for_request", hold_read)
+    await manager.resume_dispatch(session.id)
+    cancel = None
+    try:
+        await asyncio.wait_for(loading.wait(), 2)
+        cancel = asyncio.create_task(manager.cancel_request(session.id, receipt.request_id))
+        await asyncio.sleep(0)
+        assert not cancel.done()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(cancel, 2)
+    completion = await asyncio.wait_for(receipt.wait(), 2)
+    assert completion.state == "withdrawn" and completion.outcome is None
+    assert started.empty()
+
+
 async def test_deleted_queued_receipt_ends_wait(dispatch):
     manager, session, _, _ = dispatch
     await manager.interrupt(session.id)

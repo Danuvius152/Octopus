@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { confirmAuxiliaryTask, loadBgTaskSnapshot, loadResearchSnapshot } from "../lib/hydrateSession";
+import { useMemo, useSyncExternalStore } from "react";
+import { confirmAuxiliaryTask, hasMountedBgCard, loadBgTaskSnapshot, loadResearchSnapshot, subscribeMountedBgCards } from "../lib/hydrateSession";
 import { representedBgTaskIds } from "../lib/toolIdentity";
 import { useSessionStore, type SessionAuxiliaryKind } from "../stores/sessionStore";
 
@@ -12,7 +12,9 @@ export function SessionAuxiliaryNotice({ sessionId }: { sessionId: string }) {
   const failedBgTasks = useSessionStore((s) => s.bgTaskReadFailures[sessionId]);
   const transcript = useSessionStore((s) => failedBgTasks ? s.messages[sessionId] : undefined);
   const represented = useMemo(() => representedBgTaskIds(transcript), [transcript]);
-  const hasUnrepresentedBgError = failedBgTasks?.some((id) => !represented.has(id));
+  const showsTask = (id: string) => represented.has(id) || hasMountedBgCard(sessionId, id);
+  const hasUnrepresentedBgError = useSyncExternalStore(subscribeMountedBgCards,
+    () => failedBgTasks?.some((id) => !showsTask(id)) ?? false);
   const failedResearch = useSessionStore((s) => s.researchReadFailures[sessionId]);
   if (!errors && !hasUnrepresentedBgError && !failedResearch) return null;
   const messages = { ...errors };
@@ -27,7 +29,7 @@ export function SessionAuxiliaryNotice({ sessionId }: { sessionId: string }) {
           if (state.sessionAuxiliaryErrors[sessionId]?.[kind]) void readers[kind](sessionId).catch(() => {});
           const failures = kind === "background" ? state.bgTaskReadFailures : state.researchReadFailures;
           for (const taskId of failures[sessionId] ?? []) {
-            if (kind !== "background" || !represented.has(taskId)) confirmAuxiliaryTask(kind, sessionId, taskId, "retry");
+            if (kind !== "background" || !showsTask(taskId)) confirmAuxiliaryTask(kind, sessionId, taskId, "retry");
           }
         }}>Retry</button>
     </p>)}

@@ -46,6 +46,7 @@ from server.main import app
 from server.models import MessageContent
 from server.routers import agents as agents_mod
 from server.routers import applications as applications_mod
+from server.runtime_records import ClaudeAnswerSource
 from server.session_manager import SessionManager, session_manager
 from server.users import UserManager
 from tests.accounts import create_account
@@ -257,7 +258,9 @@ async def test_app_directory_and_new_requests_isolate_a_bad_bound_agent(aam, am,
 
 async def test_app_continuation_with_bad_agent_keeps_its_original_receipt(aam, am, db, mgr, monkeypatch):
     row = await _make_app(am, db)
-    runs = capture_model_runs(mgr, monkeypatch)
+    runs = capture_model_runs(mgr, monkeypatch, answer_source=ClaudeAnswerSource(
+        kind="claude", session_id="scripted-session", message_id="scripted-answer",
+    ))
     first = await aam.begin_turn(row, message="Original ask")
     await wait_dispatch_idle(mgr, first.session_id)
     await asyncio.wait_for(first.done.wait(), 3)
@@ -377,14 +380,14 @@ async def test_history_request_association_scans_stay_constant_and_preserve_comm
             self.scans += 1
             return super().__iter__()
 
-    async def counted_load(session_id):
-        rows = CountedRows(await original_load(session_id))
+    async def counted_load(session_id, **options):
+        rows = CountedRows(await original_load(session_id, **options))
         scan_counts.append(rows)
         return rows
 
-    def counted_result(input_request_id, request_id, rows):
+    def counted_result(input_request_id, request_id, rows, **options):
         group_seqs[request_id] = [row["seq"] for row in rows]
-        return original_result(input_request_id, request_id, rows)
+        return original_result(input_request_id, request_id, rows, **options)
 
     monkeypatch.setattr(db, "load_messages", counted_load)
     monkeypatch.setattr(app_agent_mod, "committed_result", counted_result)
@@ -697,6 +700,183 @@ async def test_request_status_recovers_only_the_original_completed_attempt(aam, 
         await aam.get_request_status("other-app", turn.session_id, turn.request_id)
 
 
+@pytest.mark.parametrize(("selection", "body_message"), [
+    ([1], None), ([], None), ([0], None), (None, None), ([1], "different-message"),
+], ids=["final", "empty", "progress", "missing", "wrong-claude-message"])
+async def test_versioned_app_answer_agrees_with_saved_selection(aam, am, db, mgr, turns, selection, body_message):
+    app = await _make_app(am, db)
+    turns.emit = False
+    turn = await aam.begin_turn(app, message="Find the answer", observe_stream=True)
+    request = turn.request_id
+    scope = {"request_id": request, "attempt_id": "active"}
+    address = {**scope, "session_id": turn.session_id}
+    source = {"kind": "claude", "session_id": "native"}
+    if body_message is not None:
+        source["message_id"] = "verified-message"
+    root = {**scope, "record": {"version": 1, "source": source}}
+    inputs = {"attempt_context": scope}
+    outcome = {"kind": "outcome", "request_id": request, "status": "success"}
+    if selection is not None:
+        outcome["final_answer"] = {"version": 1, "attempt_id": "active", "source": source, "message_seqs": selection}
+    frames = []
+    async with db.transaction(write=True) as tx:
+        for seq, purpose, body in [(0, "progress", "Looking up the answer"), (1, "final_answer", "Saved answer")]:
+            body_source = {**source, "message_id": body_message} if body_message is not None else source
+            metadata = {**root, "record": {**root["record"], "text_purpose": purpose, "source": body_source}}
+            await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+                             "VALUES(?,?,'assistant','text',?,?)", (turn.session_id, seq, json.dumps(body), json.dumps(metadata)))
+            frames.append({**address, "type": "assistant_text", "seq": seq, "content": body, "runtime_metadata": metadata})
+        await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata,tool_input,terminal_request_id) "
+                         "VALUES(?,2,'system','result',?,?,?,?)", (turn.session_id, json.dumps(outcome), json.dumps(root),
+                                                                 json.dumps(inputs), request))
+    for frame in frames:
+        await mgr._broadcast(frame)
+    await mgr._broadcast({**address, "type": "result", "terminal": True, "seq": 2, "content": outcome,
+                          "runtime_metadata": root, "tool_input": inputs})
+    receipt = turns.receipts[request]
+    receipt._completion.set_result(accepted_receipt(request)._completion.result())
+    async with asyncio.timeout(2):
+        events = [app_sse_event(frame) async for frame in aam.stream_turn(turn)]
+    if selection in ([0], None) or body_message is not None:
+        code = "answer_reference_missing" if selection is None else "answer_reference_invalid"
+        assert events[-1]["type"] == "error" and events[-1]["code"] == code
+        with pytest.raises(AppAgentError, match=code):
+            await aam.get_request_status(app["id"], turn.session_id, request)
+        return
+    expected = "Saved answer" if selection else ""
+    assert events[-1]["type"] == "done" and events[-1]["reply"] == expected
+    assert (await aam.get_request_status(app["id"], turn.session_id, request))["reply"] == expected
+    history = await aam.get_conversation(app["id"], turn.session_id)
+    assert [m["text"] for m in history["messages"] if m["role"] == "assistant"] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize("damage", ["body", "attempt", "duplicate-ref-key", "duplicate-final-answer",
+                                    "nonfinite-seq", "oversized-seq", "deep-reference", "very-deep-reference",
+                                    "very-deep-and-duplicate-status", "very-deep-malformed", "duplicate-outcome-status",
+                                    "utf16-deep-reference", "utf32-deep-reference", "large-deep-reference"])
+async def test_request_status_retains_outcome_when_saved_answer_is_invalid(aam, am, db, turns, damage):
+    from server.runtime_record_reads import RuntimeRecordError
+
+    row = await _make_app(am, db)
+    turns.emit = False
+    turn = await aam.begin_turn(row, message="saved request")
+    aam._release_turn(turn)
+    request = turn.request_id
+    attempt = {"request_id": request, "attempt_id": "completed"}
+    backend = await db.conn.execute_fetchall("SELECT backend FROM sessions WHERE id=?", (turn.session_id,))
+    assert backend[0][0] == "claude-code"
+    source = {"kind": "claude", "session_id": "native"}
+    answer = {"version": 1, "source": source, "attempt_id": "foreign" if damage == "attempt" else "completed",
+              "message_seqs": [0] if damage == "body" else []}
+    outcome = {"kind": "outcome", "request_id": request, "status": "success", "final_answer": answer}
+    metadata = {**attempt, "record": {"version": 1, "source": source}}
+    raw_outcome = json.dumps(outcome)
+    if damage == "duplicate-ref-key":
+        raw_outcome = raw_outcome.replace('"message_seqs": []', '"message_seqs": [0], "message_seqs": []')
+    elif damage == "duplicate-final-answer":
+        raw_outcome = raw_outcome.replace('"final_answer":', '"final_answer": null, "final_answer":')
+    elif damage == "nonfinite-seq":
+        raw_outcome = raw_outcome.replace('"message_seqs": []', '"message_seqs": [1e999]')
+    elif damage == "oversized-seq":
+        raw_outcome = raw_outcome.replace('"message_seqs": []', '"message_seqs": [' + '9' * 4301 + ']')
+    elif damage in {"deep-reference", "very-deep-reference", "very-deep-and-duplicate-status", "very-deep-malformed",
+                    "utf16-deep-reference", "utf32-deep-reference", "large-deep-reference"}:
+        envelope = json.dumps({key: value for key, value in outcome.items() if key != "final_answer"})
+        depth = {"deep-reference": 990, "large-deep-reference": 6_000_000}.get(damage, 100_000)
+        raw_outcome = '{"final_answer": ' + "[" * depth + '{"status":"failed"}' + "]" * depth + ", " + envelope[1:]
+        if damage == "very-deep-malformed":
+            raw_outcome = raw_outcome.replace('{"status":"failed"}', '{"status":"failed",}')
+    if damage in {"duplicate-outcome-status", "very-deep-and-duplicate-status"}:
+        raw_outcome = raw_outcome.replace('"status": "success"', '"status": "failed", "status": "success"')
+    encoded = {"utf16-deep-reference": "utf-16", "utf32-deep-reference": "utf-32-be"}.get(damage)
+    async with db.transaction(write=True) as tx:
+        if damage == "body":
+            await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,tool_input,runtime_metadata) "
+                             "VALUES(?,0,'assistant','text','\"Saved\"','',?)", (turn.session_id, json.dumps(
+                                 {**metadata, "record": {**metadata["record"], "text_purpose": "final_answer"}}),))
+        await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,tool_input,runtime_metadata,terminal_request_id) "
+                         "VALUES(?,1,'system','result',?,?,?,?)",
+                         (turn.session_id, raw_outcome.encode(encoded) if encoded else raw_outcome,
+                          json.dumps({"attempt_context": attempt}), json.dumps(metadata), request))
+    saved = await db.read_session_result(turn.session_id, request)
+    with pytest.raises(RuntimeRecordError):
+        await db.load_messages(turn.session_id)
+    if damage in {"duplicate-outcome-status", "very-deep-and-duplicate-status", "very-deep-malformed"}:
+        assert saved.outcome is None
+        status = await aam.get_request_status(row["id"], turn.session_id, request)
+        assert status["state"] == "unknown"
+        return
+    assert saved.outcome is not None and saved.outcome.status == "success"
+    assert saved.missing == "answer_reference_invalid"
+    with pytest.raises(AppAgentError, match="The recorded reply is unavailable: answer_reference_invalid") as exc:
+        await aam.get_request_status(row["id"], turn.session_id, request)
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize("case", ["saved", "legacy-extension", "outcome-extension", "conflicting"])
+async def test_request_status_legacy_answer_requires_legacy_body(aam, am, db, turns, case):
+    row = await _make_app(am, db)
+    turns.emit = False
+    turn = await aam.begin_turn(row, message="saved request")
+    aam._release_turn(turn)
+    request = turn.request_id
+    attempt = {"request_id": request, "attempt_id": "completed"}
+    native = {"thread_id": "root", "root_thread_id": "root", "turn_id": "turn", "root_turn_id": "turn",
+              "item_id": "answer", "phase": "final_answer"}
+    metadata = {**attempt, "native": native}
+    if case == "conflicting":
+        metadata["record"] = {"version": 1, "source": {"kind": "codex", **native}, "text_purpose": "progress"}
+    outcome = {"kind": "outcome", "request_id": request, "status": "success",
+               "final_answer": {"thread_id": "root", "turn_id": "turn", "message_seqs": [0]}}
+    if case == "legacy-extension":
+        outcome["final_answer"]["extension"] = {"labels": ["saved annotation"]}
+    if case == "outcome-extension":
+        outcome["extension"] = {"measurement": float("nan")}
+    async with db.transaction(write=True) as tx:
+        await tx.execute("UPDATE sessions SET backend='codex' WHERE id=?", (turn.session_id,))
+        await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+                         "VALUES(?,0,'assistant','text',?,?)",
+                         (turn.session_id, json.dumps("Saved answer"), json.dumps(metadata)))
+    await db.append_message(turn.session_id, 1, "system", "result", outcome,
+                            tool_input={"attempt_context": attempt}, terminal_request_id=request)
+    if case == "conflicting":
+        with pytest.raises(AppAgentError, match="answer_reference_invalid") as exc:
+            await aam.get_request_status(row["id"], turn.session_id, request)
+        assert exc.value.status_code == 409
+    else:
+        status = await aam.get_request_status(row["id"], turn.session_id, request)
+        assert status["state"] == "completed" and status["reply"] == "Saved answer"
+
+
+async def test_request_status_can_read_legacy_outcome_when_only_reference_cannot_decode(aam, am, db, turns, monkeypatch):
+    row = await _make_app(am, db)
+    turns.emit = False
+    turn = await aam.begin_turn(row, message="saved request")
+    aam._release_turn(turn)
+    request = turn.request_id
+    attempt = {"request_id": request, "attempt_id": "completed"}
+    raw = json.dumps({"kind": "outcome", "request_id": request, "status": "success", "final_answer": []})
+    async with db.transaction(write=True) as tx:
+        await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,tool_input,terminal_request_id) "
+                         "VALUES(?,1,'system','result',?,?,?)",
+                         (turn.session_id, raw, json.dumps({"attempt_context": attempt}), request))
+
+    loads = json.loads
+
+    def constrained_loads(value, *args, **kwargs):
+        if value == raw:
+            raise RecursionError("whole terminal is unavailable to the recursive decoder")
+        return loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", constrained_loads)
+    saved = await db.read_session_result(turn.session_id, request)
+    assert saved.outcome is not None and saved.outcome.status == "success"
+    assert saved.missing == "answer_reference_invalid"
+    with pytest.raises(AppAgentError, match="answer_reference_invalid") as exc:
+        await aam.get_request_status(row["id"], turn.session_id, request)
+    assert exc.value.status_code == 409
+
+
 async def test_request_status_waits_for_the_terminal_transaction_acknowledgment(aam, am, db, turns, monkeypatch):
     row = await _make_app(am, db)
     turns.emit = False
@@ -770,8 +950,8 @@ async def test_stream_frames_arrive_in_order(aam, am, db, turns):
     kinds = [e["type"] for e in events]
     assert kinds[0] == "conversation"
     assert kinds[-1] == "done"
-    assert "delta" in kinds and "message" in kinds and "tool" in kinds
-    assert "".join(e["text"] for e in events if e["type"] == "delta") == "Sure — the article "
+    assert kinds == ["conversation", "progress", "progress", "tool", "message", "done"]
+    assert "".join(e["text"] for e in events if e["type"] == "progress") == "Sure — the article "
     # Correlation identifies the attempt without exposing tool arguments.
     assert [e for e in events if e["type"] == "tool"] == [
         {"type": "tool", "name": "WebFetch", "request_id": turn.request_id, "attempt_id": None}

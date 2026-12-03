@@ -39,10 +39,12 @@ Query that original request instead of resubmitting it. After a restart, an
 unavailable outcome is explicitly `unknown`.
 SSE events carry request/attempt identities; a `reset` event clears text from an
 abandoned attempt. Legacy replies retain their completed attempt's text blocks.
-For App Server, `progress` carries root commentary/deltas, `message` carries
-complete root final items, and `done.reply` uses the terminal's selected answer.
-Child bodies remain in the product transcript. Helper interruption is structured
-run state and is not appended as model prose.
+For versioned Codex, Claude and Antigravity turns, `progress` carries root
+commentary, deltas and provisional text. A `message` carries a proved root
+answer fragment. Claude and Antigravity can promote saved provisional root
+text when the terminal confirms it. `done.reply` uses the terminal's ordered
+selection. Child bodies remain in the product transcript. Helper interruption
+is structured run state.
 
 Ask/SSE consumes the original request's single
 completion. A successful `done` requires both an acknowledged business result
@@ -93,12 +95,17 @@ for the shared ownership and retirement rules. Deployment is verified separately
 Historical request status uses the shared
 [session result association](input-reliability.md#原请求结果读取): ordered fragments
 from legacy records are joined with two newlines without trimming the whole
-saved reply, including failed outcomes. New App Server status and live replies
-share the selected root items and formatting: ignore empty fragments, join with
-two newlines and strip the whole reply. Conversation refresh projects those same
-selected native rows; commentary and child text remain available in the full
-product conversation. Invalid/missing refs return an explicit error, including
-HTTP 409 on historical lookup, without borrowing other text. A valid empty
+saved reply, including failed outcomes. For versioned Codex and Claude answers,
+status and live replies assemble the terminal's selected root fragments by
+omitting empty fragments, joining with two newlines and stripping the whole
+reply. Versioned Antigravity (ACP) answers concatenate the selected non-empty
+root fragments in output order without inserting newlines before stripping the
+whole reply. Conversation refresh uses the same selection,
+including provisional text confirmed by that terminal. Codex refresh returns
+the selected fragments as separate messages at their saved sequence numbers.
+Commentary and child text remain available in the full product conversation. Invalid or missing
+references return an explicit error, including HTTP 409 on historical lookup.
+A valid empty
 selection returns an empty reply. Live ask/SSE retains attempt resets and requires
 delivered notifications. Legacy records cannot prove every lost body row.
 
@@ -109,6 +116,15 @@ original order. Null, string or array attempt context remains opaque tool input
 and cannot break a valid runtime association. The common committed-result
 selector still owns native final references; grouping avoids rescanning the
 whole conversation for every request and adds no persistent answer cache.
+A successful message without its proved answer and a declared native final
+answer that could not be saved both report the reply as unavailable. A
+provider rejection that declares no answer keeps its original error. Other
+turns remain readable in the conversation.
+Claude text deltas in versioned turns are progress, including older frames
+that omit the native session ID. Completed blocks need native source evidence
+to enter saved output. A turn whose successful reply lacks proof is reported as
+unavailable by ask, SSE and request status. Conversation refresh shows the
+remaining recorded exchanges.
 `tests/test_app_agent.py` checks the public history path, constant full-history
 passes, dual-ID association and opaque input compatibility.
 

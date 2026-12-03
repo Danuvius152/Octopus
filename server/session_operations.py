@@ -21,6 +21,15 @@ from pydantic_core import PydanticCustomError
 OperationKind = Literal["message", "compact"]
 TicketPhase = Literal["ticket", "final_acceptance"]
 TicketSupplementStatus = Literal["adopted", "not_applied"]
+ResumeRisk = Literal["input_unconfirmed", "retirement_unconfirmed", "effects_unconfirmed"]
+
+
+@dataclass(frozen=True)
+class ResumeAssessment:
+    """Saved history candidate and the first independently unresolved input."""
+
+    history_id: str | None
+    risk: ResumeRisk | None = None
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 
@@ -81,6 +90,7 @@ class CompactResult(BaseModel):
     native_command: NativeCompactCommand | None = None
     command_completed: bool | None = Field(default=None, strict=True)
     command_source: str | None = Field(default=None, strict=True)
+    request_returned: bool | None = Field(default=None, strict=True, exclude_if=lambda value: value is None)
 
     @property
     def unconfirmed(self) -> bool:
@@ -94,6 +104,16 @@ class CompactResult(BaseModel):
         if self.command_source is None:
             result.pop("command_source", None)
         return result
+
+
+def validate_compact_effect(result: CompactResult | None, status: str) -> None:
+    # No enabled engine supplies independently verified command completion.
+    if result is not None and (result.command_completed is True or result.command_source is not None):
+        raise ValueError("Compact command completion has no supported native source")
+    if result is not None and result.request_returned and not (result.connection_generation and result.thread_id):
+        raise ValueError("A returned compact request requires its native connection and session")
+    if status == "success" and (result is None or result.unconfirmed):
+        raise ValueError("Compact success requires a confirmed effect or command completion")
 
 
 class HandoffScopeClause(BaseModel):
@@ -243,6 +263,18 @@ def adopted_ticket_batch(payload: dict[str, Any]) -> str | None:
     return payload.get("ticket_batch_update_for", payload.get("finish_ticket_batch_for"))
 
 
+def source_submission_client_id(source: str, delivery_id: str) -> str:
+    """The retained client key used to look up an original source receipt."""
+    return f"{source}:{delivery_id}"
+
+
+def is_managed_terminal_return(source: str, delivery_id: str | None) -> bool:
+    return bool(delivery_id and (
+        source == "bg" and delivery_id.startswith("bg:")
+        or source == "delegation" and delivery_id.startswith("agent-terminal:")
+    ))
+
+
 def decode_payload(value: dict[str, Any]) -> dict[str, Any]:
     """Normalize legacy flat messages only at the retained-input boundary.
 
@@ -283,6 +315,12 @@ def decode_payload(value: dict[str, Any]) -> dict[str, Any]:
     if "return_handoff_parent" in value and (value.get("batch_return") is not True or operation.kind != "message"
             or not isinstance(value["return_handoff_parent"], str) or not value["return_handoff_parent"]):
         raise ValueError("The ticket return has no valid original opening")
+    if "return_attempt_id" in value and (
+            operation.kind != "message" or value.get("batch_return") or value.get("question_id") is not None
+            or not isinstance(value["return_attempt_id"], str) or not value["return_attempt_id"]
+            or not isinstance(value.get("delivery_id"), str)
+            or not is_managed_terminal_return(value.get("source", ""), value["delivery_id"])):
+        raise ValueError("The inline return has no valid original attempt")
     if value.get("source") == "handoff":
         from .models import BackendKind
 

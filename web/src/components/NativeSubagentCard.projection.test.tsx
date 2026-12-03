@@ -24,6 +24,159 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+it("keeps expanded command audit rows and selection when a newly linked call precedes the cursor", async () => {
+  const store = useSessionStore.getState();
+  const source = { kind: "acp", session_id: "root", root_session_id: "root", input_group_id: "input",
+    connection_generation: "connection" } as const;
+  const attempt = { request_id: "request", attempt_id: "attempt" };
+  const work = { kind: "command", card_id: "command", trigger_tool_call_id: "launch" } as const;
+  const metadata = { ...attempt, record: { version: 1 as const, source, work, observation: {
+    status: "failed", observation_status: "open", coverage: "partial", truncated: false, exit_code: 7,
+    audit_evidence_seq: 3,
+  } as const } };
+  const card: Message = { role: "system", type: "native_subagent", seq: 4, runtime_metadata: metadata,
+    tool_input: { card_id: work.card_id, name: "Antigravity native command", status: "failed" } };
+  const launch: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "run_command",
+    runtime_metadata: { ...attempt, tool_call_id: "launch", record: { version: 1, source } } };
+  const poll: Message = { ...launch, seq: 6, tool_name: "command_status", body_state: "preview",
+    detail_ref: "/api/sessions/session/messages/6", tool_input: { CommandId: "preview" },
+    runtime_metadata: { ...attempt, tool_call_id: "poll", record: { version: 1, source } } };
+  const fullPoll = { ...poll, body_state: "inline", tool_input: { CommandId: "Selected audit body." } };
+  const earlier: Message = { ...launch, seq: 2, tool_name: "command_status", tool_input: { CommandId: "Earlier query" },
+    runtime_metadata: { ...launch.runtime_metadata!, tool_call_id: "earlier-poll" } };
+  store.setMessages("session", [card]);
+  expect(nativeOutput.nativeChatMessages(useSessionStore.getState().messages.session)).toHaveLength(1);
+  let late = false;
+  let releaseRefresh!: () => void;
+  const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  const fetchDetails = vi.fn(async (url: RequestInfo | URL) => {
+    const path = new URL(String(url), "http://test");
+    if (path.pathname.endsWith("/messages/6")) return Response.json(fullPoll);
+    const cursor = path.searchParams.get("after_seq");
+    if (late && cursor === null) await refreshGate;
+    const message = cursor === null ? launch : late && cursor === "1" ? earlier : poll;
+    return Response.json({ anchor_seq: 4, availability: "available", has_more: message !== poll,
+      next_after_seq: message.seq, audit_through_seq: late ? 8 : 4,
+      child: { status: "failed", runtime_metadata: metadata }, messages: [message] });
+  });
+  vi.stubGlobal("fetch", fetchDetails);
+  render(<div data-testid="command-scroll"><NativeSubagentCard sessionId="session" cardId="command"
+    owner={nativeOutput.nativeWorkKey(metadata)} /></div>);
+  const button = screen.getByRole("button", { name: /Antigravity native command.*Exit code 7/ });
+  fireEvent.click(button);
+  expect(await screen.findByText("tool_use · run_command")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "More saved items" }));
+  const audit = await screen.findByText("tool_use · command_status");
+  const row = audit.closest(".rounded") as HTMLElement;
+  fireEvent.click(within(row).getByRole("button", { name: "View full message" }));
+  const full = await within(row).findByText(/Selected audit body\./);
+  const range = document.createRange();
+  range.selectNodeContents(full);
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  const scroll = screen.getByTestId("command-scroll");
+  scroll.scrollTop = 180;
+  late = true;
+  try {
+    act(() => store.setMessages("session", [card, { ...card, seq: 8,
+      runtime_metadata: { ...metadata, record: { ...metadata.record, observation: {
+        ...metadata.record.observation, audit_evidence_seq: 7, audit_tool_call_id: "earlier-poll",
+      } } } }]));
+    expect(full).toBeVisible();
+    releaseRefresh();
+    expect(await screen.findByText(/Earlier query/)).toBeVisible();
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(within(row).getByRole("button", { name: "Show preview" })).toHaveAttribute("aria-expanded", "true");
+    expect(within(row).getByText(/Selected audit body\./)).toBe(full);
+    expect(selection.toString()).toContain("Selected audit body.");
+    expect(scroll.scrollTop).toBe(180);
+    expect(screen.queryByRole("button", { name: /cancel|stop/i })).not.toBeInTheDocument();
+    expect(fetchDetails.mock.calls.some(([url]) => String(url).includes("after_seq=1&audit_through_seq=8"))).toBe(true);
+    expect(fetchDetails.mock.calls.some(([url]) => String(url).includes("after_seq=2&audit_through_seq=8"))).toBe(true);
+  } finally {
+    releaseRefresh();
+    selection.removeAllRanges();
+  }
+});
+
+it("does not treat invocation metadata inside a saved card payload as browser provenance", () => {
+  useSessionStore.getState().setMessages("session", [{ role: "system", type: "native_subagent", seq: 1,
+    runtime_metadata: { request_id: "request", attempt_id: "attempt" },
+    tool_input: { card_id: "legacy", tool_call_id: "legacy", task_id: "legacy", name: "Helper",
+      status: "unknown", acp_subagent_invocation: true } }]);
+  render(<NativeSubagentCard sessionId="session" cardId="legacy" />);
+  fireEvent.click(screen.getByRole("button", { name: /Helper.*unconfirmed/ }));
+  expect(screen.queryByText(/Local transcript supplement is unavailable/)).not.toBeInTheDocument();
+});
+
+it.each(["same page", "older page"])("does not inherit invocation provenance across attempts from the %s", (mode) => {
+  const first: Message = { role: "system", type: "native_subagent", seq: 1, acp_subagent_invocation: true,
+    runtime_metadata: { request_id: "request", attempt_id: "proved" },
+    tool_input: { card_id: "legacy", tool_call_id: "legacy", task_id: "legacy", name: "Proved helper", status: "unknown" } };
+  const second: Message = { ...first, seq: 2, acp_subagent_invocation: undefined,
+    runtime_metadata: { request_id: "request", attempt_id: "other" },
+    tool_input: { ...first.tool_input, name: "Current helper" } };
+  useSessionStore.getState().setMessages("session", mode === "same page" ? [first, second] : [second]);
+  render(<NativeSubagentCard sessionId="session" cardId="legacy" />);
+  if (mode === "older page") act(() => useSessionStore.getState().setMessages("session", [first, second]));
+  fireEvent.click(screen.getByRole("button", { name: /Current helper.*unconfirmed/ }));
+  expect(screen.queryByText(/Local transcript supplement is unavailable/)).not.toBeInTheDocument();
+});
+
+it("keeps an expanded ACP child, selection and scroll during parent output and detail paging", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "acp-child" },
+  } };
+  const content = "B".repeat(5000) + ".";
+  const store = useSessionStore.getState();
+  store.setMessages("acp-session", [
+    { role: "system", type: "native_subagent", seq: 1, runtime_metadata, tool_input: {
+      task_id: "child", card_id: "acp-child", status: "completed", name: "ACP child",
+    } },
+    { role: "assistant", type: "text", seq: 2, content, runtime_metadata },
+  ]);
+  const fetchDetails = vi.fn(async (url: RequestInfo | URL) => {
+    const next = String(url).includes("after_seq=2");
+    return Response.json({ anchor_seq: 1, availability: "available", has_more: !next, next_after_seq: next ? 3 : 2,
+      child: { status: "completed", runtime_metadata },
+      messages: [{ role: "assistant", type: "text", seq: next ? 3 : 2, content: next ? "Next saved item" : content, runtime_metadata }],
+    });
+  });
+  vi.stubGlobal("fetch", fetchDetails);
+  const { container } = render(<div data-testid="scroll-container"><NativeSubagentCard sessionId="acp-session" cardId="acp-child"
+    owner={nativeOutput.nativeWorkKey(runtime_metadata)} /></div>);
+  const disclosure = screen.getByRole("button", { name: /ACP child/ });
+  await act(async () => { fireEvent.click(disclosure); });
+  const more = await screen.findByRole("button", { name: "More saved items" });
+  const summary = container.querySelector(".subagent-summary")!;
+  expect(summary.textContent).toBe(content);
+  const range = document.createRange();
+  range.selectNodeContents(summary);
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  const scroll = screen.getByTestId("scroll-container");
+  scroll.scrollTop = 180;
+  try {
+    act(() => {
+      store.appendStreamingText("acp-session", "Parent still streaming", {
+        ...runtime_metadata, record: { version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root" } },
+      });
+    });
+    await act(async () => { fireEvent.click(more); });
+    expect(await screen.findByText("Next saved item")).toBeInTheDocument();
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect(container.querySelector(".subagent-summary")).toBe(summary);
+    expect(selection.toString()).toBe(content);
+    expect(scroll.scrollTop).toBe(180);
+    expect(fetchDetails).toHaveBeenCalledTimes(2);
+  } finally {
+    selection.removeAllRanges();
+  }
+});
+
 it("reads a long saved window once across mounted historical cards", () => {
   const count = 16;
   const history: Message[] = Array.from({ length: 6_000 }, (_, seq) => {

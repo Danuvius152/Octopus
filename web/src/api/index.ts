@@ -13,6 +13,7 @@
 
 import type { components, paths } from "./contracts";
 
+export type IdleWarning = components["schemas"]["IdleWarning"];
 export type WorkspaceEditReceipt = components["schemas"]["WorkspaceEditReceipt"];
 
 export type ClientSubmissionStatus = components["schemas"]["ClientSubmissionStatus"];
@@ -66,6 +67,13 @@ export type WikiJobDetail = components["schemas"]["JobDetail"];
 export type WikiJobOutput = components["schemas"]["JobOutputPage"];
 export type ToolReceipt = components["schemas"]["ToolReceipt"];
 export type MessageContent = components["schemas"]["MessageContent"];
+export type LegacyNonterminalMessageKind = components["schemas"]["LegacyNonterminalMessageKind"];
+
+/** Narrow a raw legacy kind before constructing a typed message with an opaque body. */
+export function isLegacyNonterminalMessageKind(kind: unknown): kind is LegacyNonterminalMessageKind {
+  return typeof kind === "string" && kind !== "result" && kind !== "tool_patch";
+}
+
 // A page of older transcript (polish-2026-09.md §4 B2).
 export type MessagePage = components["schemas"]["MessagePage"];
 export type NativeDetailPage = components["schemas"]["NativeDetailPage"];

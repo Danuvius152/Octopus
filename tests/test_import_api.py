@@ -79,7 +79,9 @@ async def test_imported_compact_result_remains_readable_and_passes_full_storage_
     outcome = {"kind": "outcome", "operation": "compact", "request_id": "external-compact", "status": "success",
                "compact": {"effect": "unknown", "provider_extension": {"detail": "retained history"}}}
     external_context = {"attempt_context": {"request_id": "external-compact", "attempt_id": "external"}}
-    external_input = external_context | {"copied_compact": {"request_id": "external-compact"}}
+    external_input = external_context | {
+        "copied_compact": {"request_id": "external-compact"}, "imported_compact": "source-label",
+    }
     response = await client.post("/api/sessions/import", json={
         "name": "Imported compaction history",
         "messages": [
@@ -91,10 +93,17 @@ async def test_imported_compact_result_remains_readable_and_passes_full_storage_
     })
     assert response.status_code == 201, response.text
     imported_id = response.json()["id"]
+    existing_input = {**external_input, "imported_compact": "older-source-label"}
+    # A preexisting ordinary import may already use this application-defined key.
+    with closing(sqlite3.connect(tmp_path / "import.db")) as stored, stored:
+        saved, = stored.execute("SELECT tool_input FROM messages WHERE session_id=? AND seq=0", (imported_id,)).fetchone()
+        assert json.loads(saved) == external_input
+        stored.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=0",
+                       (json.dumps(existing_input), imported_id))
     detail = await client.get(f"/api/sessions/{imported_id}")
     assert detail.status_code == 200, detail.text
     imported = detail.json()["messages"][0]
-    assert imported["content"] == outcome and imported["tool_input"] == external_input
+    assert imported["content"] == outcome and imported["tool_input"] == existing_input
     assert "compact_copy_request_id" not in imported["runtime_metadata"]
     session = session_manager.sessions[imported_id]
     database = session_manager.input_database()
@@ -102,10 +111,252 @@ async def test_imported_compact_result_remains_readable_and_passes_full_storage_
         created_at=session.created_at, parent_id=imported_id, backend=session.backend, user_id=session.user_id,
         agent_id=session.agent_id, credential_id=None, resume_id=None, fork_after_seq=1)
     copied, tool = await database.load_messages("external-fork")
-    assert copied["content"] == outcome and copied["tool_input"] == external_input
+    assert copied["content"] == outcome and copied["tool_input"] == existing_input
     assert tool["tool_input"] == external_input
     with closing(sqlite3.connect(tmp_path / "import.db")) as reader:
         assert verify_main(reader) == CURRENT_VERSION
+
+
+async def test_import_preserves_legacy_metadata_and_rejects_a_versioned_runtime_record(client, tmp_path):
+    legacy = {"request_id": "external", "attempt_id": "external-attempt", "tool_call_id": "known-tool"}
+    row = {"role": "assistant", "type": "text", "content": "Imported history", "runtime_metadata": legacy}
+    response = await client.post("/api/sessions/import", json={"name": "legacy", "messages": [row]})
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    saved = await client.get(f"/api/sessions/{session_id}")
+    assert saved.json()["messages"][0]["runtime_metadata"] == {**legacy, "native": None, "receipt": None}
+
+    record = {"version": 1, "source": {"kind": "acp", "session_id": "root", "root_session_id": "root"}}
+    response = await client.post("/api/sessions/import", json={"name": "new", "backend": "antigravity-cli",
+        "messages": [{**row, "runtime_metadata": {**legacy, "record": record}}]})
+    assert response.status_code == 400 and response.json()["detail"] == "versioned_history_requires_typed_transcript"
+    with closing(sqlite3.connect(tmp_path / "import.db")) as stored, stored:
+        assert stored.execute("SELECT name FROM sessions").fetchall() == [("legacy",)]
+        stored.execute("UPDATE messages SET runtime_metadata=? WHERE session_id=?",
+                       (json.dumps({**legacy, "record": record}), session_id))
+    saved = await client.get(f"/api/sessions/{session_id}/messages", params={"before_seq": 1})
+    assert saved.status_code == 409 and saved.json()["detail"] == {"code": "invalid_runtime_record"}
+
+
+@pytest.mark.parametrize("message", [
+    {"role": "tool", "type": "tool_patch", "content": {"mode": "snapshot", "name": "Tool"}},
+    {"role": "system", "type": "result", "content": {
+        "request_id": "original", "status": "success", "final_answer": {"version": 1, "message_seqs": []},
+    }},
+])
+async def test_untyped_import_cannot_install_versioned_messages_without_other_evidence(client, tmp_path, message):
+    response = await client.post("/api/sessions/import", json={"messages": [message]})
+    assert response.status_code == 400 and response.json()["detail"] == "versioned_history_requires_typed_transcript"
+    with closing(sqlite3.connect(tmp_path / "import.db")) as stored:
+        assert stored.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+
+
+async def test_untyped_history_keeps_opaque_terminal_response_extensions(client):
+    inputs = {"native_responses": {"ordinary_extension": True},
+              "prior_native_response_attempts": ["extension"], "native_response_evidence": {"status": 7}}
+    response = await client.post("/api/sessions/import", json={"messages": [
+        {"role": "system", "type": "result", "content": {"status": "failed"}, "tool_input": inputs},
+    ]})
+    assert response.status_code == 201, response.text
+    assert response.json()["messages"][0]["tool_input"] == inputs
+
+
+@pytest.mark.parametrize("typed", [False, True])
+async def test_legacy_question_form_extensions_survive_import_and_full_storage_verification(client, tmp_path, typed):
+    inputs = {"questions": [{"question": "Original question"}], "form": {"layout": "inline"}}
+    resolution = {"question_resolution": {"question_id": "original-question", "form_answer": {"format": "ordinary"}}}
+    messages = [
+        {"role": "assistant", "type": "question_request", "seq": 0, "tool_use_id": "original-question", "tool_input": inputs},
+        {"role": "user", "type": "question_answer", "seq": 1, "tool_use_id": "original-question",
+         "content": "Saved answer", "tool_input": resolution},
+    ]
+    reply = await client.post("/api/sessions/import", json={"typed_transcript": typed, "messages": messages})
+    assert reply.status_code == 201, reply.text
+    assert [message["tool_input"] for message in reply.json()["messages"]] == [inputs, resolution]
+    with closing(sqlite3.connect(tmp_path / "import.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+        stored = reader.execute("SELECT tool_input FROM messages WHERE session_id=? ORDER BY seq", (reply.json()["id"],))
+        assert [json.loads(raw) for (raw,) in stored] == [inputs, resolution]
+
+
+async def test_typed_transcript_restores_sparse_answer_and_terminal_across_pages(claude_runtime, tmp_path):
+    manager, db, seed, _, _ = claude_runtime
+    token = await UserManager(db).issue_token(seed.user_id)
+    async with session_client(manager, bearer=token) as client:
+        request = "original-request"
+        scope = {"request_id": request, "attempt_id": "original-attempt"}
+        source = {"kind": "claude", "session_id": "native", "message_id": "verified-message"}
+        metadata = {**scope, "record": {"version": 1, "source": source}}
+        outcome = {"kind": "outcome", "request_id": request, "status": "success", "ticket_supplement": "adopted",
+                   "final_answer": {"version": 1, "source": source, "attempt_id": scope["attempt_id"], "message_seqs": [9]}}
+        payload = {"name": "Typed", "working_dir": str(tmp_path), "typed_transcript": True, "messages": [
+            {"seq": 4, "role": "user", "type": "text", "content": "original question",
+             "tool_input": {"request_context": {"request_id": request, "source": "handoff"}}},
+            {"seq": 9, "role": "assistant", "type": "text", "content": "Saved answer",
+             "runtime_metadata": {**metadata, "record": {**metadata["record"], "text_purpose": "final_answer"}}},
+            {"seq": 12, "role": "system", "type": "result", "content": outcome, "runtime_metadata": metadata,
+             "terminal_request_id": request, "tool_input": {"attempt_context": scope, "ticket_supplement_receipt": {}}},
+            {"seq": 19, "role": "system", "type": "result", "terminal_request_id": "compact-request",
+             "content": {"kind": "outcome", "operation": "compact", "request_id": "compact-request",
+                         "status": "success", "compact": {"effect": "applied"}},
+             "tool_input": {"attempt_context": {"request_id": "compact-request", "attempt_id": "compact-attempt"},
+                            "copied_compact": {"source_session_id": "untrusted"}}},
+        ]}
+        original = await client.post("/api/sessions/import", json=payload)
+        assert original.status_code == 201, original.text
+        url = f"/api/sessions/{original.json()['id']}/message-export"
+        first = await client.get(url, params={"limit": 2})
+        assert first.status_code == 200, first.text
+        page = first.json()
+        tail = await client.get(url, params={"snapshot": json.dumps(page["snapshot"]), "after_seq": page["next_after_seq"]})
+        assert tail.status_code == 200, tail.text
+        records = [*page["messages"], *tail.json()["messages"]]
+        assert [m["seq"] for m in records] == [4, 9, 12, 19]
+        assert records[2]["terminal_request_id"] == request
+        assert "ticket_supplement" not in records[2]["content"] and records[0]["tool_input"] is None
+        assert "ticket_supplement_receipt" not in records[2]["tool_input"]
+        assert "copied_compact" not in records[3]["tool_input"]
+        copy = await client.post("/api/sessions/import", json={**payload, "messages": records})
+        assert copy.status_code == 201, copy.text
+        assert copy.json()["next_message_seq"] == 20
+        sid = copy.json()["id"]
+        submit = await client.post(f"/api/sessions/{sid}/submissions", json={"client_request_id": "append-after-import",
+            "expected_backend": "claude-code",
+            "operation": {"kind": "message", "content": "Continue the sparse transcript", "attachment_ids": []}})
+        assert submit.status_code == 200 and submit.json()["accepted"], submit.text
+        async with asyncio.timeout(5):
+            while True:
+                status = await client.get(f"/api/sessions/{sid}/submissions/append-after-import")
+                assert status.status_code == 200, status.text
+                if append_outcome := status.json().get("outcome"):
+                    assert append_outcome["status"] == "success", status.text
+                    break
+                await asyncio.sleep(.01)
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        assert detail["message_count"] == len(detail["messages"]) == await db.count_messages(sid)
+        assert [message["seq"] for message in detail["messages"][:5]] == [4, 9, 12, 19, 20]
+        assert detail["messages"][4]["content"].endswith("Continue the sparse transcript")
+        reopened = Database(db._db_path)
+        await reopened.initialize()
+        try:
+            saved = await reopened.read_session_result(copy.json()["id"], request)
+            assert saved.missing is None and saved.reply_text() == "Saved answer" and saved.message_seqs == (9,)
+            compact = await reopened.get_committed_terminal(copy.json()["id"], "compact-request")
+            assert compact == records[3]["content"]
+            assert await reopened.get_submission_for_request(copy.json()["id"], "compact-request") is None
+        finally:
+            await reopened.close()
+
+        bad_reference = {**records[2], "content": {**records[2]["content"],
+            "final_answer": {**records[2]["content"]["final_answer"], "message_seqs": [8]}}}
+        weakened_reference = {**records[2], "content": {**records[2]["content"], "final_answer": {
+            **records[2]["content"]["final_answer"], "source": {"kind": "claude", "session_id": "native"},
+        }}}
+        wrong_body = {**records[1], "runtime_metadata": {**records[1]["runtime_metadata"], "record": {
+            **records[1]["runtime_metadata"]["record"], "source": {**source, "message_id": "other-message"},
+        }}}
+        bad_compact = {**records[3], "content": {**records[3]["content"], "compact": {"effect": "unknown"}}}
+        for bad in ([records[0], {**records[1], "seq": 4}, records[2]], [*records[:2], bad_reference],
+                    [*records[:2], weakened_reference], [records[0], wrong_body, *records[2:]], [*records[:3], bad_compact]):
+            response = await client.post("/api/sessions/import", json={**payload, "messages": bad})
+            assert response.status_code == 400, response.text
+        duplicate_key = json.dumps(payload).replace('"seq": 4', '"seq": 2, "seq": 4')
+        refused = await client.post("/api/sessions/import", content=duplicate_key, headers={"Content-Type": "application/json"})
+        assert refused.status_code == 400, refused.text
+        with closing(sqlite3.connect(db._db_path)) as reader:
+            assert reader.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
+            assert verify_main(reader) == CURRENT_VERSION
+
+
+async def test_typed_transcript_checks_legacy_codex_reference_in_mixed_history(client, tmp_path, request):
+    messages = []
+    for request_id, seq, versioned in (("legacy", 4, False), ("versioned", 12, True)):
+        scope = {"request_id": request_id, "attempt_id": "attempt"}
+        source = {"thread_id": "thread", "root_thread_id": "thread", "turn_id": request_id, "root_turn_id": request_id}
+        item = {**source, "phase": "final_answer", "item_id": f"{request_id}-item"}
+        answer = {"thread_id": "thread", "turn_id": request_id, "message_seqs": [seq]}
+        metadata = {**scope, "native": item}
+        terminal_metadata = {}
+        if versioned:
+            source = {"kind": "codex", **source}
+            answer = {"version": 1, "source": source, "attempt_id": "attempt", "message_seqs": [seq]}
+            metadata = {**scope, "record": {"version": 1, "source": {"kind": "codex", **item},
+                                             "text_purpose": "final_answer"}}
+            terminal_metadata = {"runtime_metadata": {**scope, "record": {"version": 1, "source": source}}}
+        messages.extend([
+            {"seq": seq, "role": "assistant", "type": "text", "content": request_id, "runtime_metadata": metadata},
+            {"seq": seq + 1, "role": "system", "type": "result", "terminal_request_id": request_id,
+             "content": {"kind": "outcome", "status": "success", "request_id": request_id, "final_answer": answer},
+             "tool_input": {"attempt_context": scope}, **terminal_metadata},
+        ])
+    payload = {"backend": "codex", "typed_transcript": True}
+    original = await client.post("/api/sessions/import", json={**payload, "messages": messages})
+    assert original.status_code == 201, original.text
+    exported = await client.get(f"/api/sessions/{original.json()['id']}/message-export")
+    assert exported.status_code == 200, exported.text
+    rows = exported.json()["messages"]
+    restored = await client.post("/api/sessions/import", json={**payload, "messages": rows})
+    assert restored.status_code == 201, restored.text
+    sid = restored.json()["id"]
+    database = session_manager.input_database()
+    for request_id in ("legacy", "versioned"):
+        assert (await database.read_session_result(sid, request_id)).reply_text() == request_id
+    browser = await client.get(f"/api/sessions/{sid}?view=browser")
+    assert browser.status_code == 200, browser.text
+    snapshot = browser.json()
+    assert "operation" not in snapshot["messages"][-1]["content"]
+    actual = {key: snapshot[key] for key in ("messages", "next_message_seq", "oldest_loaded_seq", "has_more_messages")}
+    for message in actual["messages"]:
+        message.pop("created_at", None)
+    fixture = Path(__file__).resolve().parents[1] / "web/src/lib/typedImportReplyReplay.json"
+    if request.config.getoption("--update-ws-fixtures"):
+        fixture.write_text(json.dumps(actual, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    assert json.loads(fixture.read_text()) == actual
+    for seqs in ([3], [12], [4, 4]):
+        outcome = rows[1]["content"]
+        broken = {**rows[1], "content": {**outcome, "final_answer": {**outcome["final_answer"], "message_seqs": seqs}}}
+        refused = await client.post("/api/sessions/import", json={**payload, "messages": [rows[0], broken, *rows[2:]]})
+        assert refused.status_code == 400, refused.text
+    first_body, legacy_terminal = rows[:2]
+    wrong_context = {**legacy_terminal, "tool_input": {"attempt_context": {"request_id": "other", "attempt_id": "attempt"}}}
+    ref = {**legacy_terminal["content"]["final_answer"], "message_seqs": [2, 4]}
+    duplicate_item = {**legacy_terminal, "content": {**legacy_terminal["content"], "final_answer": ref}}
+    def legacy_answer(reference, attempt="attempt"):
+        return {**legacy_terminal, "content": {**legacy_terminal["content"], "final_answer": reference},
+                "tool_input": {"attempt_context": {"request_id": "legacy", "attempt_id": attempt}}}
+
+    root = {"thread_id": "thread", "turn_id": "legacy"}
+    body_at_one = {**first_body, "seq": 1}
+    legacy_meta = first_body["runtime_metadata"]
+    with_parent = {**first_body, "runtime_metadata": {
+        **legacy_meta, "native": {**legacy_meta["native"], "parent_thread_id": "other-thread"},
+    }}
+    for bad in (
+        {"typed_transcript": True, "messages": rows[:2]},
+        {**payload, "backend": "claude-code", "messages": rows[:2]},
+        {**payload, "messages": [first_body, wrong_context, *rows[2:]]},
+        {**payload, "messages": [{**first_body, "seq": 2}, first_body, duplicate_item, *rows[2:]]},
+        {**payload, "messages": [legacy_answer({**root, "message_seqs": []}, attempt=True)]},
+        {**payload, "messages": [legacy_answer(root)]},
+        {**payload, "messages": [body_at_one, legacy_answer({**root, "message_seqs": [True]})]},
+        {**payload, "messages": [body_at_one, legacy_answer({**root, "message_seqs": ["1"]})]},
+        {**payload, "messages": [with_parent, *rows[1:]]},
+    ):
+        refused = await client.post("/api/sessions/import", json=bad)
+        assert refused.status_code == 400, refused.text
+    with closing(sqlite3.connect(tmp_path / "import.db")) as reader:
+        assert reader.execute("SELECT count(*) FROM sessions").fetchone() == (2,)
+        assert verify_main(reader) == CURRENT_VERSION
+    root_body = {**first_body, "runtime_metadata": {
+        **legacy_meta, "native": {**legacy_meta["native"], "parent_thread_id": None},
+    }}
+    explicit_root = await client.post("/api/sessions/import", json={**payload, "messages": [root_body, *rows[1:]]})
+    assert explicit_root.status_code == 201, explicit_root.text
+    assert (await database.read_session_result(explicit_root.json()["id"], "legacy")).reply_text() == "legacy"
+    empty = await client.post("/api/sessions/import", json={**payload, "messages": [legacy_answer({**root, "message_seqs": []})]})
+    assert empty.status_code == 201, empty.text
+    saved = await database.read_session_result(empty.json()["id"], "legacy")
+    assert saved.missing is None and saved.fragments == ()
 
 
 async def test_imported_result_cannot_display_ticket_supplement_status(client, tmp_path):
@@ -552,3 +803,68 @@ async def test_imported_text_controls_cannot_change_fork_or_lost_history_replay(
         assert all(body in prompt for body in ("Original opening", "Keep this paragraph", "Ordinary checkpoint"))
         assert all(marker not in prompt for marker in ("ticket handoff", "input_observation=", "external marker"))
     assert all(context.credential is None for context in starts)
+
+
+@pytest.mark.parametrize(("opening_outside_window", "update"), [
+    pytest.param(False, {"name": "UpdatedTool", "raw_output": False, "content": []}, id="visible-opening"),
+    pytest.param(True, {"name": "UpdatedTool", "raw_output": False, "content": []}, id="bound-settlement"),
+    pytest.param(True, {"name": "UpdatedTool"}, id="independent-settlement-rename"),
+    pytest.param(True, None, id="independent-settlement-no-update"),
+])
+async def test_lost_native_history_retries_with_saved_tool_updates(claude_runtime, tmp_path, monkeypatch, opening_outside_window, update):
+    manager, db, seed, _, _ = claude_runtime
+    token = await UserManager(db).issue_token(seed.user_id)
+    metadata = {"request_id": "retained", "attempt_id": "attempt", "tool_call_id": "call",
+                "record": {"version": 1, "source": {"kind": "claude", "session_id": "lost-native"}}}
+    bound = update is not None and "raw_output" in update
+    original = {"mode": "snapshot", "name": "OriginalTool", "raw_output": "OldOutput"}
+    patches = [(4, original)]
+    if update is not None:
+        patches.append((65, {"mode": "update", **update}))
+    async with session_client(manager, bearer=token) as client:
+        imported = await client.post("/api/sessions/import", json={
+            "working_dir": str(tmp_path), "claude_session_id": "lost-native", "typed_transcript": True,
+            "messages": [
+                {"seq": 1, "role": "user", "type": "text", "content": "Retained input"},
+                {"seq": 4, "role": "tool", "type": "tool_patch", "runtime_metadata": metadata, "content": original},
+                *({"seq": seq, "role": "user", "type": "text", "content": f"Window message {seq}"}
+                  for seq in range(5, 64) if opening_outside_window),
+                {"seq": 64, "role": "tool", "type": "tool_result", "runtime_metadata": metadata,
+                 "content": "OldOutput" if bound else "Independent settlement",
+                 "tool_input": {"acp_output": "raw_output"} if bound else None},
+                *({"seq": seq, "role": "tool", "type": "tool_patch", "runtime_metadata": metadata, "content": fields}
+                  for seq, fields in patches[1:]),
+            ],
+        })
+        assert imported.status_code == 201, imported.text
+    sid = imported.json()["id"]
+    prepare = ClaudeDriver.prepare
+
+    async def missing_native_history(driver, io, context, argv, kwargs):
+        if context.resume_id == "lost-native":
+            raise ValueError("No conversation found with session ID: lost-native")
+        await prepare(driver, io, context, argv, kwargs)
+
+    monkeypatch.setattr(ClaudeDriver, "prepare", missing_native_history)
+    (tmp_path / "claude-plan.json").write_text('{"save_input_history": true}')
+    recovered = await manager.start_message(sid, "Continue the saved tool run")
+    outcome = (await asyncio.wait_for(recovered.wait(), 5)).outcome
+    assert outcome.status == "success" and outcome.recovery["stale_session"] == 1
+    frame, = await claude_inputs(tmp_path, 1)
+    prompt = frame["input"]["message"]["content"]
+    assert "<session-history" in prompt
+    if opening_outside_window:
+        assert "[seq 4]" not in prompt and "UpdatedTool" not in prompt
+        result, = [line for line in prompt.splitlines() if line.startswith("[seq 64]")]
+        assert "tool_result" in result
+        if bound:
+            assert "raw_output=false" in result and "content=[]" in result
+        else:
+            assert "Independent settlement" in result and "raw_output=" not in result
+        assert "3 earlier message(s) are not included" in prompt and "[seq 5]" not in prompt
+    else:
+        assert "[seq 4] tool_use UpdatedTool" in prompt and "raw_output=false" in prompt
+    assert "OldOutput" not in prompt and "OriginalTool" not in prompt
+    if update is not None:
+        assert "[seq 65]" not in prompt
+    assert [(row["seq"], row["content"]) for row in await db.load_messages(sid) if row["type"] == "tool_patch"] == patches

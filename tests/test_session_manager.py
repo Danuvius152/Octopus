@@ -2227,7 +2227,7 @@ async def test_disabled_overall_cap_does_not_stop_a_long_active_turn(manager, mo
     from server.config import settings as cfg
     from server.sessions import owner_runtime, runtime_types, turns
 
-    monkeypatch.setattr(cfg, "turn_idle_timeout_seconds", 0.3)
+    monkeypatch.setattr(cfg, "turn_idle_timeout_seconds", 600)
     monkeypatch.setattr(cfg, "turn_max_seconds", 0)
     clock = {"now": time.monotonic()}
     for module in (turns, owner_runtime, runtime_types):
@@ -2245,9 +2245,12 @@ async def test_disabled_overall_cap_does_not_stop_a_long_active_turn(manager, mo
     receipt = await manager.start_message(session.id, "keep working")
     try:
         await asyncio.wait_for(activity.get(), 2)
-        clock["now"] += 3600.0
-        await asyncio.wait_for(activity.get(), 2)
-        await asyncio.sleep(0.1)
+        attempt_clock = manager._session_owners[id(session)].runtime.current.attempt.clock
+        for _ in range(12):
+            clock["now"] += 300
+            async with asyncio.timeout(2):
+                while attempt_clock.last_progress != clock["now"]:
+                    await activity.get()
         assert not backend.stopped
         assert manager.dispatch_snapshot(session.id)["active_request_id"] == receipt.request_id
     finally:
@@ -2439,26 +2442,31 @@ async def test_user_interrupt_stops_idle_recovery(manager, monkeypatch):
     monkeypatch.setattr(cfg, "turn_max_seconds", 0)
     session = await _new(manager, "CancelRecovery")
     started_second = asyncio.Event()
+    attempts = []
     first = _StallBackend([HarnessEvent(type="session_started", session_id="saved-thread")])
-    second = _StallBackend([HarnessEvent(type="text", content="second attempt")])
+    second = _StallBackend()
     monkeypatch.setattr(manager, "_make_run", model_run_factory(_seq_factory([first, second])))
 
     async def watch(event):
-        if event.get("content") == "second attempt":
-            started_second.set()
+        if event["type"] == "attempt_started":
+            attempts.append(event)
+            if len(attempts) == 2:
+                started_second.set()
 
     manager.on_broadcast("second-attempt", watch)
     receipt = await manager.start_message(session.id, "request")
-    await asyncio.wait_for(started_second.wait(), timeout=1)
+    await asyncio.wait_for(started_second.wait(), timeout=2)
     assert await manager.interrupt(session.id)
     assert (await asyncio.wait_for(receipt.wait(), 2)).outcome.status == "interrupted"
+    assert [event["request_id"] for event in attempts] == [receipt.request_id] * 2
+    assert attempts[0]["attempt_id"] != attempts[1]["attempt_id"]
     messages = await manager.db.load_messages(session.id)
     assert sum(m["type"] == "result" and m["content"]["status"] == "interrupted" for m in messages) == 1
     assert session.status == SessionStatus.idle
 
 
 class _DripBackend(FakeRunBase):
-    """Yields a text event every `interval`s forever (so idle keeps resetting),
+    """Yields text progress every `interval`s forever (so idle keeps resetting),
     until stop() unblocks it — to prove the OVERALL cap trips on a steadily-
     alive turn."""
 
@@ -2473,10 +2481,14 @@ class _DripBackend(FakeRunBase):
 
     def _stream(self):
         from server.harness import HarnessEvent
+        from server.runtime_records import ClaudeAnswerSource
 
         async def _gen():
+            sequence = 0
             while not self._unblock.is_set():
-                yield HarnessEvent(type="text", content="…")
+                sequence += 1
+                source = ClaudeAnswerSource(kind="claude", session_id="drip-native", message_id=f"drip-{sequence}")
+                yield HarnessEvent(type="text", content=f"Progress {sequence}", answer_source=source)
                 try:
                     await asyncio.wait_for(self._unblock.wait(), timeout=self.interval)
                 except TimeoutError:

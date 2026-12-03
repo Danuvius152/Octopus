@@ -6,6 +6,12 @@ import { readRuntimeMetadata } from "./toolIdentity";
 import { readContextState, type ContextState } from "./sessionContext";
 import { isDelegationState } from "./delegationState";
 import { readArchiveResult } from "./sessionArchive";
+import { isVersionedAnswer, orderedAnswerSequences, usesAnswerPromotions, versionedTerminalBinds } from "./versionedAnswer";
+import { isToolPatchShape, toolPatchFields } from "./toolPatch";
+import { validVersionedTool } from "./versionedTool";
+import { thinkingItemKey } from "./nativeOutput";
+import { isAcpForm } from "./acpForms";
+import { isAcpCompactionPatch } from "./acpCompaction";
 
 type Guard<T> = (value: unknown) => value is T;
 type Value<G> = G extends Guard<infer T> ? T : never;
@@ -112,11 +118,14 @@ const execution: Guard<Dto["SubmissionExecution"]> = fields({
   reason_code: maybeText, state_version: integer, updated_at: maybeText, execution_owner_request_id: id,
   recoverable_input: boolean, native_inputs: optional(array(nativeInput)),
 });
-const finalAnswer: Guard<Dto["FinalAnswerRef"]> = fields({ thread_id: id, turn_id: id, message_seqs: optional(array(integer)) });
+const legacyAnswer: Guard<Dto["FinalAnswerRef"]> = fields({ thread_id: id, turn_id: id, message_seqs: optional(array(integer)) });
+type SavedAnswer = NonNullable<Dto["TurnOutcome"]["final_answer"]>;
+const finalAnswer: Guard<SavedAnswer> = (v): v is SavedAnswer =>
+  record(v) && ("version" in v ? isVersionedAnswer(v) : legacyAnswer(v));
 const compactResult: Guard<Dto["CompactResult"]> = fields({
   effect: oneOf("applied", "not_applied", "unknown"), reason: maybeText,
   connection_generation: maybeText, thread_id: maybeText, turn_id: maybeText, item_ids: optional(array(id)),
-  command_completed: optional(nullable(boolean)), command_source: maybeText,
+  command_completed: optional(nullable(boolean)), command_source: maybeText, request_returned: optional(nullable(boolean)),
 });
 const outcome: Guard<Pick<Dto["TurnOutcome"], "kind" | "operation" | "request_id" | "status" | "message" | "code" | "provider_code" | "recovery" | "final_answer" | "native_status" | "compact" | "ticket_supplement">> = fields({
   kind: oneOf("outcome"), operation: oneOf("message", "compact"), request_id: id, status: oneOf("success", "failed", "interrupted"),
@@ -134,6 +143,8 @@ const legacyOr = <T,>(check: Guard<T>): Guard<string | T | null> => (v): v is st
 
 const envelope = { session_id: optional(id), seq: optional(nullable(integer)), created_at: maybeText,
   body_state: optional(oneOf("inline", "preview")), detail_ref: maybeText, identity_unavailable: optional(boolean),
+  tool_preview_omitted: optional(array(oneOf("content", "tool_input"))),
+  tool_receipt_deferred: optional((value): value is true => value === true),
   runtime_metadata: optional(nullable(runtime)), tool_input: optional(nullable(record)),
   request_id: maybeText, attempt_id: maybeText, work_id: maybeText };
 const inSession = { session_id: id };
@@ -158,9 +169,12 @@ const definitions = [
   event("delivery_notice", { ...inSession, ...diagnostic }),
   event("assistant_delta", { ...inSession, content: text }),
   event("assistant_text", { ...inSession, content: text }),
+  event("native_compaction", { ...inSession, seq: integer, runtime_metadata: runtime, content: isAcpCompactionPatch }),
   event("assistant_thinking", { ...inSession, content: text }),
+  event("assistant_thinking_delta", { ...inSession, content: text, runtime_metadata: runtime,
+    tool_input: fields({ provider: oneOf("antigravity-cli"), thinking_block_id: id }) }),
   event("subagent", { ...inSession, task_id: id, card_id: maybeText, native_thread_id: maybeText, native_turn_id: maybeText,
-    display_truncated: optional(boolean),
+    display_truncated: optional(boolean), acp_subagent_invocation: optional(boolean),
     parent_thread_id: maybeText, tool_call_id: maybeText, tool_use_id: maybeText,
     status: optional(oneOf("running", "completed", "failed", "cancelled", "interrupted", "unknown")), stop_reason: maybeText,
     name: optional(text), description: optional(text), prompt: optional(text), summary: optional(text),
@@ -168,7 +182,10 @@ const definitions = [
   event("tool_use", { ...inSession, tool: id, input: nullable(record), tool_use_id: maybeText }),
   event("tool_result", { ...inSession, output: optional(legacyOr(record)), tool_use_id: maybeText, is_error: optional(boolean),
     native_item_type: optional(oneOf("fileChange")) }),
-  event("question_request", { ...inSession, question_id: id, questions: array(question), deadline: maybeText,
+  event("tool_patch", { ...inSession, seq: integer, runtime_metadata: runtime, tool_use_id: maybeText,
+    tool: maybeText, tool_patch_omitted: optional(array(oneOf(...toolPatchFields))),
+    content: isToolPatchShape }),
+  event("question_request", { ...inSession, question_id: id, questions: array(question), form: optional(isAcpForm), deadline: maybeText,
     message_seq: optional(nullable(integer)),
     interaction_policy: optional(nullable(oneOf("human", "unattended"))), wait_mode: optional(nullable(oneOf("blocking", "optional", "mcp"))),
     snoozed: optional(nullable(boolean)) }),
@@ -177,7 +194,8 @@ const definitions = [
   event("question_closed", { ...inSession, question_id: id, message: text, reason: maybeText }),
   event("status", { ...inSession, status: oneOf("idle", "running") }),
   event("result", { ...inSession, content: optional(legacyOr(outcome)), message: maybeText, is_error: optional(boolean),
-    cost: maybeNumber, claude_session_id: maybeText, code: maybeText }),
+    cost: maybeNumber, claude_session_id: maybeText, code: maybeText,
+    terminal: optional(boolean), answer_promotions: optional(orderedAnswerSequences) }),
   event("recovery", { ...inSession, content: optional(legacyOr(recovery)), message: maybeText }),
   event("steered", { ...inSession, content: text }),
   event("user_message", { ...inSession, content: text, attachments: optional(nullable(array(attachment))) }),
@@ -244,11 +262,31 @@ function identitiesAgree(data: WsEvent): boolean {
       return data.session.id === data.session_id && !data.session.archived;
     case "delegation_delivery":
       return data.delegation.parent_session_id === data.session_id;
-    case "result":
+    case "result": {
+      const { content, runtime_metadata: metadata, answer_promotions: promotions } = data;
+      if (!content || typeof content === "string") return promotions === undefined && metadata?.record === undefined;
+      if (data.request_id != null && data.request_id !== content.request_id) return false;
+      const answer = content.final_answer;
+      const versioned = answer && "version" in answer ? answer : undefined;
+      if (metadata?.record === undefined && !versioned) return promotions === undefined;
+      if (data.terminal !== true || data.request_id !== content.request_id || data.attempt_id !== metadata?.attempt_id ||
+          !versionedTerminalBinds(content, data.seq, metadata, data.tool_input)) return false;
+      if (!versioned || !usesAnswerPromotions(versioned)) return promotions === undefined;
+      return promotions?.length === versioned.message_seqs.length &&
+        promotions.every((bodySeq, index) => bodySeq === versioned.message_seqs[index]);
+    }
     case "recovery":
       return !data.content || typeof data.content === "string" || data.request_id == null || data.request_id === data.content.request_id;
     case "delivery_notice":
       return data.content != null || data.message != null;
+    case "tool_patch":
+      return validVersionedTool({ ...data, role: "tool", tool_use_id: data.tool_use_id ?? undefined,
+        tool_input: data.tool_input ?? undefined, created_at: data.created_at ?? undefined }) &&
+        (data.request_id == null || data.request_id === data.runtime_metadata.request_id) &&
+        (data.attempt_id == null || data.attempt_id === data.runtime_metadata.attempt_id);
+    case "assistant_thinking_delta":
+      return data.seq == null && data.content.length <= 16 * 1024 &&
+        thinkingItemKey(data.runtime_metadata, data.tool_input.thinking_block_id) !== undefined;
     default:
       return true;
   }

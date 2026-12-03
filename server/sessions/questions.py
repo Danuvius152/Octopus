@@ -38,9 +38,9 @@ class QuestionsMixin(SessionManagerBase):
                 and execution.request.work_id == scope.work_id and session.user_id == scope.user_id):
             call.attempt = execution.attempt
             call.request_id = execution.request.request_id
-            root = execution.attempt.backend.active_turn
-            if root is not None and root.attempt_id == execution.attempt.attempt_id:
-                call.root = (root.thread_id, root.turn_id)
+            call.cleanup_target = execution.attempt.backend.mcp_question_cleanup_target(
+                call.identity, execution.attempt.attempt_id,
+            )
         owner.questions.mcp_calls[call.id] = call
         return call
 
@@ -158,7 +158,7 @@ class QuestionsMixin(SessionManagerBase):
             pending.expires_at is None or time.monotonic() < pending.expires_at
         )
 
-    async def answer_question(self, session_id: str, question_id: str, answers: list[dict[str, Any]], *,
+    async def answer_question(self, session_id: str, question_id: str, answers: object, *,
                               source: AnswerSource = UNKNOWN_SOURCE) -> bool:
         session = self.sessions.get(session_id)
         if session is None:

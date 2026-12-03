@@ -13,9 +13,18 @@ from server.harness import (
     RunConfig,
     get_harness,
 )
-from server.harness.driver import ArgvDriver, InputDispatch, InputTarget
+from server.harness.driver import InputDispatch, InputTarget, RunDriver
+from server.harness.driver_host import HostConnection
 from server.mcp_identity import register_run
+from server.runtime_records import RecordSource
 from tests.harness_profiles import process_profile
+
+
+class ScriptedDriver(RunDriver):
+    input_in_argv = True
+
+    async def start_input(self, io, context):
+        raise AssertionError("Scripted runs own their input fixture")
 
 
 class FakeRunBase(HarnessRun):
@@ -29,12 +38,12 @@ class FakeRunBase(HarnessRun):
 
     def _scripted_profile(self, backend):
         profile = get_harness(backend).profile
-        return process_profile(profile, new_driver=ArgvDriver, can_continue=profile.can_continue,
+        return process_profile(profile, new_driver=ScriptedDriver, can_continue=profile.can_continue,
                                reusable=self.reusable, can_steer=self.can_steer, inline_large_inputs=False)
 
     def configure_for(self, session):
         self._profile = self._scripted_profile(session.backend)
-        self._driver = ArgvDriver(self._profile)
+        self._driver = ScriptedDriver(self._profile)
         self._config.session_id = session.id
         self._config.user_id = session.user_id
         self._config.work_id = self.work_id = session._run.work_id
@@ -44,6 +53,7 @@ class FakeRunBase(HarnessRun):
         self.operation = operation
         self.credential = credential
         await self._prepare_scripted_input(prompt, resume_id)
+        self._connection = HostConnection(self.run_lease_id)
         if self._config.session_id is not None:
             register_run(self.run_lease_id, self._config.session_id, self._config.user_id, self.work_id)
         await self._begin_scripted_input()
@@ -110,7 +120,7 @@ def model_run_factory(factory):
     return make_run
 
 
-def capture_model_runs(manager, monkeypatch, *, hold=False):
+def capture_model_runs(manager, monkeypatch, *, hold=False, answer_source: RecordSource | None = None):
     """Keep admission and settlement real while controlling the Harness seam."""
     started = []
 
@@ -128,7 +138,8 @@ def capture_model_runs(manager, monkeypatch, *, hold=False):
         async def _stream(self):
             if hold:
                 await self.release.wait()
-            yield HarnessEvent(type="result", is_error=False)
+            yield HarnessEvent(type="result", is_error=False, answer_source=answer_source,
+                               answer_group=0 if answer_source is not None else None)
 
         async def interrupt(self):
             self.release.set()

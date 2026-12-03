@@ -1,0 +1,10 @@
+{
+  "role": "system",
+  "type": "legacy_notice",
+  "attachments": [],
+  "content": {
+    "final_answer": {
+      "version": "opaque"
+    }
+  }
+}

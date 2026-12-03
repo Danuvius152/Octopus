@@ -1,12 +1,15 @@
 """Process-level service ownership and failure boundaries."""
 
+import asyncio
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -105,6 +108,100 @@ asyncio.run(main())
         assert Path(config.master_key_file).read_bytes() == previous
 
 
+def test_managed_startup_retries_directory_sync_before_opening_publication_storage(tmp_path):
+    from server.database import Database
+    from server.service_installation import (
+        InstallationOwner,
+        configure_service,
+        publication_start_path,
+    )
+
+    config, configuration = installation_settings(tmp_path)
+
+    async def initialize():
+        database = Database(config.db_path)
+        try:
+            await database.initialize()
+        finally:
+            await database.close()
+
+    asyncio.run(initialize())
+    source = Path(__file__).resolve().parents[1]
+    owner = InstallationOwner(config)
+    owner.acquire_offline()
+    try:
+        owner.prepare_publication_start(source, "verification-digest")
+    finally:
+        owner.close()
+    configure_service(config, unit="octopus.service", manager="user")
+    receipt = publication_start_path(Path(config.db_path))
+    opened = tmp_path / "opened"
+
+    program = r'''
+import asyncio, json, os, sqlite3, stat, sys
+from pathlib import Path
+from server import service_installation as installation
+from server.config import settings
+
+configuration, receipt, opened = map(Path, sys.argv[1:4])
+for name, value in json.loads(configuration.read_text()).items():
+    setattr(settings, name, value)
+# Exercise the managed ASGI startup with a real installation lock and profile.
+installation._verify_service = lambda profile: None
+from server.main import app
+
+real_sync, real_connect = os.fsync, sqlite3.connect
+real_confirm = installation.InstallationOwner.confirm_publication_start
+confirming = False
+synced = False
+
+def confirm(owner):
+    global confirming
+    confirming = True
+    try:
+        real_confirm(owner)
+    finally:
+        confirming = False
+
+def sync(fd):
+    global synced
+    if (confirming and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and Path(os.readlink(f"/proc/self/fd/{fd}")) == receipt.parent
+            and json.loads(receipt.read_text())["writer_started"]):
+        if sys.argv[4] == "unavailable":
+            raise OSError("publication directory sync unavailable")
+        real_sync(fd)
+        synced = True
+        return
+    real_sync(fd)
+
+def connect(path, *args, **kwargs):
+    if str(path) == settings.db_path:
+        opened.write_text("synced" if synced else "unconfirmed")
+    return real_connect(path, *args, **kwargs)
+
+os.fsync = sync
+sqlite3.connect = connect
+installation.InstallationOwner.confirm_publication_start = confirm
+
+async def start():
+    async with app.router.lifespan_context(app):
+        assert opened.read_text() == "synced"
+
+asyncio.run(start())
+'''
+    argv = [sys.executable, "-c", program, str(configuration), str(receipt), str(opened)]
+    for _ in range(2):
+        failed = subprocess.run([*argv, "unavailable"], cwd=source, capture_output=True, text=True, timeout=15)
+        assert json.loads(receipt.read_text())["writer_started"] is True
+        assert not opened.exists(), failed.stderr
+        assert failed.returncode == 70, failed.stderr
+
+    recovered = subprocess.run([*argv, "available"], cwd=source, capture_output=True, text=True, timeout=15)
+    assert recovered.returncode == 0, recovered.stderr
+    assert opened.read_text() == "synced"
+
+
 @pytest.mark.parametrize("journal", ["available", "full"])
 def test_fatal_diagnostic_is_redacted_and_a_full_journal_cannot_delay_exit(journal):
     with tempfile.TemporaryDirectory(prefix="octo-fatal-") as scratch:
@@ -133,6 +230,69 @@ def test_fatal_diagnostic_is_redacted_and_a_full_journal_cannot_delay_exit(journ
                     assert b"OCTOPUS_CAUSE=OSError" in record
                     assert b"exit=70" in record
                     assert b"never-log-this-secret" not in record
+
+
+@pytest.mark.parametrize(("retirement", "oversized"), [("failed", False), ("unconfirmed", False), ("failed", True)])
+def test_fatal_retirement_preserves_the_agy_attempt_in_journal(tmp_path, retirement, oversized):
+    database = tmp_path / "metrics.sqlite"
+    program = r'''
+import asyncio, sys
+from types import SimpleNamespace
+from server import monitor, service_health
+from server.harness._agy_acp_codec import AcpRpcError, require_envelope
+from server.sessions import ownership
+
+service_health._JOURNAL_SOCKET, path, state, large_code = sys.argv[1:]
+ownership._BACKEND_RETIRE_TIMEOUT = .05
+error = {"code": 10 ** 2299, "message": "private provider diagnostics"}
+require_envelope({"jsonrpc": "2.0", "id": "original", "error": error})
+end_reason = AcpRpcError("session/prompt", error).error_code if large_code == "True" else "idle"
+
+class Runtime:
+    async def cleanup(self):
+        if state == "unconfirmed":
+            await asyncio.Event().wait()
+        raise RuntimeError("private provider diagnostics")
+
+    def failed_attempt_event(self):
+        return monitor.Event(kind="antigravity_attempt", session_id="original-session",
+                             error_code=end_reason if large_code == "True" else None, detail={
+            "request_id": "original-request", "attempt_id": "original-attempt", "end_reason": end_reason,
+            "resource_state": state, "native_stop_reason": "end_turn",
+            "last_activity_scope": "child", "observations_intact": True,
+        })
+
+async def main():
+    store = monitor.MetricsStore(path)
+    await store.initialize()
+    monitor.set_store(store)
+    await ownership.OwnershipMixin._retire_failed_owner(
+        SimpleNamespace(db=None), SimpleNamespace(runtime=Runtime()),
+    )
+
+asyncio.run(main())
+'''
+    with tempfile.TemporaryDirectory(prefix="octo-agy-fatal-") as scratch:
+        journal = str(Path(scratch) / "journal")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(journal)
+            receiver.settimeout(.5)
+            result = subprocess.run(
+                [sys.executable, "-c", program, journal, str(database), retirement, str(oversized)],
+                capture_output=True, text=True, timeout=5,
+            )
+            assert result.returncode == 70, result.stderr
+            record = dict(line.split("=", 1) for line in receiver.recv(4096).decode().splitlines())
+    assert "private provider diagnostics" not in json.dumps(record)
+    assert json.loads(record["OCTOPUS_AGY_ATTEMPT"]) == {
+        "session_id": "original-session", "request_id": "original-request", "attempt_id": "original-attempt",
+        "error_code": "oversized" if oversized else None,
+        "end_reason": "oversized" if oversized else "idle",
+        "resource_state": retirement, "native_stop_reason": "end_turn",
+        "last_activity_scope": "child", "observations_intact": True,
+    }
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
 
 
 def test_another_process_cannot_own_the_same_installation(tmp_path):

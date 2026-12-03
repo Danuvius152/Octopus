@@ -126,18 +126,17 @@ async def test_optional_snooze_cannot_reverse_expiry_or_change_its_original_auth
 async def test_human_native_blocking_keeps_original_call_past_question_and_idle_limits(native_runtime, tmp_path, monkeypatch):
     manager, database, session, _mode, starts, _events = native_runtime
     monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", .03)
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 1)
     monkeypatch.setattr(settings, "turn_max_seconds", 0)
     await start_output(native_runtime)
     run = session._run.backend
     inject(tmp_path, question_request("human-thinking"))
     await until(lambda: manager.get_pending_questions(session.id))
     original, = manager.get_pending_questions(session.id)
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .07)
     from server.sessions import owner_questions
     clock = owner_questions.time.monotonic
     monkeypatch.setattr(owner_questions, "time", SimpleNamespace(monotonic=lambda: clock() + 3600))
-    await asyncio.sleep(.15)
+    await asyncio.sleep(1.05)
     assert manager.get_pending_questions(session.id) == (original,)
     assert original.deadline is None and original.timer is None
     assert original.interaction_policy == "human" and original.wait_mode == "blocking"

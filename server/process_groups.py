@@ -10,6 +10,8 @@ import asyncio
 import os
 from pathlib import Path
 
+BACKEND_RETIRE_TIMEOUT = 8.0
+
 
 async def drain_process_pipes(proc: asyncio.subprocess.Process) -> None:
     """Join captured pipes and the original wait after normal readers retire.

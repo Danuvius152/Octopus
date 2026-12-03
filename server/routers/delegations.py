@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from ..auth import verify_token
 from ..delegations import (
+    DELEGATION_ADMISSION_HEADER,
     DelegationError,
     DelegationPurpose,
     TerminalDisposition,
@@ -213,7 +214,8 @@ async def follow_up_delegation(
             user_id=user_id,
         )
     except DelegationError as e:
-        raise HTTPException(e.status_code, str(e))
+        headers = {DELEGATION_ADMISSION_HEADER: "rejected"} if e.status_code in (404, 409) and not e.admission_uncertain else None
+        raise HTTPException(e.status_code, str(e), headers=headers) from e
     return rec.to_public_dict()
 
 

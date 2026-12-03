@@ -721,6 +721,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sessions/{session_id}/messages/{seq}/tool-context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Message Tool Context
+         * @description Resolve the original tool's predecessors outside the preview row budget.
+         */
+        get: operations["message_tool_context_api_sessions__session_id__messages__seq__tool_context_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions/{session_id}/message-export": {
         parameters: {
             query?: never;
@@ -3207,6 +3227,141 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AcpAnswerSource */
+        AcpAnswerSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "acp";
+            /** Session Id */
+            session_id: string;
+            /** Root Session Id */
+            root_session_id: string;
+            /** Parent Session Id */
+            parent_session_id?: null;
+            /** Input Group Id */
+            input_group_id: string;
+            /** Connection Generation */
+            connection_generation?: string | null;
+            /** Child Work Segment */
+            child_work_segment?: number | null;
+            turn_id?: never;
+        };
+        /** AcpCompactionChunk */
+        AcpCompactionChunk: {
+            /** Compaction Id */
+            compaction_id: string;
+            /** During Resume */
+            during_resume: boolean;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "append";
+            /** Block */
+            block: {
+                [key: string]: unknown;
+            };
+        };
+        /** AcpCompactionStatePatch */
+        AcpCompactionStatePatch: {
+            /** Compaction Id */
+            compaction_id: string;
+            /** During Resume */
+            during_resume: boolean;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "update";
+            /** Status */
+            status: string;
+            /** Summary */
+            summary?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Summary Incomplete */
+            summary_incomplete?: true | null;
+            /** Error */
+            error?: string | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** AcpFormAccept */
+        AcpFormAccept: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "acp_form";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "accept";
+            /** Content */
+            content: {
+                [key: string]: string | boolean | number | string[];
+            };
+        };
+        /** AcpFormDismiss */
+        AcpFormDismiss: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "acp_form";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "cancel" | "decline";
+        };
+        /** AcpFormInfo */
+        AcpFormInfo: {
+            /**
+             * Version
+             * @default 1
+             * @constant
+             */
+            version: 1;
+            /** Message */
+            message: string;
+            /** Requested Schema */
+            requested_schema: {
+                [key: string]: unknown;
+            };
+            source: components["schemas"]["AcpFormSource"];
+        };
+        /** AcpFormSource */
+        AcpFormSource: {
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "root" | "child" | "request";
+            /** Session Id */
+            session_id?: string | null;
+            /** Request Id */
+            request_id?: string | number | null;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+            /** Label */
+            label: string;
+        };
         /**
          * AcpNativeInputEvidence
          * @description Facts about a single input on its original ACP session and connection.
@@ -3251,6 +3406,52 @@ export interface components {
             acceptance_source?: "prompt_response" | null;
             /** Stop Reason */
             stop_reason?: string | null;
+            /** Write Order */
+            write_order?: number | null;
+            /** Response Error Code */
+            response_error_code?: number | null;
+        };
+        /** AcpRecordSource */
+        AcpRecordSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "acp";
+            /** Session Id */
+            session_id: string;
+            /** Root Session Id */
+            root_session_id: string;
+            /** Parent Session Id */
+            parent_session_id?: string | null;
+            /** Input Group Id */
+            input_group_id?: string | null;
+            /** Connection Generation */
+            connection_generation?: string | null;
+            /** Child Work Segment */
+            child_work_segment?: number | null;
+            turn_id?: never;
+        };
+        /** AcpRootSource */
+        AcpRootSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "acp";
+            /** Session Id */
+            session_id: string;
+            /** Root Session Id */
+            root_session_id: string;
+            /** Parent Session Id */
+            parent_session_id?: null;
+            /** Input Group Id */
+            input_group_id?: string | null;
+            /** Connection Generation */
+            connection_generation?: string | null;
+            /** Child Work Segment */
+            child_work_segment?: number | null;
+            turn_id?: never;
         };
         /** Addition */
         Addition: {
@@ -3481,6 +3682,40 @@ export interface components {
             tool_deny?: string | null;
             /** Subagents */
             subagents?: components["schemas"]["SubagentDefinition"][] | null;
+        };
+        /** AgyTranscriptAnswerSource */
+        AgyTranscriptAnswerSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "agy_transcript";
+            /** Session Id */
+            session_id: string;
+            /** Root Session Id */
+            root_session_id: string;
+            /** Record Id */
+            record_id: string;
+            /** Input Group Id */
+            input_group_id: string;
+            turn_id?: never;
+        };
+        /** AgyTranscriptRecordSource */
+        AgyTranscriptRecordSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "agy_transcript";
+            /** Session Id */
+            session_id: string;
+            /** Root Session Id */
+            root_session_id: string;
+            /** Record Id */
+            record_id: string;
+            /** Input Group Id */
+            input_group_id?: string | null;
+            turn_id?: never;
         };
         /**
          * AnswerDelegationQuestionRequest
@@ -3964,6 +4199,8 @@ export interface components {
             seq?: number | null;
             /** Created At */
             created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
             /**
              * Body State
              * @enum {string}
@@ -3978,14 +4215,23 @@ export interface components {
             identity_unavailable: boolean;
             /** Native Item Type */
             native_item_type?: "fileChange" | null;
+            /** Acp Subagent Invocation */
+            acp_subagent_invocation?: true | null;
+            /** Tool Patch Omitted */
+            tool_patch_omitted?: ("name" | "raw_input" | "raw_output" | "content")[] | null;
+            /** Tool Preview Omitted */
+            tool_preview_omitted?: ("content" | "tool_input")[] | null;
+            /** Tool Context */
+            tool_context?: components["schemas"]["BrowserMessageContent"][] | null;
+            /** Tool Context Refs */
+            tool_context_refs?: components["schemas"]["BrowserToolContextRef"][] | null;
+            /** Tool Context Deferred */
+            tool_context_deferred?: boolean | null;
+            /** Tool Receipt Deferred */
+            tool_receipt_deferred?: true | null;
         };
         /** BrowserMessagePage */
         BrowserMessagePage: {
-            /**
-             * Messages
-             * @default []
-             */
-            messages: components["schemas"]["BrowserMessageContent"][];
             /** Oldest Loaded Seq */
             oldest_loaded_seq?: number | null;
             /**
@@ -3993,6 +4239,11 @@ export interface components {
              * @default false
              */
             has_more_messages: boolean;
+            /**
+             * Messages
+             * @default []
+             */
+            messages: components["schemas"]["BrowserMessageContent"][];
         };
         /** BrowserNativeDetailPage */
         BrowserNativeDetailPage: {
@@ -4004,11 +4255,6 @@ export interface components {
              * @enum {string}
              */
             availability: "available" | "not_collected";
-            /**
-             * Messages
-             * @default []
-             */
-            messages: components["schemas"]["BrowserMessageContent"][];
             /** Next After Seq */
             next_after_seq?: number | null;
             /**
@@ -4016,6 +4262,13 @@ export interface components {
              * @default false
              */
             has_more: boolean;
+            /** Audit Through Seq */
+            audit_through_seq?: number | null;
+            /**
+             * Messages
+             * @default []
+             */
+            messages: components["schemas"]["BrowserMessageContent"][];
         };
         /** BrowserPendingQuestionInfo */
         BrowserPendingQuestionInfo: {
@@ -4025,6 +4278,7 @@ export interface components {
             questions: {
                 [key: string]: unknown;
             }[];
+            form?: components["schemas"]["AcpFormInfo"] | null;
             /** Message Seq */
             message_seq?: number | null;
             /** Deadline */
@@ -4147,15 +4401,15 @@ export interface components {
              * @default false
              */
             context_pending: boolean;
-            /**
-             * Messages
-             * @default []
-             */
-            messages: components["schemas"]["BrowserMessageContent"][];
             /** Active Attempt */
             active_attempt?: {
                 [key: string]: string;
             } | null;
+            /**
+             * Thinking Previews
+             * @default []
+             */
+            thinking_previews: components["schemas"]["ThinkingPreview"][];
             /** Oldest Loaded Seq */
             oldest_loaded_seq?: number | null;
             /**
@@ -4179,6 +4433,11 @@ export interface components {
              * @default 0
              */
             next_message_seq: number;
+            /**
+             * Messages
+             * @default []
+             */
+            messages: components["schemas"]["BrowserMessageContent"][];
         };
         /** BrowserSubagentRun */
         BrowserSubagentRun: {
@@ -4239,12 +4498,73 @@ export interface components {
             /** Display Truncated */
             display_truncated: boolean;
         };
+        /** BrowserToolContextRef */
+        BrowserToolContextRef: {
+            /** Seq */
+            seq: number;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "tool_use" | "tool_result" | "tool_patch";
+            /** Detail Ref */
+            detail_ref: string;
+            /** Patch Mode */
+            patch_mode?: ("snapshot" | "update") | null;
+            /** Tool Patch Omitted */
+            tool_patch_omitted?: ("name" | "raw_input" | "raw_output" | "content")[] | null;
+            /** Is Error */
+            is_error?: boolean | null;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            /** Receipt Deferred */
+            receipt_deferred?: true | null;
+        };
+        /** BrowserToolHistory */
+        BrowserToolHistory: {
+            message: components["schemas"]["BrowserMessageContent"];
+            /** Predecessors */
+            predecessors: components["schemas"]["BrowserMessageContent"][];
+            /** References */
+            references: components["schemas"]["BrowserToolContextRef"][];
+        };
         /** CancelDelegationRequest */
         CancelDelegationRequest: {
             /** Reason */
             reason?: string | null;
             /** Work Id */
             work_id?: string | null;
+        };
+        /** ClaudeAnswerSource */
+        ClaudeAnswerSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "claude";
+            /** Session Id */
+            session_id: string;
+            /** Message Id */
+            message_id?: string | null;
+            /** Agent Id */
+            agent_id?: null;
+            /** Parent Agent Id */
+            parent_agent_id?: null;
+        };
+        /** ClaudeRecordSource */
+        ClaudeRecordSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "claude";
+            /** Session Id */
+            session_id: string;
+            /** Message Id */
+            message_id?: string | null;
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Parent Agent Id */
+            parent_agent_id?: string | null;
         };
         /** ClientSubmissionRefusal */
         ClientSubmissionRefusal: {
@@ -4339,6 +4659,53 @@ export interface components {
             /** Attachment Count */
             attachment_count: number;
         };
+        /** CodexAnswerSource */
+        CodexAnswerSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "codex";
+            /** Thread Id */
+            thread_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Root Thread Id */
+            root_thread_id: string;
+            /** Root Turn Id */
+            root_turn_id: string;
+            /** Item Id */
+            item_id?: string | null;
+            /** Parent Thread Id */
+            parent_thread_id?: null;
+            /** Phase */
+            phase?: string | null;
+        };
+        /** CodexAnswerTextSource */
+        CodexAnswerTextSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "codex";
+            /** Thread Id */
+            thread_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Root Thread Id */
+            root_thread_id: string;
+            /** Root Turn Id */
+            root_turn_id: string;
+            /** Item Id */
+            item_id: string;
+            /** Parent Thread Id */
+            parent_thread_id?: null;
+            /**
+             * Phase
+             * @constant
+             */
+            phase: "final_answer";
+        };
         /** CodexLoginCancelRequest */
         CodexLoginCancelRequest: {
             /** Login Id */
@@ -4424,6 +4791,83 @@ export interface components {
              */
             controller: "not_needed" | "unknown" | "confirmed";
         };
+        /** CodexPendingWorkInput */
+        CodexPendingWorkInput: {
+            /** Native Thread Id */
+            native_thread_id: string;
+            /** Parent Thread Id */
+            parent_thread_id: string;
+            /** Native Turn Id */
+            native_turn_id?: null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** CodexRecordSource */
+        CodexRecordSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "codex";
+            /** Thread Id */
+            thread_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Root Thread Id */
+            root_thread_id: string;
+            /** Root Turn Id */
+            root_turn_id: string;
+            /** Item Id */
+            item_id?: string | null;
+            /** Parent Thread Id */
+            parent_thread_id?: string | null;
+            /** Phase */
+            phase?: string | null;
+        };
+        /** CodexToolSource */
+        CodexToolSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "codex";
+            /** Thread Id */
+            thread_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Root Thread Id */
+            root_thread_id: string;
+            /** Root Turn Id */
+            root_turn_id: string;
+            /** Item Id */
+            item_id: string;
+            /** Parent Thread Id */
+            parent_thread_id?: string | null;
+            /** Phase */
+            phase?: string | null;
+        };
+        /** CodexWorkObservationSource */
+        CodexWorkObservationSource: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "codex";
+            /** Thread Id */
+            thread_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Root Thread Id */
+            root_thread_id: string;
+            /** Root Turn Id */
+            root_turn_id: string;
+            /** Item Id */
+            item_id?: null;
+            /** Parent Thread Id */
+            parent_thread_id?: string | null;
+            /** Phase */
+            phase?: string | null;
+        };
         /** CompactOperation */
         CompactOperation: {
             /**
@@ -4457,6 +4901,8 @@ export interface components {
             command_completed?: boolean | null;
             /** Command Source */
             command_source?: string | null;
+            /** Request Returned */
+            request_returned?: boolean | null;
         };
         /** CompactSearchItem */
         CompactSearchItem: {
@@ -4508,6 +4954,34 @@ export interface components {
             start: number;
             /** End */
             end: number;
+        };
+        /** ConfigurationIssue */
+        ConfigurationIssue: {
+            /**
+             * Field
+             * @enum {string}
+             */
+            field: "model" | "reasoning_effort" | "service_tier" | "credential_id";
+            /** Message */
+            message: string;
+        };
+        /** ConfigurationPreview */
+        ConfigurationPreview: {
+            model: components["schemas"]["ConfigurationValue"];
+            reasoning_effort: components["schemas"]["ConfigurationValue"];
+            service_tier: components["schemas"]["ConfigurationValue"];
+            credential_id: components["schemas"]["ConfigurationValue"];
+            issue?: components["schemas"]["ConfigurationIssue"] | null;
+        };
+        /** ConfigurationValue */
+        ConfigurationValue: {
+            /** Value */
+            value: string | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "session" | "agent" | "host";
         };
         /** ConfirmRevision */
         ConfirmRevision: {
@@ -4780,6 +5254,8 @@ export interface components {
             /** Credential Id */
             credential_id?: string | null;
             backend?: components["schemas"]["BackendKind"] | null;
+            /** Defaults Source */
+            defaults_source?: ("agent" | "backend") | null;
             /** Model */
             model?: string | null;
             /** Reasoning Effort */
@@ -4847,6 +5323,8 @@ export interface components {
             /** Credential Id */
             credential_id?: string | null;
             backend?: components["schemas"]["BackendKind"] | null;
+            /** Defaults Source */
+            defaults_source?: ("agent" | "backend") | null;
             /** Model */
             model?: string | null;
             /** Reasoning Effort */
@@ -5001,6 +5479,8 @@ export interface components {
              * @default false
              */
             priority: boolean;
+            /** Reason Code */
+            reason_code?: string | null;
         };
         /** DispatchState */
         DispatchState: {
@@ -5020,6 +5500,7 @@ export interface components {
             active_request_id?: string | null;
             /** Active Operation */
             active_operation?: ("message" | "compact") | null;
+            idle_warning?: components["schemas"]["IdleWarning"] | null;
             /**
              * Items
              * @default []
@@ -5252,6 +5733,15 @@ export interface components {
              */
             is_admin: boolean;
         };
+        /** IdleWarning */
+        IdleWarning: {
+            /** Attempt Id */
+            attempt_id: string;
+            /** After Seconds */
+            after_seconds: number;
+            /** In Flight */
+            in_flight: string | null;
+        };
         /** ImportSessionRequest */
         ImportSessionRequest: {
             /**
@@ -5273,7 +5763,12 @@ export interface components {
              * Messages
              * @default []
              */
-            messages: components["schemas"]["MessageContent"][];
+            messages: (components["schemas"]["ToolPatchMessage"] | components["schemas"]["MessageContent"])[];
+            /**
+             * Typed Transcript
+             * @default false
+             */
+            typed_transcript: boolean;
         };
         /** InvalidFilePosition */
         InvalidFilePosition: {
@@ -5526,6 +6021,67 @@ export interface components {
             /** Failed */
             failed: number;
         };
+        JsonValue: unknown;
+        /** LegacyMessageContent */
+        LegacyMessageContent: {
+            role: components["schemas"]["MessageRole"];
+            /** Type */
+            type: string;
+            /** Content */
+            content?: unknown;
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata?: components["schemas"]["LegacyRuntimeMetadata"] | null;
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        } & ({
+            type: components["schemas"]["LegacyNonterminalMessageKind"];
+        } | {
+            /** @constant */
+            type: "result";
+            content?: (string | number | boolean | null) | unknown[] | ({
+                final_answer?: (string | number | boolean | null) | unknown[] | ({
+                    version?: never;
+                } & {
+                    [key: string]: unknown;
+                });
+            } & {
+                [key: string]: unknown;
+            });
+        });
+        /** LegacyRuntimeMetadata */
+        LegacyRuntimeMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            native?: components["schemas"]["NativeSource"] | null;
+            record?: never;
+        };
         /** LoginRequest */
         LoginRequest: {
             /** Username */
@@ -5645,6 +6201,8 @@ export interface components {
             seq?: number | null;
             /** Created At */
             created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
         };
         /**
          * MessageExportPage
@@ -5653,7 +6211,7 @@ export interface components {
         MessageExportPage: {
             snapshot: components["schemas"]["MessageExportSnapshot"];
             /** Messages */
-            messages: components["schemas"]["MessageContent"][];
+            messages: (components["schemas"]["ToolPatchMessage"] | components["schemas"]["RuntimeCompactionMessage"] | components["schemas"]["LegacyMessageContent"] | components["schemas"]["RuntimeToolUseMessage"] | components["schemas"]["RuntimeToolResultMessage"] | components["schemas"]["RuntimeMessageContent"] | components["schemas"]["RuntimeTerminalMessage"] | components["schemas"]["RuntimeWorkMessage"] | components["schemas"]["RuntimePendingWorkMessage"] | components["schemas"]["RuntimeTextMessage"])[];
             /** Next After Seq */
             next_after_seq: number | null;
             /** Has More */
@@ -5694,20 +6252,8 @@ export interface components {
             /** Wiki Mode */
             wiki_mode?: ("auto" | "read" | "maintain") | null;
         };
-        /**
-         * MessagePage
-         * @description A page of older transcript, oldest-first (polish-2026-09.md §4 B2).
-         *
-         *     `oldest_loaded_seq` is the lowest seq in this page and the cursor for the
-         *     next one; `has_more_messages` says whether anything is left before it, so a
-         *     client never has to guess from a short page.
-         */
+        /** MessagePage */
         MessagePage: {
-            /**
-             * Messages
-             * @default []
-             */
-            messages: components["schemas"]["MessageContent"][];
             /** Oldest Loaded Seq */
             oldest_loaded_seq?: number | null;
             /**
@@ -5715,6 +6261,11 @@ export interface components {
              * @default false
              */
             has_more_messages: boolean;
+            /**
+             * Messages
+             * @default []
+             */
+            messages: (components["schemas"]["ToolPatchMessage"] | components["schemas"]["RuntimeCompactionMessage"] | components["schemas"]["LegacyMessageContent"] | components["schemas"]["RuntimeToolUseMessage"] | components["schemas"]["RuntimeToolResultMessage"] | components["schemas"]["RuntimeMessageContent"] | components["schemas"]["RuntimeTerminalMessage"] | components["schemas"]["RuntimeWorkMessage"] | components["schemas"]["RuntimePendingWorkMessage"] | components["schemas"]["RuntimeTextMessage"])[];
         };
         /**
          * MessageRole
@@ -5774,6 +6325,7 @@ export interface components {
             models_verified?: boolean | null;
             /** Selected Model Verified */
             selected_model_verified?: boolean | null;
+            effective_configuration?: components["schemas"]["ConfigurationPreview"] | null;
         };
         /**
          * NativeCompactCommand
@@ -5791,10 +6343,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
-        /**
-         * NativeDetailPage
-         * @description Collected items for the work resolved from a product transcript reference.
-         */
+        /** NativeDetailPage */
         NativeDetailPage: {
             /** Anchor Seq */
             anchor_seq: number;
@@ -5804,11 +6353,6 @@ export interface components {
              * @enum {string}
              */
             availability: "available" | "not_collected";
-            /**
-             * Messages
-             * @default []
-             */
-            messages: components["schemas"]["MessageContent"][];
             /** Next After Seq */
             next_after_seq?: number | null;
             /**
@@ -5816,6 +6360,13 @@ export interface components {
              * @default false
              */
             has_more: boolean;
+            /** Audit Through Seq */
+            audit_through_seq?: number | null;
+            /**
+             * Messages
+             * @default []
+             */
+            messages: (components["schemas"]["ToolPatchMessage"] | components["schemas"]["RuntimeCompactionMessage"] | components["schemas"]["LegacyMessageContent"] | components["schemas"]["RuntimeToolUseMessage"] | components["schemas"]["RuntimeToolResultMessage"] | components["schemas"]["RuntimeMessageContent"] | components["schemas"]["RuntimeTerminalMessage"] | components["schemas"]["RuntimeWorkMessage"] | components["schemas"]["RuntimePendingWorkMessage"] | components["schemas"]["RuntimeTextMessage"])[];
         };
         /** NativeSource */
         NativeSource: {
@@ -5833,6 +6384,77 @@ export interface components {
             parent_thread_id?: string | null;
             /** Phase */
             phase?: string | null;
+        };
+        /** NativeWorkObservation */
+        NativeWorkObservation: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
+            /** Stop Reason */
+            stop_reason?: string | null;
+            /**
+             * Observation Status
+             * @enum {string}
+             */
+            observation_status: "open" | "closed";
+            /**
+             * Coverage
+             * @enum {string}
+             */
+            coverage: "complete" | "partial" | "unavailable";
+            /** Close Reason */
+            close_reason?: string | null;
+            /** Last Activity At */
+            last_activity_at?: string | null;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            presentation?: components["schemas"]["NativeWorkPresentation"] | null;
+            /** Audit Tool Call Id */
+            audit_tool_call_id?: string | null;
+            /** Audit Evidence Seq */
+            audit_evidence_seq?: number | null;
+            /** Exit Code */
+            exit_code?: number | null;
+        } & (({
+            /** @constant */
+            observation_status: "open";
+            close_reason?: null;
+        } | {
+            /** @constant */
+            observation_status: "closed";
+            /** @enum {unknown} */
+            status: "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
+        }) & ({
+            /** @constant */
+            coverage: "complete";
+            /** @constant */
+            truncated?: false;
+        } | {
+            /** @enum {unknown} */
+            coverage: "partial" | "unavailable";
+        }));
+        /** NativeWorkPresentation */
+        NativeWorkPresentation: {
+            /** Name */
+            name?: string;
+            /** Description */
+            description?: string;
+        };
+        /** NativeWorkRef */
+        NativeWorkRef: {
+            /** Card Id */
+            card_id: string;
+            /** Parent Card Id */
+            parent_card_id?: string | null;
+            /** Trigger Tool Call Id */
+            trigger_tool_call_id?: string | null;
+            /** Kind */
+            kind?: "command" | null;
         };
         /** NoChangeRevision */
         NoChangeRevision: {
@@ -5992,6 +6614,7 @@ export interface components {
             questions: {
                 [key: string]: unknown;
             }[];
+            form?: components["schemas"]["AcpFormInfo"] | null;
             /** Message Seq */
             message_seq?: number | null;
             /** Deadline */
@@ -6222,6 +6845,118 @@ export interface components {
             /** Review Key */
             review_key: string;
         };
+        /** RuntimeAttemptContext */
+        RuntimeAttemptContext: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RuntimeCompactionMessage */
+        RuntimeCompactionMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "system";
+            /**
+             * Type
+             * @constant
+             */
+            type: "native_compaction";
+            /** Content */
+            content: components["schemas"]["AcpCompactionStatePatch"] | components["schemas"]["AcpCompactionChunk"];
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimeNonTextMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** RuntimeFinalTextRecord */
+        RuntimeFinalTextRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Source */
+            source: components["schemas"]["CodexAnswerTextSource"] | components["schemas"]["ClaudeAnswerSource"] | components["schemas"]["AcpAnswerSource"] | components["schemas"]["AgyTranscriptAnswerSource"];
+            /** Work */
+            work?: null;
+            /** Observation */
+            observation?: null;
+            /**
+             * Text Purpose
+             * @constant
+             */
+            text_purpose: "final_answer";
+        } & (unknown & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            text_purpose: "final_answer";
+        });
+        /** RuntimeMessageContent */
+        RuntimeMessageContent: {
+            role: components["schemas"]["MessageRole"];
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "text" | "thinking" | "tool_progress" | "question_request" | "question_answer" | "question_snoozed" | "question_closed" | "delivery_notice" | "recovery";
+            /** Content */
+            content?: unknown;
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimeNonTextMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
         /** RuntimeMetadata */
         RuntimeMetadata: {
             /** Request Id */
@@ -6232,6 +6967,476 @@ export interface components {
             tool_call_id?: string | null;
             receipt?: components["schemas"]["ToolReceipt"] | null;
             native?: components["schemas"]["NativeSource"] | null;
+            /** Record */
+            record?: components["schemas"]["RuntimeRecord"];
+        };
+        /** RuntimeNonTextMetadata */
+        RuntimeNonTextMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            /** Native */
+            native?: null;
+            record: components["schemas"]["RuntimePlainRecord"];
+        };
+        /** RuntimeObservedWorkRecord */
+        RuntimeObservedWorkRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Source */
+            source: components["schemas"]["CodexWorkObservationSource"] | components["schemas"]["ClaudeRecordSource"] | components["schemas"]["AcpRecordSource"] | components["schemas"]["AgyTranscriptRecordSource"];
+            work: components["schemas"]["NativeWorkRef"];
+            observation?: components["schemas"]["NativeWorkObservation"] | null;
+            /** Text Purpose */
+            text_purpose?: null;
+        } & unknown;
+        /** RuntimePendingWorkMessage */
+        RuntimePendingWorkMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "system";
+            /**
+             * Type
+             * @constant
+             */
+            type: "native_subagent";
+            /** Content */
+            content?: unknown;
+            /** Tool Name */
+            tool_name?: string | null;
+            tool_input: components["schemas"]["CodexPendingWorkInput"];
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimePendingWorkMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** RuntimePendingWorkMetadata */
+        RuntimePendingWorkMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            /** Native */
+            native?: null;
+            record: components["schemas"]["RuntimePendingWorkRecord"];
+        };
+        /** RuntimePendingWorkRecord */
+        RuntimePendingWorkRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            source: components["schemas"]["CodexToolSource"];
+            work: components["schemas"]["NativeWorkRef"];
+            observation?: components["schemas"]["NativeWorkObservation"] | null;
+            /** Text Purpose */
+            text_purpose?: null;
+        } & unknown;
+        /** RuntimePlainRecord */
+        RuntimePlainRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Source */
+            source: components["schemas"]["CodexRecordSource"] | components["schemas"]["ClaudeRecordSource"] | components["schemas"]["AcpRecordSource"] | components["schemas"]["AgyTranscriptRecordSource"];
+            work?: components["schemas"]["NativeWorkRef"] | null;
+            /** Observation */
+            observation?: null;
+            /** Text Purpose */
+            text_purpose?: null;
+        } & ({
+            work?: null;
+        } | {
+            source: {
+                /** @constant */
+                kind: "claude";
+                agent_id: string;
+            } | {
+                /** @enum {unknown} */
+                kind: "codex" | "acp" | "agy_transcript";
+            };
+        });
+        /** RuntimeProgressRecord */
+        RuntimeProgressRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Source */
+            source: components["schemas"]["CodexRecordSource"] | components["schemas"]["ClaudeRecordSource"] | components["schemas"]["AcpRecordSource"] | components["schemas"]["AgyTranscriptRecordSource"];
+            work?: components["schemas"]["NativeWorkRef"] | null;
+            /** Observation */
+            observation?: null;
+            /**
+             * Text Purpose
+             * @constant
+             */
+            text_purpose: "progress";
+        } & (({
+            work?: null;
+        } | {
+            source: {
+                /** @constant */
+                kind: "claude";
+                agent_id: string;
+            } | {
+                /** @enum {unknown} */
+                kind: "codex" | "acp" | "agy_transcript";
+            };
+        }) & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            text_purpose: "progress";
+        });
+        /** RuntimeRecord */
+        RuntimeRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Source */
+            source: components["schemas"]["CodexRecordSource"] | components["schemas"]["ClaudeRecordSource"] | components["schemas"]["AcpRecordSource"] | components["schemas"]["AgyTranscriptRecordSource"];
+            work?: components["schemas"]["NativeWorkRef"] | null;
+            observation?: components["schemas"]["NativeWorkObservation"] | null;
+            /** Text Purpose */
+            text_purpose?: ("progress" | "final_answer") | null;
+        } & unknown;
+        /** RuntimeTerminalInput */
+        RuntimeTerminalInput: {
+            attempt_context: components["schemas"]["RuntimeAttemptContext"];
+        } & {
+            [key: string]: unknown;
+        };
+        /** RuntimeTerminalMessage */
+        RuntimeTerminalMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "system";
+            /**
+             * Type
+             * @constant
+             */
+            type: "result";
+            content: components["schemas"]["VersionedTurnOutcome"];
+            /** Tool Name */
+            tool_name?: string | null;
+            tool_input: components["schemas"]["RuntimeTerminalInput"];
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimeTerminalMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** RuntimeTerminalMetadata */
+        RuntimeTerminalMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            /** Native */
+            native?: null;
+            record: components["schemas"]["RuntimeTerminalRecord"];
+        };
+        /** RuntimeTerminalRecord */
+        RuntimeTerminalRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Source */
+            source: components["schemas"]["CodexAnswerSource"] | components["schemas"]["ClaudeAnswerSource"] | components["schemas"]["AcpRootSource"] | components["schemas"]["AgyTranscriptRecordSource"];
+            /** Work */
+            work?: null;
+            /** Observation */
+            observation?: null;
+            /** Text Purpose */
+            text_purpose?: null;
+        };
+        /** RuntimeTextMessage */
+        RuntimeTextMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "assistant";
+            /**
+             * Type
+             * @constant
+             */
+            type: "text";
+            /** Content */
+            content: string;
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimeTextMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** RuntimeTextMetadata */
+        RuntimeTextMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            /** Native */
+            native?: null;
+            /** Record */
+            record: components["schemas"]["RuntimeProgressRecord"] | components["schemas"]["RuntimeFinalTextRecord"];
+        };
+        /** RuntimeToolMetadata */
+        RuntimeToolMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id: string;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            /** Native */
+            native?: null;
+            record: components["schemas"]["RuntimeToolRecord"];
+        };
+        /** RuntimeToolRecord */
+        RuntimeToolRecord: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Source */
+            source: components["schemas"]["CodexToolSource"] | components["schemas"]["ClaudeRecordSource"] | components["schemas"]["AcpRecordSource"] | components["schemas"]["AgyTranscriptRecordSource"];
+            work?: components["schemas"]["NativeWorkRef"] | null;
+            /** Observation */
+            observation?: null;
+            /** Text Purpose */
+            text_purpose?: null;
+        } & ({
+            work?: null;
+        } | {
+            source: {
+                /** @constant */
+                kind: "claude";
+                agent_id: string;
+            } | {
+                /** @enum {unknown} */
+                kind: "codex" | "acp" | "agy_transcript";
+            };
+        });
+        /** RuntimeToolResultMessage */
+        RuntimeToolResultMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "tool";
+            /**
+             * Type
+             * @constant
+             */
+            type: "tool_result";
+            /** Content */
+            content?: unknown;
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimeToolMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** RuntimeToolUseMessage */
+        RuntimeToolUseMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "assistant";
+            /**
+             * Type
+             * @constant
+             */
+            type: "tool_use";
+            /** Content */
+            content?: unknown;
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimeToolMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** RuntimeWorkMessage */
+        RuntimeWorkMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "system";
+            /**
+             * Type
+             * @constant
+             */
+            type: "native_subagent";
+            /** Content */
+            content?: unknown;
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["RuntimeWorkMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** RuntimeWorkMetadata */
+        RuntimeWorkMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id?: string | null;
+            receipt?: components["schemas"]["ToolReceipt"] | null;
+            /** Native */
+            native?: null;
+            record: components["schemas"]["RuntimeObservedWorkRecord"];
         };
         /** SavedAttachment */
         SavedAttachment: {
@@ -6518,15 +7723,15 @@ export interface components {
              * @default false
              */
             context_pending: boolean;
-            /**
-             * Messages
-             * @default []
-             */
-            messages: components["schemas"]["MessageContent"][];
             /** Active Attempt */
             active_attempt?: {
                 [key: string]: string;
             } | null;
+            /**
+             * Thinking Previews
+             * @default []
+             */
+            thinking_previews: components["schemas"]["ThinkingPreview"][];
             /** Oldest Loaded Seq */
             oldest_loaded_seq?: number | null;
             /**
@@ -6550,6 +7755,11 @@ export interface components {
              * @default 0
              */
             next_message_seq: number;
+            /**
+             * Messages
+             * @default []
+             */
+            messages: (components["schemas"]["ToolPatchMessage"] | components["schemas"]["RuntimeCompactionMessage"] | components["schemas"]["LegacyMessageContent"] | components["schemas"]["RuntimeToolUseMessage"] | components["schemas"]["RuntimeToolResultMessage"] | components["schemas"]["RuntimeMessageContent"] | components["schemas"]["RuntimeTerminalMessage"] | components["schemas"]["RuntimeWorkMessage"] | components["schemas"]["RuntimePendingWorkMessage"] | components["schemas"]["RuntimeTextMessage"])[];
         };
         /** SessionInfo */
         SessionInfo: {
@@ -6688,6 +7898,8 @@ export interface components {
             /** Expected Configuration Version */
             expected_configuration_version?: number | null;
             backend?: components["schemas"]["BackendKind"] | null;
+            /** Defaults Source */
+            defaults_source?: ("agent" | "backend") | null;
             /** Credential Id */
             credential_id?: string | null;
             /** Name */
@@ -6978,7 +8190,24 @@ export interface components {
         /** SubmitAnswerRequest */
         SubmitAnswerRequest: {
             /** Answers */
-            answers: components["schemas"]["AnswerItem"][];
+            answers: components["schemas"]["AnswerItem"][] | (components["schemas"]["AcpFormAccept"] | components["schemas"]["AcpFormDismiss"]);
+        };
+        /** ThinkingPreview */
+        ThinkingPreview: {
+            /** Content */
+            content: string;
+            tool_input: components["schemas"]["ThinkingPreviewInput"];
+            runtime_metadata: components["schemas"]["RuntimeNonTextMetadata"];
+        };
+        /** ThinkingPreviewInput */
+        ThinkingPreviewInput: {
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "antigravity-cli";
+            /** Thinking Block Id */
+            thinking_block_id: string;
         };
         /** ToggleAgentConnectorRequest */
         ToggleAgentConnectorRequest: {
@@ -6987,6 +8216,108 @@ export interface components {
         } & {
             operation_id?: never;
         };
+        /**
+         * ToolPatchMessage
+         * @description The complete structured body for a tool update or first snapshot.
+         */
+        ToolPatchMessage: {
+            /**
+             * Role
+             * @constant
+             */
+            role: "tool";
+            /**
+             * Type
+             * @constant
+             */
+            type: "tool_patch";
+            /** Content */
+            content: components["schemas"]["ToolPatchUpdate"] | components["schemas"]["ToolPatchSnapshot"];
+            /** Tool Name */
+            tool_name?: string | null;
+            /** Tool Input */
+            tool_input?: {
+                [key: string]: unknown;
+            } | null;
+            /** Tool Use Id */
+            tool_use_id?: string | null;
+            runtime_metadata: components["schemas"]["ToolPatchMetadata"];
+            /** Is Error */
+            is_error?: boolean | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: components["schemas"]["AttachmentMetadata"][];
+            /** Seq */
+            seq?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Terminal Request Id */
+            terminal_request_id?: string | null;
+        };
+        /** ToolPatchMetadata */
+        ToolPatchMetadata: {
+            /** Request Id */
+            request_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Tool Call Id */
+            tool_call_id: string;
+            /** Receipt */
+            receipt?: null;
+            /** Native */
+            native?: null;
+            record: components["schemas"]["RuntimeToolRecord"];
+        };
+        /** ToolPatchSnapshot */
+        ToolPatchSnapshot: {
+            raw_input?: components["schemas"]["JsonValue"];
+            raw_output?: components["schemas"]["JsonValue"];
+            /** Content */
+            content?: components["schemas"]["JsonValue"][];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "snapshot";
+            /** Name */
+            name: string;
+        };
+        /** ToolPatchUpdate */
+        ToolPatchUpdate: {
+            raw_input?: components["schemas"]["JsonValue"];
+            raw_output?: components["schemas"]["JsonValue"];
+            /** Content */
+            content?: components["schemas"]["JsonValue"][];
+            /**
+             * Mode
+             * @constant
+             */
+            mode: "update";
+            /** Name */
+            name?: string | null;
+        } & (({
+            raw_input: components["schemas"]["JsonValue"];
+        } | {
+            raw_output: components["schemas"]["JsonValue"];
+        } | {
+            /** Content */
+            content: components["schemas"]["JsonValue"][];
+        } | {
+            /** Name */
+            name: string | null;
+        }) & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            mode: "update";
+        });
         /**
          * ToolPolicySupport
          * @description Restrictions this adapter can enforce, independent of auto-approval.
@@ -7062,9 +8393,12 @@ export interface components {
             recording_locations?: {
                 [key: string]: unknown;
             }[];
-            final_answer?: components["schemas"]["FinalAnswerRef"] | null;
+            /** Final Answer */
+            final_answer?: components["schemas"]["VersionedFinalAnswerRef"] | components["schemas"]["FinalAnswerRef"] | null;
             /** Native Status */
             native_status?: ("completed" | "failed" | "interrupted") | null;
+            /** Native Stop Reason */
+            native_stop_reason?: string | null;
             compact?: components["schemas"]["CompactResult"] | null;
             /** Ticket Supplement */
             ticket_supplement?: ("adopted" | "not_applied") | null;
@@ -7157,6 +8491,73 @@ export interface components {
             /** Context */
             ctx?: Record<string, never>;
         };
+        /** VersionedFinalAnswerRef */
+        VersionedFinalAnswerRef: {
+            /**
+             * Version
+             * @constant
+             */
+            version: 1;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Source */
+            source: components["schemas"]["CodexAnswerSource"] | components["schemas"]["ClaudeAnswerSource"] | components["schemas"]["AcpAnswerSource"] | components["schemas"]["AgyTranscriptAnswerSource"];
+            /** Message Seqs */
+            message_seqs: number[];
+        };
+        /** VersionedTurnOutcome */
+        VersionedTurnOutcome: {
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "outcome";
+            /**
+             * Operation
+             * @enum {string}
+             */
+            operation?: "message" | "compact";
+            /** Request Id */
+            request_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "success" | "failed" | "interrupted";
+            /** Message */
+            message?: string | null;
+            /** Code */
+            code?: string | null;
+            /** Provider Code */
+            provider_code?: string | null;
+            /** Recovery */
+            recovery?: {
+                [key: string]: number;
+            };
+            /**
+             * Recording Integrity
+             * @enum {string}
+             */
+            recording_integrity?: "complete" | "incomplete";
+            /** Recording Issues */
+            recording_issues?: {
+                [key: string]: number;
+            };
+            /** Recording Locations */
+            recording_locations?: {
+                [key: string]: unknown;
+            }[];
+            final_answer?: components["schemas"]["VersionedFinalAnswerRef"] | null;
+            /** Native Status */
+            native_status?: ("completed" | "failed" | "interrupted") | null;
+            /** Native Stop Reason */
+            native_stop_reason?: string | null;
+            compact?: components["schemas"]["CompactResult"] | null;
+            /** Ticket Supplement */
+            ticket_supplement?: ("adopted" | "not_applied") | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** WikiConfig */
         WikiConfig: {
             /** Root */
@@ -7216,6 +8617,10 @@ export interface components {
             /** Sequence */
             sequence: number;
         };
+        LegacyNonterminalMessageKind: ("text" | "thinking" | "tool_progress" | "question_request" | "question_answer" | "question_snoozed" | "question_closed" | "delivery_notice" | "recovery" | "tool_use" | "tool_result" | "native_subagent" | "native_compaction") | (string & {
+            /** @constant */
+            __legacyNonterminalKind: true;
+        });
     };
     responses: never;
     parameters: never;
@@ -8934,7 +10339,41 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MessageContent"];
+                    "application/json": components["schemas"]["ToolPatchMessage"] | components["schemas"]["RuntimeCompactionMessage"] | components["schemas"]["LegacyMessageContent"] | components["schemas"]["RuntimeToolUseMessage"] | components["schemas"]["RuntimeToolResultMessage"] | components["schemas"]["RuntimeMessageContent"] | components["schemas"]["RuntimeTerminalMessage"] | components["schemas"]["RuntimeWorkMessage"] | components["schemas"]["RuntimePendingWorkMessage"] | components["schemas"]["RuntimeTextMessage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    message_tool_context_api_sessions__session_id__messages__seq__tool_context_get: {
+        parameters: {
+            query?: {
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                seq: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserToolHistory"];
                 };
             };
             /** @description Validation Error */
@@ -9021,6 +10460,7 @@ export interface operations {
         parameters: {
             query?: {
                 after_seq?: number | null;
+                audit_through_seq?: number | null;
                 view?: "full" | "browser";
                 limit?: number;
                 token?: string | null;
@@ -13879,6 +15319,7 @@ export interface operations {
                 cwd?: string | null;
                 model?: string | null;
                 refresh?: boolean;
+                preview?: string | null;
                 token?: string | null;
             };
             header?: never;

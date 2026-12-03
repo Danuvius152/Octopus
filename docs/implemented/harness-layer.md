@@ -123,14 +123,13 @@ exit or cleanup proof retains the blocker and causes shutdown to report failure.
 Installation quiesce closes admission synchronously; shutdown joins the original
 retirement futures. Reopening cannot discard unresolved resources.
 
-`RunDriver` owns protocol state, without owning a process, lease or product
-outcome. `ArgvDriver` supplies Codex exec's initial EOF; `ClaudeDriver` encodes
-stream-JSON inputs and gives every opening or steering frame a unique UUID.
-`AppServerDriver` owns ordinary Codex RPC preparation, exact history, single-root
-correlation and protocol evidence, without product settlement authority.
-The shared run checks authority immediately before spawn and business writes,
-and owns readers, backpressure, process groups and retirement. Moving wire
-operations into drivers does not add a second resource owner or settlement path.
+`RunDriver` owns protocol state. The profile selects a Driver for each recipe.
+Codex exec and Claude construct their stream parsers in their Drivers. Codex
+App Server, online history management and Antigravity each receive RPC frames
+through their own Drivers. `DriverHost` exposes scoped input, control and
+recording operations. The shared run checks authority immediately before spawn
+and business writes, and owns readers, backpressure, process groups and
+retirement. The session Owner decides and commits the product outcome.
 
 For pending [fork replay](session-rewind.md#history-replay-and-first-turn-state),
 the original run records possible delivery before business I/O and asks its
@@ -141,12 +140,16 @@ before delivering its terminal and uses that run's lease and deadline at the
 proof commit boundary. A definitely
 unsent retirement preserves replay. Missing saved-history proof after possible
 delivery stays uncertain. Claude supplies its own session/opening-UUID/storage
-observation and keeps stream-JSON, held processes and spill handling; it does not
-enable the Codex `native_input_evidence` state machine for this purpose.
+observation and keeps stream-JSON, held processes and spill handling.
+Cold continuation reads the committed history ID and any required input safety
+evidence from the same database snapshot after the preceding writer retires.
+Ticket handoff receipts and file-path disclosure read their own saved evidence
+according to the recorded format.
 
 `can_observe_context` and `can_compact` are independent profile declarations.
-Ordinary Codex and Claude declare both; exec leaves and one-shot calls do not gain
-compact capability from a backend name. `HarnessRun.start_compact` requires exact
+Ordinary Codex and Claude declare both. Antigravity declares compaction and
+checks the current session's command advertisement before writing. Exec leaves
+and one-shot calls use their own profiles. `HarnessRun.start_compact` requires exact
 resumable history, reusing preparation, authorization, readers and retirement.
 Unsupported drivers refuse it. Compact skips message/attachment/Wiki/replay and
 automatic continuation paths. Driver history effects remain distinct from the
@@ -157,6 +160,10 @@ revokes its run lease and Wiki binding. It leaves the original proof readers and
 resources owned. Starting retirement reuses that closure before starting the
 original cleanup task. Stop can therefore close admission before storage waits
 without losing late native input proof; closure alone is not an exit proof.
+An unambiguous ACP prompt response starts saving acceptance when it matches the
+original input. The Owner still selects the execution result. If the original
+retirement fails, Harness freezes observations and gives an already registered
+acceptance write a bounded join before transferring the failed resource.
 Claude's `retains_retirement_output` is independent of multiplexed RPC support.
 For a possibly sent input, collection remains owned until the original consumer
 finishes the ordered prefix, including context observations and terminal/EOF
@@ -164,8 +171,15 @@ closure. Parser EOF alone cannot release this obligation. Admission closure
 captures it once through retirement; an unstarted spawn or fully consumed held
 stream has no such prefix. The original Owner commits finite late context facts
 under their captured request/attempt, even after its reusable-host pointer is
-detached. Generic JSONL process fixtures do not inherit native history evidence
-merely by borrowing its parser.
+detached. Successful retirement and consumption of both accepted prefixes
+(the active stream and the observation mailbox) are required to interrupt
+remaining legacy task cards. Native completion stays on the original card.
+Separate mailbox quotas reserve space for task updates, tool results, task
+endings and an original-attempt truncation notice. One legal bounded native
+record can occupy an empty quota on its own. Truncation leaves the active
+request's input, result and recording integrity unaffected.
+Generic JSONL process fixtures do not inherit native history evidence merely by
+borrowing its parser.
 The [execution contract](input-reliability.md#原请求完成与失败交接) owns settlement
 and cancellation timing.
 
@@ -174,6 +188,37 @@ this permits a new continuation input, not replay or exactly-once effects.
 `new_driver` selects protocol operations instead of a shared stdin enum. Owner dispatch, API
 capabilities and `HarnessRun.steer()` consume the explicit steering declaration;
 held-process policy consumes reuse. Tool allow/deny support remains independent.
+The Driver binds the first tagged Claude `init` to the possible stdin write of
+its opening UUID, then matches later labels within that native session. It
+routes each tool result block using the block's own tool association. It retains
+recent root result UUIDs for the lifetime of their held connection, within a
+fixed limit. That includes root frames seen while held or waiting for the next
+write, so their replay cannot end the next input. Assistant and preview frame
+UUIDs have separate bounded windows within their native session on that
+connection. First-seen unlabelled frames and distinct frames with the same
+message ID retain their stream semantics. A native task run ID identifies
+its observations across reuse of short task and tool aliases. A later run ID
+can complete the already established task card. Conflicting tool results can be
+saved through the original connection from held idle through the next write.
+These records do not carry attempt identity or count as live activity.
+
+Host timestamps a validated attempt end before publication. The Owner
+checks the actual write and collection completion times against the overall
+deadline and the finite collection deadline. A history proof scans at most
+the final 96 MiB of the captured regular JSONL file. It still needs an exact
+session, opening UUID and saved message match. The Run signals a cancelled
+scan to stop between reads and joins the original worker during retirement.
+When EOF or Stop occurs without a root result, an exhausted scan leaves
+installation unknown and retirement confirms the worker's actual exit.
+
+The Owner saves current output and the terminal while an older observation
+waits for publication. Its notification queue retains storage order with
+captured late observations, including observations pending after the original
+request finishes. Execution retirement can be confirmed before notification
+delivery. If the 256-frame or 8 MiB deferred stream budget is exhausted,
+the original receipt reports failed notification delivery and the committed
+reply remains readable. A single legal large frame can occupy an empty budget.
+
 The ordinary Codex App Server profile declares steering/continuation true and
 reuse false: it steers its captured active root and creates a fresh host for
 an evidence-qualified later attempt after the original writer retires. The Owner
@@ -248,11 +293,46 @@ Antigravity ACP reserves the original RPC and native session identity in
 SQLite before the locked prompt write. If cancellation or a final check
 prevents that write, the original writer records local rejection for a committed
 reservation. An existing `not_sent` record already establishes that the input
-was unsent. These records keep later MCP admission based on the actual history.
+was unsent. During retirement, the run captures original HTTP dispatch,
+correlated managed tool receipts, and unsettled native observations. The
+Owner uses the original terminal transaction to save this evidence after exit
+is proven. The [history recovery assessment](input-reliability.md#antigravity-history-recovery)
+uses the original submission and terminal for the next admission.
+Domain wrappers report a pre-write rejection or an unconfirmed effect inside
+the original HTTP call. Connector write failures and lost local write responses
+can leave an effect unknown even when the SDK returns a result. Managed launch
+receipts still require their original ACP observation.
 Control requests that require active execution authority, including configuration
 writes and fork history verification, recheck it under the original connection's
 write lock after any lock wait. They do not record an input submission. Protocol
 replies and retirement frames can still use that connection during cleanup.
+
+For an ordinary Antigravity run, a matched root response becomes a completion
+candidate after the original input group settles at the protocol boundary. The
+Session Owner checks the saved output prefix, original questions and deadline.
+The Harness rechecks buffered complete frames and registered replies before
+closing admission. A daemon recipe keeps its own completion boundary. A private
+close and load for installation proof starts after Owner approval and uses the
+original live control and commit checks. The close write marks the original
+subtree for terminal replies before the peer can acknowledge it. The finite
+root tail can update saved tools, communication and progress after answer
+selection. Incoming root text is bound to its answer group before streaming
+redaction. The same matcher spans the answer boundary and the finite tail.
+A clean stdout EOF can resolve text already held at the answer boundary even
+with no close capability. The matcher checks all observed text for credentials
+that cross this boundary. Additional ambiguous text in an incomplete tail stays
+masked. At the collection cutoff the Harness saves the rest of its parsed
+batch, then the driver's bounded redacted suffix, before closing child cards
+or reporting a failure.
+
+When ACP business admission closes, the original write lock selects each
+required RPC's final protocol action. A response already at the write point
+keeps that action. The terminal's versioned response facts bind the local
+choice, actual action and pipe evidence to the original attempt and connection.
+Prior attempts keep their own scope. History, typed import and storage
+verification validate the relationship between disposition and write evidence.
+The same retirement deadline bounds reply and close traffic.
+A parent close uses the capability advertised on that conversation connection.
 
 For multiplexed App Server I/O, stdout never waits for display capacity or an
 input-proof database commit. `RunDriver.receive` synchronously separates responses,
@@ -263,7 +343,7 @@ business frames. Native question replies use that lock's final eligibility
 check, after all prior awaits; see [question ownership](codex-backend.md#native-question-control).
 
 The native event handoff uses one deque with a 256-event / 1 MiB serialized
-payload budget. Streaming ASCII JSON accounting includes every final event field,
+payload allowance for root and general observations. Streaming ASCII JSON accounting includes every final event field,
 including content and any retained raw data. Identity normalization precedes
 admission; queued fields do not change, and reclamation/dequeue subtract the
 original charged size. This is a payload budget rather than an RSS bound.
@@ -278,13 +358,94 @@ oversized necessary event may still occupy an empty queue under the native line
 limit; further necessary events cannot expand the budget indefinitely. Complete
 text/final, tools, questions, control and structured receipts are necessary.
 
+The ACP driver admits up to 32 work cards per run using the serialized shapes
+of their required observations. When presentation reaches that allowance, the
+driver retains the control association and reports a coverage gap. Confirmed
+foreground transitions and valid nonempty text count as live progress for an
+associated child. The bounded tool identity index retains each call's first
+source, execution status, output changes and new verified file paths by original
+session and call ID. File-path activity requires a stable tool kind, agreement
+between path declarations in the update and the original directory check.
+Tool session references and output annotations stay in the display patch.
+Session-directed messages track nonempty body evidence by transcript and
+message ID. The bounded activity index stores typed content digests and
+keeps the first source. Valid new bodies and appends count as progress.
+Participant updates use only the separate detail budget. Clears and identical
+replacements leave the clock alone. Only a content block with the standard
+required fields and valid body can update the body digest or reset its
+redactor. Invalid content leaves both intact.
+Resume stages tool and message activity independently of optional detail.
+For root communications with missing body fragments, matching resume success
+masks any undecided staged suffix. Later appends stay out of the transcript
+until a valid whole-message replacement establishes that message's redaction
+context. If the bounded index of root message gaps overflows, this condition
+applies to all root communications. Empty ordinary text and empty text appends
+use no staging allowance. Loss during staging or projection updates coverage
+on the original card through a required observation. The accepted prefix stays
+available. Exhausted collection stops new optional details and labels for that
+child, including label changes arriving after a known staging gap and before
+resume succeeds. A clipped text frame marks coverage and leaves later frames
+eligible for collection. The activity index continues to recognize valid
+progress, including complete replacements, for its indexed messages. At
+retirement and at the private close before Rewind load, each child's text and
+communication streams use current coverage to decide whether to mask an
+undecided tail. Each stream's released records are charged to the original
+child before the next stream is closed. Admission retains only the contiguous
+prefix of each message, including during live delivery and resume. A rejected
+patch discards its queued dependent appends. Other messages retain their own
+prefix and tail. Compaction summary replacements and later chunks share a
+bounded matcher for the same native session and compaction ID. A replacement
+masks its undecided tail in the saved snapshot while the matcher retains its
+context. A missing fragment or a replacement with an invalid status pauses
+appends until the next valid replacement.
+Status and identity still publish when optional metadata exceeds the budget.
+The compaction matcher remains active across prompt settlement. It closes
+with the original observation stream, including the matching Rewind close
+before its private load. During ordinary retirement, a matched close response
+ends compaction admission. The reader's final delivery or the Harness prefix
+freeze drains queued output before the remaining summary tails.
+The private close records the
+original card's final coverage once. The old binding accepts no further
+observations until load is written, including when Stop cancels a pending load.
+After load is written, history remains private until a verified response.
+Omitted ordinary root text advances one bounded matcher in slices on either
+side of the resume response. On resume success the accepted prefix closes with a masked
+undecided tail. The continued matcher checks the pre-prompt suffix and remains
+in use when the first original prompt write restores root text collection.
+Matcher exhaustion reports a collection failure rather than losing its context.
+An original call with no prior projection can still supply its first complete
+snapshot under its original source. A child cancellation before the resume
+response captures the affected pending request handles. On matched success the Host applies
+cancellation only to those still eligible for their original write.
+Resume failure discards the staged facts and cancellation handles.
+Clearing the displayed state leaves a confirmed foreground execution pending
+until `idle` or retirement. A clean EOF with foreground work still pending
+preserves the matched root response and answer but reports incomplete
+collection. The affected work closes without a confirmed child outcome, and
+its undecided tail is masked. Closure preserves an established outcome and stop reason through
+unknown snapshots until a new foreground execution or connection binding. The
+handoff reserves separate capacity for coverage notices and for
+each anchor, its private close record, its last known open outcome and its
+current state. These required card records have a 96 KiB serialized limit.
+When the card reserve fills, it folds older pending open state snapshots and
+keeps the remaining observations in source order. Labels and other optional details use
+the driver's detail budget, including labels included in an anchor or changed
+after a rebind. The driver validates the required state before admitting labels
+from the same announcement. The handoff reserves their capacity separately. Optional work
+detail pressure leaves room for work states, root records and original protocol
+replies when the consumer is stalled.
+
 Antigravity ACP checks normalized frame size before holding observations
 behind undecided text. The driver stages at most 256 events and 1 MiB while
 recognizing credentials across frames. A complete `end_turn` resolves ordinary
 pending text in its original event. Interrupted or truncated output masks
 undecided text. The reader closes input and tool admission at stdout EOF before
 handing off final observations. Those observations retain their original context
-and pass the regular identity and size checks.
+and pass the regular identity and size checks. A collection deadline fixes the
+active parsed batch and safe decoder tail before the reader is cancelled.
+The same single-event size check applies to this prefix. The ordered consumer
+receives the prefix, card closures and the recording failure before the provider
+terminal, when present.
 
 Each multiplexed admission decision yields only after its queue/count changes
 are complete, including omitted previews, failed admission and the independent
@@ -302,15 +463,29 @@ ordinary command retention and omitted previews create no recording issue.
 Provider terminal facts remain separate. After confirmed retirement, stream
 delivery reconciles final helper observations from the same bounded projection;
 no extra output/completion ledger, replacement attempt or automatic rerun is
-created. Legacy Claude and Codex exec delivery retain their existing backpressure
-and raw consumers; Claude's held-process idle behavior is unchanged.
+created. Claude and Codex exec keep the ordered stream for active output. Claude
+offers observations tied to a previous attempt to the original session writer's
+bounded mailbox. The writer can save this prefix while publication is blocked,
+and Stop can retire the process independently. Unattributed legacy output
+retains the existing stream and idle handling.
 
 Question/control handoffs have their own finite count and byte limits. A blocked
 presentation publisher cannot hide original question admission or delay terminal
-closure. Run-owned control writes have a finite deadline and fail the original
-stream if they cannot complete; there is no cross-connection replay. Native
-collection identity remains after execution admission closes, until the original
-reader/proof cleanup ends. Raw pipe drain is not a saved complete-item prefix.
+closure. The Run checks the original connection and the applicable deadline
+under the write lock. Once a registered request is offered a required reply,
+loss of control scope at admission or before writing is recorded as a reply
+failure. Capacity rejection records the eligible reply as unwritten even when
+the overflow immediately revokes its scope. The first stream failure remains
+primary. Recording diagnostics count
+`native_response_failed_not_written` and `native_response_failed_may_have_written`
+alongside the total `native_response_failed`, even once location samples fill.
+At retirement the Run closes control admission and joins
+unfinished reply tasks before delivering the original terminal. A request
+resolved or revoked before writing can finish without a wire response. Local
+driver cancellation still runs when the wire-control deadline has expired.
+Native collection identity remains after execution admission closes, until the
+original reader/proof cleanup ends. Raw pipe drain is not a saved complete-item
+prefix.
 
 App Server root terminal leaves the product stream open for the same reader's
 bounded shutdown prefix. Execution authority closes immediately; original
@@ -356,8 +531,13 @@ even after a request driver ends; cancellation of the waiter leaves resource
 ownership intact. The [execution observation contract](input-reliability.md#原执行的观察)
 defines the receipt's request/attempt/work scope and consumer lifetime.
 
-Claude uses stream-JSON input and can retain a compatible, live process between
-turns. Ordinary Codex steers only its bound active root and retires its host
+Claude uses stream-JSON input. A clean root result lets its driver request that
+the Host retain a compatible, live process. The Owner applies the current
+request's deadline, Stop and configuration decisions. Reuse opens a new input
+scope and activity clock. Previously bound input UUIDs, messages and tasks
+remain observational for their original attempt. Late text stays readable in
+session history and is excluded from live and reopened request replies.
+Ordinary Codex steers only its bound active root and retires its host
 after that root. When a request needs a new host, the Owner waits for the
 preceding writer's successful retirement before reading the committed native
 resume identity. See [steering](inline-steering.md), [model settings](model-reasoning.md)
@@ -372,9 +552,9 @@ timestamp before starting retirement.
 
 Steer configuration compatibility reuses the same assembled spawn signature,
 including current connector selection, while retaining the active request's
-instructions. The ordinary Claude steering path still passes through the
-public run input operation, retaining its original delivery and cancellation
-boundary.
+instructions. The Claude driver registers each possibly written input UUID at
+the authorized stdin write. A successful drain supplies local delivery
+evidence. Native results and saved opening-input proof use their own evidence.
 
 Configuration saves and execution share transport/profile selection and driver
 rendering. Static validation checks the known payload without launching a CLI;
@@ -441,15 +621,60 @@ call，留下原 attempt 内有界的精确清理凭证并确认 consumed；shut
 等待这两个事实。公共退休边界也检查仍登记的 call，包含 Stop 和已选故障路径，
 不能提前确认 execution retired 或释放 App 槽位。
 
-精确清理凭证匹配原 scope、request/attempt、thread/turn 和真实 MCP callId，
-不能按工具名字推断。凭证不伪造 item.completed，本地清理和接纳不证明 provider
-消费。纯 ask 输入缺项的有限成功裁定归[Codex 完成合同](codex-backend.md#root-completion-and-selected-answer)，
+精确清理凭证匹配原 scope 和 request/attempt。Codex Driver 在原调用注册时把
+原生 metadata 关联到当时的根 thread/turn 与确切工具项，再把原请求的缺项诊断
+投影到同一身份。Owner 凭已结算的题目、已释放的 waiter 和已退休的 runner 核验
+本地清理，provider 消费仍为未知。纯 ask 输入缺项的有限成功条件见
+[Codex 完成合同](codex-backend.md#root-completion-and-selected-answer)。
 领域消费者继续核验自己的产物、发布或父子交接凭证。
 
 结构化 GET 兼容提供原已保存 resolution 和可读文本；普通 GET 的关闭 404 语义
 保留。单次 408、一个 poll 取消或浏览器断线不取消原工具调用。未知 qid、认证
 失败、不可达或无效响应仍为工具错误；只有准确原记录的已保存结算可证明关闭。
 本地接纳回答、模型实际收到回答和本地资源退出保持不同事实。
+
+### Antigravity 的长 ask
+
+`OCTOPUS_ANTIGRAVITY_MCP_BWRAP_BINARY` 由安装选择。默认使用标准 ACP MCP
+描述。启用原生 ask 配方需要支持 `--tmp-overlay` 的 bubblewrap、可用的
+Linux 挂载命名空间，以及已完成原生配置迁移的服务账号。`~/.gemini/config`
+须有原生 AGY 创建的 `.migrated` 标记，`mcp_config.json` 可以缺失。若尚未迁移，
+先以服务账号用 AGY 默认入口完成原配置迁移，再启用私有配方。准备阶段读取并
+核验原 MCP 设置，检查进程由原 Harness 跟踪。
+启动等待者用尽两秒短进程清理预算后，原 Run
+在既有八秒退休预算内继续接收同一退出证明。仍未确认时按资源退休失败处理。
+提交子进程前重新核验授权和物理工作目录。该子进程在原进程组内复查路径和所读
+配置，复制已核验的 AGY 可执行文件到 Run 的私有目录，并在复制前后核对源版本。
+Run 同步检查准入、版本与期限后放行，子进程将副本只读挂载到原可执行路径。
+AGY 以 `--gemini-dir` 选择原 Run 的私有 Gemini 目录。写时复制挂载限于该目录
+的 `config/`。已有的用户说明、插件、技能、安装标识与旧版历史迁移目录仍通过原路径访问。
+`--app-data-dir` 显式指回原生应用状态目录，HOME 和物理工作目录沿用原值。
+子进程在挂载视图内验证
+私有 Gemini 目录的实际 MCP 配置后才启动 ACP。
+准备、复制和启动确认共享 15 秒和原整体期限中先到的边界。私有目录需要能容纳
+所选 AGY 可执行文件的副本，随原 Run 资源收回。
+AGY 在本 Run 的挂载视图读取合并后的 `mcp_config.json`，原有其他
+全局 MCP 条目保留。配置内相对软链接随视图移动，指向原配置内部的绝对链接
+映射到私有视图。启动准备逐段检查配置内路径，跟随中间软链接处理 `..`。
+路径首次越出配置目录后，从原宿主位置查找剩余部分，宿主别名仍按访问时的
+目标解析。配置视图中的普通文件写入留在该视图。登录、会话
+历史和物理工作目录使用原路径。Run 完成实际进程组退休后清除私有设置。
+
+原生配方通过原 Run bearer 和输入令牌使用同一个已挂载的 Octopus ask。逻辑
+工具清单保留 `ask`，已迁入的条目从 ACP `mcpServers` 移除。有限人工期限和
+原请求 overall 采用较近的已启用截止，加公共 60 秒答复余量，同时至少保留
+300 秒原生连接预算。整体截止和人工期限仍由原 Owner 结算。
+
+两项期限均关闭时，AGY 原生 `timeoutSeconds: -1` 配合 Run 内的 stdio 转发器。
+转发器把原 RPC 发给已挂载的 ask，限制 HTTP 响应头、初始化应答和工具发现应答
+的等待。工具流建立后沿同一 RPC 等待原答复。工具流在原 RPC 取得终态前
+断开时，转发器结束原连接。私有转发器标记该 POST 使用断线收尾约定，服务端在
+核验原 Run 和 HTTP session 后，只通知该 POST 对应的原调用。原 Owner 持久结算
+并等待原 waiter 和 runner 退出。同一 HTTP session 的其他 RPC 和普通 MCP
+客户端继续使用标准断线行为。转发器的 DELETE 回收 HTTP session。Stop、连接退出
+和服务重启同样关闭原题并回收资源。
+浏览器断线和一次 REST 长轮询的 408 不修改原题期限。
+[AGY MCP 配置与期限](https://antigravity.google/docs/mcp?tab=cli#mcp-server-timeouts)
 
 ## One-shot, login and transcripts
 
@@ -524,6 +749,14 @@ duplicate sequences. Each export page checks the current account/session binding
 in the same short SQLite transaction as its read, for live and archived sessions.
 Missing and foreign sessions both return 404.
 
+An exported terminal includes its saved `terminal_request_id`. The typed
+product import uses that ID and the original sequences to restore saved
+references. A restored Compact result retains its historical outcome and
+request identity. Import validates the outcome and creates a history record
+without any native acceptance proof, client submission, or execution rights.
+The locally reconstructed native file follows its provider's
+transcript capabilities. [Session history import](input-reliability.md#session-history-import)
+
 Complete means the actual saved record. Both exports preserve command
 `tool_input.output_capture`, content and provenance; a `head_tail` record does not
 contain an archived middle to restore. Older records without capture keep their
@@ -538,7 +771,8 @@ and the oldest page. Later requests echo this `snapshot` as JSON and advance
 the last returned record, including seq zero, rather than the extra row used to
 detect another page. A page defaults to 200 records and accepts at most 500.
 New appends and reserved low sequences committed later are outside the captured
-membership. No transaction or persistent export task spans HTTP requests; this
+membership, including their use as evidence for a retained versioned runtime
+record. No transaction or persistent export task spans HTTP requests; this
 is a fixed-member read, not a full byte snapshot across those requests.
 
 `octopus pull` uses this endpoint and the captured backend's existing codec,

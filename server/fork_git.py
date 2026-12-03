@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import weakref
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -126,11 +126,13 @@ class Worktree:
         except WorktreeChanged:
             return False
 
-    def require_open_directory(self, fd: int) -> None:
+    def require_open_directory(self, fd: int) -> tuple[tuple[DirectoryIdentity, ...], int | None]:
+        """Verify the repository and return the observed ancestry and Git root depth."""
         ancestry, git_root, repository = _worktree_ancestry(fd)
         identity = ancestry[git_root or 0]
         if identity != self.identity or repository != self.repository:
             raise WorktreeChanged("The opened directory is outside the reserved Git worktree")
+        return ancestry, git_root
 
     def contains_retirement_root(self, original: Worktree) -> bool:
         return original.identity in self.ancestors if original.identity is not None else original.key == self.key
@@ -138,6 +140,9 @@ class Worktree:
 
 class WorktreeChanged(RuntimeError):
     pass
+
+
+type GitWorktreeAuthorizer = Callable[[asyncio.Event | None], Awaitable[Worktree]]
 
 
 def matches_worktree(working_dir: str, identity: object, *, worktree: Worktree | None = None) -> bool:
@@ -528,6 +533,7 @@ class GitScope:
     db: Database | None
     session_id: str | None
     app_id: str | None = None
+    authorize_worktree: GitWorktreeAuthorizer | None = None
 
 
 _scope: ContextVar[GitScope | None] = ContextVar("fork_git_scope", default=None)
@@ -538,11 +544,12 @@ _worktree_locks: weakref.WeakValueDictionary[tuple[int, int] | Path, asyncio.Loc
 @contextmanager
 def git_scope(
     worktree: Worktree, db: Database | None, session_id: str | None, *, inherit: bool = False,
+    authorize_worktree: GitWorktreeAuthorizer | None = None,
 ) -> Iterator[None]:
     if inherit and _scope.get() is not None:
         yield
         return
-    token = _scope.set(GitScope(worktree, db, session_id))
+    token = _scope.set(GitScope(worktree, db, session_id, authorize_worktree=authorize_worktree))
     try:
         yield
     finally:
@@ -669,7 +676,8 @@ async def _collect_output(proc: subprocess.Popen[bytes], stopping: asyncio.Event
 
 
 async def _spawn_git(
-    args: tuple[str, ...], *, directory_fd: int, repository_env: dict[str, str] | None = None,
+    args: tuple[str, ...], *, directory_fd: int, scope: GitScope, stopping: asyncio.Event,
+    repository_env: dict[str, str] | None = None,
     executable: str = "git",
 ) -> subprocess.Popen[bytes]:
     # Popen hands back the process and its pipes together. Async pipe
@@ -679,6 +687,11 @@ async def _spawn_git(
         env.pop(key, None)
     if repository_env is not None:
         env.update(repository_env)
+    if scope.authorize_worktree is not None:
+        if stopping.is_set():
+            raise WorktreeChanged("Git was stopped before launch")
+        if await scope.authorize_worktree(stopping) != scope.worktree:
+            raise WorktreeChanged("The authorized Git worktree changed during anchor capture")
     return await asyncio.to_thread(
         subprocess.Popen, (executable, *args), cwd=_fd_path(directory_fd), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env,
@@ -686,7 +699,7 @@ async def _spawn_git(
 
 
 async def _read_git_configuration(
-    git_dir: Path, directory_fd: int, repository_env: dict[str, str], stopping: asyncio.Event,
+    git_dir: Path, directory_fd: int, repository_env: dict[str, str], stopping: asyncio.Event, scope: GitScope,
     *, include_hooks: bool,
 ) -> GitConfiguration | GitResult:
     installed = shutil.which("git")
@@ -710,7 +723,8 @@ async def _read_git_configuration(
         ):
             continue
         process = await _spawn_git(
-            args, directory_fd=directory_fd, repository_env=repository_env, executable=executable,
+            args, directory_fd=directory_fd, scope=scope, stopping=stopping,
+            repository_env=repository_env, executable=executable,
         )
         observed = await _retire_git_process(process, stopping)
         # Older Git does not advertise its shell path. Use the platform sh.
@@ -780,7 +794,7 @@ async def _execute_git(
                 executable = "git"
                 repository_env = {"GIT_COMMON_DIR": str(_fd_path(common_fd))}
                 if uses_filters or store or reftable:
-                    config = await _read_git_configuration(git_dir, fd, repository_env, stopping, include_hooks=not status)
+                    config = await _read_git_configuration(git_dir, fd, repository_env, stopping, scope, include_hooks=not status)
                     if isinstance(config, GitResult):
                         return config
                     _require_common_directory(git_fd, common_fd)
@@ -796,10 +810,11 @@ async def _execute_git(
                 if status:
                     args = ("--no-optional-locks", *args)
                 proc = await _spawn_git(
-                    args, directory_fd=fd, repository_env=repository_env, executable=executable,
+                    args, directory_fd=fd, scope=scope, stopping=stopping,
+                    repository_env=repository_env, executable=executable,
                 )
             elif args == _ROOT_LOOKUP:
-                proc = await _spawn_git(args, directory_fd=fd)
+                proc = await _spawn_git(args, directory_fd=fd, scope=scope, stopping=stopping)
             else:
                 raise WorktreeChanged("No Git repository was reserved for this command")
         except (WorktreeChanged, OSError, ValueError) as error:
@@ -809,7 +824,9 @@ async def _execute_git(
                     _remove_unused_stash_logs(repository_fds[1], created_logs)
                 except OSError:
                     diagnostic += "; cleanup of the prepared Git logs directory could not be confirmed"
-            return GitResult(None, "", diagnostic)
+            return GitResult(None, "", diagnostic, binding_failed=(
+                scope.authorize_worktree is not None and isinstance(error, WorktreeChanged)
+            ))
         result = await _retire_git_process(proc, stopping)
         if view is not None and (view / "callback-binding-failed").exists():
             return replace(result, binding_failed=True)

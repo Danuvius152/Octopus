@@ -100,7 +100,7 @@ original process. Restoring committed installation records preserves saved
 relationships and grants. Provider access and new writes are established on
 the target through the [Connector lifecycle](implemented/connectors.md#oauth-and-lifecycle).
 
-Current archives contain complete main format 16 and Wiki format 17. GitHub
+Current archives contain complete main and Wiki format 17. GitHub
 installations preserve their canonical numeric identity, display label, original
 installation ID, encrypted grant and Agent links through export/import. The
 importer rejects an older main marker before creating the target; it does not
@@ -147,13 +147,14 @@ leases, waiters, threads, writers or permission to replay an operation.
 | --- | --- | --- |
 | Agent context revisions | Preserve settings; rebuild each target `context_settings_revision` as 0. Exclude session `context_state`. | Preserve both fields and original binding/revision relationships. See [context storage](implemented/current-storage-format.md#complete-record-projections). |
 | Agent deletion responsibility | Preserve the pending Agent and its recorded private paths. | Keep the original row, remaining private directory and any retirement receipt together. An already absent directory can be settled by retry. See [Agent hard deletion](implemented/agent-refactor.md#creation-names-and-lifecycle). |
-| Compact payload and native effect evidence | Exclude with chats. | Preserve ACK/root evidence, Claude command UUID/local-command result/failure and maintenance effect/business status separately. Do not replay compaction. |
+| Compact payload and native effect evidence | Exclude with chats, including ACP compaction observations. | Preserve Codex ACK/root evidence, Claude command UUID and local-command disposition, and Antigravity's matched request return and ordered compaction patches. Restore their original message and native source associations. Maintenance effects, request outcomes and observation summaries retain their separate meanings. Restored compact records grant no replay authority. |
 | `messages.git_ignored_baseline` | Exclude with chats. | Retain raw nullable versioned JSON with original message, HEAD and clean observation. Missing evidence stays missing; restoration grants no file-revert permission. See [safe rewind](implemented/session-rewind.md). |
-| Structured Question resolution | Exclude with chats. | Retain original form, question, source, answer and close-reason associations. Legacy text cannot reconstruct missing structure/provenance. |
+| Structured Question resolution | Exclude with chats. | Retain original form, question, source, answer and close-reason associations, including ACP schema, typed choice and separate reply evidence. Verification checks a retained ACP choice against its original schema when present. A restored transcript has no active native reply authority. |
 | Original-work interaction policy | Exclude chat/execution and schedule context; retain existing Wiki ledger facts. | Preserve human/unattended policy, question wait mode/answer target/MCP call and `needs_input` closure with their records. Missing legacy policy stays unknown. Do not resume fires or missing-decision work. |
-| Delegation round and return processing | Exclude with chats. | Preserve the formal review's ticket binding, outstanding child `work_id` references, successful candidate request, submissions, carriers and terminals. The latest request does not prove return consumption or seal an unfinished round. Derived credential/grant comparison evidence is not a persistent revision resource. |
+| Delegation round and return processing | Exclude with chats, including admission evidence on the original parent input and caller evidence on accepted child inputs. | Preserve the formal review's ticket binding, outstanding child `work_id` references, successful candidate request, submissions, carriers and terminals. Retain original parent admission evidence after child deletion and verify it against any surviving child input and same-round caller evidence, including conflicts preserved on the original child input when a follow-up replaces its snapshot. See [delegation storage](implemented/current-storage-format.md#json-facts-and-unknown-values). The latest request does not prove return consumption or seal an unfinished round. Derived credential/grant comparison evidence is not a persistent revision resource. |
 | Device-login staging and publication | Exclude model subscription authorization; completed credential metadata follows the existing account rules. | Staging, reservations, commit/cleanup tasks and deletion proofs are process-local. Require retired writers and matching DB/provider-home files. Uncommitted staging or uncertain cross-file/DB publication cannot restore a login. See [credential publication](implemented/harness-credential-reauth.md#codex-device-operation-ownership). |
-| Native child messages and result references | Exclude with chats. | Retain original request/attempt/thread/turn/item/question and seq associations, `native_subagent`, `native_status` and `final_answer` references. Invalid references cannot borrow another session's text. Restore does not revive reply eligibility or the card cache. |
+| Native work messages and result references | Exclude with chats. | Retain original request, attempt, provider and seq associations, work observations, command audit references, tool patches, final answer references and versioned ACP reply evidence in the original message rows. Full inspection checks ownership, references and reply dispositions before restore. Reply eligibility and the card cache are live resources. See [current storage format](implemented/current-storage-format.md#json-facts-and-unknown-values). |
+| Antigravity resume exit evidence | Exclude `tool_input.acp_resume_exit` and its original submission with chat history. | Retain the original terminal, its attempt context, the bound submissions and matching native history. Use the original execution to find the opening and its steers before verifying the saved write list and tail. A retirement observation can survive an incomplete input recording. A copied transcript can retain the exit without its original inputs. The installed native history still needs matching original input evidence for tool authorization. See [Antigravity history recovery](implemented/input-reliability.md#antigravity-history-recovery). |
 | Native tool/image metadata | Exclude message metadata with chats; ordinary files follow included-root rules. | Retain `tool_input.native_item` status/failure/hook/image metadata and actual referenced image files. Inline image bytes are not stored; ID/hash/size cannot reconstruct an image. `savedPath` has no historical snapshot guarantee. See [native images](implemented/codex-backend.md#native-generated-images). |
 | Antigravity file progress | Exclude `tool_progress` with chats. Ordinary files follow included-root rules. | Verify that the saved progress rows retain their tool, request and attempt identities and observed paths alongside the original tool calls. Restored progress supplies rewind disclosure only. See [ACP file evidence](implemented/session-rewind.md#the-one-revert-we-offer-file-edits-via-git). |
 | App Server input evidence | Exclude `client_submissions` with chats. | Preserve original input/attempt/RPC/thread/turn associations and matching provider history. Unknown acceptance and preparation changes stay unknown; saved terminals do not establish consumption. Missing native history remains a resume failure. |
@@ -353,6 +354,29 @@ prompt, execute a pending intent or reopen a previous process. Antigravity
 resume depends on the target host's existing matching native history. If the
 host cannot open the saved session ID, Octopus reports the resume error before
 sending business input.
+
+Before a main format cutover, retain the verified cold inventory with the
+original compatible release. Keep the source revision, locked dependencies and
+served assets needed to reconstruct that release after the old checkout is
+retired. Supply the detached original main database from that inventory to the
+finite converter. Resolve the actual Antigravity `.gemini` path and preserve its
+binding when saved Antigravity sessions depend on it. A publication plan for
+external writers records the affected roots, retired process identities and
+the launch controls that keep those writers stopped through backup, conversion
+and candidate admission. Bind managed writers to the units that actually
+control their processes. Sources with independent writers require a verified
+read-only filesystem during those phases. Use the original service's
+retirement for its private account workspaces and inventory shared copies
+against their actual external writers. Derive an application's durable data
+and access links from its saved code address.
+
+Verify archived Wiki ledgers with their saved WAL and registration. Use the
+[publication boundary](implemented/current-storage-format.md#publication-boundary)
+for conversion, startup and resuming an interrupted publication. Recheck the
+paired archive and compatible release immediately before retiring the original
+checkout. On an isolated restore with the reconstructed release, check history,
+message detail, provider artifacts and account configuration before relying on
+the backup for rollback.
 
 ### Resolve target bindings and restore
 

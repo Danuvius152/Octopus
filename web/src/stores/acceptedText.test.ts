@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { observeAcceptedText, useSessionStore } from "./sessionStore";
 import { applyTranscript } from "../lib/transcript";
-import { nativeItemKey } from "../lib/nativeOutput";
+import { nativeChatMessages, nativeItemKey } from "../lib/nativeOutput";
+import type { RuntimeMetadata } from "../api";
 
 const releases: (() => void)[] = [];
 beforeEach(() => useSessionStore.setState(useSessionStore.getInitialState(), true));
@@ -31,6 +32,26 @@ it("notifies only newly accepted nonempty assistant text, independently from sna
   store.addMessage("text", { role: "assistant", type: "text", seq: 5, content: "New completed text" });
   expect(received).toHaveBeenCalledTimes(2);
   expect(received.mock.calls).toEqual([[], []]);
+});
+
+it("replaces the old-format root preview with a versioned body while keeping child text in its own card", () => {
+  const store = useSessionStore.getState();
+  const scope = { request_id: "request", attempt_id: "attempt" };
+  const native = { thread_id: "root", root_thread_id: "root", turn_id: "turn", root_turn_id: "turn", item_id: "answer" };
+  const rootPreview = { ...scope, native };
+  const child = { ...scope, native: { ...native, thread_id: "child", turn_id: "child-turn" } };
+  const rootBody: RuntimeMetadata = { ...scope, record: {
+    version: 1, source: { ...native, kind: "codex", phase: "final_answer" }, text_purpose: "final_answer",
+  } };
+  store.setActiveAttempt("text", scope);
+  store.appendStreamingText("text", "Root preview", rootPreview);
+  store.appendStreamingText("text", "Child preview", child);
+  store.addMessage("text", { role: "assistant", type: "text", seq: 1, content: "Root answer", runtime_metadata: rootBody });
+  expect(Object.keys(useSessionStore.getState().streamingItems.text)).toEqual([nativeItemKey(child)]);
+  store.addMessage("text", { role: "assistant", type: "text", seq: 2, content: "Child answer", runtime_metadata: child });
+  const rows = nativeChatMessages(useSessionStore.getState().messages.text);
+  expect(rows.filter((row) => row.type === "text").map((row) => row.content)).toEqual(["Root answer"]);
+  expect(rows.some((row) => row.type === "native_subagent" && row.tool_input?.native_thread_id === "child")).toBe(true);
 });
 
 it.each(["root", "native"])("notifies each accepted %s delta after truncation without publishing or encoding", (kind) => {

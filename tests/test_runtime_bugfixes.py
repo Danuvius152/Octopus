@@ -711,12 +711,12 @@ async def test_captured_web_lifecycle_prevents_idle_but_replays_and_silence_do_n
             super().__init__()
             self.started = asyncio.Event()
 
-        def bind_activity(self, callback):
+        def bind_activity(self, callback, *, on_end=None):
             def observe(timestamp):
                 validated.append(timestamp)
                 callback(timestamp)
 
-            return observed.bind_activity(observe)
+            return observed.bind_activity(observe, on_end=on_end)
 
         def unbind_activity(self, token):
             observed.unbind_activity(token)

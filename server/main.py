@@ -67,6 +67,7 @@ from .routers import delegations as delegations_router
 from .routers import monitor as monitor_router
 from .routers import research as research_router
 from .routers import wiki as wiki_router
+from .runtime_record_reads import RuntimeRecordError
 from .scheduler import ScheduleRegistrationError, ScheduleRunner
 from .service_health import ServiceHealth
 from .service_installation import InstallationOwner, read_service_profile
@@ -109,6 +110,7 @@ async def lifespan(app: FastAPI):
         from .wiki.registry import registry as wiki_registry
         wiki_registry.bind_health(service_health)
         try:
+            installation.confirm_publication_start()
             await db.inspect()
             await asyncio.to_thread(require_account_installation, settings)
             master_key()
@@ -169,8 +171,8 @@ async def lifespan(app: FastAPI):
         # Applications (applications.md). Subscribes to the session broadcast bus
         # so a build session's turns drive each application's building/ready/failed
         # status.
-        started.add("applications")
         application_manager.bind(session_mgr=session_manager, db=db)
+        started.add("applications")
         from .wiki.jobs import worker as wiki_worker
         # Pick up icons for applications that already exist. Discovery otherwise
         # only runs after a build, so an app that already ships a logo would keep
@@ -368,6 +370,8 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
         await attempt("Wiki application writers", shutdown_wiki_app_writers(), writer=True)
     if not writer_failures and "wiki_registry" in started:
         await attempt("Wiki registry", wiki_registry.stop(), writer=True)
+    if not writer_failures and "applications" in started:
+        await attempt("application build recording", application_manager.confirm_shutdown_projections(), writer=True)
     if writer_failures:
         names = ", ".join(name for name, _ in failures)
         logger.error("Service shutdown cleanup unconfirmed: %s; database kept open", names)
@@ -412,6 +416,12 @@ class _HTTPCompression(GZipMiddleware):
 
 app = FastAPI(title="Octopus", version="0.1.0", lifespan=lifespan)
 app.add_middleware(_HTTPCompression, minimum_size=1024, compresslevel=5)
+
+
+@app.exception_handler(RuntimeRecordError)
+async def _invalid_runtime_record(_request: Request, exc: RuntimeRecordError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": {"code": str(exc)}},
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @app.exception_handler(files.FileReadHTTPError)

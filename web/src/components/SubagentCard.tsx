@@ -7,10 +7,11 @@ import {
   IconAlertTriangle,
   IconPlayerStop,
   IconHelpCircle,
+  IconTerminal2,
   IconUsersGroup,
 } from "@tabler/icons-react";
 
-import { useSessionStore, type Message, type SubagentRun } from "../stores/sessionStore";
+import { useSessionStore, type Message, type StreamingItem, type SubagentRun } from "../stores/sessionStore";
 import { nativeAnswer, nativeCardState, nativeDetailAnchor, nativeWorkKey, nativeWorkPreviews } from "../lib/nativeOutput";
 import { NativeSubagentDetails } from "./NativeSubagentDetails";
 import { TranscriptOutputLayout, collapsedHelperAnswerClass, helperAnswerCardWidthClass, legacyHelperWork } from "./chatOutputVisibility";
@@ -18,18 +19,18 @@ import { useStreamingTextNode } from "../hooks/useStreamingTextNode";
 
 const EMPTY_MESSAGES: Message[] = [];
 
-export function NativeSubagentCard({ sessionId, cardId }: { sessionId: string; cardId: string }) {
+export function NativeSubagentCard({ sessionId, cardId, owner }: { sessionId: string; cardId: string; owner?: string }) {
   const messages = useSessionStore((s) => s.messages[sessionId] ?? EMPTY_MESSAGES);
   const snapshot = useSessionStore((s) => s.subagents[sessionId]?.[cardId]);
   // Saved facts own the collected body and its detail anchor. Live deltas
   // only compose the current preview.
-  const saved = useMemo(() => nativeCardState(messages, cardId, snapshot), [messages, cardId, snapshot]);
+  const saved = useMemo(() => nativeCardState(messages, cardId, snapshot, owner), [messages, cardId, snapshot, owner]);
   const anchorSeq = useMemo(() => saved ? nativeDetailAnchor(messages, saved) : undefined, [messages, saved]);
   const work = saved && nativeWorkKey(saved.runtime_metadata, saved.native_thread_id, saved.native_turn_id);
   const streaming = useSessionStore(useShallow((s) => nativeWorkPreviews(s.streamingItems[sessionId], work)));
   const answer = useMemo(() => saved && nativeAnswer(saved, streaming, messages), [messages, saved, streaming]);
   return <SubagentCard key={JSON.stringify([sessionId, work ?? cardId])}
-    sessionId={sessionId} observedRun={saved} answer={answer} detailAnchor={anchorSeq} />;
+    sessionId={sessionId} observedRun={saved} answer={answer} detailAnchor={anchorSeq} streaming={streaming} />;
 }
 
 type HelperAnswer = ReturnType<typeof nativeAnswer>;
@@ -115,12 +116,14 @@ export function SubagentCard({
   observedRun,
   answer: observedAnswer,
   detailAnchor,
+  streaming,
 }: {
   sessionId: string;
   toolCallId?: string | null;
   observedRun?: SubagentRun;
   answer?: HelperAnswer;
   detailAnchor?: number;
+  streaming?: Record<string, StreamingItem>;
 }) {
   const cached = useSessionStore((s) =>
     toolCallId ? s.subagents[sessionId]?.[toolCallId] : undefined
@@ -135,6 +138,8 @@ export function SubagentCard({
   const owner = useMemo(() => ({ account, sessionId, toolCallId, work, reference }), [account, sessionId, toolCallId, work, reference]);
   const [openOwner, setOpenOwner] = useState<object | null>(null);
   const open = openOwner === owner;
+  const hasChildHistory = Boolean(run?.native_thread_id || run?.runtime_metadata?.record?.work);
+  const showMissingAcpHistory = !hasChildHistory && observedRun?.acp_subagent_invocation === true;
   const onOutputLayout = useContext(TranscriptOutputLayout);
   const answer = useMemo(() => observedAnswer ?? (run && nativeAnswer(run, undefined)), [observedAnswer, run]);
   const answerText = answer?.text;
@@ -148,6 +153,9 @@ export function SubagentCard({
   const failed = run.status === "failed";
   const completed = run.status === "completed";
   const unknown = run.status === "unknown";
+  const command = run.runtime_metadata?.record?.work?.kind === "command";
+  const observation = run.runtime_metadata?.record?.observation;
+  const exitCode = observation?.exit_code;
   const stopReason = run.stop_reason ? stopReasons[run.stop_reason] : undefined;
   const steps = run.steps ?? [];
   const meta = [
@@ -185,13 +193,17 @@ export function SubagentCard({
         ) : (
           <IconPlayerStop size={14} className="shrink-0 text-gray-700" />
         )}
-        <IconUsersGroup size={13} className="shrink-0 text-gray-700" />
+        {command ? <IconTerminal2 size={13} className="shrink-0 text-gray-700" /> :
+          <IconUsersGroup size={13} className="shrink-0 text-gray-700" />}
         <span className="subagent-name shrink-0 font-semibold text-gray-900">
           {run.name || (run.native_thread_id ? `agent ${run.native_thread_id.slice(0, 8)}` : "sub-agent")}
         </span>
+        {command && run.description && <code className="truncate text-gray-700" title={run.description}>
+          {run.description}
+        </code>}
         {/* What it is doing right now — the reason this card exists. */}
         <span className="subagent-description truncate text-gray-700">
-          {running
+          {command ? (exitCode != null ? `Exit code ${exitCode}` : "Result unknown") : running
             ? run.description || "working"
             : failed
               ? "failed"
@@ -212,6 +224,9 @@ export function SubagentCard({
       </button>
 
       {run.native_turn_id && <p className="mt-1 font-mono text-[10px] text-gray-600">Turn {run.native_turn_id.slice(0, 8)}</p>}
+      {command && observation?.observation_status === "closed" && unknown && <p className="mt-1 text-xs text-gray-700">
+        Command observation closed.
+      </p>}
 
       {stopReason && (
         <p className="subagent-stop-reason mt-1 text-[11.5px] text-gray-700">{stopReason}</p>
@@ -238,7 +253,7 @@ export function SubagentCard({
 
           {/* What it has actually been doing. One line per step, newest last
             * — the thing a spinner and a token count can't tell you. */}
-          {steps.length > 0 && (
+          {!command && steps.length > 0 && (
             <div>
               <Label>
                 {running ? `doing now · ${steps.length} steps` : `${steps.length} steps`}
@@ -271,7 +286,12 @@ export function SubagentCard({
               </p>
             </div>
           )}
-          {run.native_thread_id && <NativeSubagentDetails sessionId={sessionId} anchorSeq={detailAnchor} />}
+          {Object.entries(streaming ?? {}).filter(([, item]) => item.kind === "thinking").map(([key, item]) =>
+            <p key={key} className="whitespace-pre-wrap break-words text-xs" aria-label="Helper reasoning">{item.content}</p>)}
+          {hasChildHistory && <NativeSubagentDetails sessionId={sessionId} anchorSeq={detailAnchor} command={command} owner={work} />}
+          {showMissingAcpHistory && <p className="text-xs text-gray-700">
+            No saved ACP child session is linked to this invocation. Local transcript supplement is unavailable.
+          </p>}
         </div>
       )}
     </div>

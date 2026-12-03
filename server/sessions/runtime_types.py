@@ -7,12 +7,17 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..config import settings
 from ..context_models import ContextBinding
 from ..harness import Harness, HarnessCredential, HarnessEvent, HarnessRun
-from ..models import FinalAnswerRef, MessageContent, TurnOutcome
+from ..models import MessageContent, RuntimeMetadata, TurnOutcome
+from ..runtime_records import NativeResponseFact
 from ..session_operations import OperationKind
+from .native_commands import AcpCommandRecording
 
 if TYPE_CHECKING:
+    from ..harness.profile import RuntimeProfile
+    from ..harness.run import AttemptSeal
     from .mcp_questions import InputCleanup
     from .owner_questions import QuestionNotification
 
@@ -24,6 +29,7 @@ class _Settlement:
     attempt_id: str | None = None
     protocol_issues: dict[str, int] = field(default_factory=dict)
     protocol_locations: list[dict[str, Any]] = field(default_factory=list)
+    native_responses: dict[str, list[NativeResponseFact]] = field(default_factory=dict)
     started_at: float | None = None
     overall_limit: int = 0
     # Per-logical-turn retry budgets, also captured in the terminal outcome.
@@ -36,6 +42,7 @@ class _Settlement:
     stored: MessageContent | None = None
     seq: int | None = None
     event: dict[str, Any] | None = None
+    answer_promotions: dict[int, dict[str, Any]] = field(default_factory=dict)
     # Original notification resources can outlive the question attempt/record.
     question_prefix: tuple[QuestionNotification, ...] = ()
     interruption_cause: Literal["user", "shutdown"] | None = None
@@ -60,6 +67,90 @@ class _Settlement:
         return "(interrupted by user)", "interrupted"
 
 
+@dataclass(frozen=True)
+class IdlePolicy:
+    hard: int
+    soft: int | None
+    source: Literal["backend", "global", "profile", "default"]
+
+    @classmethod
+    def capture(cls, profile: RuntimeProfile) -> IdlePolicy:
+        overrides = settings.turn_idle_timeout_by_backend
+        source: Literal["backend", "global", "profile", "default"]
+        if profile.backend in overrides:
+            hard, source = overrides[profile.backend], "backend"
+        elif settings.turn_idle_timeout_seconds is not None:
+            hard, source = settings.turn_idle_timeout_seconds, "global"
+        elif profile.idle_timeout_seconds is not None:
+            hard, source = profile.idle_timeout_seconds, "profile"
+        else:
+            hard, source = 300, "default"
+        soft = profile.idle_warning_seconds
+        return cls(hard, soft if soft is not None and 0 < soft < hard else None, source)
+
+
+@dataclass
+class AttemptClock:
+    """The current attempt's validated activity and original question pauses."""
+
+    policy: IdlePolicy
+    baseline: float
+    last_progress: float | None = None
+    last_progress_scope: str | None = None
+    closure: AttemptSeal | None = None
+    timeout: tuple[str, int] | None = None
+    waiting_questions: set[str] = field(default_factory=set)
+    warned_baseline: float | None = None
+
+    @property
+    def closed_at(self) -> float | None:
+        return self.closure.at if self.closure is not None else None
+
+    @property
+    def idle_deadline(self) -> float | None:
+        if self.policy.hard > 0 and not self.waiting_questions:
+            return self.baseline + self.policy.hard
+        return None
+
+    def idle_expired_at(self, when: float) -> bool:
+        deadline = self.idle_deadline
+        return deadline is not None and when >= deadline
+
+    @property
+    def warning_deadline(self) -> float | None:
+        soft = self.policy.soft
+        if (soft is not None and self.closed_at is None and not self.waiting_questions
+                and self.warned_baseline != self.baseline):
+            return self.baseline + soft
+        return None
+
+    def advance(self, at: float | None, scope: str | None) -> bool:
+        now = time.monotonic()
+        at = now if at is None else at
+        if self.closed_at is not None or not self.baseline < at <= now or self.idle_expired_at(at):
+            return False
+        self.baseline = self.last_progress = at
+        self.last_progress_scope = scope
+        return True
+
+    def pause(self, question_id: str) -> bool:
+        if self.closed_at is not None or self.idle_expired_at(time.monotonic()):
+            return False
+        first = not self.waiting_questions
+        self.waiting_questions.add(question_id)
+        return first
+
+    def resume(self, question_id: str) -> None:
+        if self.closed_at is None and question_id in self.waiting_questions:
+            self.waiting_questions.remove(question_id)
+            if not self.waiting_questions:
+                self.baseline = time.monotonic()
+
+    def seal(self, closure: AttemptSeal) -> None:
+        if self.closure is None:
+            self.closure = closure
+
+
 @dataclass
 class _Attempt:
     """Owner-held evidence from one Harness invocation in a logical turn."""
@@ -71,12 +162,16 @@ class _Attempt:
     # True when the process was already holding this conversation, so the
     # prompt goes in as the next message rather than a fresh invocation.
     reused: bool
+    clock: AttemptClock
     attempt_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    attempt_metric_recorded: bool = False
     credential: HarnessCredential | None = None
     context_binding: ContextBinding | None = None
     context_observation_seq: int = 0
     result: HarnessEvent | None = None
-    final_answer: FinalAnswerRef | None = None
+    retired_answer_scope: HarnessEvent | None = None
+    answer_rows: dict[int, tuple[int, RuntimeMetadata]] = field(default_factory=dict)
+    acp_commands: AcpCommandRecording = field(default_factory=AcpCommandRecording)
     # Consumed by this original Owner only after the actual MCP runner exits.
     input_cleanup: list[InputCleanup] = field(default_factory=list)
     saw_tool_use: bool = False
@@ -96,31 +191,24 @@ class _Attempt:
     delta_buf: list[str] = field(default_factory=list)
     delta_metadata: dict[str, Any] | None = None
     delta_last_flush: float = 0.0
-    # Per-turn watchdog state (turn-safety.md §3): the watchdog stops a turn
-    # that goes silent (idle) or runs too long (overall) so it can never hang
-    # forever the way the deep-research wedge did.
-    watchdog: dict[str, Any] = field(
-        default_factory=lambda: {"last": time.monotonic(), "tripped": None}
-    )
-
-    def touch(self, timestamp: float | None = None) -> None:
-        """A late native observation cannot grant a fresh idle window."""
-        now = time.monotonic() if timestamp is None else timestamp
-        self.watchdog["last"] = max(self.watchdog["last"], now)
-
     @property
     def timeout(self) -> tuple[str, int] | None:
-        """`(reason, limit)` when the watchdog stopped this attempt."""
-        return self.watchdog["tripped"]
+        """The deadline selected by the watchdog or original close evidence."""
+        return self.clock.timeout
 
-    @property
-    def admission_closed_at(self) -> float | None:
-        return self.backend.admission_closed_at if getattr(self.backend, "captures_retirement_output", False) else None
-
-    def overall_expired_at_end(self, settlement: _Settlement, *, observed_at: float | None = None) -> bool:
-        closed_at = self.admission_closed_at
+    def timeout_at_end(self, settlement: _Settlement, *, observed_at: float | None = None) -> tuple[str, int] | None:
+        """Prefer the original seal to a later observation of stream completion."""
+        if self.clock.closure is not None and self.clock.closure.source == "stop":
+            return self.timeout
+        closed_at = self.clock.closed_at
         ended_at = closed_at if closed_at is not None else observed_at
-        return ended_at is not None and settlement.overall_expired_at(ended_at)
+        if ended_at is not None and settlement.overall_expired_at(ended_at):
+            return "overall", settlement.overall_limit
+        if self.timeout is not None:
+            return self.timeout
+        if closed_at is not None and self.clock.idle_expired_at(closed_at):
+            return "idle", self.clock.policy.hard
+        return None
 
     @property
     def failed(self) -> bool:

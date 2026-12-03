@@ -83,7 +83,16 @@ function formatFileChange(item: Record<string, unknown> | undefined, preview = f
 }
 
 export function toolResultPresentation(message: Message) {
-  const original = message.content || "";
+  const raw = message.tool_raw_output;
+  const omitted = message.tool_patch_omitted ?? [];
+  const useRaw = Object.hasOwn(message, "tool_raw_output") && raw !== null;
+  const acpRaw = message.runtime_metadata?.record?.source.kind === "acp" && message.tool_input?.acp_output === "raw_output";
+  const useContent = raw === null || !acpRaw;
+  const unavailable = omitted.includes("raw_output") || omitted.includes("content") && !useRaw && useContent;
+  const original = unavailable ? "Tool output is available in the saved update." : useRaw
+    ? typeof raw === "string" ? raw : JSON.stringify(raw, null, 2) ?? ""
+    : message.tool_content !== undefined && useContent
+      ? JSON.stringify(message.tool_content, null, 2) : raw === null ? "" : message.content || "";
   let preview = nativeResultPreviews.get(message);
   if (preview === undefined) {
     preview = (formatFileChange(nativeFileChange(message, original), true) ?? original).slice(0, previewLength);

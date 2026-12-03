@@ -1,16 +1,7 @@
-"""The `RuntimeProfile` — one data record per harness kind.
+"""Runtime registration, launch recipes and capability declarations.
 
-This is the heart of the data-driven design (VM0's `Record<framework,…>`
-shape in Python): there are no `ClaudeCodeHarness`/`CodexHarness`
-subclasses. There is one `Harness` class, one `HarnessRun` engine, and
-two `RuntimeProfile` *values* (`CLAUDE_CODE` in claude_code.py, `CODEX` in
-codex.py) that supply the few genuinely per-framework pieces — argv
-rendering, event parsing, one-shot, login, transcript codec — as data +
-small collaborators.
-
-The shared `assembly.py` pre-computes the neutral inputs (selected MCP
-servers, composed system prompt) into a `TurnContext`; the profile's
-`build_turn_argv` only renders that into a concrete CLI command.
+The shared assembly provides a neutral TurnContext. The selected Driver owns
+the protocol for that recipe and creates any stream parser it needs.
 """
 
 from __future__ import annotations
@@ -22,20 +13,22 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from ..submission_models import NativeInputTransport
+from ..submission_models import NativeInputTransport, ResumeInputProof
 from .events import HarnessCredential, HarnessEvent
 from .fork import ForkCleanup, ForkCopy
 from .login import LoginDriver
-from .model_settings import ModelSettings
+from .model_settings import ModelSettings, SettingSource
 
 if TYPE_CHECKING:
     from .driver import RunDriver
+    from .driver_host import HostConnection, ObservationBinding
 
 CredentialStyle = Literal["env_secret", "home_dir", "host_native"]
 OneshotIsolation = Literal["strict_tool_free", "permission_denied_headless"]
 STRICT_TEXT: frozenset[OneshotIsolation] = frozenset({"strict_tool_free"})
 PARSER_TEXT: frozenset[OneshotIsolation] = frozenset({"strict_tool_free", "permission_denied_headless"})
 SpawnAuthorizer = Callable[[], Awaitable[AbstractContextManager[int] | None]]
+MCP_ANSWER_GRACE_SECONDS = 60
 
 
 @dataclass
@@ -66,6 +59,8 @@ class McpServerEntry:
     env: dict[str, str] = field(default_factory=dict)
     url: str = ""
     credential: str = ""
+    # Client call budget with the host's grace included. Zero keeps the host's
+    # answer wait open. None delegates timeout policy to the native default.
     tool_timeout_seconds: int | None = None
     # Stable account binding carried by an HTTP bearer. The namespace only
     # contains a short ID; rotating lease/signature bytes do not change this ID.
@@ -122,10 +117,12 @@ class TurnContext:
     subagents: list[dict[str, Any]] = field(default_factory=list)
     reasoning_effort: str | None = None
     service_tier: str | None = None
+    setting_sources: dict[str, SettingSource] = field(default_factory=dict)
     # Request-specific trusted instructions; excluded from stable controller
     # comparison and delivered separately on a resumed Codex thread.
     turn_instructions: str = ""
     operation: Literal["message", "compact"] = "message"
+    turn_deadline: float | None = None  # original Owner's absolute monotonic cap
 
 
 @dataclass(frozen=True)
@@ -179,7 +176,14 @@ class OneshotAdapter:
         return cls("strict_tool_free", lambda ctx, prepared: build(ctx), parse)
 
 
-ModelDiscovery = Callable[[HarnessCredential | None, str | None, str | None, ManagedProbeRunner], Awaitable[ModelSettings]]
+class ModelDiscovery(Protocol):
+    async def __call__(self, credential: HarnessCredential | None, cwd: str | None,
+                       model: str | None, probe: ManagedProbeRunner, authorize: SpawnAuthorizer | None,
+                       /, *, defaults_only: bool = False) -> ModelSettings: ...
+
+
+class ModelDiscoveryIdentity(Protocol):
+    def __call__(self, cwd: str | None, /, *, executable: str | None = None) -> Hashable: ...
 
 
 @dataclass
@@ -192,6 +196,9 @@ class ParseOutput:
     activity: bool | None = None
     # The run logs parser notes with its captured credential context.
     diagnostics: list[tuple[int, str]] = field(default_factory=list)
+    # Presence excludes an event from the active stream. A missing writer
+    # under that index means even a connection-level observation is unproven.
+    observations: dict[int, ObservationBinding | HostConnection | None] = field(default_factory=dict)
 
 
 class ActivityObserver(Protocol):
@@ -211,7 +218,7 @@ class ActivityObserverFactory(Protocol):
 
 class EventParser(ABC):
     """Per-turn stdout normalizer. A fresh instance is created for each run
-    (`profile.new_event_parser()`), so it may hold the small per-turn state
+    by the stream Driver, so it may hold the small per-turn state
     the protocols need — e.g. the captured session/thread id surfaced on
     `session_started` before `result` arrives."""
 
@@ -272,10 +279,12 @@ class RuntimeProfile:
     premature_exit_recovery: bool
     # Per-run protocol state and operations; no process or product ownership.
     new_driver: Callable[[RuntimeProfile], RunDriver]
-    # Renderers / parsers (module functions in the profile's file):
     build_turn_argv: Callable[[TurnContext], tuple[list[str], dict[str, Any]]]
-    new_event_parser: Callable[[], EventParser]
     oneshot: OneshotAdapter | None = None
+    idle_timeout_seconds: int | None = None
+    idle_warning_seconds: int | None = None
+    # Profiles opt into per-attempt activity and retirement metrics.
+    attempt_metric_kind: str | None = None
     # An isolation the backend could offer after its launch recipe is verified.
     unavailable_oneshot_isolation: OneshotIsolation | None = None
     display_name: str | None = None
@@ -286,11 +295,23 @@ class RuntimeProfile:
     # The Owner saves an original native-input preparation record before the
     # driver's fallible startup. Synthetic and non-native profiles omit it.
     native_input_transport: NativeInputTransport | None = None
+    requires_native_answer_source: bool = False
+    resume_input_proof: ResumeInputProof | None = None
+    # A submitted opening and a verified installed history have different receipt timing.
+    handoff_opening: Literal["installed_history", "submitted_input"] | None = None
+    # Hold a physical directory grant from request preparation through input.
+    binds_working_directory: bool = False
+    # Treat current connection options as authoritative for the first input.
+    validates_model_on_connection: bool = False
+    retry_unwritten_transient_only: bool = False
+    report_preparation_detail: bool = False
     # JSON-RPC accepts the original large input directly. Existing transports
     # retain their file-spill convention and its attachment lifecycle.
     inline_large_inputs: bool = False
     # Independent adapter guarantees. An open stdin pipe proves neither.
     can_steer: bool = False
+    # A qualified session-scoped writer may also carry ordinary managed returns.
+    managed_return_session_scope: bool = False
     reusable: bool = False
     # Resume a captured conversation with a new continuation input. This
     # neither replays the original input nor guarantees exactly-once effects.
@@ -349,7 +370,7 @@ class RuntimeProfile:
     # call or auth refresh, and no credentials/config contents in the result.
     model_settings: Callable[[HarnessCredential | None], ModelSettings] | None = None
     discover_model_settings: ModelDiscovery | None = None
-    model_discovery_identity: Callable[[str | None], Hashable] | None = None
+    model_discovery_identity: ModelDiscoveryIdentity | None = None
     # Collaborators (optional features):
     activity_observer: ActivityObserverFactory | None = None
     # Deliver current controller instructions before resuming a runtime whose

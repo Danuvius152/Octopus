@@ -5,6 +5,7 @@ import asyncio
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 
 import pytest
@@ -252,6 +253,114 @@ async def test_lifespan_shutdown_rejects_terminal_followup_and_records_service_i
     assert len(deliveries) == 1 and deliveries[0].disposition == "closed"
     assert (await deliveries[0].wait()).reason == "shutdown"
     assert starts == ["keep running"]
+
+
+@pytest.mark.parametrize("case", ["root", "newer_independent", "stopped_steer"])
+async def test_lifespan_records_the_latest_app_completion_before_closing_storage(
+    service, tmp_path, monkeypatch, case,
+):
+    from server.sessions.owner_runtime import OwnerRuntime
+
+    stopped_steer = case == "stopped_steer"
+    starts = []
+    synthetic_cli(monkeypatch, starts, None if stopped_steer else (
+        "import json,sys\n"
+        "print(json.dumps({'type':'thread.started','thread_id':'builder-thread'}),flush=True)\n"
+        "print(json.dumps({'type':'turn.completed','usage':{}}),flush=True)\n"
+        "for line in sys.stdin: pass\n"
+    ))
+    waiting, release = asyncio.Event(), asyncio.Event()
+    prepared, release_preparation, projected = (asyncio.Event() for _ in range(3))
+    builder = tmp_path / "builder"
+    builder.mkdir()
+    (builder / "index.html").write_text("<p>A completed artifact</p>")
+    queued = None
+    async with main.app.router.lifespan_context(main.app):
+        db = service.db
+        await create_account(db, extra_roots=[tmp_path])
+        agent = await db.get_system_agent()
+        session = await service.create_session(agent["id"], "Build", str(builder), backend="codex")
+        now = datetime.now(UTC).isoformat()
+        await db.save_application(app_id="builder", name="Builder", app_dir=str(builder),
+                                  created_at=now, updated_at=now, user_id=session.user_id, session_id=session.id)
+        discover, drain_turns = db.get_applications_for_session, service.drain_turns
+        prepare = OwnerRuntime._prepare_steer
+
+        async def hold_before_discovery(session_id, **options):
+            if asyncio.current_task().get_name() == f"request-completion-{session.id}":
+                waiting.set()
+                await release.wait()
+            return await discover(session_id, **options)
+
+        async def release_at_drain():
+            release.set()
+            return await drain_turns()
+
+        async def hold_preparation(runtime, *args):
+            result = await prepare(runtime, *args)
+            prepared.set()
+            await release_preparation.wait()
+            return result
+
+        async def measure_projection(session_id, completion):
+            await main.application_manager._on_completion(session_id, completion)
+            if completion.input_request_id == root.request_id:
+                projected.set()
+
+        if stopped_steer:
+            monkeypatch.setattr(OwnerRuntime, "_prepare_steer", hold_preparation)
+            service.on_request_complete(main.application_manager.BROADCAST_KEY, measure_projection)
+        else:
+            monkeypatch.setattr(db, "get_applications_for_session", hold_before_discovery)
+            monkeypatch.setattr(service, "drain_turns", release_at_drain)
+        root = await service.start_message(session.id, "Build the artifact")
+        try:
+            if stopped_steer:
+                async with asyncio.timeout(3):
+                    while not session._steer_open:
+                        await asyncio.sleep(.005)
+                queued = await service.start_message(session.id, "Never send this steer", steerable=True)
+                assert queued.disposition == "steered"
+                await asyncio.wait_for(prepared.wait(), 3)
+                assert await service.interrupt(session.id)
+                release_preparation.set()
+                await asyncio.wait_for(projected.wait(), 3)
+                assert (await db.get_application("builder"))["status"] == "building"
+                pending = await db.get_submission_for_request(session.id, queued.request_id)
+                assert (pending["execution_state"], pending["receipt"]["disposition"]) == ("pending", "steered")
+            else:
+                await asyncio.wait_for(waiting.wait(), 3)
+            completion = await root.wait()
+            assert completion.outcome.status == ("interrupted" if stopped_steer else "success")
+            assert completion.recording_state == "committed"
+            if case == "newer_independent":
+                await service.interrupt(session.id)
+                queued = await service.start_message(session.id, "Revise the artifact", source="bg")
+                assert queued.disposition == "accepted"
+                pending = await db.get_submission_for_request(session.id, queued.request_id)
+                assert pending["execution_state"] == "pending"
+        except BaseException:
+            release.set()
+            release_preparation.set()
+            raise
+
+    assert starts == ["Build the artifact"]
+    assert db._conn is None
+    if queued is not None:
+        assert (await queued.wait()).state == "shutdown"
+    reopened = Database(settings.db_path)
+    await reopened.initialize()
+    try:
+        application = await reopened.get_application("builder")
+        assert application["status"] == ("failed" if case == "newer_independent" else "ready")
+        assert (application["last_built_at"] is None) == (case == "newer_independent")
+        if queued is not None:
+            stored = await reopened.get_submission_for_request(session.id, queued.request_id)
+            assert (stored["execution_state"], stored["delivery_state"], stored["terminal"]) == ("withdrawn", "none", None)
+        if case == "newer_independent":
+            assert application["error"] == (await queued.wait()).reason
+    finally:
+        await reopened.close()
 
 
 @pytest.mark.asyncio

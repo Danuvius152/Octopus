@@ -15,15 +15,17 @@ working-dir absolutization) happens upstream in `assembly.py`, so
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
 import uuid
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, Literal, cast
 
 from ..context_models import (
     ContextObservation,
@@ -31,8 +33,10 @@ from ..context_models import (
     ContextReading,
     ContextSource,
 )
+from ..runtime_records import ClaudeRecordSource
 from ..session_operations import CompactResult, NativeCompactCommand
-from .driver import RunDriver
+from .driver import InputDispatch, InputTarget, SteerNotAccepted, StreamJsonDriver
+from .driver_host import DriverHost, HostConnection, ObservationBinding
 from .events import (
     HarnessCredential,
     HarnessEvent,
@@ -41,6 +45,7 @@ from .events import (
 )
 from .fork import ForkArtifact, ForkCheckpoint, ForkHooks
 from .harness import Harness
+from .input_history import read_complete_records
 from .login import LoginMethod, OAuthCompletion, OAuthCredentialWriter
 from .model_settings import ModelOption, ModelSettings
 from .private_settings import PrivateSettings
@@ -56,9 +61,6 @@ from .profile import (
     WebCapability,
 )
 from .registry import register
-
-if TYPE_CHECKING:
-    from .run import HarnessRun
 
 logger = logging.getLogger(__name__)
 
@@ -277,19 +279,40 @@ _TASK_SUBTYPES = frozenset(
 # bytes and a turn spawns a handful; this exists only so a process held across
 # hundreds of turns can't grow one.
 _MAX_TRACKED_TASKS = 64
+_MAX_TRACKED_INPUTS = 1024
+_MAX_TRACKED_SOURCES = 1024
+# Preserve the transcript proof budget for historical streams with large blocks.
+_INPUT_HISTORY_LINE_BYTES = 48_933_548
+_INPUT_HISTORY_TAIL_BYTES = 96 * 1024 * 1024
 
-class ClaudeDriver(RunDriver):
+ClaudeSourceKey = tuple[str, str, str]
+
+class ClaudeDriver(StreamJsonDriver):
     """Claude's stream-json input, including held turns and steering."""
 
     input_in_argv = False
     retains_retirement_output = True
+    requests_process_hold = True
 
-    def __init__(self, profile: RuntimeProfile) -> None:
-        super().__init__(profile)
+    def __init__(self, profile: RuntimeProfile, parser: EventParser | None = None) -> None:
+        super().__init__(profile, parser if parser is not None else ClaudeEventParser())
         self._generation = str(uuid.uuid4())
         self._session_id: str | None = None
-        self._identity: tuple[str, str] | None = None
-        self._input_ids: set[str] = set()
+        self._input_observations: dict[str, ObservationBinding | None] = {}
+        self._source_observations: dict[ClaudeSourceKey, ObservationBinding | None] = {}
+        self._assistant_frames: dict[tuple[str, str], None] = {}
+        self._preview_frames: dict[tuple[str, str], None] = {}
+        self._root_results: dict[tuple[str | None, str], None] = {}
+        self._has_bound_root_results = False
+        self._answer_group = 0
+        self._answer_message_id: str | None = None
+        self._answer_digest = hashlib.sha256()
+        self._answer_has_text = False
+        self._answer_has_tool = False
+        self._answer_needs_stream = False
+        self._answer_stream: str | None = None
+        self._answer_stream_closed = False
+        self._observation: ObservationBinding | None = None
         self._opening_id: str | None = None
         self._history_opening: tuple[str, str, str] | None = None
         self._history_working_dir = ""
@@ -304,16 +327,23 @@ class ClaudeDriver(RunDriver):
         self._compact_command: NativeCompactCommand | None = None
         self._compact_reason: str | None = None
         self._compact_terminal: str | None = None
-        self._compact_io: HarnessRun | None = None
+        self._compact_host: DriverHost | None = None
         self._slash_commands: set[str] | None = None
         self._compact_binding_rejected = False
 
     def begin_turn(self) -> None:
         super().begin_turn()
-        self._identity = None
-        self._input_ids.clear()
+        self._observation = None
         self._opening_id = None
         self._history_opening = None
+        self._answer_group = 0
+        self._answer_message_id = None
+        self._answer_digest = hashlib.sha256()
+        self._answer_has_text = False
+        self._answer_has_tool = False
+        self._answer_needs_stream = False
+        self._answer_stream = None
+        self._answer_stream_closed = False
         self._context_seq = 0
         self._sample = None
         self._last_message_id = None
@@ -324,36 +354,44 @@ class ClaudeDriver(RunDriver):
         self._compact_command = None
         self._compact_reason = None
         self._compact_terminal = None
-        self._compact_io = None
+        self._compact_host = None
         self._compact_binding_rejected = False
 
-    async def begin_input(self, io: HarnessRun, resume_id: str | None) -> None:
+    async def begin_input(self, io: DriverHost, resume_id: str | None, *, operation: Literal["message", "compact"]) -> None:
         self._session_id = resume_id
 
-    def installed_input_history(self) -> str | None:
-        from .input_history import claude_input_installed
-        if self._session_id and self._history_opening is not None:
-            input_id, text, working_dir = self._history_opening
-            path = _claude_project_dir(working_dir) / f"{self._session_id}.jsonl"
-            if claude_input_installed(path, self._session_id, input_id, text):
-                return self._session_id
+    def installed_input_history(self, *, should_stop: Callable[[], bool] | None = None) -> str | None:
+        session_id, opening = self._session_id, self._history_opening
+        if not session_id or opening is None:
+            return None
+        input_id, text, working_dir = opening
+        path = _claude_project_dir(working_dir) / f"{session_id}.jsonl"
+        try:
+            if any(row.get("type") == "user" and row.get("uuid") == input_id
+                   and row.get("sessionId") == session_id and row.get("isSidechain") is False
+                   and row.get("message") == {"role": "user", "content": text}
+                   for row in read_complete_records(path, _INPUT_HISTORY_LINE_BYTES,
+                                                     tail_bytes=_INPUT_HISTORY_TAIL_BYTES, should_stop=should_stop)):
+                if should_stop is not None and should_stop():
+                    return None
+                return session_id
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
         return None
 
-    async def prepare(self, io: HarnessRun, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
-        await super().prepare(io, context, argv, kwargs)
+    async def start_input(self, io: DriverHost, context: TurnContext) -> None:
         self._history_working_dir = context.working_dir
+        await self.send_input(io, context.prompt)
 
-    async def start_input(self, io: HarnessRun, context: TurnContext) -> None:
-        await io.send_input(context.prompt)
-
-    async def start_compact(self, io: HarnessRun, context: TurnContext) -> None:
+    async def start_compact(self, io: DriverHost, context: TurnContext) -> None:
         if not context.resume_id or context.resume_id != self._session_id or context.operation != "compact":
             raise ValueError("Compaction requires its exact original Claude history")
         if not self.compaction_available:
             raise ValueError("This Claude environment does not advertise native compact")
-        self._compact_io = io
+        self._history_working_dir = context.working_dir
+        self._compact_host = io
         self._compact_command = NativeCompactCommand(input_uuid=str(uuid.uuid4()))
-        await io.send_input("/compact", input_id=self._compact_command.input_uuid)
+        await self.send_input(io, "/compact", input_id=self._compact_command.input_uuid)
 
     @property
     def steering_open(self) -> bool:
@@ -361,7 +399,8 @@ class ClaudeDriver(RunDriver):
 
     @property
     def compact_result(self) -> CompactResult:
-        sent = self._compact_io is not None and self._compact_io.input_may_have_run
+        sent = (self._compact_command is not None and self._history_opening is not None
+                and self._compact_command.input_uuid == self._history_opening[0])
         return CompactResult(effect="applied" if self._compact_items else "unknown"
             if sent and not self._confirmed_noop() else "not_applied",
             connection_generation=self._generation, thread_id=self._session_id,
@@ -377,7 +416,7 @@ class ClaudeDriver(RunDriver):
         # with the official command documentation's affirmative reason.
         return bool(self._compact_terminal == "completed" and self._compact_started and not self._compact_items
                     and self._slash_commands is not None and "compact" in self._slash_commands
-                    and self._compact_io is not None and not self._compact_io.protocol_issues
+                    and self._compact_host is not None and self._compact_host.protocol_stream_intact
                     and self._compact_reason == "Not enough messages to compact.")
 
     @property
@@ -434,43 +473,195 @@ class ClaudeDriver(RunDriver):
                 if not success:
                     event.error_code = "native_compact_failed"
 
-    async def send_input(self, io: HarnessRun, text: str, *, input_id: str | None = None) -> str:
+    async def send_input(self, io: DriverHost, text: str, *, input_id: str | None = None,
+                         on_write: Callable[[], None] | None = None) -> str:
         # Claude deduplicates command UUIDs. Every frame, including a held
         # process's next opening input, needs a fresh identity.
+        scope = io.capture_business_input()
         input_id = input_id or str(uuid.uuid4())
-        try:
-            identity = io.input_identity
-        except RuntimeError:
-            # Direct, unowned Harness consumers have no session observation
-            # authority. Sending their input remains supported.
-            identity = None
-        if self._opening_id is None:
-            self._identity = identity
-            self._opening_id = input_id
-            self._history_opening = (input_id, text, self._history_working_dir)
-        self._input_ids.add(input_id)
+        observation = self._observation or io.capture_observation(scope)
+
+        def written() -> None:
+            if on_write is not None:
+                on_write()
+            if self._observation is None:
+                self._observation = observation
+                self._opening_id = input_id
+                self._history_opening = (input_id, text, self._history_working_dir)
+            original = self._input_observations.get(input_id, self._observation)
+            self._input_observations[input_id] = self._observation if original is self._observation else None
+            if len(self._input_observations) > _MAX_TRACKED_INPUTS:
+                self._input_observations.pop(next(iter(self._input_observations)))
+
         line = json.dumps({
             "type": "user", "uuid": input_id, "parent_tool_use_id": None,
             "message": {"role": "user", "content": text},
         }) + "\n"
-        await io.write_input(line.encode())
+        await io.write_business_input(scope, line.encode(), on_write=written)
         return input_id
 
-    def _matches_input(self, obj: dict[str, Any]) -> bool:
+    async def steer(self, io: DriverHost, text: str, *, input_id: str | None,
+                    target: InputTarget | None) -> InputDispatch:
+        write_started = False
+
+        def mark_written() -> None:
+            nonlocal write_started
+            write_started = True
+
+        try:
+            written = await self.send_input(io, text, input_id=input_id, on_write=mark_written)
+        except (asyncio.CancelledError, Exception) as error:
+            if not write_started:
+                raise SteerNotAccepted("Claude input ended before the stdin write") from error
+            raise
+        return InputDispatch(written, None, "accepted")  # Successful local write and drain.
+
+    @staticmethod
+    def _supplied_inputs(obj: dict[str, Any]) -> set[str] | None:
+        if "user_message_uuid" not in obj and "user_message_uuids" not in obj:
+            return None
         ids = obj.get("user_message_uuids")
-        supplied = set(ids) if isinstance(ids, list) and all(isinstance(x, str) for x in ids) else set()
+        if "user_message_uuids" in obj and (not isinstance(ids, list) or not all(isinstance(x, str) and x for x in ids)):
+            return set()
+        supplied = set(ids or [])
         single = obj.get("user_message_uuid")
+        if "user_message_uuid" in obj and single is not None and not isinstance(single, str):
+            return set()
         if isinstance(single, str):
             supplied.add(single)
-        return bool(supplied and supplied <= self._input_ids
-                    and obj.get("session_id") == self._session_id and not obj.get("parent_tool_use_id"))
+        return supplied
+
+    def _matches_input(self, obj: dict[str, Any]) -> bool:
+        supplied = self._supplied_inputs(obj)
+        return bool(supplied and self._observation is not None and not obj.get("parent_tool_use_id")
+                    and self._input_observation(obj, supplied) is self._observation)
+
+    def _input_observation(self, obj: dict[str, Any], supplied: set[str]) -> ObservationBinding | None:
+        if self._session_id is None or obj.get("session_id") != self._session_id:
+            return None
+        return self._written_observation(supplied)
+
+    def _written_observation(self, supplied: set[str]) -> ObservationBinding | None:
+        bindings = {self._input_observations.get(input_id) for input_id in supplied}
+        return next(iter(bindings)) if len(bindings) == 1 else None
+
+    @staticmethod
+    def _source_keys(obj: dict[str, Any]) -> list[ClaudeSourceKey]:
+        parent = obj.get("parent_tool_use_id")
+        parent = parent if isinstance(parent, str) else ""
+        keys: list[ClaudeSourceKey] = [("tool", "", parent)] if parent else []
+        kind = obj.get("type")
+        if kind == "assistant":
+            agent = obj.get("agent_id")
+            if parent and isinstance(agent, str) and agent:
+                keys.append(("task", "", agent))
+            message = obj.get("message")
+            mid = message.get("id") if isinstance(message, dict) else None
+            if isinstance(mid, str) and mid:
+                keys.append(("message", parent, mid))
+        elif kind == "stream_event":
+            mid = obj.get("api_message_id")
+            wire_event = obj.get("event")
+            if mid is None and isinstance(wire_event, dict) and wire_event.get("type") == "message_start":
+                message = wire_event.get("message")
+                mid = message.get("id") if isinstance(message, dict) else None
+            if isinstance(mid, str) and mid:
+                keys.append(("message", parent, mid))
+        elif kind == "system" and obj.get("subtype") in _TASK_SUBTYPES:
+            for field, category in (("tool_use_id", "tool"), ("task_id", "task"), ("run_id", "task_run")):
+                value = obj.get(field)
+                if isinstance(value, str) and value:
+                    keys.append((category, "", value))
+        elif kind == "result":
+            origin = obj.get("origin")
+            run_id = origin.get("runId") if isinstance(origin, dict) and origin.get("kind") == "task-notification" else None
+            if isinstance(run_id, str) and run_id:
+                keys.append(("task_run", "", run_id))
+        return keys
+
+    def _remember_source(self, key: ClaudeSourceKey, binding: ObservationBinding) -> None:
+        # A repeated native ID can confirm its source or make it ambiguous.
+        # It cannot transfer an old observation to the newly active attempt.
+        if self._source_observations.get(key, binding) is not binding:
+            self._source_observations[key] = None
+        else:
+            self._source_observations[key] = binding
+        if len(self._source_observations) > _MAX_TRACKED_SOURCES:
+            self._source_observations.pop(next(iter(self._source_observations)))
+
+    def _source_claims(self, obj: dict[str, Any], keys: list[ClaudeSourceKey]) -> set[ObservationBinding | None]:
+        if self._session_id is None or obj.get("session_id") != self._session_id:
+            return set()
+        return {self._source_observations[key] for key in keys if key in self._source_observations}
+
+    def _frame_claims(self, obj: dict[str, Any], keys: list[ClaudeSourceKey], *, task: bool) -> set[ObservationBinding | None]:
+        claims = self._source_claims(obj, keys)
+        if task and (runs := [key for key in keys if key[0] == "task_run"]):
+            exact = self._source_claims(obj, runs)
+            if exact:
+                return exact
+            tools = self._source_claims(obj, [key for key in keys if key[0] == "tool"])
+            if tools - {None} or obj.get("subtype") == "task_started":
+                return tools  # A new run can reuse a task alias.
+            # A notification can be the first frame to supply a legacy task's run ID.
+        if claims - {None}:
+            # An ambiguous alias contributes no owner. The remaining independent
+            # claims must still agree before selecting an attempt.
+            claims.discard(None)
+        return claims
+
+    def _is_held_observation(self, binding: ObservationBinding) -> bool:
+        return binding is not self._observation or self._opening_id is None
+
+    @staticmethod
+    def _as_observation(out: ParseOutput, binding: ObservationBinding) -> ParseOutput:
+        return ParseOutput(events=out.events, activity=False,
+                           observations=dict.fromkeys(range(len(out.events)), binding))
+
+    def _tool_results(
+        self, obj: dict[str, Any], keys: list[ClaudeSourceKey], input_binding: ObservationBinding | None,
+        connection: HostConnection | None,
+    ) -> ParseOutput:
+        out = super().receive(obj)
+        if self._compact_command is not None:
+            out.events.clear()
+        for index, event in enumerate(out.events):
+            block_key: ClaudeSourceKey = ("tool", "", event.tool_use_id or "")
+            claims = self._source_claims(obj, [*keys, block_key])
+            concrete = claims - {None}
+            if (len(concrete) > 1 or input_binding is not None and concrete and input_binding not in concrete
+                    or None in claims and input_binding is None):
+                out.observations[index] = connection
+            elif (binding := input_binding or next(iter(concrete), None)) is not None and self._is_held_observation(binding):
+                out.observations[index] = binding
+        return out
+
+    def _remember_output_sources(
+        self, obj: dict[str, Any], keys: list[ClaudeSourceKey], out: ParseOutput, binding: ObservationBinding | None,
+    ) -> None:
+        if self._session_id is None or obj.get("session_id") != self._session_id:
+            return
+        if binding is not None:
+            for key in keys:
+                if key[0] != "tool":
+                    self._remember_source(key, binding)
+        tool_binding = binding or (self._observation if self._opening_id is not None else None)
+        if tool_binding is not None:
+            for event in out.events:
+                if event.type == "tool_use" and event.tool_use_id:
+                    self._remember_source(("tool", "", event.tool_use_id), tool_binding)
+
+    @property
+    def _identity(self) -> tuple[str, str] | None:
+        return self._observation.identity if self._opening_id is not None and self._observation is not None else None
 
     def _context_event(self, reading: ContextReading | None, model: str | None, message_id: str | None,
                        *, reading_source: ContextSource | None = None,
                        kind: ContextObservationKind = "sample", raw: dict[str, Any] | None = None) -> HarnessEvent:
-        assert self._identity is not None and self._session_id is not None
+        identity = self._identity
+        assert identity is not None and self._session_id is not None
         self._context_seq += 1
-        source = ContextSource(request_id=self._identity[0], attempt_id=self._identity[1],
+        source = ContextSource(request_id=identity[0], attempt_id=identity[1],
             connection_generation=self._generation, native_turn_id=self._opening_id,
             native_sample_id=message_id, observation_seq=self._context_seq)
         return HarnessEvent(type="context_observation", raw=raw, context=ContextObservation(
@@ -569,41 +760,196 @@ class ClaudeDriver(RunDriver):
         # This is observation of the original input, never another request.
         return self._finish_context()
 
-    def receive(self, obj: dict[str, Any]) -> ParseOutput:
+    def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
+        out = self.receive(obj, connection=io.connection)
+        if out.end_of_stream and self._observation is not None:
+            hold = any(event.type == "result" and not event.is_error for event in out.events)
+            io.finish_process_attempt(self._observation, hold=hold)
+        return out
+
+    def _init_session(self, obj: dict[str, Any], supplied: set[str] | None) -> ParseOutput | None:
+        sid = obj.get("session_id")
+        if supplied is not None and (self._opening_id is None or self._opening_id not in supplied
+                or self._written_observation(supplied) is not self._observation or obj.get("parent_tool_use_id")):
+            return ParseOutput(activity=False)
+        if self._compact_command is not None and sid != self._session_id:
+            # A contradictory resume invalidates the command's original history.
+            self._compact_binding_rejected = True
+            self._compact_reason = "Claude resumed a different native session; compaction effects are unconfirmed."
+            return ParseOutput(events=[*self._finish_context(), HarnessEvent(type="result", is_error=True,
+                content=self._compact_reason, error_code="native_history_changed", raw=obj)], end_of_stream=True)
+        if self._session_id is None and isinstance(sid, str) and sid:
+            self._session_id = sid
+        commands = obj.get("slash_commands")
+        if sid == self._session_id and isinstance(commands, list) and all(isinstance(x, str) for x in commands):
+            self._slash_commands = set(commands)
+        return None
+
+    def _remember_root_result(self, key: tuple[str | None, str] | None) -> None:
+        if key is not None:
+            self._root_results[key] = None
+            if len(self._root_results) > _MAX_TRACKED_SOURCES:
+                self._root_results.pop(next(iter(self._root_results)))
+
+    def _parse_task(self, obj: dict[str, Any], binding: ObservationBinding | None) -> ParseOutput:
+        return cast(ClaudeEventParser, self.parser)._task_event(obj["subtype"], obj, scope=binding)
+
+    def _observe_answer_stream(self, obj: dict[str, Any], out: ParseOutput) -> None:
+        if self._identity is None or self._session_id is None or obj.get("session_id") != self._session_id:
+            return
+        event = obj.get("event")
+        if not isinstance(event, dict):
+            return
+        if event.get("type") == "message_start":
+            message = event.get("message")
+            identifier = message.get("id") if isinstance(message, dict) else None
+            self._answer_stream = (identifier if isinstance(identifier, str) and identifier
+                                   and obj.get("api_message_id", identifier) == identifier else None)
+            self._answer_stream_closed = False
+        elif (event.get("type") == "message_stop" and self._answer_stream is not None
+              and obj.get("api_message_id") == self._answer_stream):
+            self._answer_stream_closed = True
+        for preview in out.events:
+            if preview.type == "text_delta":
+                identifier = obj.get("api_message_id")
+                preview.answer_source = ClaudeRecordSource(kind="claude", session_id=self._session_id,
+                    message_id=identifier if isinstance(identifier, str) and identifier else None)
+
+    def _answer_text(self, obj: dict[str, Any], out: ParseOutput, *, bound: bool, historical: bool = False) -> None:
+        if self._session_id is None or obj.get("session_id") != self._session_id:
+            return
+        message = obj.get("message")
+        identifier = message.get("id") if isinstance(message, dict) else None
+        message_id = identifier if isinstance(identifier, str) and identifier else None
+        child = bool(obj.get("parent_tool_use_id"))
+        agent_id = obj.get("agent_id")
+        source = ClaudeRecordSource(kind="claude", session_id=self._session_id, message_id=message_id,
+            agent_id=agent_id if child and isinstance(agent_id, str) and agent_id else None)
+        if not child and not historical:
+            if message_id is None or message_id != self._answer_message_id:
+                self._answer_group += 1
+                self._answer_message_id = message_id
+                self._answer_digest = hashlib.sha256()
+                self._answer_has_text = self._answer_has_tool = False
+                self._answer_needs_stream = False
+            self._answer_has_tool |= any(event.type == "tool_use" for event in out.events)
+            self._answer_needs_stream |= not bound or message_id is None
+        for event in out.events:
+            if event.type != "text":
+                continue
+            event.answer_source = source
+            if child:
+                event.text_purpose = "child"
+            elif not historical and not self._answer_has_tool and self._answer_message_id is not None:
+                assert event.content is not None
+                if self._answer_has_text:
+                    self._answer_digest.update(b"\n\n")
+                self._answer_digest.update(event.content.encode())
+                self._answer_has_text = True
+                event.answer_group = self._answer_group
+
+    def _answer_result(self, obj: dict[str, Any], out: ParseOutput, *, bound: bool) -> None:
+        if self._session_id is None or obj.get("session_id") != self._session_id:
+            return
+        body = obj.get("result")
+        for event in out.events:
+            if event.type != "result":
+                continue
+            # Captured wire frames can omit the input UUID on final assistant
+            # messages. A complete native message and its matching bound
+            # result certify the stored text together.
+            message_id = self._answer_message_id
+            complete_stream = message_id is not None and self._answer_stream == message_id and self._answer_stream_closed
+            if (bound and not event.is_error and obj.get("subtype") == "success" and isinstance(body, str)
+                    and (not self._answer_needs_stream or complete_stream) and not self._answer_has_tool
+                    and hashlib.sha256(body.encode()).digest() == self._answer_digest.digest()):
+                event.answer_group = self._answer_group
+                if message_id is not None and self._observation is not None:
+                    self._remember_source(("message", "", message_id), self._observation)
+            event.answer_source = ClaudeRecordSource(kind="claude", session_id=self._session_id,
+                message_id=message_id if event.answer_group is not None else None)
+
+    def receive(self, obj: dict[str, Any], *, connection: HostConnection | None = None) -> ParseOutput:
         if self._compact_binding_rejected:
             return ParseOutput(activity=False)
         kind = obj.get("type")
+        supplied = self._supplied_inputs(obj)
+        if kind == "system" and obj.get("subtype") == "init":
+            if (rejected := self._init_session(obj, supplied)) is not None:
+                return rejected
+        frame_id = obj.get("uuid")
+        result_key = None
+        background_result = False
+        if kind == "result":
+            sid, origin = obj.get("session_id"), obj.get("origin")
+            background_result = isinstance(origin, dict) and origin.get("kind") == "task-notification"
+            if not background_result and not obj.get("parent_tool_use_id") and isinstance(frame_id, str) and frame_id:
+                result_key = (sid if isinstance(sid, str) and sid else self._session_id, frame_id)
+                if result_key in self._root_results:
+                    return ParseOutput(activity=False)
+        keys = self._source_keys(obj)
+        task = kind == "system" and obj.get("subtype") in _TASK_SUBTYPES
+        claims = self._frame_claims(obj, keys, task=task)
+        binding = None
+        if supplied is not None:
+            binding = self._input_observation(obj, supplied)
+            root_output = kind in {"assistant", "stream_event"} and not obj.get("parent_tool_use_id")
+            if (binding is None or task and claims - {None, binding}
+                    or root_output and claims - {binding}):
+                return ParseOutput(activity=False)
+        if kind == "user":
+            return self._tool_results(obj, keys, binding, connection)
+        if supplied is None and claims:
+            if len(claims) != 1 or None in claims:
+                return ParseOutput(activity=False)
+            binding = next(iter(claims))
+        if (kind in {"assistant", "stream_event"} and self._session_id is not None and obj.get("session_id") == self._session_id
+                and isinstance(frame_id, str) and frame_id):
+            # Frequent previews have their own window so they cannot evict
+            # the accepted identities of completed assistant frames.
+            frames = self._assistant_frames if kind == "assistant" else self._preview_frames
+            frame_key = self._session_id, frame_id
+            if frame_key in frames:
+                return ParseOutput(activity=False)
+            frames[frame_key] = None
+            if len(frames) > _MAX_TRACKED_SOURCES:
+                frames.pop(next(iter(frames)))
+        if binding is not None and self._is_held_observation(binding):
+            if kind in {"assistant", "result"} or task:
+                self._remember_root_result(result_key)
+                out = self._parse_task(obj, binding) if task else super().receive(obj)
+                if kind == "assistant":
+                    self._answer_text(obj, out, bound=True, historical=True)
+                self._remember_output_sources(obj, keys, out, binding)
+                return self._as_observation(out, binding)
+            return ParseOutput(activity=False)
+        awaiting_input = self._opening_id is None and bool(self._input_observations)
+        if awaiting_input and result_key is not None and result_key[0] == self._session_id and self._session_id is not None:
+            self._remember_root_result(result_key)
+        if kind == "result" and awaiting_input and self._observation is not None:
+            return self._as_observation(super().receive(obj), self._observation)
+        if kind == "result" and (obj.get("parent_tool_use_id")
+                or background_result or awaiting_input or supplied is not None and not self._matches_input(obj)):
+            return ParseOutput(activity=False)
+        bound_result = kind == "result" and self._matches_input(obj)
+        if kind == "result" and self._compact_command is None and self._has_bound_root_results and not bound_result:
+            # This held producer already identifies its root results. A new
+            # unbound callback cannot end the next input on the same process.
+            return ParseOutput(activity=False)
+        if kind == "system" and obj.get("subtype") == "api_retry" and (awaiting_input or obj.get("parent_tool_use_id")):
+            return ParseOutput(activity=False)
+        if kind == "stream_event" and obj.get("parent_tool_use_id"):
+            return ParseOutput(activity=False)  # Child previews have no separate live text buffer.
         if (kind == "command_lifecycle" and self._compact_command is not None and obj.get("session_id") == self._session_id
                 and obj.get("command_uuid") == self._compact_command.input_uuid and obj.get("state") == "started"):
             self._compact_started = True
             return ParseOutput()
-        origin = obj.get("origin")
-        if (kind == "result" and self._opening_id is not None and isinstance(origin, dict)
-                and origin.get("kind") == "task-notification" and not self._matches_input(obj)):
-            # Native background wakes have their own origin. Their untagged
-            # terminal cannot close a newly opened human input or its meter.
-            return ParseOutput(activity=False)
-        if kind == "system" and obj.get("subtype") == "init":
-            sid = obj.get("session_id")
-            if self._compact_command is not None and sid != self._session_id:
-                # An explicit wrong resume disproves this stream's authority
-                # over the admitted history. Retire it without rebinding or
-                # adopting later frames from the contradictory host.
-                self._compact_binding_rejected = True
-                self._compact_reason = "Claude resumed a different native session; compaction effects are unconfirmed."
-                return ParseOutput(events=[*self._finish_context(), HarnessEvent(type="result", is_error=True,
-                    content=self._compact_reason, error_code="native_history_changed", raw=obj)], end_of_stream=True)
-            if self._session_id is None and isinstance(sid, str) and sid:
-                self._session_id = sid
-            commands = obj.get("slash_commands")
-            if sid == self._session_id and isinstance(commands, list) and all(isinstance(x, str) for x in commands):
-                self._slash_commands = set(commands)
-        if (kind == "result" and self._input_ids and ("user_message_uuid" in obj or "user_message_uuids" in obj)
-                and not self._matches_input(obj)):
-            # An explicitly unrelated held-host result cannot terminate this
-            # opening input or lend its cumulative model map to its sample.
-            return ParseOutput(activity=False)
-        out = super().receive(obj)
+        out = self._parse_task(obj, binding) if task else super().receive(obj)
+        self._remember_output_sources(obj, keys, out, binding)
+        if kind == "assistant" and obj.get("parent_tool_use_id"):
+            for event in out.events:
+                if event.type == "text":
+                    event.text_purpose = "child"
         if kind == "system":
             out.events.extend(self._context_boundary(obj))
         elif kind == "assistant":
@@ -611,14 +957,21 @@ class ClaudeDriver(RunDriver):
                 self._local_command(obj)
                 out.events.clear()
             else:
+                self._answer_text(obj, out, bound=binding is not None and binding is self._observation)
                 out.events.extend(self._input_sample(obj))
-        elif kind in {"stream_event", "user"} and self._compact_command is not None:
-            out.events.clear()
+        elif kind == "stream_event":
+            if self._compact_command is None:
+                self._observe_answer_stream(obj, out)
+            else:
+                out.events.clear()
         elif kind == "result":
+            self._remember_root_result(result_key)
             if self._compact_command is not None:
                 self._compact_end(obj, out)
+            else:
+                self._has_bound_root_results |= bound_result
+                self._answer_result(obj, out, bound=bound_result)
             out.events[:0] = self._complete_sample(obj) + self._finish_context()
-            self._identity = None
             self._opening_id = None
             self._sample = None
         return out
@@ -742,7 +1095,7 @@ class ClaudeEventParser(EventParser):
         # arrives carrying only a task_id — it is the one sub-agent event
         # that can't identify which tool call it belongs to
         # (native-subagents.md §3).
-        self._tasks: dict[str, tuple[str | None, str]] = {}
+        self._tasks: dict[tuple[ObservationBinding | None, str, str | None], tuple[str | None, str, str | None]] = {}
 
     def parse(self, obj: dict[str, Any]) -> ParseOutput:
         kind = obj.get("type")
@@ -834,7 +1187,7 @@ class ClaudeEventParser(EventParser):
             return f"MCP namespaces not connected count={len(broken)}: {', '.join(broken)}"
         return None
 
-    def _task_event(self, subtype: str, obj: dict[str, Any]) -> ParseOutput:
+    def _task_event(self, subtype: str, obj: dict[str, Any], *, scope: ObservationBinding | None = None) -> ParseOutput:
         """`system/task_*` → one normalized `subagent` event.
 
         The CLI reports a sub-agent in four shapes (started / progress /
@@ -846,10 +1199,24 @@ class ClaudeEventParser(EventParser):
         if not task_id:
             return ParseOutput()
 
-        known_tool_use_id, known_name = self._tasks.get(task_id, (None, ""))
-        tool_use_id = obj.get("tool_use_id") or known_tool_use_id
+        run = obj.get("run_id")
+        run_id = run if isinstance(run, str) and run else None
+        key = (scope, task_id, run_id)
+        if run_id is None:
+            known_keys = [tracked for tracked in self._tasks if tracked[:2] == key[:2]]
+            if len(known_keys) == 1:
+                key = known_keys[0]
+            elif len(known_keys) > 1:
+                return ParseOutput(activity=False)
+        tool_use_id = obj.get("tool_use_id")
+        legacy_key = (scope, task_id, None)
+        if run_id is not None and key not in self._tasks and (legacy := self._tasks.get(legacy_key)) is not None:
+            if tool_use_id is None or legacy[0] in (None, tool_use_id):
+                self._tasks[key] = self._tasks.pop(legacy_key)
+        known_tool_use_id, known_name, child_identity = self._tasks.get(key, (None, "", f"run:{key[2]}" if key[2] else None))
+        tool_use_id = tool_use_id or known_tool_use_id
         name = obj.get("subagent_type") or known_name
-        self._tasks[task_id] = (tool_use_id, name)
+        self._tasks[key] = (tool_use_id, name, child_identity)
 
         raw_usage, raw_patch = obj.get("usage"), obj.get("patch")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -879,7 +1246,7 @@ class ClaudeEventParser(EventParser):
         while len(self._tasks) > _MAX_TRACKED_TASKS:
             self._tasks.pop(next(iter(self._tasks)))
         return ParseOutput(
-            events=[HarnessEvent(type="subagent", subagent=update, raw=obj)]
+            events=[HarnessEvent(type="subagent", subagent=update, raw=obj, child_identity=child_identity)]
         )
 
     def _api_retry(self, obj: dict[str, Any]) -> ParseOutput:
@@ -933,12 +1300,14 @@ class ClaudeEventParser(EventParser):
                     HarnessEvent(type="thinking", content=block.get("thinking", ""), raw=block)
                 )
             elif btype == "tool_use":
+                name = block.get("name")
                 out.append(
                     HarnessEvent(
                         type="tool_use",
-                        tool_name=block.get("name"),
+                        tool_name=name,
                         tool_input=block.get("input"),
                         tool_use_id=block.get("id"),
+                        opens_child=name in ("Task", "Agent"),
                         raw=block,
                     )
                 )
@@ -950,7 +1319,7 @@ class ClaudeEventParser(EventParser):
             return []
         out: list[HarnessEvent] = []
         for block in content:
-            if block.get("type") == "tool_result":
+            if isinstance(block, dict) and block.get("type") == "tool_result":
                 raw_content = block.get("content")
                 if isinstance(raw_content, list):
                     raw_content = json.dumps(raw_content)
@@ -1257,6 +1626,7 @@ CLAUDE_CODE = RuntimeProfile(
     tools_prompt=_OCTOPUS_SYSTEM_PROMPT,
     credential_style="env_secret",
     premature_exit_recovery=True,
+    requires_native_answer_source=True,
     auth_error_patterns=_CLAUDE_AUTH_ERROR_PATTERNS,
     stale_session_patterns=_CLAUDE_STALE_SESSION_PATTERNS,
     transient_error_patterns=_CLAUDE_TRANSIENT_ERROR_PATTERNS,
@@ -1274,13 +1644,13 @@ CLAUDE_CODE = RuntimeProfile(
     # (measured 2.39s vs a 2.04s bare spawn). Neither failure reproduced —
     # inline-steering.md §10, with the fork suites as the standing gate.
     new_driver=ClaudeDriver,
+    handoff_opening="installed_history",
     can_steer=True,
     can_observe_context=True,
     can_compact=True,
     reusable=True,
     can_continue=True,
     build_turn_argv=build_turn_argv,
-    new_event_parser=ClaudeEventParser,
     oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
     display_name="Claude Code",
     # Claude has native memory (auto-injects MEMORY.md); we point it at the

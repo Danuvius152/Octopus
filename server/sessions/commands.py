@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..acp_form import validate_form_answer_numbers
 from ..question_resolution import UNKNOWN_SOURCE, AnswerSource, QuestionAnswerInvalid
 from .owner_questions import AnswerQuestion, SnoozeQuestion
 
@@ -27,13 +29,20 @@ def command_digest(data: dict[str, Any]) -> str:
 
 
 async def process_command(manager: SessionManager, data: dict[str, Any], user_id: str | None, *,
-                          source: AnswerSource = UNKNOWN_SOURCE) -> dict[str, Any]:
+                          source: AnswerSource = UNKNOWN_SOURCE, wire: str | None = None) -> dict[str, Any]:
     sid = data.get("session_id")
     session = manager.get_session(sid) if isinstance(sid, str) else None
+    refused = {"type": "command_receipt", "client_command_id": data.get("client_command_id"),
+               "session_id": sid, "operation": data.get("type"), "accepted": False}
     if session is None or session.user_id != user_id:
-        return {"type": "command_receipt", "client_command_id": data.get("client_command_id"),
-                "session_id": sid, "operation": data.get("type"), "accepted": False,
-                "code": "not_found", "message": "Session not found"}
+        return {**refused, "code": "not_found", "message": "Session not found"}
+    answers = data.get("answers")
+    if (wire is not None and data.get("type") == "answer_question" and isinstance(answers, dict)
+            and answers.get("kind") == "acp_form" and answers.get("action") == "accept"):
+        try:
+            validate_form_answer_numbers(wire)
+        except QuestionAnswerInvalid as error:
+            return {**refused, "code": "invalid_command", "message": str(error)}
     return await manager._session_owner(session).call_runtime(CorrelatedControl(dict(data), user_id, source))
 
 
@@ -56,7 +65,8 @@ def current_interrupt(manager: SessionManager, session: Any, data: dict[str, Any
 
 
 async def _process_owned_command(manager: SessionManager, session: Session, data: dict[str, Any], user_id: str | None,
-                                 source: AnswerSource = UNKNOWN_SOURCE) -> dict[str, Any]:
+                                 source: AnswerSource = UNKNOWN_SOURCE, *,
+                                 interrupt: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
     command_id, sid, operation = data.get("client_command_id"), data.get("session_id"), data.get("type")
     response = {"type": "command_receipt", "client_command_id": command_id, "session_id": sid, "operation": operation, "accepted": False}
     if not isinstance(command_id, str) or not command_id or len(command_id) > 128 or not isinstance(sid, str):
@@ -95,10 +105,12 @@ async def _process_owned_command(manager: SessionManager, session: Session, data
           or "generation" in data and data["generation"] != manager.dispatch_snapshot(sid)["generation"]):
         result = stale
     elif operation == "interrupt":
-        if not current_interrupt(manager, session, data, user_id):
+        if interrupt is None:
             result = stale
         else:
-            await manager.interrupt(sid)
+            from .. import monitor
+            monitor.record(monitor.Event(kind="turn_interrupt", session_id=sid))
+            await interrupt()
             result = {**response, "accepted": True}
     else:
         question_id = data.get("question_id")

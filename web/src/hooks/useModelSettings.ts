@@ -1,21 +1,32 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { useEffect, useState } from "react";
-import type { ModelSettings } from "../api";
+import type { ModelSettings, SessionUpdate } from "../api";
 import { useSessionStore } from "../stores/sessionStore";
 
 export type RuntimeModelDefault = {
   backend: string;
   credential: string | null;
   name: string | null;
-  sessionId?: string;
-  model?: string | null;
-  effortLabels?: Record<string, string>;
-  defaultEffort?: string | null;
 };
 
-type ModelScope = { sessionId?: string; cwd?: string | null; model?: string | null };
+type ModelScope = {
+  sessionId?: string;
+  cwd?: string | null;
+  model?: string | null;
+  preview?: { mode: "saved" | "update" | "create"; settings: SessionUpdate };
+  agentRevision?: string | null;
+};
 type CatalogRead = { controller: AbortController; result: Promise<ModelSettings>; readers: number };
 const pendingCatalogs = new Map<string, CatalogRead>();
+
+class ModelConfigurationConflict extends Error {
+  readonly code: string;
+
+  constructor(message: string, code: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 function readCatalog(key: string, url: string, token: string, backend: string) {
   let read = pendingCatalogs.get(key);
@@ -27,6 +38,9 @@ function readCatalog(key: string, url: string, token: string, backend: string) {
       });
       if (!reply.ok) {
         const detail = await reply.json().catch(() => ({}));
+        if (reply.status === 409 && ["configuration_version_conflict", "engine_changed", "conversation_started"].includes(detail.detail?.code)) {
+          throw new ModelConfigurationConflict(detail.detail.message, detail.detail.code);
+        }
         throw new Error(typeof detail.detail === "string"
           ? `${backend}: ${detail.detail}` : `Could not load model settings (HTTP ${reply.status}).`);
       }
@@ -79,32 +93,35 @@ export function useModelSettings(
   if (scope?.sessionId) query.set("session_id", scope.sessionId);
   if (scope?.cwd) query.set("cwd", scope.cwd);
   if (scope?.model !== undefined) query.set("model", scope.model ?? "");
+  if (scope?.preview) query.set("preview", JSON.stringify(scope.preview));
   const url = `/api/backends/${encodeURIComponent(backend)}/models${query.size ? `?${query}` : ""}`;
   const version = retry?.url === url ? retry.version : 0;
   if (scope && version) query.set("refresh", "true");
   const requestUrl = `/api/backends/${encodeURIComponent(backend)}/models${query.size ? `?${query}` : ""}`;
-  const key = JSON.stringify([url, token, account, canRead, version]);
-  const [result, setResult] = useState<{ key: string; catalog: ModelSettings | null; error: string | null }>({
-    key, catalog: null, error: null,
+  const key = JSON.stringify([url, token, account, canRead, version, scope?.agentRevision]);
+  const empty = { catalog: null, error: null, conflict: null };
+  const [result, setResult] = useState<{ key: string; catalog: ModelSettings | null; error: string | null; conflict: string | null }>({
+    key, ...empty,
   });
   // Returning to a previous selection is a new read, even if the in-between
   // request never finished. Retire the previous value before enabling inputs.
-  if (result.key !== key) setResult({ key, catalog: null, error: null });
+  if (result.key !== key) setResult({ key, ...empty });
   useEffect(() => {
     if (!canRead || !token) return;
     let current = true;
     const read = readCatalog(key, requestUrl, token, backend);
     read.result
       .then((data) => {
-        if (current) setResult({ key, catalog: data, error: data.catalog_error ?? null });
+        if (current) setResult({ key, catalog: data, error: data.catalog_error ?? null, conflict: null });
       })
       .catch((e: unknown) => {
-        if (current) setResult({ key, catalog: null, error: e instanceof Error ? e.message : "Could not load model settings." });
+        if (current) setResult({ key, catalog: null, error: e instanceof Error ? e.message : "Could not load model settings.",
+          conflict: e instanceof ModelConfigurationConflict ? e.code : null });
       });
     return () => { current = false; read.release(); };
   }, [backend, canRead, token, key, requestUrl]);
   return {
-    ...(canRead && result.key === key ? result : { catalog: null, error: null }),
+    ...(canRead && result.key === key ? result : empty),
     loading: canRead && (result.key !== key || (!result.catalog && !result.error)),
     retry: () => setRetry((previous) => ({ url, version: (previous?.version ?? 0) + 1 })),
   };

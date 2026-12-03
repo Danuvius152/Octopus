@@ -20,7 +20,6 @@ from server.db.base import DatabaseBusy
 from server.deps import get_session_manager
 from server.harness import get_harness
 from server.harness.claude_code import ClaudeDriver
-from server.harness.driver import ArgvDriver
 from server.harness.model_settings import ModelSettings, effective_settings
 from server.routers import agents, credentials, sessions
 from server.sessions import SessionManager
@@ -60,7 +59,7 @@ async def configuration_host(tmp_path, monkeypatch):
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, build_turn_argv=argv,
-        activity_observer=None, prepare_resume=None, new_driver=ArgvDriver,
+        activity_observer=None, prepare_resume=None,
         model_settings=lambda credential: ModelSettings(reasoning_efforts=["low", "high"], service_tiers=["default", "fast"]),
     ))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",

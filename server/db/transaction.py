@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
+import sqlite3
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import aiosqlite
 
 from ..service_health import ServiceHealth
+
+
+class OptionalReadBudgetExceeded(RuntimeError):
+    """An optional read stopped before the transaction's hard deadline."""
 
 
 class TransactionCursor:
@@ -71,6 +78,27 @@ class Transaction:
         cursor = TransactionCursor(self, raw)
         self._cursors.append(cursor)
         return cursor
+
+    @asynccontextmanager
+    async def optional_read(self, seconds: float) -> AsyncIterator[Callable[[], int]]:
+        remaining = self._deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.2:
+            raise OptionalReadBudgetExceeded()
+        end = time.monotonic() + min(seconds, remaining / 2)
+
+        def expired() -> int:
+            return int(time.monotonic() >= end)
+
+        await self._wait(self._connection.set_progress_handler(expired, 1000))
+        try:
+            yield expired
+        except aiosqlite.OperationalError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT and expired():
+                raise OptionalReadBudgetExceeded() from None
+            raise
+        finally:
+            # sqlite3 accepts None to remove the callback.
+            await self._wait(self._connection.set_progress_handler(None, 0))  # type: ignore[arg-type]
 
     async def fetch_one(self, sql: str, parameters: Iterable[Any] = ()):
         cursor = await self.execute(sql, parameters)

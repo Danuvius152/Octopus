@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 
 class QuestionAnswerInvalid(ValueError):
     """An ordinary input error; the pending question remains answerable."""
+
+
+AccountQuestionDeleteReason = Literal["cancelled", "communication_failure"]
+ACCOUNT_QUESTION_DELETE_REASONS = get_args(AccountQuestionDeleteReason)
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,10 @@ SYSTEM_SOURCE = AnswerSource("system")
 
 def question_close_text(reason: str) -> str:
     descriptions = {
+        "declined": "The user declined the form.",
+        "user_cancelled": "The user dismissed the form.",
+        "expired": "The form's answer deadline passed.",
+        "parent_stopped": "The execution was stopped.",
         "cancelled": "The original question call ended.",
         "communication_failure": "Question communication failed.",
         "interrupted": "Question closed: interrupted.",

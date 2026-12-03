@@ -2042,7 +2042,7 @@ async def test_recovery_requires_confirmed_uninstalled_copy_ownership(manager, t
     await manager.db.create_fork_session(
         fork_id="deadbeef0001", name="o", working_dir=str(copied),
         created_at="2026-06-15T00:00:00+00:00", parent_id=parent.id,
-        backend="claude-code", agent_id=parent.agent_id, credential_id=None,
+        backend="claude-code", agent_id=parent.agent_id, user_id=parent.user_id, credential_id=None,
         resume_id="resume-xyz", fork_after_seq=5,
         fork_metadata=json.dumps(metadata),
     )

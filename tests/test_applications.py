@@ -1251,6 +1251,209 @@ async def test_old_and_carried_completions_cannot_repeat_backend_retirement(am, 
         mgr.remove_broadcast("observe-app-completion")
 
 
+async def test_draining_chat_releases_only_the_application_observers_waiting_for_storage(am, db, mgr, models, monkeypatch):
+    agent = await db.get_system_agent()
+    session = await mgr.create_session(agent["id"], "Ordinary chat")
+    receipt = await models.start_message(mgr, session.id, "No application is bound")
+    waiting, locked, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    discover = db.get_applications_for_session
+    holder = None
+
+    async def keep_healthy_lock():
+        async with db.transaction():
+            locked.set()
+            await release.wait()
+
+    async def observe_behind_writer(session_id, **options):
+        nonlocal holder
+        if asyncio.current_task().get_name().startswith("request-completion-"):
+            holder = asyncio.create_task(keep_healthy_lock())
+            await locked.wait()
+            waiting.set()
+        return await discover(session_id, **options)
+
+    monkeypatch.setattr(db, "get_applications_for_session", observe_behind_writer)
+    try:
+        await models.emit(mgr, {"type": "result", "session_id": session.id}, wait=False)
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert (await receipt.wait()).recording_state == "committed"
+        assert await mgr.drain_turns(timeout=.3) == 0
+        assert holder is not None and not holder.done()
+        assert not mgr._owned_tasks
+    finally:
+        release.set()
+        if holder is not None:
+            await holder
+
+
+@pytest.mark.parametrize("stage", ["before_discovery", "waiting_for_storage", "before_projection", "slow_sql", "sqlite_begin"])
+async def test_shutdown_preserves_a_committed_build_before_observer_acquires_storage(
+    am, db, mgr, sent, models, monkeypatch, stage,
+):
+    row = await _create_app(am, db)
+    Path(row["app_dir"], "index.html").write_text("<p>Completed before shutdown</p>")
+    session_id = row["session_id"]
+    root = models.pending(mgr, session_id).receipt
+    waiting, release, locked, release_lock = (asyncio.Event() for _ in range(4))
+    discover, project = db.get_applications_for_session, db.project_application_terminal
+    holder = None
+
+    async def hold_storage():
+        async with db.transaction():
+            locked.set()
+            await release_lock.wait()
+
+    async def hold_before_discovery(session_id, **options):
+        nonlocal holder
+        if asyncio.current_task().get_name().startswith("request-completion-"):
+            if stage == "waiting_for_storage":
+                holder = asyncio.create_task(hold_storage())
+                await locked.wait()
+            waiting.set()
+            if stage in {"before_discovery", "slow_sql", "sqlite_begin"}:
+                await release.wait()
+        return await discover(session_id, **options)
+
+    async def hold_before_projection(*args, **options):
+        if asyncio.current_task().get_name().startswith("request-completion-"):
+            waiting.set()
+            await release.wait()
+        return await project(*args, **options)
+
+    if stage == "before_projection":
+        monkeypatch.setattr(db, "project_application_terminal", hold_before_projection)
+    else:
+        monkeypatch.setattr(db, "get_applications_for_session", hold_before_discovery)
+    try:
+        await models.emit(mgr, {"type": "result", "session_id": session_id}, wait=False)
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert (await root.wait()).recording_state == "committed"
+        mgr.close_admission()
+        release.set()
+        await mgr.drain_turns()
+        if holder is not None:
+            from server.db.base import DatabaseLockAdmissionClosed
+
+            assert not holder.done()
+            with pytest.raises(DatabaseLockAdmissionClosed):
+                await am.confirm_shutdown_projections(lock_timeout=.02)
+            release_lock.set()
+            await holder
+        assert (await db.get_committed_terminal(session_id, root.request_id))["status"] == "success"
+        if stage == "sqlite_begin":
+            from server.db.base import DatabaseBusy
+
+            # Contend inside SQLite while Octopus's transaction lock stays
+            # free. BEGIN IMMEDIATE has to open all attached write databases.
+            uri = "file:shutdown-build-contention?mode=memory&cache=shared"
+            async with db.conn.execute("ATTACH DATABASE ? AS contended", (uri,)):
+                pass
+            execute = db.conn.execute
+
+            def execute_after_attach(sql, parameters=()):
+                # Compile BEGIN against the new attachment instead of reusing
+                # the statement cached by the application fixtures.
+                if sql == "BEGIN IMMEDIATE":
+                    sql += " -- attached contention fixture"
+                return execute(sql, parameters)
+
+            monkeypatch.setattr(db.conn, "execute", execute_after_attach)
+            peer = sqlite3.connect(uri, uri=True)
+            try:
+                peer.execute("CREATE TABLE contention_probe (id INTEGER)")
+                peer.execute("BEGIN IMMEDIATE")
+                async with asyncio.timeout(.4):
+                    with pytest.raises(DatabaseBusy, match="SQLite did not grant transaction ownership") as refused:
+                        await am.confirm_shutdown_projections(lock_timeout=.04)
+                assert refused.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_LOCKED_SHAREDCACHE
+                assert (await db.get_application(row["id"]))["status"] == "building"
+                db.health.require_healthy()
+            finally:
+                peer.close()
+                async with db.conn.execute("DETACH DATABASE contended"):
+                    pass
+        if stage == "slow_sql":
+            execute = db.conn.execute
+            reads = []
+
+            async def slow_select(sql, parameters=()):
+                cursor = await execute(sql, parameters)
+                if "FROM applications WHERE" in sql:
+                    reads.append(sql)
+                    await asyncio.sleep(.06)
+                return cursor
+
+            monkeypatch.setattr(db.conn, "execute", slow_select)
+            await am.confirm_shutdown_projections(lock_timeout=.1)
+            assert len(reads) >= 3
+        else:
+            await am.confirm_shutdown_projections()
+        assert (await db.get_application(row["id"]))["status"] == "ready"
+    finally:
+        release.set()
+        release_lock.set()
+        if holder is not None:
+            await holder
+
+
+async def test_drain_confirms_an_acquired_application_projection_and_its_rebuild_effect(am, db, mgr, sent, models, monkeypatch):
+    from server.app_backends import backend_supervisor
+
+    row = await _create_app(am, db)
+    Path(row["app_dir"], "index.html").write_text("<p>Ready</p>")
+    committed, release_commit, sealing, rebuilt, release_rebuild = (asyncio.Event() for _ in range(5))
+    project, commit = db.project_application_terminal, db.conn.commit
+    owner = None
+
+    async def mark_projection(*args, **kwargs):
+        nonlocal owner
+        owner = asyncio.current_task()
+        try:
+            return await project(*args, **kwargs)
+        finally:
+            owner = None
+
+    async def hold_commit():
+        await commit()
+        if db._write_owner is owner:
+            committed.set()
+            await release_commit.wait()
+
+    async def rebuild(app_id, *args, **kwargs):
+        assert app_id == row["id"]
+        rebuilt.set()
+        await release_rebuild.wait()
+
+    async def drain():
+        mgr.close_admission()
+        sealing.set()
+        return await mgr.drain_turns()
+
+    monkeypatch.setattr(db, "project_application_terminal", mark_projection)
+    monkeypatch.setattr(db.conn, "commit", hold_commit)
+    monkeypatch.setattr(backend_supervisor, "on_rebuild", rebuild)
+    closure = None
+    try:
+        await models.emit(mgr, {"type": "result", "session_id": row["session_id"]}, wait=False)
+        await asyncio.wait_for(committed.wait(), 2)
+        closure = asyncio.create_task(drain())
+        await asyncio.wait_for(sealing.wait(), 2)
+        assert not closure.done()
+        release_commit.set()
+        await asyncio.wait_for(rebuilt.wait(), 2)
+        assert not closure.done()
+        release_rebuild.set()
+        assert await asyncio.wait_for(closure, 2) == 0
+        assert (await db.get_application(row["id"]))["status"] == "ready"
+        assert not mgr._owned_tasks
+        db.health.require_healthy()
+    finally:
+        release_commit.set()
+        release_rebuild.set()
+        if closure is not None:
+            await asyncio.gather(closure, return_exceptions=True)
+
+
 @pytest.mark.parametrize("input_first", [True, False])
 async def test_completion_and_new_input_are_ordered_by_the_store(am, db, mgr, monkeypatch, input_first):
     from server.app_backends import backend_supervisor
@@ -3387,7 +3590,7 @@ async def test_evaluate_discovers_and_clears_the_icon(am, db, mgr, sent, models)
     # Agent removes it in a later build → the record must not keep pointing at
     # a file that no longer exists.
     os.remove(Path(app_dir, "icon.svg"))
-    await am._evaluate(app["id"], broadcast=False)
+    await am._evaluate(app)
     assert (await db.get_application(app["id"]))["icon_src"] is None
 
 

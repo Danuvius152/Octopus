@@ -37,7 +37,7 @@ import { useComposerHistory } from "../hooks/useComposerHistory";
 import { OctopusLogo } from "./OctopusLogo";
 import { ChatSessionHeading } from "./ChatSessionHeading";
 import type { RuntimeModelDefault } from "../hooks/useModelSettings";
-import type { AnswerPayload } from "./QuestionPrompt";
+import type { QuestionAnswerPayload } from "./QuestionPrompt";
 import { QuestionDraftRecovery } from "./QuestionDraftRecovery";
 import { beginQuestionTransmission, finishQuestionTransmission } from "../lib/questionDrafts";
 import { buildRememberPrompt } from "./SlashCommandMenu";
@@ -143,7 +143,7 @@ interface Props {
   answerQuestion: (
     sessionId: string,
     questionId: string,
-    answers: AnswerPayload[],
+    answers: QuestionAnswerPayload,
     target?: QuestionCommandTarget
   ) => void | Promise<SubmissionReply>;
   snoozeQuestion?: (sessionId: string, questionId: string, target: QuestionCommandTarget) => void | Promise<SubmissionReply>;
@@ -257,14 +257,15 @@ export function ChatView({
   const [forkDialog, setForkDialog] = useState<{
     instance: number; sessionId: string; parentName: string; account: number; seq?: number;
   } | null>(null);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modelPicker, setModelPicker] = useState<"settings" | "new" | null>(null);
+  const startNewConversation = useCallback(() => setModelPicker("new"), []);
   const [modelDefaults, setModelDefaults] = useState<{ account: number; values: RuntimeModelDefault[] }>();
+  const [modelCatalogRevision, setModelCatalogRevision] = useState(0);
   const rememberModelDefault = (observed: RuntimeModelDefault) => {
     setModelDefaults((current) => {
       const values = current?.account === accountGeneration ? current.values : [];
       return { account: accountGeneration, values: [
-        ...values.filter((item) => item.backend !== observed.backend || item.credential !== observed.credential
-          || item.sessionId !== observed.sessionId || item.model !== observed.model).slice(-63),
+        ...values.filter((item) => item.backend !== observed.backend || item.credential !== observed.credential).slice(-63),
         observed,
       ] };
     });
@@ -991,7 +992,7 @@ export function ChatView({
       if (!activeSession) return;
       setInput("");
       resetHistory();
-      setModelPickerOpen(true);
+      setModelPicker("settings");
       return;
     }
 
@@ -1258,10 +1259,12 @@ export function ChatView({
         className={`flex flex-col min-h-0 ${preparation ? "absolute inset-0 invisible opacity-0 pointer-events-none" : "relative flex-1"}`}>
         <ChatSessionHeading session={session} connected={connected} onToggleSidebar={onToggleSidebar}
           runtimeModelDefaults={modelDefaults?.account === accountGeneration ? modelDefaults.values : undefined}
-          onOpenModel={preparation ? undefined : () => setModelPickerOpen(true)} />
+          modelCatalogRevision={preparation ? undefined : modelCatalogRevision}
+          onOpenModel={preparation ? undefined : () => setModelPicker("settings")} />
         <ChatTranscript key={`transcript:${sessionId}`} sessionId={sessionId} session={session} preparation={preparation}
           minimumViewportHeight={archived ? readingFloor : undefined}
           answerQuestion={answerQuestion} snoozeQuestion={snoozeQuestion} onFork={openMessageFork}
+          onStartNewConversation={preparation || !session?.agent_id ? undefined : startNewConversation}
           onRestoreInput={archived || damaged ? undefined : restoreRejectedInput} restoreInputDisabled={occupied} />
 
         <div ref={preparation ? undefined : conversationControls}
@@ -1387,9 +1390,11 @@ export function ChatView({
       {activeSession && (
         <ModelPickerDialog
           session={activeSession}
-          open={modelPickerOpen}
-          onOpenChange={setModelPickerOpen}
+          open={modelPicker !== null}
+          createInSameDirectory={modelPicker === "new"}
+          onOpenChange={(open) => setModelPicker(open ? "settings" : null)}
           onModelDefault={rememberModelDefault}
+          onAntigravityCatalog={() => setModelCatalogRevision((revision) => revision + 1)}
           onApplied={(updated) =>
             activeSessionId &&
             useSessionStore.getState().addMessage(activeSessionId, {

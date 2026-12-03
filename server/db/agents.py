@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -204,8 +205,9 @@ class AgentsMixin(DatabaseBase):
         is_system: bool = False,
         subagents: list[dict[str, Any]] | None = None,
         user_id: str | None = None,
+        verify_configuration: Callable[[], None] | None = None,
     ) -> None:
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
             await _insert_agent(tx, agent_id, {
                 "name": name, "description": description, "avatar": avatar,
                 "system_prompt": system_prompt, "model": model, "credential_id": credential_id,
@@ -290,7 +292,7 @@ class AgentsMixin(DatabaseBase):
         return dict(zip(fields, row, strict=True)) if row is not None else None
 
     async def get_agent_context_fields(self, agent_id: str, user_id: str | None) -> dict[str, Any] | None:
-        fields = ("model", "credential_id", "context_settings_revision")
+        fields = ("backend", "model", "credential_id", "context_settings_revision")
         row = await self._get_agent_row(agent_id, user_id, ", ".join(fields), match_owner=True)
         return dict(zip(fields, row, strict=True)) if row is not None else None
 
@@ -373,7 +375,7 @@ class AgentsMixin(DatabaseBase):
         nullable = {"credential_id", "model", "avatar", "reasoning_effort", "service_tier"}
         return {k: v for k, v in fields.items() if k in allowed and (v is not None or k in nullable)}
 
-    async def update_agent(self, agent_id: str, **fields: Any) -> None:
+    async def update_agent(self, agent_id: str, *, verify_configuration: Callable[[], None] | None = None, **fields: Any) -> None:
         self.health.require_healthy()
         fields = self.normalize_agent_update(fields)
         if not fields:
@@ -381,7 +383,7 @@ class AgentsMixin(DatabaseBase):
         updates = encode_agent_configuration(agent_id, fields)
         if "archived" in updates:
             updates["archived"] = int(bool(updates["archived"]))
-        async with self.transaction(write=True) as tx:
+        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
             if "archived" in updates:
                 await require_agent_not_deleting(tx, agent_id)
             context_fields = ("backend", "model", "credential_id")

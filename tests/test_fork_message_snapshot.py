@@ -4,7 +4,9 @@ import subprocess
 
 import pytest
 
+from server.browser_messages import message_view
 from server.database import Database
+from server.models import MessageContent
 from server.sessions import SessionManager
 from server.sessions.client_submissions import submit_client_message
 from server.submission_models import CodexNativeInputEvidence
@@ -85,14 +87,65 @@ async def test_fork_copy_installs_the_verified_input_projection(tmp_path):
             input_id="request", attempt_id="attempt", thread_id="native", rpc_id="rpc", state="unknown"))
         await db.create_fork_session(fork_id="fork", name="Fork", working_dir=str(tmp_path),
             created_at="2026-11-10T00:00:00Z", parent_id=parent.id, backend="codex",
-            agent_id=agent["id"], credential_id=None, resume_id=None, fork_after_seq=0,
+            agent_id=agent["id"], user_id=parent.user_id, credential_id=None, resume_id=None, fork_after_seq=0,
             message_snapshot=snapshot)
-        copied = await db.load_messages("fork")
+        copied = await db.load_messages("fork", include_terminal_identity=True)
         assert copied == snapshot.messages
         assert copied[0]["tool_input"]["copied_input"] == projected
         # A chained fork keeps the original input's provenance, not a new grant.
         again = await db.snapshot_fork_messages("fork", 0)
         assert again.messages == copied
+    finally:
+        await manager.close_session_owners()
+        await db.close()
+
+
+async def test_forked_managed_return_uses_only_evidence_at_the_copied_boundary(tmp_path):
+    db = Database(str(tmp_path / "managed-fork.db"))
+    await db.initialize()
+    await create_account(db, extra_roots=[tmp_path])
+    manager = SessionManager()
+    await manager.initialize(db)
+    try:
+        agent = await db.get_system_agent()
+        parent = await manager.create_session(agent["id"], "Original", str(tmp_path), backend="codex")
+        payload = {"content": "[bg-task-result]\nOriginal result", "attachment_ids": [],
+                   "order": 1, "source": "bg", "delivery_id": "bg:job"}
+        client_id = "bg:bg:job"
+        await db.admit_client_submission(parent.id, client_id, "digest", "return", payload=payload,
+                                         receipt={"accepted": True, "disposition": "steered"})
+        await db.claim_client_submission(parent.id, "return", "carrier", "generation")
+        await db.record_native_input(parent.id, "return", CodexNativeInputEvidence(
+            input_id="return", attempt_id="attempt", kind="steer", connection_generation="connection",
+            thread_id="native", target_turn_id="turn", state="accepted", rpc_id="rpc",
+            turn_id="turn", acceptance_source="steer_response",
+        ))
+        await db.append_message(
+            session_id=parent.id, seq=0, role="user", type="text", content=payload["content"],
+            tool_input={"request_context": {"request_id": "return", "source": "bg", "delivery_id": "bg:job",
+                                           "knowledge": {"private": "trusted user request"}}},
+        )
+        await db.append_message(session_id=parent.id, seq=1, role="system", type="result",
+                                content={"status": "success"}, terminal_request_id="carrier")
+        await db.complete_client_submission(parent.id, "return", owner="carrier", state="done")
+
+        def projected(session_id, row):
+            return message_view(session_id, MessageContent.model_validate(row), minimal=True).tool_input["request_context"]
+
+        original, _ = await db.load_messages(parent.id)
+        live = projected(parent.id, original)
+        assert live["return_client_id"] == client_id and "knowledge" not in live
+        for cutoff, expected in [(0, "unknown"), (1, "done")]:
+            fork_id = f"managed-fork-{cutoff}"
+            await db.create_fork_session(fork_id=fork_id, name="Fork", working_dir=str(tmp_path),
+                created_at="2026-11-10T00:00:00Z", parent_id=parent.id, backend="codex",
+                agent_id=agent["id"], user_id=parent.user_id, credential_id=None, resume_id=None, fork_after_seq=cutoff)
+            copied = await db.load_messages(fork_id, include_terminal_identity=True)
+            assert await db.get_source_submission("bg", "bg:job", session_id=fork_id) is None
+            context = projected(fork_id, copied[0])
+            assert context["copied_return"] == {"state": expected, "delivery_state": "confirmed"}
+            assert "return_client_id" not in context
+            assert (await db.snapshot_fork_messages(fork_id, cutoff)).messages == copied
     finally:
         await manager.close_session_owners()
         await db.close()

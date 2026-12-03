@@ -19,7 +19,7 @@ from ..context_models import ContextState
 from ..credential_use import CredentialUse
 from ..database import Database
 from ..db.applications import ApplicationDeleting
-from ..db.base import DatabaseBusy
+from ..db.base import DatabaseBusy, DatabaseLockAdmission
 from ..diagnostics import exception_diagnostic
 from ..fork_git import WorktreeChanged, require_rewind_worktree
 from ..harness import (
@@ -31,10 +31,13 @@ from ..harness import (
 )
 from ..harness.driver import MAX_PENDING_STEERS
 from ..models import (
+    IdleWarning,
     MessageContent,
     SessionDefaultsSource,
     SessionStatus,
+    ThinkingPreview,
 )
+from ..process_groups import BACKEND_RETIRE_TIMEOUT
 from ..session_operations import OperationKind
 from .fork_directory import ForkDirectoryError, require_saved_copy
 from .observation import RequestObservation
@@ -51,13 +54,15 @@ from .submission import (
 )
 
 if TYPE_CHECKING:
-    from ..harness.events import NativeQuestionRef
+    from ..acp_form import AcpFormInfo
+    from ..harness.events import QuestionRef
     from ..knowledge import KnowledgeContext, OwnedTaskContext
     from ..service_scope import GitWriterScope
     from .owner import SessionOwner
     from .owner_questions import QuestionNotification
     from .owner_runtime import ReleaseArchive, ReserveFork
-    from .runtime_types import _Attempt, _Settlement
+    from .publication import DispatchClearance
+    from .runtime_types import AttemptClock, _Attempt, _Settlement
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +98,7 @@ _REAPER_INTERVAL_SECONDS = 30.0
 # How long to wait for one held process to die before giving up on it.
 _HELD_STOP_TIMEOUT = 2.0
 # The complete stdin/TERM/KILL retirement, including late spawn compensation.
-_BACKEND_RETIRE_TIMEOUT = 8.0
+_BACKEND_RETIRE_TIMEOUT = BACKEND_RETIRE_TIMEOUT
 # Overflow joins the ordinary queue rather than opening more inline writers.
 _MAX_PENDING_STEERS = MAX_PENDING_STEERS
 
@@ -233,7 +238,6 @@ class RequestIdentity:
     batch_return: bool = False
     return_handoff_parent: str | None = None
     ticket_batch_candidate_for: str | None = None
-    queued_event: dict[str, Any] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -252,6 +256,7 @@ class QueuedPrompt(RequestIdentity):
     wiki_mode: str | None = None
     trusted_request: str | None = None
     knowledge_context: KnowledgeContext | None = None
+    return_attempt_id: str | None = None
 
     @property
     def summary(self) -> str:
@@ -285,6 +290,8 @@ class PendingInput:
     operation: OperationKind = "message"
     batch_return: bool = False
     ticket_batch_candidate_for: str | None = None
+    reason_code: str | None = None
+    delivery_id: str | None = None
 
     @property
     def started(self) -> bool:
@@ -316,7 +323,8 @@ class PendingQuestion:
     publication: QuestionNotification | None = field(default=None, repr=False)
     retirement_requested: bool = False
     backend: HarnessRun | None = field(default=None, repr=False)
-    native_ref: NativeQuestionRef | None = field(default=None, repr=False)
+    native_ref: QuestionRef | None = field(default=None, repr=False)
+    form: AcpFormInfo | None = None
     resolution: dict[str, Any] | None = None
     interaction_policy: Literal["human", "unattended"] | None = None
     wait_mode: Literal["blocking", "optional", "mcp"] = "mcp"
@@ -352,6 +360,7 @@ class BackendRetirement:
     task: asyncio.Task[None]
     notifications: deque[dict[str, Any]] = field(default_factory=deque)
     audience: str | None = None
+    legacy_cards_reason: str | None = None
 
 
 @dataclass
@@ -372,7 +381,9 @@ class ActiveRun:
     retirements: dict[int, BackendRetirement] = field(default_factory=dict, repr=False)
     # Question admission closes before the settlement loses its last attempt.
     question_attempt_id: str | None = None
-    question_watchdog: dict[str, Any] | None = field(default=None, repr=False)
+    thinking_previews: dict[str | None, ThinkingPreview] = field(default_factory=dict, repr=False)
+    question_clock: AttemptClock | None = field(default=None, repr=False)
+    idle_warning: IdleWarning | None = None
     knowledge_context: KnowledgeContext | None = None
     wiki_task_id: str | None = None
     wiki_mode: str | None = None
@@ -465,6 +476,7 @@ class Session:
     _admission_closed: bool = field(default=False, repr=False)
     _archive_reservation: object | None = field(default=None, repr=False)
     _dispatch_revision: int = field(default=0, repr=False)
+    _dispatch_projection: dict[str, Any] | None = field(default=None, repr=False)
     _dispatch_order: int = field(default=0, repr=False)
     _delivery_receipts: dict[str, SubmissionReceipt] = field(default_factory=dict, repr=False)
     _one_shot_owns_retirement: bool = field(default=False, repr=False)
@@ -551,7 +563,7 @@ class SessionManagerBase:
     def _session_removed(self, session: Session) -> None:
         raise NotImplementedError  # provided by a mixin
 
-    async def _join_session_owner_commands(self, session: Session) -> None:
+    async def _join_session_owner_commands(self, session: Session, *, timeout: float | None = _BACKEND_RETIRE_TIMEOUT) -> None:
         raise NotImplementedError  # provided by a mixin
 
     async def close_session_owners(self) -> None:
@@ -648,7 +660,11 @@ class SessionManagerBase:
     ) -> dict[str, Any] | None:
         raise NotImplementedError  # provided by a mixin
 
-    def _forget_backend(self, session: Session, expected: HarnessRun | None = None, *, reason: str = "process_ended") -> list[dict[str, Any]]:
+    def _forget_backend(self, session: Session, expected: HarnessRun | None = None, *, reason: str = "process_ended",
+                        defer_legacy_cards: bool = False) -> list[dict[str, Any]]:
+        raise NotImplementedError  # provided by a mixin
+
+    def _interrupt_legacy_subagents(self, session: Session, reason: str) -> list[dict[str, Any]]:
         raise NotImplementedError  # provided by a mixin
 
     async def _load_agent(self, session: Session) -> dict[str, Any] | None:
@@ -831,6 +847,8 @@ class SessionManagerBase:
         self._session_owners: dict[int, SessionOwner] = {}
         # Serialize archive/restoration without retaining historical sessions.
         self._session_lifecycle_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # A pending permanent deletion can outlive its original live Session.
+        self._session_deletion_preflights: dict[str, asyncio.Event] = {}
         # Serialize planning through allocation of the shared fork parent.
         self._fork_allocation_locks: weakref.WeakValueDictionary[str | None, asyncio.Lock] = weakref.WeakValueDictionary()
         self._git_writer_scope: GitWriterScope | None = None
@@ -867,10 +885,11 @@ class SessionManagerBase:
         self._agent_lifecycle_tasks: dict[str, tuple[Literal["archive", "restore", "delete"],
                                                     asyncio.Task[dict[str, Any]], str | None]] = {}
         # Audience and delivery responsibility are independent registration facts.
-        self._broadcast_callbacks: dict[str, tuple[Callable, str | None, bool]] = {}
+        self._broadcast_callbacks: dict[str, tuple[Callable, str | None, bool, bool]] = {}
         # Business observers receive the same completion value as the receipt;
         # subscriber delivery is an independent fact in that value.
         self._completion_callbacks: dict[str, Callable[[str, RequestCompletion], Coroutine[Any, Any, None]]] = {}
+        self.completion_storage_admission = DatabaseLockAdmission()
         self.db: Database | None = None
         # Background task that drops idle held CLI processes.
         self._reaper_task: asyncio.Task[None] | None = None
@@ -920,6 +939,7 @@ class SessionManagerBase:
             raise RuntimeError("SessionManager initialization is already in progress")
         self._input_state = "initializing"
         self._admission_closed = False
+        self.completion_storage_admission = DatabaseLockAdmission()
         self._git_writer_scope = git_writer_scope
         try:
             await self._initialize_storage(db, previous_writers_retired=previous_writers_retired)
@@ -1062,7 +1082,7 @@ class SessionManagerBase:
         logger.info("Loaded %d sessions from database", len(rows))
 
     def on_broadcast(
-        self, key: str, callback: Callable, user_id: str | None = None, *, required: bool = False,
+        self, key: str, callback: Callable, user_id: str | None = None, *, required: bool = False, browser: bool = False,
     ) -> None:
         """Subscribe to the bus.
 
@@ -1074,8 +1094,9 @@ class SessionManagerBase:
 
         Required business consumers participate in publication completion;
         observer failures are logged without invalidating another consumer.
+        Browser callbacks also receive the original dispatch warning source.
         """
-        self._broadcast_callbacks[key] = (callback, user_id, required)
+        self._broadcast_callbacks[key] = (callback, user_id, required, browser)
 
     def remove_broadcast(self, key: str) -> None:
         self._broadcast_callbacks.pop(key, None)
@@ -1107,6 +1128,7 @@ class SessionManagerBase:
         self, message: dict, *, user_id: str | None = None,
         format_error: Callable[[BaseException], str] | None = None,
         wrap_required_cancellation: bool = False,
+        warning_source: DispatchClearance | None = None,
     ) -> None:
         """Deliver to the subscribers entitled to see it.
 
@@ -1120,7 +1142,7 @@ class SessionManagerBase:
         """
         audience = self._audience(message, user_id)
         sid = message.get("session_id") or message.get("old_session_id")
-        for cb, subscriber, required in list(self._broadcast_callbacks.values()):
+        for cb, subscriber, required, browser in list(self._broadcast_callbacks.values()):
             if subscriber is not None and audience is None and isinstance(sid, str):
                 # An await in an earlier callback can cross account adoption.
                 # Unknown session ownership never becomes install-wide access.
@@ -1134,7 +1156,10 @@ class SessionManagerBase:
             caller = asyncio.current_task()
             cancellations = caller.cancelling() if caller is not None else 0
             try:
-                await cb(message)
+                if browser:
+                    await cb(message, warning_source=warning_source)
+                else:
+                    await cb(message)
             except (asyncio.CancelledError, Exception) as error:
                 # A subscriber's cancellation is a delivery fact. A new cancel
                 # of the task invoking this bus still belongs to its original

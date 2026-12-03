@@ -11,6 +11,7 @@ import pytest
 from server.codex_login import codex_home_for
 from server.harness import codex_app_server, get_harness
 from server.harness.codex import _cleanup_legacy_fork
+from server.harness.codex_history_driver import HistoryDriver
 from server.sessions import ForkError, SessionManager
 from server.sessions.client_submissions import submission_status, submit_client_message
 from tests import native_app_server as native_tests
@@ -175,8 +176,33 @@ async def test_full_fork_copies_history_with_bad_agent_tools_but_refuses_new_inp
     assert (tmp_path / "native-business.jsonl").read_bytes() == before
 
 
+async def test_full_fork_keeps_versioned_records_and_original_source(fork_source, tmp_path):
+    runtime, receipt = fork_source
+    manager, database, parent, _, _, _ = runtime
+    seq = (await database.load_messages(parent.id))[-1]["seq"] + 1
+    source = {"kind": "codex", "thread_id": ROOT, "turn_id": "turn-1",
+              "root_thread_id": ROOT, "root_turn_id": "turn-1", "item_id": "tool"}
+    metadata = {"request_id": receipt.request_id, "attempt_id": "original-attempt", "tool_call_id": "call",
+                "record": {"version": 1, "source": source}}
+    async with database.transaction(write=True) as tx:
+        await tx.execute(
+            "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+            "VALUES(?,?,'tool','tool_patch',?,?)",
+            (parent.id, seq, json.dumps({"mode": "snapshot", "name": "Tool"}), json.dumps(metadata)),
+        )
+    original = await database.read_message_detail(parent.id, parent.user_id, seq)
+    assert original.type == "tool_patch"
+    branch = await manager.duplicate_session(parent.id, user_id=parent.user_id)
+    assert await database.read_message_detail(branch.id, branch.user_id, seq) == original
+    assert not await database.load_incomplete_forks()
+    assert sum(frame.get("method") == "thread/fork" for frame in wire_frames(tmp_path)) == 1
+
+
 @pytest.mark.parametrize("same_home", [True, False], ids=["original-home", "changed-home"])
-async def test_native_fork_rechecks_binding_before_writing_the_history_request(fork_source, tmp_path, monkeypatch, same_home):
+@pytest.mark.parametrize("boundary", ["checkpoint", "final_authorization"])
+async def test_native_fork_rechecks_binding_before_writing_the_history_request(fork_source, tmp_path, monkeypatch, same_home, boundary):
+    from server.harness import HarnessRun
+
     runtime, _ = fork_source
     manager, database, parent, _, _, _ = runtime
     update = database.update_session_field
@@ -184,7 +210,9 @@ async def test_native_fork_rechecks_binding_before_writing_the_history_request(f
     unrelated.mkdir()
     (unrelated / "keep.txt").write_text("Unrelated data")
     history_cwds = []
+    saved_copy = None
     spawn = asyncio.create_subprocess_exec
+    authorize = HarnessRun.authorize_input
 
     async def observe_spawn(*argv, **kwargs):
         if str(native_tests.PEER) in argv:
@@ -192,15 +220,26 @@ async def test_native_fork_rechecks_binding_before_writing_the_history_request(f
         return await spawn(*argv, **kwargs)
 
     async def replace_after_checkpoint(session_id, **fields):
+        nonlocal saved_copy
         await update(session_id, **fields)
         metadata = json.loads(fields.get("fork_metadata") or "{}")
         if metadata.get("native_fork", {}).get("phase") == "unknown":
-            copy = Path(metadata["owned_copy_dir"]["path"])
-            copy.rename(tmp_path / "displaced")
-            copy.symlink_to(unrelated, target_is_directory=True)
+            saved_copy = Path(metadata["owned_copy_dir"]["path"])
+            if boundary == "checkpoint":
+                substitute_copy()
+
+    def substitute_copy():
+        saved_copy.rename(tmp_path / "displaced")
+        saved_copy.symlink_to(unrelated, target_is_directory=True)
+
+    async def replace_at_final_authorization(run):
+        await authorize(run)
+        if isinstance(run._driver, HistoryDriver) and boundary == "final_authorization" and saved_copy is not None:
+            substitute_copy()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
     monkeypatch.setattr(database, "update_session_field", replace_after_checkpoint)
+    monkeypatch.setattr(HarnessRun, "authorize_input", replace_at_final_authorization)
     with pytest.raises(ForkError, match="cwd changed"):
         await manager.duplicate_session(parent.id, user_id=parent.user_id)
     pending, = await database.load_incomplete_forks()
@@ -226,6 +265,173 @@ async def test_native_fork_rechecks_binding_before_writing_the_history_request(f
         assert not any(frame.get("method") == "thread/delete" for frame in wire_frames(tmp_path))
     finally:
         await recovered.close_session_owners()
+
+
+async def test_native_fork_never_writes_after_implicit_execution_seals_the_host(fork_source, tmp_path, monkeypatch):
+    runtime, _ = fork_source
+    manager, database, parent, *_ = runtime
+    entered, rejected, release = (asyncio.Event() for _ in range(3))
+    update = database.update_session_field
+    receive = HistoryDriver.receive
+
+    async def hold_checkpoint(session_id, **fields):
+        await update(session_id, **fields)
+        metadata = json.loads(fields.get("fork_metadata") or "{}")
+        if metadata.get("native_fork", {}).get("phase") == "unknown":
+            entered.set()
+            await release.wait()
+
+    def observe_failure(driver, frame):
+        out = receive(driver, frame)
+        if out.end_of_stream:
+            rejected.set()
+        return out
+
+    monkeypatch.setattr(database, "update_session_field", hold_checkpoint)
+    monkeypatch.setattr(HistoryDriver, "receive", observe_failure)
+    operation = asyncio.create_task(manager.duplicate_session(parent.id, user_id=parent.user_id))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        inject(tmp_path, {"method": "turn/started", "params": {"threadId": ROOT, "turn": {"id": "unexpected"}}})
+        await asyncio.wait_for(rejected.wait(), 3)
+    finally:
+        release.set()
+    with pytest.raises((ForkError, RuntimeError)):
+        await asyncio.wait_for(operation, 6)
+    row, = await database.load_incomplete_forks()
+    assert not json.loads(row["fork_metadata"])["native_fork"]["cleanup_allowed"]
+    assert not any(frame.get("method") in {"thread/fork", "thread/delete"} for frame in wire_frames(tmp_path))
+    assert (tmp_path / "native-history.jsonl").exists()
+
+
+async def test_native_fork_keeps_ack_when_its_write_drain_fails(fork_source, tmp_path, monkeypatch):
+    runtime, _ = fork_source
+    manager, database, parent, *_ = runtime
+    ack_seen, exiting, release_exit = (asyncio.Event() for _ in range(3))
+    spawn = asyncio.create_subprocess_exec
+    receive, finish = HistoryDriver.receive, HistoryDriver.finish_observations
+
+    async def capture_transport(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        if str(native_tests.PEER) not in args:
+            return process
+        write, drain = process.stdin.write, process.stdin.drain
+        fork_written = False
+
+        def observe_write(frame):
+            nonlocal fork_written
+            write(frame)
+            fork_written = json.loads(frame).get("method") == "thread/fork"
+
+        async def fail_fork_drain():
+            await drain()
+            if fork_written:
+                await asyncio.wait_for(ack_seen.wait(), 3)
+                raise OSError("fork writer failed after sending the frame")
+
+        monkeypatch.setattr(process.stdin, "write", observe_write)
+        monkeypatch.setattr(process.stdin, "drain", fail_fork_drain)
+        return process
+
+    def observe_ack(driver, frame):
+        out = receive(driver, frame)
+        if frame.get("result", {}).get("thread", {}).get("id") == "actual-native-fork":
+            ack_seen.set()
+        return out
+
+    async def observe_exit(driver):
+        await finish(driver)
+        exiting.set()
+        await release_exit.wait()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_transport)
+    monkeypatch.setattr(HistoryDriver, "receive", observe_ack)
+    monkeypatch.setattr(HistoryDriver, "finish_observations", observe_exit)
+    operation = asyncio.create_task(manager.duplicate_session(parent.id, user_id=parent.user_id))
+    try:
+        await asyncio.wait_for(exiting.wait(), 4)
+        row, = await database.load_incomplete_forks()
+        artifact = json.loads(row["fork_metadata"])["native_fork"]
+        assert artifact["phase"] == "created" and artifact["thread_id"] == "actual-native-fork"
+        assert not artifact["cleanup_allowed"] and not operation.done()
+        assert not any(frame.get("method") == "thread/delete" for frame in wire_frames(tmp_path))
+    finally:
+        release_exit.set()
+    with pytest.raises(OSError, match="fork writer failed"):
+        await asyncio.wait_for(operation, 4)
+    assert not await database.load_incomplete_forks()
+    deletions = [frame["params"]["threadId"] for frame in wire_frames(tmp_path) if frame.get("method") == "thread/delete"]
+    assert deletions == ["actual-native-fork"]
+    assert (tmp_path / "native-history.jsonl").exists() and not (tmp_path / "actual-native-fork.jsonl").exists()
+
+
+@pytest.mark.parametrize(("order", "phase"), [
+    ("error_then_ack", "unknown"), ("ack_then_error", "created"), ("ack_then_different", "created"),
+])
+async def test_conflicting_fork_responses_never_authorize_compensation(fork_source, tmp_path, monkeypatch, order, phase):
+    runtime, _ = fork_source
+    manager, database, parent, mode, _, _ = runtime
+    mode[0] = f"fork_conflict_{order}"
+    fork_rpc = None
+    responses = 0
+    both_received = asyncio.Event()
+    spawn, receive = asyncio.create_subprocess_exec, HistoryDriver.receive
+
+    async def capture_transport(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        if str(native_tests.PEER) not in args:
+            return process
+        write, drain = process.stdin.write, process.stdin.drain
+        fork_written = False
+
+        def observe_write(data):
+            nonlocal fork_rpc, fork_written
+            frame = json.loads(data)
+            fork_written = frame.get("method") == "thread/fork"
+            if fork_written:
+                fork_rpc = frame["id"]
+            write(data)
+
+        async def hold_fork_drain():
+            await drain()
+            if fork_written:
+                await asyncio.wait_for(both_received.wait(), 3)
+
+        monkeypatch.setattr(process.stdin, "write", observe_write)
+        monkeypatch.setattr(process.stdin, "drain", hold_fork_drain)
+        return process
+
+    def observe_response(driver, frame):
+        nonlocal responses
+        output = receive(driver, frame)
+        if fork_rpc is not None and frame.get("id") == fork_rpc:
+            responses += 1
+            if responses == 2:
+                both_received.set()
+        return output
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_transport)
+    monkeypatch.setattr(HistoryDriver, "receive", observe_response)
+    with pytest.raises(RuntimeError):
+        await manager.duplicate_session(parent.id, user_id=parent.user_id)
+    assert responses == 2
+    row, = await database.load_incomplete_forks()
+    artifact = json.loads(row["fork_metadata"])["native_fork"]
+    assert artifact["phase"] == phase and artifact["cleanup_allowed"] is False
+    assert row["resume_id"] == ("actual-native-fork" if phase == "created" else None)
+    assert not any(frame.get("method") == "thread/delete" for frame in wire_frames(tmp_path))
+
+    mode[0] = "normal"
+    await manager.close_session_owners()
+    cold = SessionManager()
+    try:
+        await cold.initialize(database)
+        retained, = await database.load_incomplete_forks()
+        assert retained["id"] == row["id"] and retained["fork_metadata"] == row["fork_metadata"]
+        assert (tmp_path / "actual-native-fork.jsonl").exists() and (tmp_path / "native-history.jsonl").exists()
+        assert not any(frame.get("method") == "thread/delete" for frame in wire_frames(tmp_path))
+    finally:
+        await cold.close_session_owners()
 
 
 @pytest.mark.parametrize(("failure", "blank_metadata"), [
@@ -544,19 +750,17 @@ async def test_corrupt_native_fork_checkpoint_never_uses_legacy_cleanup(
 
 
 async def test_branch_waits_for_its_original_management_host_retirement(fork_source, tmp_path, monkeypatch):
-    from server.harness.codex_history import _HistoryDriver
-
     runtime, _ = fork_source
     manager, database, parent, mode, _, _ = runtime
     entered, release = asyncio.Event(), asyncio.Event()
-    finish = _HistoryDriver.finish_observations
+    finish = HistoryDriver.finish_observations
 
     async def hold_exit(driver):
         await finish(driver)
         entered.set()
         await release.wait()
 
-    monkeypatch.setattr(_HistoryDriver, "finish_observations", hold_exit)
+    monkeypatch.setattr(HistoryDriver, "finish_observations", hold_exit)
     operation = asyncio.create_task(manager.duplicate_session(parent.id, user_id=parent.user_id))
     try:
         await asyncio.wait_for(entered.wait(), 3)

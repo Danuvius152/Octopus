@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import uuid
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from datetime import UTC, datetime
 from functools import wraps
 from typing import Any
@@ -92,16 +92,18 @@ class AgentManager:
 
     @staticmethod
     def _model_revision(backend: str, fields: dict[str, Any], user_id: str | None) -> Hashable | None:
-        return model_settings.model_discovery_revision(backend, user_id, None, fields.get("reasoning_effort"))
+        return model_settings.model_discovery_revision(
+            backend, user_id, None, fields.get("reasoning_effort"), model=fields.get("model"),
+        )
 
     async def _validate_controls(
         self, backend: str, fields: dict[str, Any], user_id: str | None, bearer: str | None,
-    ) -> None:
+    ) -> Callable[[], None] | None:
         from .harness.events import HarnessOneshotError
         from .workspace import WorkspaceError
 
         try:
-            await model_settings.validate_saved_controls(
+            guard = await model_settings.validate_saved_controls(
                 self.db, backend, fields.get("credential_id"), user_id, model=fields.get("model"),
                 effort=fields.get("reasoning_effort"), tier=fields.get("service_tier"),
                 account_bearer=bearer,
@@ -110,7 +112,16 @@ class AgentManager:
             raise AgentError(error.describe(backend, inherited=True), field=error.field) from error
         except (HarnessOneshotError, WorkspaceError) as error:
             raise AgentError(f"Model settings cannot be verified right now. {error}") from error
+        if guard is None:
+            return None
 
+        def verify() -> None:
+            try:
+                guard()
+            except HarnessOneshotError as error:
+                raise AgentConfigurationConflict("The model directory changed. Review the settings before saving.") from error
+
+        return verify
 
     async def list_agents(
         self, *, include_archived: bool = False, user_id: str | None = None
@@ -168,14 +179,15 @@ class AgentManager:
         try:
             _validate_runtime_configuration(backend, fields)
             await validate_credential_binding(self.db, credential_id, backend, user_id)
-            await self._validate_controls(backend, fields, user_id, bearer)
+            verify_evidence = await self._validate_controls(backend, fields, user_id, bearer)
         except ValueError as exc:
             raise AgentError(str(exc)) from exc
-        return await self._save_new_agent(user_id, fields, revision)
+        return await self._save_new_agent(user_id, fields, revision, verify_evidence)
 
     @_memory_mutation
     async def _save_new_agent(
         self, user_id: str | None, fields: dict[str, Any], revision: Hashable | None,
+        verify_evidence: Callable[[], None] | None,
     ) -> dict[str, Any]:
         name, backend, credential_id = fields["name"], fields["backend"], fields["credential_id"]
         if revision != self._model_revision(backend, fields, user_id):
@@ -191,6 +203,7 @@ class AgentManager:
                 updated_at=now,
                 is_system=False,
                 user_id=user_id,
+                verify_configuration=verify_evidence,
                 **fields,
             )
         except AgentConfigurationError as exc:
@@ -222,6 +235,7 @@ class AgentManager:
         checked = None
         checked_live = False
         preflight_error: AgentError | ValueError | None = None
+        verify_evidence = None
         while True:
             async with self.db.configuration_lock:
                 agent = await self.db.get_agent(agent_id, user_id=user_id)
@@ -238,7 +252,7 @@ class AgentManager:
                         raise preflight_error
                     if preflight_error is not None:
                         raise AgentError(str(preflight_error)) from preflight_error
-                    return await complete_cleanup(self._update_agent(agent, fields))
+                    return await complete_cleanup(self._update_agent(agent, fields, verify_evidence=verify_evidence))
                 live = has_backend(backend) and get_harness(backend).profile.discover_model_settings is not None
                 if checked is not None and (checked_live or live):
                     raise AgentConfigurationConflict("The Agent defaults or model directory changed. Review the current settings before saving.")
@@ -248,12 +262,12 @@ class AgentManager:
             checked, checked_live = snapshot, live
             preflight_error = None
             try:
-                await self._validate_controls(backend, candidate, owner, bearer)
+                verify_evidence = await self._validate_controls(backend, candidate, owner, bearer)
             except (AgentError, ValueError) as error:
                 preflight_error = error
 
     async def _update_agent(
-        self, agent: dict[str, Any], fields: dict[str, Any],
+        self, agent: dict[str, Any], fields: dict[str, Any], *, verify_evidence: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         agent_id = agent["id"]
         credential_id = fields.get("credential_id", agent.get("credential_id"))
@@ -279,7 +293,7 @@ class AgentManager:
                 raise AgentError(f"An agent named {new_name!r} already exists")
             fields["name"] = new_name
         try:
-            await self.db.update_agent(agent_id, **fields)
+            await self.db.update_agent(agent_id, verify_configuration=verify_evidence, **fields)
         except AgentConfigurationError as exc:
             raise AgentError(str(exc)) from exc
         except sqlite3.IntegrityError as exc:

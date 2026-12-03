@@ -123,6 +123,10 @@ class DiagnosticStream:
         self._continuation: re.Pattern[str] | _CookieField | None = None
         self._field_phase: Literal["separator", "value"] | None = None
 
+    def add_secret(self, secret: str) -> None:
+        self.secrets += (secret,)
+        self._keep = max(self._keep, len(secret))
+
     def feed(self, text: str, *, final: bool = False) -> list[str]:
         output: list[str] = []
         if self._field_phase is not None:

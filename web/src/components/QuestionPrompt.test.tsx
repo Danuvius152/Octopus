@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QuestionPrompt } from "./QuestionPrompt";
 import { useSessionStore, type PendingQuestion } from "../stores/sessionStore";
+import { confirmQuestionReceipt } from "../lib/questionDrafts";
 
 const form: PendingQuestion = { question_id: "optional", request_id: "request", attempt_id: "attempt",
   questions: [{ question: "Your decision?" }], interaction_policy: "human", wait_mode: "optional", snoozed: false,
@@ -88,4 +89,113 @@ it("requires active interaction to request one owner snooze and keeps the deadli
     clientCommandId: expect.any(String), requestId: "request", attemptId: "attempt",
   }));
   expect(screen.queryByText("Automatic expiry paused · waiting for your answer")).not.toBeInTheDocument();
+});
+
+it("retains an ACP form draft across a remount and submits the original typed values", async () => {
+  const typed: PendingQuestion = { ...form, question_id: "acp", questions: [], wait_mode: "blocking",
+    form: { version: 1, message: "Choose values", source: { scope: "child", label: "Child worker" },
+      requested_schema: { type: "object", required: ["allow", "count", "color", "flags", "note"], properties: {
+        allow: { type: "boolean", title: "Allow" },
+        count: { type: "integer", title: "Count" },
+        color: { type: "string", title: "Color", oneOf: [{ const: "2", title: "Amber" }] },
+        flags: { type: "array", title: "Flags", items: { anyOf: [{ const: "a", title: "Alpha" }, { const: "b", title: "Beta" }] } },
+        note: { type: "string", title: "Note", default: "First line\nSecond line" },
+        other: { type: "string", title: "Other" },
+      } } },
+  };
+  useSessionStore.setState({ pendingQuestions: { session: [typed] } });
+  const onSubmit = vi.fn(async () => ({ accepted: true }));
+  const props = { sessionId: "session", question: typed, onSubmit };
+  const view = render(<QuestionPrompt {...props} />);
+  expect(screen.getByText("Child worker is asking")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Allow"), { target: { value: "false" } });
+  fireEvent.change(screen.getByLabelText("Count"), { target: { value: "0" } });
+  fireEvent.change(screen.getByLabelText("Color"), { target: { value: "0" } });
+  fireEvent.click(screen.getByLabelText("Alpha"));
+  fireEvent.click(screen.getByLabelText("Beta"));
+  view.unmount();
+  render(<QuestionPrompt {...props} />);
+  expect(screen.getByLabelText("Allow")).toHaveValue("false");
+  expect(screen.getByLabelText("Count")).toHaveValue("0");
+  expect(screen.getByRole("textbox", { name: "Note" })).toHaveValue("First line\nSecond line");
+  expect(screen.getByLabelText("Include Other")).not.toBeChecked();
+  expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith("acp", {
+    version: 1, kind: "acp_form", action: "accept",
+    content: { allow: false, count: 0, color: "2", flags: ["a", "b"], note: "First line\nSecond line" },
+  }, expect.objectContaining({ requestId: "request", attemptId: "attempt" })));
+});
+
+it("keeps an invalid Antigravity integer available for correction before submitting a safe integer", async () => {
+  const typed: PendingQuestion = { ...form, question_id: "acp-integer", questions: [], wait_mode: "blocking",
+    form: { version: 1, message: "Choose a count", source: { scope: "root", label: "Antigravity" },
+      requested_schema: { type: "object", properties: { count: { type: "integer", title: "Count" } }, required: ["count"] } },
+  };
+  useSessionStore.setState({ pendingQuestions: { session: [typed] } });
+  const onSubmit = vi.fn(async () => ({ accepted: true }));
+  render(<QuestionPrompt sessionId="session" question={typed} onSubmit={onSubmit} />);
+  const count = screen.getByLabelText("Count");
+  const submit = screen.getByRole("button", { name: "Submit" });
+  for (const invalid of ["9007199254740990.5", "90071992547409905e-1", "1e-400", "9007199254740992"]) {
+    fireEvent.change(count, { target: { value: invalid } });
+    expect(count).toHaveValue(invalid);
+    expect(submit).toBeDisabled();
+  }
+  expect(onSubmit).not.toHaveBeenCalled();
+  fireEvent.change(count, { target: { value: "9.007199254740991e15" } });
+  fireEvent.click(submit);
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith("acp-integer", {
+    version: 1, kind: "acp_form", action: "accept", content: { count: Number.MAX_SAFE_INTEGER },
+  }, expect.anything()));
+});
+
+it("keeps a decimal above the original Antigravity bound editable without sending its rounded value", async () => {
+  const typed: PendingQuestion = { ...form, question_id: "acp-decimal", questions: [], wait_mode: "blocking",
+    form: { version: 1, message: "Choose a ratio", source: { scope: "root", label: "Antigravity" },
+      requested_schema: { type: "object", properties: { ratio: { type: "number", title: "Ratio", maximum: 1 } }, required: ["ratio"] } },
+  };
+  useSessionStore.setState({ pendingQuestions: { session: [typed] } });
+  const onSubmit = vi.fn(async () => ({ accepted: true }));
+  render(<QuestionPrompt sessionId="session" question={typed} onSubmit={onSubmit} />);
+  const ratio = screen.getByLabelText("Ratio");
+  const submit = screen.getByRole("button", { name: "Submit" });
+  fireEvent.change(ratio, { target: { value: "1.00000000000000001" } });
+  expect(ratio).toHaveValue("1.00000000000000001");
+  expect(submit).toBeDisabled();
+  expect(onSubmit).not.toHaveBeenCalled();
+  fireEvent.change(ratio, { target: { value: "+.100e0" } });
+  fireEvent.click(submit);
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith("acp-decimal", {
+    version: 1, kind: "acp_form", action: "accept", content: { ratio: 0.1 },
+  }, expect.anything()));
+});
+
+it.each(["Decline", "Cancel"] as const)("recovers an ACP %s with the original saved command instead of submitting again", async (label) => {
+  const typed: PendingQuestion = { ...form, question_id: "acp-dismissal", questions: [], wait_mode: "blocking",
+    form: { version: 1, message: "Choose a value", source: { scope: "root", label: "Antigravity" },
+      requested_schema: { type: "object", properties: { value: { type: "boolean" } }, required: ["value"] } },
+  };
+  const action = label === "Decline" ? "decline" : "cancel";
+  const selected = { version: 1, kind: "acp_form", action };
+  const onSubmit = vi.fn(async (_id, _answers, _target) => ({ accepted: false, state: "unknown" as const }));
+  useSessionStore.setState({ token: "question-token", pendingQuestions: { session: [typed] } });
+  render(<QuestionPrompt sessionId="session" question={typed} onSubmit={onSubmit} />);
+  fireEvent.click(screen.getByRole("button", { name: label }));
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(typed.question_id, selected,
+    expect.objectContaining({ clientCommandId: expect.any(String) })));
+  const [key] = Object.keys(useSessionStore.getState().questionDrafts);
+  const [{ transmission }] = Object.values(useSessionStore.getState().questionDrafts);
+  expect(transmission?.state).toBe("unknown");
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ state: "resolved", resolution: {
+    question_id: typed.question_id, request_id: typed.request_id, attempt_id: typed.attempt_id,
+    disposition: "closed", client_command_id: transmission?.id, form_answer: selected,
+  } }));
+  vi.stubGlobal("fetch", fetcher);
+  await act(async () => confirmQuestionReceipt(key));
+  expect(fetcher).toHaveBeenCalledWith(`/api/sessions/session/questions/${typed.question_id}/result`, expect.any(Object));
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+  expect(useSessionStore.getState().questionDrafts).toEqual({});
 });

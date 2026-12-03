@@ -74,12 +74,16 @@ async def test_native_fork_original_file_pointers_survive_parent_deletion(manage
     assert response.status_code == 200 and response.content == b"Native attachment bytes"
 
 
-async def test_delete_refuses_an_original_fork_reservation_until_copy_finishes(managed_files, monkeypatch):
+@pytest.mark.parametrize("fork_starts_during_check", [False, True])
+async def test_delete_refuses_an_original_fork_reservation_until_copy_finishes(
+    managed_files, monkeypatch, fork_starts_during_check,
+):
     _config, account, _profile, parent, client, manager = managed_files
     await manager.db.append_message(parent.id, 0, "user", "text", "The complete original history")
     before = await manager.db.load_messages(parent.id)
     (account / "workspace" / "original.txt").write_bytes(b"Complete workspace")
     entered, release = asyncio.Event(), threading.Event()
+    entered_check, release_check = asyncio.Event(), asyncio.Event()
     loop = asyncio.get_running_loop()
     copy_tree = CopyDirectory.copy_from
 
@@ -89,16 +93,32 @@ async def test_delete_refuses_an_original_fork_reservation_until_copy_finishes(m
         copy_tree(directory, source)
 
     monkeypatch.setattr(CopyDirectory, "copy_from", copying)
-    creation = asyncio.create_task(client.post(f"/api/sessions/{parent.id}/duplicate", json={}))
+    path = f"/api/sessions/{parent.id}"
+    check = manager.db.check_session_deletion
+
+    async def check_deletion(session_id):
+        await check(session_id)
+        entered_check.set()
+        await release_check.wait()
+
+    creation = deletion = None
     try:
+        if fork_starts_during_check:
+            monkeypatch.setattr(manager.db, "check_session_deletion", check_deletion)
+            deletion = asyncio.create_task(client.delete(path))
+            await asyncio.wait_for(entered_check.wait(), 3)
+        creation = asyncio.create_task(client.post(path + "/duplicate", json={}))
         await asyncio.wait_for(entered.wait(), 3)
         pending, = await manager.db.load_incomplete_forks()
         assert pending["forked_from_session_id"] == parent.id
         assert pending["fork_status"] == "initializing"
         assert json.loads(pending["fork_metadata"])["owned_copy_dir"]["path"] == pending["working_dir"]
         assert Path(pending["working_dir"]).parent == account / "fork"
-        refused = await client.delete(f"/api/sessions/{parent.id}")
+        release_check.set()
+        refused = await asyncio.wait_for(deletion, 3) if deletion is not None else await client.delete(path)
         assert refused.status_code == 409, "Parent deletion must refuse the original fork reservation"
+        assert refused.json()["detail"]["reason"] == "session_lifecycle_busy"
+        assert not manager.session_deleting(parent.id)
         assert manager.get_session(parent.id, parent.user_id) is parent
         assert await manager.db.load_messages(parent.id) == before
         assert not parent._admission_closed and not parent._dispatch_paused
@@ -111,8 +131,9 @@ async def test_delete_refuses_an_original_fork_reservation_until_copy_finishes(m
         assert (await client.delete(f"/api/sessions/{parent.id}")).status_code == 204
         assert await manager.db.load_messages(child["id"]) == before
     finally:
+        release_check.set()
         release.set()
-        await asyncio.gather(creation, return_exceptions=True)
+        await asyncio.gather(*(task for task in (creation, deletion) if task is not None), return_exceptions=True)
 
 
 async def test_authorized_download_can_open_its_original_path_after_parent_delete(managed_files, monkeypatch):

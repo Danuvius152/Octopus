@@ -1,5 +1,5 @@
 import os
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import AnyHttpUrl, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     codex_app_server_binary: str = "codex"
     # Shared executable for Antigravity conversation, discovery and text commands.
     antigravity_cli_binary: str = "agy"
+    # Opts the installation into Run-scoped native MCP settings using an overlay-capable bubblewrap.
+    antigravity_mcp_bwrap_binary: str | None = None
     # A deep-research job's scratch cwd and its report. It was hardcoded to
     # `~/.octopus/research`, which put every test run's output into whichever
     # install happened to be deployed on the box, and — once accounts exist —
@@ -115,14 +117,11 @@ class Settings(BaseSettings):
     # where no human will ever see the prompt). 0 disables auto-answer.
     ask_user_question_timeout_seconds: int = 1800
 
-    # Per-turn safety watchdog (turn-safety.md §3). A turn that emits no harness
-    # event for `turn_idle_timeout_seconds`, or that runs longer than
-    # `turn_max_seconds` overall, is stopped instead of hanging forever. Idle
-    # stops can resume automatically within a bounded per-turn retry budget.
-    # An optional overall cap includes all attempts; it is disabled by default
-    # so long tasks with continuing progress aren't stopped just for their age.
-    # 0 disables each timeout check.
-    turn_idle_timeout_seconds: int = 300
+    # Each attempt captures backend override, explicit global, profile, then
+    # code default. None inherits and 0 disables the idle check.
+    turn_idle_timeout_seconds: int | None = Field(default=None, ge=0)
+    turn_idle_timeout_by_backend: dict[str, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)
+    # A request's optional overall cap includes all attempts.
     turn_max_seconds: int = 0
     turn_idle_max_retries: int = 2  # 0 disables automatic idle recovery
 
@@ -144,7 +143,8 @@ class Settings(BaseSettings):
     github_oauth_client_secret: str | None = None
 
     @field_validator("gmail_oauth_client_id", "gmail_oauth_client_secret",
-                     "github_oauth_client_id", "github_oauth_client_secret", mode="before")
+                     "github_oauth_client_id", "github_oauth_client_secret",
+                     "turn_idle_timeout_seconds", mode="before")
     @classmethod
     def empty_optional_configuration(cls, value: object) -> object:
         return None if value == "" else value

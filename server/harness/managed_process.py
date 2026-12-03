@@ -131,6 +131,7 @@ class ManagedProcesses:
         interactive: bool = False, prepared: PreparedOneshot | None = None,
         collection_timeout: float | None = None,
         require_cwd_authorization: bool = False,
+        before_spawn: Callable[[str], None] | None = None,
     ) -> T:
         from .run import _terminate_process_group
 
@@ -192,6 +193,8 @@ class ManagedProcesses:
                     if valid is not True:
                         raise HarnessOneshotError("isolation_unavailable", "Launch isolation did not match its prepared recipe")
                 operation.check_launch()
+                if before_spawn is not None:
+                    before_spawn(launch_argv[0])
                 submitted = True
                 # A directory context can fail during exit after OS submission.
                 # Publish the handle to retirement before that cleanup runs.

@@ -626,6 +626,140 @@
       "next_after_seq": 1
     }
   },
+  "equal_width_tool_previews": {
+    "narrow": {
+      "has_more_messages": true,
+      "messages": [
+        {
+          "attachments": [],
+          "body_state": "preview",
+          "content": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc…",
+          "detail_ref": "/api/sessions/sample-session/messages/3",
+          "identity_unavailable": false,
+          "role": "tool",
+          "runtime_metadata": {
+            "attempt_id": "attempt",
+            "record": {
+              "source": {
+                "kind": "acp",
+                "root_session_id": "root",
+                "session_id": "root"
+              },
+              "version": 1
+            },
+            "request_id": "request",
+            "tool_call_id": "call"
+          },
+          "seq": 3,
+          "tool_context": [
+            {
+              "attachments": [],
+              "body_state": "preview",
+              "detail_ref": "/api/sessions/sample-session/messages/1",
+              "identity_unavailable": false,
+              "role": "assistant",
+              "runtime_metadata": {
+                "attempt_id": "attempt",
+                "record": {
+                  "source": {
+                    "kind": "acp",
+                    "root_session_id": "root",
+                    "session_id": "root"
+                  },
+                  "version": 1
+                },
+                "request_id": "request",
+                "tool_call_id": "call"
+              },
+              "seq": 1,
+              "tool_input": {
+                "file_path": "/known-path"
+              },
+              "tool_name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn…",
+              "tool_preview_omitted": [
+                "tool_input"
+              ],
+              "tool_use_id": "provider-tool",
+              "type": "tool_use"
+            }
+          ],
+          "tool_input": {},
+          "tool_preview_omitted": [
+            "tool_input"
+          ],
+          "tool_use_id": "provider-tool",
+          "type": "tool_result"
+        }
+      ],
+      "oldest_loaded_seq": 3
+    },
+    "wide": {
+      "has_more_messages": false,
+      "messages": [
+        {
+          "attachments": [],
+          "body_state": "preview",
+          "detail_ref": "/api/sessions/sample-session/messages/1",
+          "identity_unavailable": false,
+          "role": "assistant",
+          "runtime_metadata": {
+            "attempt_id": "attempt",
+            "record": {
+              "source": {
+                "kind": "acp",
+                "root_session_id": "root",
+                "session_id": "root"
+              },
+              "version": 1
+            },
+            "request_id": "request",
+            "tool_call_id": "call"
+          },
+          "seq": 1,
+          "tool_input": {
+            "file_path": "/known-path"
+          },
+          "tool_name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\u001b",
+          "tool_preview_omitted": [
+            "tool_input"
+          ],
+          "tool_use_id": "provider-tool",
+          "type": "tool_use"
+        },
+        {
+          "attachments": [],
+          "body_state": "preview",
+          "content": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\u001b",
+          "detail_ref": "/api/sessions/sample-session/messages/3",
+          "identity_unavailable": false,
+          "role": "tool",
+          "runtime_metadata": {
+            "attempt_id": "attempt",
+            "record": {
+              "source": {
+                "kind": "acp",
+                "root_session_id": "root",
+                "session_id": "root"
+              },
+              "version": 1
+            },
+            "request_id": "request",
+            "tool_call_id": "call"
+          },
+          "seq": 3,
+          "tool_input": {
+            "filler": "payload"
+          },
+          "tool_preview_omitted": [
+            "tool_input"
+          ],
+          "tool_use_id": "provider-tool",
+          "type": "tool_result"
+        }
+      ],
+      "oldest_loaded_seq": 1
+    }
+  },
   "missing_final": {
     "event": {
       "body_state": "preview",

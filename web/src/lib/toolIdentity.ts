@@ -1,5 +1,6 @@
 import type { RuntimeMetadata, ToolReceipt } from "../api";
 import type { Message } from "../stores/sessionStore";
+import { projectVersionedToolRows, validVersionedTool, versionedToolOrigin } from "./versionedTool";
 
 export type AttemptIdentity = Pick<RuntimeMetadata, "request_id" | "attempt_id">;
 
@@ -40,7 +41,7 @@ function usableReceipt(receipt: ToolReceipt | null | undefined): ToolReceipt | u
   return undefined;
 }
 
-function resultKey(identity: RuntimeMetadata) {
+function legacyToolKey(identity: RuntimeMetadata): string {
   return JSON.stringify([identity.request_id, identity.attempt_id, identity.tool_call_id]);
 }
 
@@ -53,8 +54,8 @@ function toolResults(messages: Message[]) {
     for (const row of messages) {
       if (row.type !== "tool_result") continue;
       const identity = readRuntimeMetadata(row.runtime_metadata);
-      if (!identity?.tool_call_id) continue;
-      const key = resultKey(identity);
+      if (!identity?.tool_call_id || identity.record !== undefined) continue;
+      const key = legacyToolKey(identity);
       if (!results.has(key)) results.set(key, row);
     }
     toolResultsByTranscript.set(messages, results);
@@ -65,24 +66,31 @@ function toolResults(messages: Message[]) {
 /** One projection for live, snapshot and paged tool messages; provider IDs grant no association. */
 export function projectToolCall(message: Message, messages: Message[] | undefined) {
   const identity = readRuntimeMetadata(message.runtime_metadata);
-  const result = identity?.tool_call_id && messages ? toolResults(messages).get(resultKey(identity)) : undefined;
+  const versioned = identity?.record !== undefined;
+  const origin = versionedToolOrigin(identity);
+  const settled = message.type === "tool_result" ? message : message.tool_output_message;
+  const result = versioned
+    ? (origin && settled?.type === "tool_result" && validVersionedTool(settled) &&
+        versionedToolOrigin(settled.runtime_metadata) === origin ? settled : undefined)
+    : identity?.tool_call_id && messages ? toolResults(messages).get(legacyToolKey(identity)) : undefined;
   return {
     toolCallId: identity?.tool_call_id,
-    result: result || undefined,
+    result,
     failed: Boolean(result?.is_error),
-    receipt: result?.is_error ? undefined : usableReceipt(result?.runtime_metadata?.receipt ?? identity?.receipt),
+    receipt: result?.is_error ? undefined : usableReceipt(result?.runtime_metadata?.receipt ?? (!versioned ? identity?.receipt : undefined)),
   };
 }
 
 export function projectBgTaskId(message: Message, messages: Message[] | undefined) {
-  if (message.type !== "tool_use" || message.tool_name !== "mcp__bg__run") return;
+  if (message.type !== "tool_use" && message.type !== "tool_result") return;
+  if (!message.runtime_metadata?.record && (message.type !== "tool_use" || message.tool_name !== "mcp__bg__run")) return;
   const receipt = projectToolCall(message, messages).receipt;
   if (receipt?.kind === "bg") return receipt.task_id;
 }
 
 export function representedBgTaskIds(messages: Message[] | undefined): Set<string> {
   const ids = new Set<string>();
-  for (const message of messages ?? []) {
+  for (const message of projectVersionedToolRows(messages ?? [])) {
     const taskId = projectBgTaskId(message, messages);
     if (taskId) ids.add(taskId);
   }

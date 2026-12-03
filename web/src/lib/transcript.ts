@@ -1,5 +1,5 @@
 import { accountFetch as fetch } from "./accountFetch";
-import { useSessionStore, type Message, type MessagePageResult, type StreamingReadBasis } from "../stores/sessionStore";
+import { useSessionStore, type MessagePageResult, type StreamingReadBasis } from "../stores/sessionStore";
 import type { MessageInput } from "./turnOutcome";
 import { sessions } from "./sessionList";
 
@@ -62,7 +62,7 @@ export function observeOlderMessages(sessionId: string, beforeMerge?: () => void
       if (!current()) return { state: "obsolete" };
       if (!Array.isArray(page.messages)) throw new Error("Invalid history page.");
       beforeMerge?.();
-      return useSessionStore.getState().prependMessages(sessionId, page.messages as Message[],
+      return useSessionStore.getState().prependMessages(sessionId, page.messages as MessageInput[],
         typeof page.oldest_loaded_seq === "number" ? page.oldest_loaded_seq : null,
         Boolean(page.has_more_messages), basis);
     } catch (error) {

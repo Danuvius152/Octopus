@@ -21,8 +21,8 @@ async def test_original_harness_path_would_dispatch_before_attachment_interrupt(
         attempted.append(argv[0])
         raise RuntimeError("safe dispatch spy")
 
-    # Avoid even binary discovery; keep the original real profile's builder.
-    monkeypatch.setattr(module, "prepare_spawn", lambda argv, kwargs: (argv, kwargs))
+    # Keep real launch preparation and supply a deterministic binary path.
+    monkeypatch.setattr(module, "_which_with_fallback", lambda binary: str(tmp_path / binary))
     monkeypatch.setattr(module.asyncio, "create_subprocess_exec", refuse)
     run = get_harness(backend).create_run(RunConfig(mcp_servers=[]))
     if backend == "codex":
@@ -30,7 +30,7 @@ async def test_original_harness_path_would_dispatch_before_attachment_interrupt(
     try:
         with pytest.raises(RuntimeError, match="safe dispatch spy"):
             await run.start("attachment receipt probe", str(tmp_path))
-        assert attempted == ["claude" if backend == "claude-code" else "codex"]
+        assert attempted == [str(tmp_path / ("claude" if backend == "claude-code" else "codex"))]
     finally:
         await run.stop()
 

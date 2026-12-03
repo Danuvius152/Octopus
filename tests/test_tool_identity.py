@@ -62,11 +62,11 @@ async def test_harness_reader_freezes_provenance_before_consumer_context_changes
 
 def test_held_native_progress_keeps_original_spawning_call_after_a_new_attempt():
     tracker = ToolIdentityTracker()
-    spawn = HarnessEvent(type="tool_use", tool_use_id="reused", tool_name="Agent")
+    spawn = HarnessEvent(type="tool_use", tool_use_id="reused", tool_name="Agent", opens_child=True)
     tracker.normalize(spawn, "old", "a1")
     progress = HarnessEvent(type="subagent", subagent=SubagentUpdate(task_id="child", tool_use_id="reused"))
     tracker.normalize(progress, "old", "a1")
-    new = HarnessEvent(type="tool_use", tool_use_id="reused", tool_name="Agent")
+    new = HarnessEvent(type="tool_use", tool_use_id="reused", tool_name="Agent", opens_child=True)
     tracker.normalize(new, "new", "a2")
     done = HarnessEvent(type="subagent", subagent=SubagentUpdate(task_id="child", tool_use_id="reused", status="completed"))
     tracker.normalize(done, "new", "a2")
@@ -76,14 +76,14 @@ def test_held_native_progress_keeps_original_spawning_call_after_a_new_attempt()
 
 def test_long_run_preserves_new_and_known_native_child_associations():
     tracker = ToolIdentityTracker()
-    original = HarnessEvent(type="tool_use", tool_use_id="spawn-old", tool_name="Agent")
+    original = HarnessEvent(type="tool_use", tool_use_id="spawn-old", tool_name="Agent", opens_child=True)
     tracker.normalize(original, "old", "a1")
     started = HarnessEvent(type="subagent", subagent=SubagentUpdate(task_id="child-old", tool_use_id="spawn-old"))
     tracker.normalize(started, "old", "a1")
     for index in range(5000):
         call = HarnessEvent(type="tool_use", tool_use_id=f"other-{index}", tool_name="Read")
         tracker.normalize(call, f"request-{index}", f"attempt-{index}")
-    later = HarnessEvent(type="tool_use", tool_use_id="spawn-new", tool_name="Agent")
+    later = HarnessEvent(type="tool_use", tool_use_id="spawn-new", tool_name="Agent", opens_child=True)
     tracker.normalize(later, "new", "new-attempt")
     unknown = HarnessEvent(type="subagent", subagent=SubagentUpdate(task_id="child-new", tool_use_id="spawn-new"))
     tracker.normalize(unknown, "new", "new-attempt")
@@ -102,7 +102,7 @@ def test_long_run_preserves_new_and_known_native_child_associations():
 
 def test_non_spawn_reuse_cannot_claim_an_unknown_child_of_an_older_spawn():
     tracker = ToolIdentityTracker()
-    spawn = HarnessEvent(type="tool_use", tool_use_id="shared", tool_name="Agent")
+    spawn = HarnessEvent(type="tool_use", tool_use_id="shared", tool_name="Agent", opens_child=True)
     tracker.normalize(spawn, "r", "a")
     known = HarnessEvent(type="subagent", subagent=SubagentUpdate(task_id="known", tool_use_id="shared"))
     tracker.normalize(known, "r", "a")
@@ -118,9 +118,9 @@ def test_non_spawn_reuse_cannot_claim_an_unknown_child_of_an_older_spawn():
 
 def test_unclaimed_idle_spawn_cannot_be_rebound_to_a_new_call():
     tracker = ToolIdentityTracker()
-    idle = HarnessEvent(type="tool_use", tool_use_id="shared", tool_name="Agent")
+    idle = HarnessEvent(type="tool_use", tool_use_id="shared", tool_name="Agent", opens_child=True)
     tracker.normalize_idle(idle)
-    claimed = HarnessEvent(type="tool_use", tool_use_id="shared", tool_name="Agent")
+    claimed = HarnessEvent(type="tool_use", tool_use_id="shared", tool_name="Agent", opens_child=True)
     tracker.normalize(claimed, "r", "a")
     child = HarnessEvent(type="subagent", subagent=SubagentUpdate(task_id="unknown", tool_use_id="shared"))
     tracker.normalize(child, "r", "a")
@@ -131,7 +131,7 @@ def test_idle_events_resolve_captured_receipts_and_children_without_creating_new
     tracker = ToolIdentityTracker()
     call = HarnessEvent(type="tool_use", tool_use_id="pending", tool_name="mcp__bg__run")
     tracker.normalize(call, "finished-request", "finished-attempt")
-    spawn = HarnessEvent(type="tool_use", tool_use_id="spawn", tool_name="Agent")
+    spawn = HarnessEvent(type="tool_use", tool_use_id="spawn", tool_name="Agent", opens_child=True)
     tracker.normalize(spawn, "finished-request", "finished-attempt")
 
     idle_call = HarnessEvent(type="tool_use", tool_use_id="idle", tool_name="mcp__bg__run")

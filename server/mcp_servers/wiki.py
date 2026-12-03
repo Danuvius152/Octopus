@@ -48,14 +48,15 @@ mcp = TaskWiki("octopus-wiki")
 
 
 def call(method: str, path: str, *, params=None, body=None) -> dict:
-    response = httpx.request(
-        method,
-        f"{_host.api_base()}/api/wiki/{path}",
-        headers=_host.headers(),
-        params=params,
-        json=body,
-        timeout=120,
-    )
+    def request() -> httpx.Response:
+        return httpx.request(method, f"{_host.api_base()}/api/wiki/{path}", headers=_host.headers(),
+                             params=params, json=body, timeout=120)
+
+    if method == "GET" or path == "read-many":
+        response = request()
+    else:
+        with _host.observe_write() as observe:
+            response = observe(request())
     result = response.json()
     if response.is_error:
         return {"error": result.get("detail", result), "status": response.status_code,

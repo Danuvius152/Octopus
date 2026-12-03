@@ -29,6 +29,8 @@ from server.harness import (
     TurnContext,
     get_harness,
 )
+from server.harness.claude_code import ClaudeEventParser
+from server.harness.codex import CodexExecDriver
 from server.harness.driver import ArgvDriver
 from tests.harness_profiles import process_profile
 
@@ -104,9 +106,8 @@ def _profile(script: str) -> RuntimeProfile:
         tools_prompt="",
         credential_style="env_secret",
         premature_exit_recovery=False,
-        new_driver=ArgvDriver,
+        new_driver=lambda runtime: ArgvDriver(runtime, _TranscriptParser()),
         build_turn_argv=build_turn_argv,
-        new_event_parser=_TranscriptParser,
         oneshot=OneshotAdapter.strict(lambda ctx: ([sys.executable, "-c", script, ctx.prompt], {}), lambda text: text),
     )
 
@@ -292,7 +293,7 @@ async def test_stream_diagnostics_keep_protocol_context_and_mask_credentials(
     profile = process_profile(
         get_harness(backend).profile,
         build_turn_argv=_profile(script).build_turn_argv,
-        new_driver=ArgvDriver,
+        new_driver=(lambda runtime: ArgvDriver(runtime, ClaudeEventParser())) if backend == "claude-code" else CodexExecDriver,
         activity_observer=None,
     )
     run = Harness(profile).create_run(RunConfig(mcp_servers=[]))

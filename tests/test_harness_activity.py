@@ -8,6 +8,7 @@ import pytest
 
 from server.harness import RunConfig
 from server.harness.codex import CODEX_WEB_LEAF as CODEX
+from server.harness.codex import CodexEventParser
 from server.harness.run import HarnessRun
 
 
@@ -244,7 +245,7 @@ async def test_duplicate_stdout_records_do_not_grant_activity():
 
 
 def test_stdout_activity_survives_long_attempt_and_accepts_old_tool_completion():
-    parser = CODEX.new_event_parser()
+    parser = CodexEventParser()
     command = {"id": "item_0", "type": "command_execution", "command": "sleep 10"}
     assert parser.parse({"type": "item.started", "item": command}).activity is True
     fresh = 0
@@ -264,7 +265,7 @@ def test_stdout_activity_survives_long_attempt_and_accepts_old_tool_completion()
 
 
 def test_unversioned_updates_cannot_renew_stdout_activity():
-    parser = CODEX.new_event_parser()
+    parser = CodexEventParser()
     item = {"id": "item_0", "type": "todo_list", "items": []}
     assert parser.parse({"type": "item.started", "item": item}).activity is True
     for status in ("pending", "done", "pending"):
@@ -276,7 +277,7 @@ def test_unversioned_updates_cannot_renew_stdout_activity():
 
 
 def test_repeated_startup_and_malformed_items_cannot_refresh_activity():
-    parser = CODEX.new_event_parser()
+    parser = CodexEventParser()
     startup = {"type": "thread.started", "thread_id": "018f0000-1111-7222-8333-444444444444"}
     assert parser.parse(startup).activity is True
     assert parser.parse(startup).activity is False
@@ -288,7 +289,7 @@ def test_repeated_startup_and_malformed_items_cannot_refresh_activity():
 
 
 def test_unknown_stdout_identity_falls_back_without_exposing_payload(caplog):
-    parser = CODEX.new_event_parser()
+    parser = CodexEventParser()
     result = parser.parse({"type": "item.completed", "item": {
         "id": "future-format", "type": "agent_message", "text": "private reply",
     }})

@@ -1,8 +1,11 @@
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { decodeWsEvent } from "./wsEvents";
 import producers from "./wsProducerFixtures.json";
 import recording from "./recordingReplay.json";
+import versionedReplies from "./versionedReplyReplay.json";
+import importedReply from "./typedImportReplyReplay.json";
 import { handleWsMessage } from "../hooks/useWebSocket";
+import { applyTranscript, observeOlderMessages } from "./transcript";
 import { sessions } from "./sessionList";
 import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 
@@ -73,6 +76,186 @@ it("keeps the original structured Owner outcome through the decoder and store", 
   handleWsMessage(recording.event);
   const message = useSessionStore.getState().messages[recording.event.session_id][0];
   expect(message.outcome).toMatchObject({ request_id: "recording-replay", status: "success" });
+});
+
+it.each(Object.entries(versionedReplies))("matches the reloaded %s versioned result after the real browser frames", (_case, sample) => {
+  const terminal = sample.events.at(-1)!;
+  const content = terminal.content;
+  if (!content || typeof content !== "object") throw new Error("Expected the saved versioned result");
+  const sid = terminal.session_id;
+  for (const event of sample.events.slice(0, -1)) {
+    expect(decodeWsEvent(event).kind).toBe("event");
+    handleWsMessage(event);
+  }
+  expect(useSessionStore.getState().activeAttempts[sid]).toMatchObject({ request_id: terminal.request_id });
+  const stateBefore = useSessionStore.getState();
+  for (const invalid of [
+    { ...terminal, terminal: false },
+    { ...terminal, answer_promotions: [terminal.seq] },
+    { ...terminal, content: { ...content, final_answer: { ...content.final_answer, version: 2 } } },
+    { ...terminal, content: { ...content, final_answer: { ...content.final_answer, attempt_id: "other-attempt" } } },
+    { ...terminal, content: { ...content, final_answer: { ...content.final_answer,
+      source: { ...content.final_answer.source, message_id: "other-message" },
+    } } },
+    { ...terminal, tool_input: { attempt_context: { request_id: terminal.request_id, attempt_id: "other-attempt" } } },
+  ]) {
+    expect(decodeWsEvent(invalid).kind).toBe("invalid");
+    handleWsMessage(invalid);
+    expect(useSessionStore.getState()).toBe(stateBefore);
+  }
+  expect(decodeWsEvent(terminal).kind).toBe("event");
+  handleWsMessage(terminal);
+  handleWsMessage(terminal);
+  const live = useSessionStore.getState();
+  expect(live.activeAttempts[sid]).toBeUndefined();
+  expect(live.streamingText[sid]).toBeUndefined();
+  expect(Object.values(live.streamingItems[sid] ?? {})).toEqual([]);
+  expect(live.messages[sid].filter((row) => row.type === "result")).toHaveLength(1);
+  const select = () => useSessionStore.getState().messages[sid].map((row) => ({
+    seq: row.seq, role: row.role, type: row.type, content: row.content,
+    outcome: row.outcome, record: row.runtime_metadata?.record,
+  }));
+  const fromSocket = select();
+  expect(applyTranscript(sid, sample)).toBe(true);
+  expect(select()).toEqual(fromSocket);
+});
+
+it("rejects a versioned terminal that contradicts a loaded answer body", () => {
+  const sample = versionedReplies.promoted;
+  const terminal = sample.events.at(-1)!;
+  if (!terminal.content || typeof terminal.content !== "object" || !terminal.runtime_metadata) {
+    throw new Error("Expected a versioned result");
+  }
+  const sid = terminal.session_id;
+  sample.events.slice(0, -1).forEach((event) => handleWsMessage(event));
+  const source = { ...terminal.content.final_answer.source, message_id: "other-message" };
+  const malformed = { ...terminal,
+    content: { ...terminal.content, final_answer: { ...terminal.content.final_answer, source } },
+    runtime_metadata: { ...terminal.runtime_metadata, record: { version: 1, source } },
+  };
+  const before = useSessionStore.getState();
+  expect(decodeWsEvent(malformed).kind).toBe("event");
+  handleWsMessage(malformed);
+  expect(useSessionStore.getState()).toBe(before);
+  handleWsMessage(terminal);
+  expect(useSessionStore.getState().activeAttempts[sid]).toBeUndefined();
+});
+
+it("requires the original attempt on a versioned failure without an answer reference", () => {
+  const terminal = versionedReplies.empty.events.at(-1)!;
+  if (!terminal.content || typeof terminal.content !== "object" || !terminal.runtime_metadata) {
+    throw new Error("Expected a versioned result");
+  }
+  const event = { ...terminal, content: { ...terminal.content, status: "failed", final_answer: null },
+    runtime_metadata: { ...terminal.runtime_metadata, record: { version: 1, source: {
+      kind: "acp", session_id: "session", root_session_id: "session",
+    } } },
+  };
+  expect(decodeWsEvent(event).kind).toBe("event");
+  const { operation, ...withoutOperation } = event.content;
+  expect(operation).toBe("message");
+  expect(decodeWsEvent({ ...event, content: withoutOperation }).kind).toBe("invalid");
+  expect(decodeWsEvent({ ...event, tool_input: { attempt_context: {
+    request_id: "other-request", attempt_id: event.attempt_id,
+  } } }).kind).toBe("invalid");
+});
+
+it("installs mixed typed import history with the default message operation", () => {
+  const sid = "typed-import";
+  expect(applyTranscript(sid, importedReply)).toBe(true);
+  const state = useSessionStore.getState();
+  expect(state.messages[sid].map((row) => row.seq)).toEqual(importedReply.messages.map((row) => row.seq));
+  const versioned = state.messages[sid].at(-1)!;
+  expect(versioned.outcome).toMatchObject({ request_id: "versioned", operation: "message", status: "success" });
+  expect(state.messages[sid].find((row) => row.seq === versioned.outcome?.final_answer?.message_seqs?.[0])).toMatchObject({
+    content: "versioned", runtime_metadata: { record: { text_purpose: "final_answer" } },
+  });
+  expect(state.oldestSeq[sid]).toBe(importedReply.oldest_loaded_seq);
+  expect(state.hasMoreMessages[sid]).toBe(importedReply.has_more_messages);
+});
+
+it("keeps the committed answer when a pre-terminal snapshot arrives after WS", () => {
+  const sample = versionedReplies.promoted;
+  const sid = sample.events.at(-1)!.session_id;
+  sample.events.forEach((event) => handleWsMessage(event));
+  const saved = useSessionStore.getState().messages[sid];
+  expect(applyTranscript(sid, sample.before_terminal)).toBe(true);
+  const rows = useSessionStore.getState().messages[sid];
+  expect(rows.find((row) => row.role === "assistant")?.runtime_metadata?.record?.text_purpose).toBe("final_answer");
+  expect(rows.at(-1)?.outcome).toEqual(saved.at(-1)?.outcome);
+});
+
+it("rejects a pre-terminal snapshot with a non-text answer body before it reaches the store", () => {
+  const sample = versionedReplies.promoted;
+  const terminal = sample.events.at(-1)!;
+  const sid = terminal.session_id;
+  const original = useSessionStore.getState();
+  const snapshot = sample.before_terminal;
+  const malformed = { ...snapshot, messages: snapshot.messages.map((row) =>
+    row.role === "assistant" ? { ...row, content: { bad: "invalid answer" } } : row) };
+  expect(applyTranscript(sid, malformed)).toBe(false);
+  expect(useSessionStore.getState()).toBe(original);
+  expect(applyTranscript(sid, snapshot)).toBe(true);
+  handleWsMessage(terminal);
+  expect(useSessionStore.getState().messages[sid].find((row) => row.role === "assistant")).toMatchObject({
+    content: "Verified answer", runtime_metadata: { record: { text_purpose: "final_answer" } },
+  });
+});
+
+it.each(["terminal-first", "page-first"] as const)("validates a committed answer across an older page and WS (%s)", async (order) => {
+  const sample = versionedReplies.promoted;
+  const terminal = sample.events.at(-1)!;
+  const sid = terminal.session_id;
+  const beforeSeq = terminal.seq!;
+  if (order === "terminal-first") {
+    handleWsMessage(terminal);
+    expect(applyTranscript(sid, { messages: sample.messages.slice(-1), next_message_seq: sample.next_message_seq,
+      oldest_loaded_seq: beforeSeq, has_more_messages: true })).toBe(true);
+  } else {
+    // Start at the captured page's exclusive upper bound while its body is still absent.
+    expect(applyTranscript(sid, { messages: [], next_message_seq: beforeSeq,
+      oldest_loaded_seq: beforeSeq, has_more_messages: true })).toBe(true);
+  }
+  useSessionStore.setState({ token: "fixture" });
+  const malformed = { ...sample.older_page, messages: sample.older_page.messages.map((row) =>
+    row.role === "assistant" ? { ...row, content: { bad: "invalid answer" } } : row) };
+  const fetchPage = vi.fn()
+    .mockResolvedValueOnce(Response.json(malformed))
+    .mockResolvedValueOnce(Response.json(sample.older_page));
+  vi.stubGlobal("fetch", fetchPage);
+  try {
+    const original = useSessionStore.getState();
+    expect(await observeOlderMessages(sid).done).toMatchObject({ state: "failed" });
+    expect(useSessionStore.getState()).toBe(original);
+    expect(await observeOlderMessages(sid).done).toEqual({ state: "merged", added: sample.older_page.messages.length });
+    expect(fetchPage).toHaveBeenCalledWith(expect.stringContaining(`/messages?before_seq=${beforeSeq}&view=browser`), expect.anything());
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  if (order === "page-first") handleWsMessage(terminal);
+  const state = useSessionStore.getState();
+  expect(state.oldestSeq[sid]).toBe(sample.older_page.oldest_loaded_seq);
+  expect(state.hasMoreMessages[sid]).toBe(sample.older_page.has_more_messages);
+  expect(state.messages[sid].find((row) => row.role === "assistant")).toMatchObject({
+    content: "Verified answer", runtime_metadata: { record: { text_purpose: "final_answer" } },
+  });
+});
+
+it.each([
+  { kind: "codex", thread_id: "thread", root_thread_id: "thread", turn_id: "turn", root_turn_id: "turn" },
+  { kind: "acp", session_id: "session", root_session_id: "session", input_group_id: "group" },
+  { kind: "agy_transcript", session_id: "session", root_session_id: "session", input_group_id: "group", record_id: "record" },
+])("accepts the original root identity of a versioned $kind result", (source) => {
+  const terminal = versionedReplies.empty.events.at(-1)!;
+  const content = terminal.content;
+  if (!content || typeof content !== "object") throw new Error("Expected the saved versioned result");
+  const event = { ...terminal, content: { ...content, final_answer: { ...content.final_answer, source } },
+    runtime_metadata: { ...terminal.runtime_metadata, record: { version: 1, source } } };
+  expect(decodeWsEvent(event).kind).toBe("event");
+  const badSource = source.kind === "codex" ? { ...source, root_turn_id: "other" } : { ...source, turn_id: "synthetic" };
+  expect(decodeWsEvent({ ...event, content: { ...event.content, final_answer: {
+    ...event.content.final_answer, source: badSource,
+  } } }).kind).toBe("invalid");
 });
 
 it("validates optional compact command evidence on the wire", () => {

@@ -29,7 +29,17 @@ class Publication:
     error: BaseException | None = None
 
 
-def _event_bytes(event: dict[str, Any]) -> int:
+DispatchObservation = tuple[Publication, Publication | None]
+
+
+@dataclass
+class DispatchClearance:
+    """One publisher's latest committed clearance, shared with buffered browser frames."""
+
+    snapshot: dict[str, Any] | None = None
+
+
+def publication_bytes(event: dict[str, Any]) -> int:
     # ASCII JSON accounts for escaped surrogate code points too, without
     # constructing a second full serialized frame beside the captured event.
     return sum(len(part) for part in json.JSONEncoder(default=vars).iterencode(event))
@@ -52,6 +62,9 @@ class SessionPublisher:
         self._format_error = format_error
         self._entries: deque[tuple[Publication, int]] = deque()
         self._bytes = 0
+        self._latest_dispatch_observation: DispatchObservation | None = None
+        self._pending_dispatch_clearance: DispatchObservation | None = None
+        self.dispatch_clearance = DispatchClearance()
         self._wake = asyncio.Event()
         self._sealed = False
         self.task = asyncio.create_task(self._deliver(), name="session-publication")
@@ -64,7 +77,7 @@ class SessionPublisher:
             # publisher does not narrow the pre-existing event-size contract.
             return True
         return (len(self._entries) < _MAX_PUBLICATIONS
-                and self._bytes + _event_bytes(event) <= _MAX_PUBLICATION_BYTES)
+                and self._bytes + publication_bytes(event) <= _MAX_PUBLICATION_BYTES)
 
     def offer(
         self, event: dict[str, Any], audience: str | None, *, marker: object | None = None,
@@ -75,12 +88,26 @@ class SessionPublisher:
 
     def _enqueue(self, event: dict[str, Any], audience: str | None, marker: object | None) -> Publication:
         captured = deepcopy(event)
-        size = _event_bytes(captured)
+        size = publication_bytes(captured)
         publication = Publication(captured, audience, marker)
         self._entries.append((publication, size))
         self._bytes += size
         self._wake.set()
         return publication
+
+    def offer_dispatch_observation(self, event: dict[str, Any], audience: str | None) -> None:
+        """Keep the latest clearance and observation for HTTP and WS readers."""
+        if not self._sealed:
+            prefix = self._entries[-1][0] if self._entries else None
+            offered = Publication(deepcopy(event), audience, None), prefix
+            snapshot = offered[0].event["dispatch_state"]
+            if "idle_warning" not in snapshot:
+                # A reader can see a warning through REST during a blocked
+                # broadcast. Send a clearance before publishing later warnings.
+                self._pending_dispatch_clearance = offered
+                self.dispatch_clearance.snapshot = snapshot
+            self._latest_dispatch_observation = offered
+            self._wake.set()
 
     def take_completed(self) -> tuple[Publication, ...]:
         completed = []
@@ -95,7 +122,8 @@ class SessionPublisher:
 
     @property
     def idle(self) -> bool:
-        return not self._entries
+        return (not self._entries and self._pending_dispatch_clearance is None
+                and self._latest_dispatch_observation is None)
 
     def in_callback(self) -> bool:
         return asyncio.current_task() is self.task
@@ -120,10 +148,13 @@ class SessionPublisher:
 
     async def _deliver(self) -> None:
         while True:
-            publication = next((
-                publication for publication, _size in self._entries
-                if not publication.delivered and publication.error is None
-            ), None)
+            ordinary = next((entry for entry, _size in self._entries if not entry.delivered and entry.error is None), None)
+            clearance = self._pending_dispatch_clearance
+            observation = clearance or self._latest_dispatch_observation
+            prefix = observation[1] if observation is not None else None
+            if prefix is not None and not prefix.delivered and prefix.error is None:
+                observation = None
+            publication = observation[0] if observation is not None else ordinary
             if publication is None:
                 if self._sealed:
                     return
@@ -131,12 +162,23 @@ class SessionPublisher:
                 await self._wake.wait()
                 continue
             try:
+                dispatch = publication.event.get("dispatch_state")
+                browser_source = ({"warning_source": self.dispatch_clearance}
+                                  if dispatch and dispatch.get("idle_warning") else {})
                 await self._broadcast(publication.event, user_id=publication.audience,
-                                      format_error=partial(self._format_error, publication.marker))
+                                      format_error=partial(self._format_error, publication.marker), **browser_source)
             except (asyncio.CancelledError, Exception) as error:
                 publication.error = error
             else:
                 publication.delivered = True
+            if observation is not None:
+                if self._pending_dispatch_clearance is observation:
+                    self._pending_dispatch_clearance = None
+                if self._latest_dispatch_observation is observation:
+                    self._latest_dispatch_observation = None
+                if publication.error is not None:
+                    logger.error("Dispatch observation delivery failed session=%s\n%s",
+                                 publication.event.get("session_id"), self._format_error(None, publication.error))
             self._wake_owner()
 
 

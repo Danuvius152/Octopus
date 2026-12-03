@@ -738,10 +738,22 @@ def contracts_checkout(tmp_path, hook_env):
     model = root / "server/submission_models.py"
     model.parent.mkdir()
     (model.parent / "__init__.py").touch()
+    (model.parent / "models.py").write_text(
+        "from typing import Literal\n"
+        "from pydantic import BaseModel\n"
+        "RuntimeMessageKind = Literal['text', 'result', 'tool_patch']\n"
+        "class LegacyMessageContent(BaseModel):\n"
+        "    type: str\n"
+        "    content: object\n"
+    )
     (model.parent / "main.py").write_text(
         "from fastapi import FastAPI\n"
+        "from server.models import LegacyMessageContent\n"
         "from server.submission_models import Reply\n"
         "app = FastAPI()\n"
+        "@app.get('/message')\n"
+        "def get_message() -> LegacyMessageContent:\n"
+        "    return LegacyMessageContent(type='text', content='hello')\n"
         "@app.post('/items')\n"
         "def create_item(item: Reply) -> Reply:\n"
         "    return item\n"

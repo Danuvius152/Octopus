@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 import pytest
 
+from server.applications import ApplicationManager
+from server.db.base import DatabaseBusy
 from server.harness import HarnessRun
 from server.mcp_identity import McpScope
 from server.sessions.client_submissions import submission_status, submit_client_message
@@ -48,6 +52,257 @@ async def test_human_input_steers_the_bound_root_during_native_wait(native_runti
     assert not notices
 
 
+@pytest.mark.parametrize("lock", [
+    "none", "first_read", "until_settlement", "past_recovery", "many_steers",
+    "app_discovery", "app_read", "app_write", "app_publish", "older_paused", "outside_snapshot", "newer_before_projection",
+])
+async def test_failed_codex_owner_recovers_both_original_receipts(native_runtime, tmp_path, monkeypatch, lock):
+    manager, database, session, mode, starts, events = native_runtime
+    mode[0] = "steer_lost" if lock == "until_settlement" else "control_output"
+    paused = lock in {"older_paused", "outside_snapshot", "newer_before_projection"}
+    contested_app_read = {"app_discovery": 1, "app_read": 2}.get(lock)
+    app_contention = contested_app_read is not None or lock in {"app_write", "app_publish"}
+    recovery_blocked = lock == "past_recovery" or app_contention
+    older = None
+    if paused:
+        await manager.interrupt(session.id)
+        assert manager.dispatch_snapshot(session.id)["paused"]
+        older = await manager.start_message(session.id, "Older paused build", source="bg")
+        if lock == "outside_snapshot":
+            await database.admit_client_submission(session.id, "outside", "outside-digest", "outside-request",
+                payload={"operation": {"kind": "message", "content": "Unregistered input", "attachment_ids": []}},
+                receipt={"accepted": True, "disposition": "accepted"})
+    root = await manager.start_message(session.id, "Root input", client_request_id="root")
+    await native_tests.until(lambda: session._steer_open)
+    owner = manager._session_owners[id(session)]
+    steer = await manager.start_message(session.id, "Steer input", steerable=True, client_request_id="steer")
+    assert steer.disposition == "steered"
+    if lock == "until_settlement":
+        await native_tests.until(lambda: any(frame.get("method") == "turn/steer" for frame in native_tests.wire_frames(tmp_path)))
+        frame, = [frame for frame in native_tests.wire_frames(tmp_path) if frame.get("method") == "turn/steer"]
+        native_tests.inject(tmp_path, {"id": frame["id"], "result": {"turnId": "turn-1"}})
+    await native_tests.until(lambda: owner.runtime.steer is None and any(event["type"] == "steered" for event in events))
+    confirmed = await database.get_submission_for_request(session.id, steer.request_id)
+    assert (confirmed["delivery_state"], confirmed["execution_owner"]) == ("confirmed", root.request_id)
+    more_steers = []
+    if lock == "many_steers":
+        for index in range(5):
+            prompt = f"Confirmed steering {index}"
+            current = await manager.start_message(session.id, prompt, steerable=True)
+            assert current.disposition == "steered"
+            more_steers.append(current)
+            await native_tests.until(lambda prompt=prompt: any(
+                event["type"] == "steered" and event.get("content") == prompt for event in events
+            ))
+    unknown = None
+    if lock == "until_settlement":
+        unknown = await manager.start_message(session.id, "Steer with no acknowledgment", steerable=True)
+        assert unknown.disposition == "steered"
+        unknown_done = await asyncio.wait_for(unknown.wait(), 3)
+        assert unknown_done.state == "unavailable" and unknown_done.outcome is None
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    record_terminal, commit = database.record_terminal, database.conn.commit
+    transaction, read_terminal = database.transaction, database.get_committed_terminal
+    complete_submission = database.complete_client_submission
+    committing_root = False
+    busy_reads = 0
+    lock_attempts = 0
+    lock_timeouts = 0
+    holder = None
+    locked, unlock = asyncio.Event(), asyncio.Event()
+    app_holder = None
+    app_locked, app_unlock = asyncio.Event(), asyncio.Event()
+    app_task = None
+    app_reads = app_timeouts = 0
+
+    app_dir = tmp_path / "retained-build"
+    app_dir.mkdir()
+    (app_dir / "index.html").write_text("<p>Committed build</p>")
+    now = datetime.now(UTC).isoformat()
+    await database.save_application(app_id="retained-build", name="Retained build", app_dir=str(app_dir),
+                                    created_at=now, updated_at=now, user_id=session.user_id, session_id=session.id)
+    apps = ApplicationManager()
+    apps.bind(manager, database)
+    app_finished = asyncio.Event()
+
+    async def app_completion(session_id, completion):
+        nonlocal app_task
+        if completion.input_request_id == root.request_id:
+            app_task = asyncio.current_task()
+            try:
+                await apps._on_completion(session_id, completion)
+            finally:
+                app_finished.set()
+
+    manager.on_request_complete(apps.BROADCAST_KEY, app_completion)
+
+    async def mark_terminal(**message):
+        nonlocal committing_root
+        committing_root = message["request_id"] == root.request_id
+        try:
+            return await record_terminal(**message)
+        finally:
+            committing_root = False
+
+    async def hold_commit():
+        await commit()
+        if committing_root:
+            entered.set()
+            await release.wait()
+
+    async def hold_lock(acquired, release_lock):
+        async with transaction():
+            acquired.set()
+            await release_lock.wait()
+
+    @asynccontextmanager
+    async def time_lock_access(*, write=True, **options):
+        nonlocal lock_attempts, lock_timeouts, app_holder, app_reads, app_timeouts
+        task = asyncio.current_task()
+        cleanup = task is owner.state_cleanup
+        publication = lock == "app_publish" and task.get_name() == "application-publish-retained-build"
+        application = (task is app_task and app_contention) or publication
+        if cleanup:
+            lock_attempts += 1
+            if lock == "until_settlement" and lock_attempts == 2:
+                assert busy_reads and holder is not None and not holder.done()
+                assert options["lock_timeout"] == 5.0
+                unlock.set()
+            if lock == "many_steers" and write:
+                assert options["lock_timeout"] == 5.0
+                options["timeout"] = .5
+            if recovery_blocked or (lock != "many_steers" and lock_attempts == 1):
+                options["lock_timeout"] = .03
+        if application:
+            app_reads += not write
+            if app_holder is None and (publication or (write if lock == "app_write" else app_reads == contested_app_read)):
+                app_holder = asyncio.create_task(hold_lock(app_locked, app_unlock))
+                await app_locked.wait()
+                options["lock_timeout"] = .03
+        try:
+            async with transaction(write=write, **options) as tx:
+                yield tx
+        except DatabaseBusy:
+            if cleanup:
+                lock_timeouts += 1
+                if recovery_blocked and lock_timeouts == 2:
+                    unlock.set()
+            elif application:
+                app_timeouts += 1
+                app_unlock.set()
+            raise
+
+    async def read_after_lock_timeout(*args, **kwargs):
+        nonlocal busy_reads, holder
+        if holder is None:
+            holder = asyncio.create_task(hold_lock(locked, unlock))
+            await locked.wait()
+        try:
+            return await read_terminal(*args, **kwargs)
+        except DatabaseBusy:
+            busy_reads += 1
+            if lock == "first_read":
+                unlock.set()
+            raise
+
+    async def confirm_slowly(*args, **kwargs):
+        result = await complete_submission(*args, **kwargs)
+        if asyncio.current_task() is owner.state_cleanup:
+            await asyncio.sleep(.15)
+        return result
+
+    project = database.project_application_terminal
+
+    async def admit_before_projection(*args, **kwargs):
+        await database.admit_client_submission(session.id, "newer", "newer-digest", "newer-request",
+            payload={"operation": {"kind": "message", "content": "Independent newer build", "attachment_ids": []}},
+            receipt={"accepted": True, "disposition": "accepted"})
+        return await project(*args, **kwargs)
+
+    monkeypatch.setattr(database, "record_terminal", mark_terminal)
+    monkeypatch.setattr(database.conn, "commit", hold_commit)
+    if not paused and lock != "none":
+        monkeypatch.setattr(database, "transaction", time_lock_access)
+    if lock == "many_steers":
+        monkeypatch.setattr(database, "complete_client_submission", confirm_slowly)
+    elif not paused and lock != "none":
+        monkeypatch.setattr(database, "get_committed_terminal", read_after_lock_timeout)
+    if lock == "newer_before_projection":
+        monkeypatch.setattr(database, "project_application_terminal", admit_before_projection)
+    try:
+        native_tests.inject(tmp_path, native_tests.terminal())
+        await asyncio.wait_for(entered.wait(), 3)
+        owner.task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        root_done, steer_done = await asyncio.wait_for(asyncio.gather(root.wait(), steer.wait()), 3)
+        await asyncio.wait_for(app_finished.wait(), 3)
+        assert lock_timeouts == (2 if recovery_blocked else int(lock in {"first_read", "until_settlement"}))
+        assert app_timeouts == int(app_contention)
+        application = await database.get_application("retained-build")
+        blocked_projection = lock in {"outside_snapshot", "newer_before_projection"}
+        assert application["status"] == ("building" if blocked_projection else "ready")
+        assert application["error"] is None
+        assert bool(application["last_built_at"]) is not blocked_projection
+        if lock == "app_publish":
+            assert any(event.get("type") == "application_updated" and event.get("application_id") == "retained-build"
+                       and event["application"]["status"] == "ready" for event in events)
+        if older is not None:
+            assert older.request_id in root_done.ended_owner_inputs
+            assert (await older.wait()).state == "unavailable"
+            pending = await database.get_submission_for_request(session.id, older.request_id)
+            assert pending["execution_state"] == "pending"
+        assert (root_done.input_request_id, steer_done.input_request_id) == (root.request_id, steer.request_id)
+        if recovery_blocked:
+            assert all(receipt.state == "unavailable" and receipt.outcome is None for receipt in (root_done, steer_done))
+            raw = await database.get_submission_for_request(session.id, steer.request_id)
+            assert (raw["execution_state"], raw["delivery_state"]) == ("running", "confirmed")
+            saved = await submission_status(manager, session.id, "steer")
+            assert (saved["execution"]["state"], saved["outcome"]["status"]) == ("done", "success")
+            await asyncio.wait_for(asyncio.shield(owner.cleanup), 3)
+            database.health.require_healthy()
+            return
+        for receipt in (root_done, steer_done):
+            assert (receipt.state, receipt.recording_state, receipt.notification_state) == (
+                "completed", "committed", "unavailable",
+            )
+            assert receipt.request_id == root.request_id
+            assert receipt.outcome.status == "success"
+        assert not any(event.get("terminal") for event in events)
+        saved = await submission_status(manager, session.id, "steer")
+        saved_root = await submission_status(manager, session.id, "root")
+        assert saved_root["execution"]["state"] == "done"
+        assert saved_root["outcome"] == saved["outcome"]
+        assert saved["execution"]["state"] == "done"
+        assert saved["execution"]["delivery_state"] == "confirmed"
+        assert saved["execution"]["execution_owner_request_id"] == root.request_id
+        assert saved["outcome"]["status"] == "success"
+        raw = await database.get_submission_for_request(session.id, steer.request_id)
+        assert (raw["execution_state"], raw["delivery_state"]) == ("done", "confirmed")
+        if more_steers:
+            assert lock_attempts == len(more_steers) + 2
+            for original in more_steers:
+                settled = await asyncio.wait_for(original.wait(), 3)
+                assert settled.request_id == root.request_id and settled.outcome == root_done.outcome
+        if unknown is not None:
+            saved_unknown = await database.get_submission_for_request(session.id, unknown.request_id)
+            assert (saved_unknown["execution_state"], saved_unknown["delivery_state"]) == ("unknown", "unknown")
+            assert await unknown.wait() == unknown_done
+        assert len(starts) == 1
+    finally:
+        release.set()
+        unlock.set()
+        app_unlock.set()
+        if holder is not None:
+            await holder
+        if app_holder is not None:
+            await app_holder
+        apps.shutdown()
+    await asyncio.wait_for(asyncio.shield(owner.cleanup), 3)
+    database.health.require_healthy()
+
+
 async def test_explicit_rejection_requeues_original_before_later_human_input(native_runtime, tmp_path):
     manager, database, session, mode, starts, events = native_runtime
     mode[0] = "steer_reject"
@@ -73,6 +328,57 @@ async def test_explicit_rejection_requeues_original_before_later_human_input(nat
         "Wait for the helper", "Rejected correction", "Following input"]
     rows = await database.load_messages(session.id)
     assert [row["content"] for row in rows if row["role"] == "user"] == ["Wait for the helper", "Rejected correction", "Following input"]
+
+
+async def test_explicit_rejection_requeues_an_independent_build(native_runtime, tmp_path, monkeypatch):
+    manager, database, session, mode, _, _ = native_runtime
+    mode[0] = "steer_reject"
+    apps = ApplicationManager()
+    builder = tmp_path / "builder"
+    builder.mkdir()
+    (builder / "index.html").write_text("<p>Root artifact</p>")
+    now = datetime.now(UTC).isoformat()
+    await database.save_application(app_id="builder", name="Builder", app_dir=str(builder),
+                                    created_at=now, updated_at=now, user_id=session.user_id, session_id=session.id)
+    apps.bind(manager, database)
+    root_observed, claim_waiting, release_claim = (asyncio.Event() for _ in range(3))
+    claim = database.claim_client_submission
+
+    async def observe_completion(session_id, completion):
+        await apps._on_completion(session_id, completion)
+        if completion.input_request_id == root["request_id"]:
+            root_observed.set()
+
+    async def hold_independent_claim(session_id, request_id, owner, generation):
+        if request_id == correction["request_id"] and owner == request_id:
+            claim_waiting.set()
+            await release_claim.wait()
+        return await claim(session_id, request_id, owner, generation)
+
+    manager.on_request_complete(apps.BROADCAST_KEY, observe_completion)
+    try:
+        root = await active_root(native_runtime, tmp_path)
+        correction = await submit_client_message(manager, session.id, "Rejected build revision", [], "revision", wiki_mode=None)
+        assert correction["disposition"] == "steered"
+        await native_tests.until(lambda: any(
+            item["request_id"] == correction["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]
+        ))
+        monkeypatch.setattr(database, "claim_client_submission", hold_independent_claim)
+        mode[0] = "normal"
+        (tmp_path / "native-finish").touch()
+        await asyncio.wait_for(claim_waiting.wait(), 3)
+        await asyncio.wait_for(root_observed.wait(), 3)
+        pending = await database.get_submission_for_request(session.id, correction["request_id"])
+        assert (pending["execution_state"], pending["execution_owner"], pending["receipt"]["disposition"]) == ("pending", None, "accepted")
+        assert [(proof["kind"], proof["state"]) for proof in pending["native_inputs"]] == [
+            ("steer", "rejected"), ("start", "not_sent"),
+        ]
+        assert (await database.get_committed_terminal(session.id, root["request_id"]))["status"] == "success"
+        assert (await database.get_application("builder"))["status"] == "building"
+    finally:
+        release_claim.set()
+        await wait_dispatch_idle(manager, session.id)
+        apps.shutdown()
 
 
 async def test_ninth_input_queues_and_terminal_freezes_writer_before_retirement(native_runtime, tmp_path, monkeypatch):
@@ -328,8 +634,12 @@ async def test_stop_uses_the_latest_independent_human_request(native_runtime, tm
             await asyncio.wait_for(stopping.wait(), 3)
         assert (await database.get_committed_terminal(session.id, original["request_id"]))["status"] == "success"
         row = await database.get_submission_for_request(session.id, successor["request_id"])
-        expected_owner = original if stop_at == "before_claim" else successor
-        assert row["execution_owner"] == expected_owner["request_id"]
+        if stop_at == "before_claim":
+            assert (row["execution_state"], row["execution_owner"], row["delivery_state"]) == ("pending", None, "none")
+            assert row["receipt"]["disposition"] == "steered"
+        else:
+            assert row["execution_owner"] == successor["request_id"]
+            assert row["receipt"]["disposition"] == "accepted"
         assert await manager.interrupt(session.id)
     finally:
         release_steer.set()
@@ -532,10 +842,23 @@ async def test_late_ack_survives_stdout_retirement_before_database_transaction(n
 
 async def test_stop_before_writer_coroutine_enters_preserves_original_paused_input(native_runtime, tmp_path, monkeypatch):
     from server.sessions.owner_runtime import OwnerRuntime
-    manager, _, session, mode, _, _ = native_runtime
-    await active_root(native_runtime, tmp_path)
+    manager, database, session, mode, _, _ = native_runtime
+    apps = ApplicationManager()
+    builder = tmp_path / "builder"
+    builder.mkdir()
+    (builder / "index.html").write_text("<p>Root artifact</p>")
+    now = datetime.now(UTC).isoformat()
+    await database.save_application(app_id="builder", name="Builder", app_dir=str(builder),
+                                    created_at=now, updated_at=now, user_id=session.user_id, session_id=session.id)
+    apps.bind(manager, database)
     queued, release = asyncio.Event(), asyncio.Event()
+    root_observed = asyncio.Event()
     task = OwnerRuntime.task
+
+    async def observe_completion(session_id, completion):
+        await apps._on_completion(session_id, completion)
+        if completion.input_request_id == root["request_id"]:
+            root_observed.set()
 
     def delay_writer(runtime, operation, name):
         if name.startswith("steer-write-"):
@@ -550,8 +873,10 @@ async def test_stop_before_writer_coroutine_enters_preserves_original_paused_inp
             return task(runtime, scheduled(), name)
         return task(runtime, operation, name)
 
+    manager.on_request_complete(apps.BROADCAST_KEY, observe_completion)
     monkeypatch.setattr(OwnerRuntime, "task", delay_writer)
     try:
+        root = await active_root(native_runtime, tmp_path)
         receipt = await submit_client_message(manager, session.id, "Unstarted writer", [], "unstarted", wiki_mode=None)
         await asyncio.wait_for(queued.wait(), 3)
         await manager.interrupt(session.id)
@@ -560,6 +885,11 @@ async def test_stop_before_writer_coroutine_enters_preserves_original_paused_inp
         assert snapshot["paused"]
         assert [row["request_id"] for row in snapshot["items"]] == [receipt["request_id"]]
         assert not (tmp_path / "native-steers.jsonl").exists()
+        await asyncio.wait_for(root_observed.wait(), 3)
+        assert (await database.get_committed_terminal(session.id, root["request_id"]))["status"] == "interrupted"
+        saved = await database.get_submission_for_request(session.id, receipt["request_id"])
+        assert (saved["execution_state"], saved["execution_owner"], saved["receipt"]["disposition"]) == ("pending", None, "accepted")
+        assert (await database.get_application("builder"))["status"] == "building"
         mode[0] = "normal"
         release.set()
         await manager.resume_dispatch(session.id)
@@ -567,6 +897,7 @@ async def test_stop_before_writer_coroutine_enters_preserves_original_paused_inp
         assert (await submission_status(manager, session.id, "unstarted"))["request_id"] == receipt["request_id"]
     finally:
         release.set()
+        apps.shutdown()
 
 
 @pytest.mark.parametrize("was_enabled", [False, True])

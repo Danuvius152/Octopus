@@ -1,0 +1,230 @@
+"""Read and check the host settings for a private Antigravity mount."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import signal
+import stat
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+LAUNCH_READY = b"ready\n"
+LAUNCH_PERMIT = b"1"
+LAUNCH_MOUNTED = b"mounted\n"
+EXECUTABLE_CHANGED = b"executable-changed\n"
+MIGRATION_REQUIRED = b"native-config-migration-required\n"
+_LINUX_SYMLINK_LIMIT = 40
+_MCP_CONFIG_NAME = "mcp_config.json"
+
+
+class NativeConfigMigrationRequired(ValueError):
+    pass
+
+
+def _require_migrated(directory: Path) -> None:
+    if not (directory / ".migrated").is_file():
+        raise NativeConfigMigrationRequired
+
+
+def inspect_config() -> tuple[str, dict]:
+    native_dir = (Path.home() / ".gemini/config").resolve(strict=True)
+    _require_migrated(native_dir)
+    try:
+        fd = os.open(native_dir / _MCP_CONFIG_NAME, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        config = {}
+    else:
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("the MCP settings source must be a regular file")
+            config = json.load(stream)
+    if not isinstance(config, dict) or not isinstance(config.get("mcpServers", {}), dict):
+        raise ValueError("the MCP settings must contain a server mapping")
+    return str(native_dir), config
+
+
+def _config_relative(path: Path, native_dir: Path, configured_dir: Path) -> Path | None:
+    for root in (configured_dir, native_dir):
+        if path.is_relative_to(root):
+            return path.relative_to(root)
+    return None
+
+
+def _host_link_target(relative: Path, native_dir: Path, configured_dir: Path) -> Path | None:
+    """Follow the in-config prefix, leaving lookup after the first exit to the host."""
+    pending = deque(relative.parts)
+    current = native_dir
+    followed = 1  # The source link already accounted for by the caller.
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            if current == native_dir:
+                return current.parent.joinpath(*pending)
+            current = current.parent
+            continue
+        if current == native_dir and part == _MCP_CONFIG_NAME:
+            # The upper layer always supplies this name as a regular file.
+            return None
+        entry = current / part
+        try:
+            mode = entry.lstat().st_mode
+            if not stat.S_ISLNK(mode):
+                if pending and not stat.S_ISDIR(mode):
+                    return None
+                current = entry
+                continue
+            if followed == _LINUX_SYMLINK_LIMIT:
+                return None
+            link = entry.readlink()
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return None
+        followed += 1
+        if link.is_absolute():
+            internal = _config_relative(link, native_dir, configured_dir)
+            if internal is None:
+                return link.joinpath(*pending)
+            current = native_dir
+            link = internal
+        pending.extendleft(reversed(link.parts))
+    return None
+
+
+def _rebase_config_links(native_dir: Path, configured_dir: Path, private_config: Path, overlay: Path) -> None:
+    # Rebase where lookup starts and keep the link chain for the filesystem.
+    # Relative links that stay within the overlay already move with it.
+    mcp_file = native_dir / _MCP_CONFIG_NAME
+    for directory, dirs, files in os.walk(native_dir):
+        for name in dirs + files:
+            source = Path(directory) / name
+            if source == mcp_file or not source.is_symlink():
+                continue
+            try:
+                link = source.readlink()
+            except FileNotFoundError:
+                continue
+            absolute = link.is_absolute()
+            if absolute:
+                relative = _config_relative(link, native_dir, configured_dir)
+                if relative is None:
+                    continue
+            else:
+                relative = source.parent.relative_to(native_dir) / link
+            target = _host_link_target(relative, native_dir, configured_dir)
+            if target is None:
+                if not absolute:
+                    continue
+                target = private_config / relative
+            rebased = overlay / source.relative_to(native_dir)
+            rebased.parent.mkdir(parents=True, exist_ok=True)
+            rebased.symlink_to(target)
+
+
+def config_revision(config: dict) -> str:
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def file_revision(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _snapshot_executable(executable: Path, expected: tuple[int, ...], snapshot: Path) -> bool:
+    try:
+        source_fd = os.open(executable, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    with os.fdopen(source_fd, "rb") as source:
+        info = os.fstat(source_fd)
+        if not stat.S_ISREG(info.st_mode) or file_revision(info) != expected:
+            return False
+        with snapshot.open("xb") as target:
+            shutil.copyfileobj(source, target, length=1024 * 1024)
+            os.fchmod(target.fileno(), stat.S_IRUSR | stat.S_IXUSR)
+        return file_revision(os.fstat(source_fd)) == expected
+
+
+def _mount_if_current(guard_path: str, mount: list[str]) -> None:
+    # This is the authorized child, in the final cwd and the original PGID.
+    # Recheck here so neither late authorization nor scanning blocks the server.
+    guard = json.loads(Path(guard_path).read_text(encoding="utf-8"))
+    remaining = guard["deadline"] - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("the mount preparation deadline passed")
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    native_dir, config = inspect_config()
+    if (native_dir != guard["directory"] or str(Path.cwd()) != guard["cwd"]
+            or config_revision(config) != guard["revision"] or time.monotonic() >= guard["deadline"]):
+        raise ValueError("the mount no longer matches the inspected configuration")
+    command = mount.index("--")
+    executable = Path(guard["executable"])
+    private_root = Path(guard_path).parent
+    gemini = private_root / "gemini"
+    # AGY reads customization files, installation identity and legacy state
+    # beside config. Its current writable state is selected by app-data-dir.
+    host_gemini = Path.home() / ".gemini"
+    for name in ("AGENTS.md", "GEMINI.md", "plugins", "skills", "antigravity-ide", "antigravity"):
+        source = host_gemini / name
+        if source.exists():
+            (gemini / name).symlink_to(source)
+    _rebase_config_links(Path(native_dir), host_gemini / "config", gemini / "config", private_root / "overlay")
+    snapshot = private_root / "agy-executable"
+    if not _snapshot_executable(executable, tuple(guard["executable_revision"]), snapshot):
+        os.write(1, EXECUTABLE_CHANGED)
+        raise SystemExit(1)
+    # Wait for the original Run to commit launch before mounting or starting
+    # the ACP peer. The mount uses the copy made during verification.
+    os.write(1, LAUNCH_READY)
+    if os.read(0, 1) != LAUNCH_PERMIT or time.monotonic() >= guard["deadline"]:
+        raise SystemExit(1)
+    mounted = [*mount[:command], "--ro-bind", str(snapshot), str(executable), "--",
+               sys.executable, "-I", __file__, "--mounted", guard_path, *mount[command + 1:]]
+    # The mount supervisor can outlive preparation. The Run bounds mount
+    # confirmation, and the verification child uses the same cutoff.
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    os.execv(mounted[0], mounted)
+
+
+def _start_in_mount(guard_path: str, command: list[str]) -> None:
+    # Resolve the same path AGY uses, from inside the completed mount.
+    guard = json.loads(Path(guard_path).read_text(encoding="utf-8"))
+    remaining = guard["deadline"] - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("the mount preparation deadline passed")
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    private_root = Path(guard_path).parent
+    native_config = private_root / "gemini/config"
+    _require_migrated(native_config)
+    private_config = private_root / "overlay" / _MCP_CONFIG_NAME
+    config_fd = os.open(native_config / _MCP_CONFIG_NAME, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(config_fd, "rb") as config:
+        if (not stat.S_ISREG(os.fstat(config_fd).st_mode)
+                or config.read(private_config.stat().st_size + 1) != private_config.read_bytes()):
+            raise ValueError("the native MCP settings do not match the Run configuration")
+    if time.monotonic() >= guard["deadline"]:
+        raise ValueError("the mount preparation deadline passed")
+    os.write(1, LAUNCH_MOUNTED)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    os.execv(command[0], command)
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 1:
+            print(json.dumps(inspect_config()))
+        elif sys.argv[1] == "--mounted":
+            _start_in_mount(sys.argv[2], sys.argv[3:])
+        else:
+            _mount_if_current(sys.argv[1], sys.argv[2:])
+    except NativeConfigMigrationRequired:
+        os.write(1, MIGRATION_REQUIRED)
+        raise SystemExit(1) from None
+    except (OSError, ValueError):
+        # Only the private stdout result carries settings. Errors carry no
+        # contents or credential values from the user's configuration.
+        if len(sys.argv) > 1:
+            print("Antigravity MCP settings changed before mount or could not be verified.", file=sys.stderr)
+        raise SystemExit(1) from None

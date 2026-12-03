@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID
 
 from .codex_metrics import CodexResponseMetrics
-from .events import HarnessEvent, SubagentUpdate
+from .events import HarnessEvent, SubagentUpdate, SupplementalChildObservation
 
 logger = logging.getLogger(__name__)
 _DIAGNOSTIC_ENV = "error,codex_exec=info,opentelemetry_sdk=off,opentelemetry_otlp=off"
@@ -431,16 +431,21 @@ class CodexActivityObserver:
         elif tool not in {"followup_task", "send_message"}:
             return []
         self._observed[key] = child
-        raw = {"native_observation": True, "native_kind": kind,
-               "native_tool": tool, "native_child_turn_id": child_turn,
-               "native_parent_turn_id": self._turn}
+        if kind == "started":
+            evidence = SupplementalChildObservation(child, "opened")
+        elif kind == "completed":
+            evidence = SupplementalChildObservation(child, "finished", child_turn)
+        elif kind == "interrupted":
+            evidence = SupplementalChildObservation(child, "interrupted")
+        else:
+            evidence = SupplementalChildObservation(child, "continued" if tool == "followup_task" else "message")
         events: list[HarnessEvent] = []
         if tool:
             events.extend([
                 HarnessEvent(type="tool_use", tool_name=f"subagent:{tool}", tool_use_id=identifier,
-                             tool_input={"agent_path": path, "native_thread_id": child}, raw=raw),
+                             tool_input={"agent_path": path, "native_thread_id": child}, supplemental_child=evidence),
                 HarnessEvent(type="tool_result", tool_use_id=identifier,
-                             content=f"{'Started' if kind == 'started' else 'Accepted'} {path}", raw=raw),
+                             content=f"{'Started' if kind == 'started' else 'Accepted'} {path}", supplemental_child=evidence),
             ])
         if tool != "send_message":
             status = "completed" if kind == "completed" else "interrupted" if kind == "interrupted" else "running"
@@ -448,7 +453,7 @@ class CodexActivityObserver:
                 type="subagent", subagent=SubagentUpdate(
                     task_id=child, tool_use_id=identifier if tool else None,
                     status=status, name=path, description=f"{kind}: {path}",
-                ), raw=raw,
+                ), supplemental_child=evidence,
             ))
         return events
 

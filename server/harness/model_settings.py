@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Hashable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -30,6 +30,7 @@ async def model_settings_for(
     cached_only: bool = False, account_bearer: str | None = None,
     native_defaults_only: bool = False, require_live: ModelAdmission | None = None,
     expected_cwd: os.stat_result | None = None, timeout: float = 15.0,
+    publish_under: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
 ) -> ModelSettings:
     """Read the selected runtime's local catalog without login or refresh."""
     from ..credential_bindings import validate_credential_binding
@@ -97,19 +98,18 @@ async def model_settings_for(
                 flight_authority=(bearer_hash, require_live.key if require_live is not None else None), timeout=timeout,
                 track_retirement=require_live.track_retirement if require_live is not None else None,
             )
-            with open_session_working_directory(directory, workspace, await grants(), expected=expected):
-                return catalog
+            async with publish_under():
+                with open_session_working_directory(directory, workspace, await grants(), expected=expected):
+                    return catalog.check_current()
     except WorkingDirectoryUnavailable as error:
-        if cached_only:
-            return harness.model_settings(credential)
         raise HarnessOneshotError("unauthorized", str(error)) from error
 
 
 def model_discovery_revision(
-    backend: str, owner: str | None, working_dir: str | None, effort: str | None,
+    backend: str, owner: str | None, working_dir: str | None, effort: str | None, *, model: str | None = None,
 ) -> Hashable | None:
     """Check the context of a previously validated control without discovery."""
-    if effort is None:
+    if effort is None and (backend != "antigravity-cli" or model is None):
         return None
     from ..workspace import paths_for
     from .registry import get_harness, has_backend
@@ -129,13 +129,30 @@ def model_discovery_revision(
 
 
 SESSION_OVERRIDE_FIELDS = ("model", "reasoning_effort", "service_tier", "credential_id")
+SettingSource = Literal["session", "agent", "host"]
 
 
-def effective_settings(session: Any, agent: Mapping[str, Any] | None) -> dict[str, Any]:
+def settings_with_sources(
+    session: Any, agent: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, SettingSource]]:
     """Resolve overrides using the source saved when the engine was chosen."""
     read = session.get if isinstance(session, Mapping) else lambda field, default=None: getattr(session, field, default)
     defaults = (agent or {}) if read("defaults_source", "agent") == "agent" else {}
-    return {field: read(field) or defaults.get(field) for field in SESSION_OVERRIDE_FIELDS}
+    ignored: tuple[str, ...] = ()
+    if read("backend") == "antigravity-cli" and defaults.get("backend") not in (None, "antigravity-cli"):
+        ignored = ("credential_id", "service_tier")
+    effective: dict[str, Any] = {}
+    sources: dict[str, SettingSource] = {}
+    for name in SESSION_OVERRIDE_FIELDS:
+        override = read(name)
+        inherited = defaults.get(name) if name not in ignored else None
+        effective[name] = override or inherited
+        sources[name] = "session" if override else "agent" if inherited else "host"
+    return effective, sources
+
+
+def effective_settings(session: Any, agent: Mapping[str, Any] | None) -> dict[str, Any]:
+    return settings_with_sources(session, agent)[0]
 
 
 ControlSupport = Literal["unknown", "supported", "unsupported"]
@@ -145,6 +162,15 @@ ControlSupport = Literal["unknown", "supported", "unsupported"]
 class NativeModelDefaults:
     model: str
     reasoning_effort: str | None
+
+
+@dataclass(frozen=True)
+class NativeModelEvidence:
+    defaults: NativeModelDefaults
+    verify: Callable[[], None]
+
+
+type NativeDefaultsPublisher = Callable[[str, os.stat_result, NativeModelDefaults], NativeModelEvidence]
 
 
 @dataclass
@@ -157,6 +183,27 @@ class ModelOption:
     reasoning_effort_support: ControlSupport = "unknown"
     service_tier_support: ControlSupport = "unknown"
     reasoning_effort_labels: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ConfigurationValue:
+    value: str | None
+    source: SettingSource
+
+
+@dataclass(frozen=True)
+class ConfigurationIssue:
+    field: Literal["model", "reasoning_effort", "service_tier", "credential_id"]
+    message: str
+
+
+@dataclass(frozen=True)
+class ConfigurationPreview:
+    model: ConfigurationValue
+    reasoning_effort: ConfigurationValue
+    service_tier: ConfigurationValue
+    credential_id: ConfigurationValue
+    issue: ConfigurationIssue | None = None
 
 
 @dataclass
@@ -172,11 +219,18 @@ class ModelSettings:
     reasoning_effort_support: ControlSupport | None = None
     models_verified: bool | None = None
     selected_model_verified: bool | None = None
+    effective_configuration: ConfigurationPreview | None = None
 
     def __post_init__(self) -> None:
         # Hidden models constrain validation. Only explicitly requested saved
         # IDs are projected for editing; they stay out of the picker.
         self._known_models = {model.id: model for model in self.models}
+        self.current_projection: Callable[[], ModelSettings] | None = None
+        self.native_evidence: NativeModelEvidence | None = None
+        self.unverified_control: Literal["model", "reasoning_effort"] | None = None
+
+    def check_current(self) -> ModelSettings:
+        return self.current_projection() if self.current_projection is not None else self
 
     def add_model(self, option: ModelOption, *, visible: bool) -> None:
         self._known_models[option.id] = option
@@ -202,7 +256,7 @@ class ModelSettings:
 class ModelControlError(ValueError):
     """A nonempty control cannot be honored by the selected runtime/model."""
 
-    def __init__(self, field: Literal['reasoning_effort', 'service_tier'], detail: str) -> None:
+    def __init__(self, field: Literal["model", "reasoning_effort", "service_tier"], detail: str) -> None:
         super().__init__(detail)
         self.field = field
 
@@ -210,14 +264,90 @@ class ModelControlError(ValueError):
         source, entry = ('Agent default', 'Agent settings') if inherited else ('session override', 'session /model settings')
         return f'{backend}: {self.field} from {source}. {self} Edit {entry}.'
 
+    def describe_session(self, backend: str, source: SettingSource) -> str:
+        label = {"agent": "Agent default", "session": "session override", "host": "host defaults"}[source]
+        return f"{backend}: {self.field} from {label}. {self} Edit session /model settings."
+
+
+def resolve_antigravity_model(
+    selected: str | None, defaults: NativeModelDefaults | None, models: Mapping[str, object],
+) -> str:
+    model = selected or (defaults.model if defaults is not None else None)
+    if model is None:
+        raise ModelControlError("model", "Antigravity's native model defaults cannot be verified right now.")
+    if model not in models:
+        raise ModelControlError("model", f"Antigravity does not offer the selected model {model!r}.")
+    return model
+
+
+def resolve_antigravity_effort(
+    model: str, effort: str | None, option: ModelOption | None,
+) -> str | None:
+    if option is None or option.reasoning_effort_support == "unknown":
+        raise ModelControlError("reasoning_effort", f"Reasoning effort cannot be verified for model {model!r} right now.")
+    allowed = option.reasoning_efforts
+    if not allowed:
+        if effort is None:
+            return None
+        raise ModelControlError("reasoning_effort", f"This backend does not offer reasoning effort controls for model {model!r}.")
+    value = effort or option.default_reasoning_effort
+    if value in allowed:
+        return value
+    choices = ", ".join(allowed)
+    if effort is None:
+        raise ModelControlError("reasoning_effort", f"No default reasoning effort is verified for model {model!r}. Choose one of: {choices}.")
+    raise ModelControlError("reasoning_effort", f"Reasoning effort {effort!r} is unavailable for model {model!r}. Choose one of: {choices}.")
+
+
+def resolve_antigravity_catalog_model(catalog: ModelSettings, model: str | None, effort: str | None) -> str:
+    if catalog.selected_model_verified is False:
+        raise ModelControlError("model", "Antigravity could not verify the selected model.")
+    if not catalog.models_verified:
+        field = catalog.unverified_control or ("reasoning_effort" if effort is not None else "model")
+        raise ModelControlError(field, "Antigravity model settings cannot be verified right now.")
+    defaults = NativeModelDefaults(catalog.default_model, catalog.default_reasoning_effort) if catalog.default_model else None
+    return resolve_antigravity_model(model, defaults, catalog._known_models)
+
+
+def antigravity_configuration_preview(
+    catalog: ModelSettings, effective: Mapping[str, Any], sources: Mapping[str, SettingSource], *, cached_only: bool,
+) -> ConfigurationPreview:
+    model, effort = effective["model"], effective["reasoning_effort"]
+    issue = None
+    try:
+        if effective["credential_id"] is not None:
+            issue = ConfigurationIssue("credential_id", "Clear the conversation sign-in override to use Antigravity host sign-in.")
+        else:
+            validate_controls(ModelSettings(), model, None, effective["service_tier"])
+            if cached_only and not catalog.models_verified and catalog.selected_model_verified is not False:
+                defaults = catalog.native_evidence.defaults if catalog.native_evidence is not None else None
+                if defaults is not None:
+                    model = model or defaults.model
+                    if model == defaults.model:
+                        effort = effort or defaults.reasoning_effort
+            else:
+                model = resolve_antigravity_catalog_model(catalog, model, effort)
+                effort = resolve_antigravity_effort(model, effort, catalog._known_models.get(model))
+    except ModelControlError as error:
+        issue = ConfigurationIssue(error.field, error.describe_session("antigravity-cli", sources[error.field]))
+
+    return ConfigurationPreview(
+        ConfigurationValue(model, sources["model"]),
+        ConfigurationValue(effort, sources["reasoning_effort"]),
+        ConfigurationValue(effective["service_tier"], sources["service_tier"]),
+        ConfigurationValue(effective["credential_id"], sources["credential_id"]),
+        issue,
+    )
+
 
 async def validate_saved_controls(
     db: Database, backend: str, credential: str | None, user_id: str | None,
     *, model: str | None, effort: str | None, tier: str | None, working_dir: str | None = None,
     account_bearer: str | None = None, require_live: ModelAdmission | None = None,
-) -> None:
-    if effort is None and tier is None:
-        return
+) -> Callable[[], None] | None:
+    antigravity = backend == "antigravity-cli"
+    if effort is None and tier is None and (not antigravity or model is None):
+        return None
     from .registry import get_harness
 
     harness = get_harness(backend)
@@ -229,7 +359,16 @@ async def validate_saved_controls(
         db, backend, credential, user_id, working_dir=working_dir, model=model or "",
         account_bearer=account_bearer, require_live=require_live,
     )
+    if antigravity:
+        selected = resolve_antigravity_catalog_model(catalog, model, effort)
+        resolve_antigravity_effort(selected, effort, catalog._known_models.get(selected))
+
+        def verify_saved_controls() -> None:
+            catalog.check_current()
+
+        return verify_saved_controls if catalog.current_projection is not None else None
     validate_controls(catalog, model, effort, tier)
+    return None
 
 
 def validate_controls(

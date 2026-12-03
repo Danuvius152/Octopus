@@ -42,6 +42,38 @@ async def test_final_revision_follows_the_full_accepted_publication_prefix(monke
     assert delivered == [1, 3]
 
 
+async def test_idle_warning_changes_coalesce_while_the_owner_holds_publication_capacity(monkeypatch):
+    monkeypatch.setattr(publication, "_MAX_PUBLICATIONS", 2)
+    entered, release, cleared = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    async def broadcast(event, **_kwargs):
+        if event["revision"] == 1:
+            entered.set()
+            await release.wait()
+        delivered.append(event["revision"])
+        if event["revision"] == 4:
+            cleared.set()
+
+    publisher = publication.SessionPublisher(broadcast, lambda: None, lambda _marker, error: str(error))
+    warning = {"idle_warning": {"attempt_id": "current"}}
+    try:
+        original = publisher.offer({"revision": 1, "dispatch_state": {"revision": 1, **warning}}, None)
+        await asyncio.wait_for(entered.wait(), 2)
+        publisher.offer_dispatch_observation({"revision": 2, "dispatch_state": {"revision": 2}}, None)
+        publisher.offer_dispatch_observation({"revision": 3, "dispatch_state": {"revision": 3, **warning}}, None)
+        publisher.offer_dispatch_observation({"revision": 4, "dispatch_state": {"revision": 4}}, None)
+        later = publisher.offer({"revision": 5}, None)
+        assert publisher.offer({"revision": 6}, None) is None
+        release.set()
+        await asyncio.wait_for(cleared.wait(), 2)
+    finally:
+        release.set()
+        await publisher.close()
+    assert delivered == [1, 4, 5]
+    assert publisher.take_completed() == (original, later)
+
+
 @pytest.mark.parametrize("cancelled_kind", ["runtime", "question"])
 async def test_full_control_capacity_releases_original_waiters_after_owner_failure(
     question_host, monkeypatch, cancelled_kind,

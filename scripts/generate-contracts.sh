@@ -18,7 +18,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 # Run in an empty directory so the FastAPI schema is the generator's only input.
 (
   cd "$tmp"
-  "$toolchain/.venv/bin/python" "$root/scripts/dump-openapi.py" |
+  "$toolchain/.venv/bin/python" "$root/scripts/dump-openapi.py" --typescript |
     "$toolchain/web/node_modules/.bin/openapi-typescript" > contracts.ts
 )
 mv -- "$tmp/contracts.ts" "$output"

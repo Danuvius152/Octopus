@@ -2,7 +2,7 @@
 
 > **Status:** implemented — 当前格式准入、持久资源、完整记录与离线交接不变量。
 
-The main database uses format **16**, and Wiki uses format **17**. Each database
+The main database and Wiki each use format **17**. Each database
 has one `PRAGMA user_version` marker. An existing database must match exactly
 before a writer opens; a genuinely empty database creates the complete current
 layout and marker in one transaction. Startup does not interpret older layouts,
@@ -67,6 +67,12 @@ The exact collection and exclusions are maintained in
 Archive affects visibility; it is not a uniform age-based data deletion policy.
 
 ## Current field representations
+
+The live owned-task return binding can identify its original native attempt.
+The saved task binding retains the format 17 shape and an independent return
+can use it after restart. A submission admitted for managed inline delivery
+records the target attempt with its source, work and delivery identity. The
+attempt is checked against any retained native steer and its carrier.
 
 `sessions.configuration_version` is a nonnegative integer bounded by the largest
 JavaScript safe integer. It starts at zero, remains with the original session on
@@ -151,10 +157,47 @@ When terminal tool input or runtime metadata is present, it must be readable
 by the transcript API.
 Those prefixes carry no proof that the original native attempt was accepted.
 An unknown effect cannot support a successful terminal without proven command
-completion. Imported transcripts retain external result bodies and tool input.
-Only the fork writer creates the private marker, so same-named external tool
-input carries no copy authority. Account transfer excludes these results with
-chats.
+completion. Ordinary imports preserve opaque result fields without attaching a
+terminal request ID. Typed imports retain a verified historical terminal ID.
+For Compact terminals, the typed import writer strips external copy proof and
+sets `tool_input.imported_compact` to `true`. The storage verifier interprets
+this marker only on a bound result and requires a valid Compact outcome
+without an original submission or fork copy fields. The transcript reader
+hides the marker on bound results. A fork of this history preserves its
+historical origin. The fork writer creates the private metadata marker only
+when copying an original Compact submission. Account transfer excludes these
+results with chats.
+
+An Antigravity terminal may include `tool_input.acp_resume_exit`. Version 1
+binds an original writer's proven retirement to its terminal attempt context,
+native root, connection and RPC. New records also name the original Octopus
+session in `owner_session_id`. The field can be absent in older records.
+The record contains the matched stop reason, coverage
+of the relevant observations, whether the host dispatched a tool call and
+whether the captured effects were settled. `steer_writes` identifies the
+inputs that crossed the write boundary and their positions. When one supplies
+the terminal result, `steer_tail` names that input, RPC and position and
+retains the opening's own stop reason. Cold resume and full verification
+collect steer rows by their original execution binding and read the opening
+by its submission key. They check those records against the exit, then select
+the last input that could have joined. An omitted write list cannot hide a
+surviving steer response.
+A missing opening response is compatible with a correlated legacy Stop whose
+exit predates `owner_session_id` and group writes. Full verification also
+retains explicitly recorded input proof write failures. Those failures
+do not clear the cold resume restriction. New Stop records and complete
+successful exits require the matching opening response. The Owner saves the
+exit evidence with the original terminal after proving retirement. An early terminal can
+therefore have no exit proof. Each retained exit for the current native history
+requires a matching opening for cold resume, including when no submission
+survives. Full verification checks original exits using the owner session,
+the retained submissions or the original message carrier on older records.
+Historical transcript copies can retain the observation without the original
+submissions. Evidence belongs to terminal rows.
+Ordinary tool arguments and unbound result extensions may use the same field
+name. An unbound result claiming version 1 with populated native and attempt
+identities is invalid. Readers detect those claims before folding duplicate
+JSON members. Older terminals and storage format 17 remain readable.
 
 Complete-record SELECTs for agents, applications, background tasks, research
 jobs, connector installations, custom connectors and credentials use explicit
@@ -254,6 +297,46 @@ retaining original message JSON retains them, while stripped/legacy text cannot
 reconstruct them. Live question callbacks and reply authority are not
 persisted or restored. Backup and transfer scope remains with
 [account portability](../backup-and-migrate.md#account-export-and-import).
+
+An ACP form request keeps `tool_input.form.version=1` with the original schema
+and reported source, plus a `native_question` association with the original
+connection, request, displayed server RPC ID, opaque RPC key and attempt. A user's saved resolution can carry
+`question_resolution.form_answer` with its chosen action and typed content.
+The original terminal's `native_response_evidence` carries the matching question
+ID, local reason, protocol action and write evidence. Message export and typed
+transcript import retain those values. Typed import and full verification check
+form identity and validate selections against their original schema when that
+request is retained. A form has one opener per question ID, including in mixed
+history. A tagged ACP reference or a versioned form with its requested schema
+identifies an opener. A choice identifies itself with `kind=acp_form`, and
+closures also bind by the retained opener. Ordinary question extensions remain
+opaque. Typed import and full verification require the Antigravity backend,
+including truncated history, and reject numbers that would change in the JSON
+number representation. Versioned ACP form records require typed import.
+The same safe number domain applies when the original schema is absent.
+Account answers carry a typed `accept`. Explicit account decline and cancel
+retain their typed actions. System closure and account DELETE can omit the action. Account DELETE
+records `cancelled` or `communication_failure`. Each retained original question
+precedes at most one saved resolution, including closure, which must match its
+request, attempt and work. Reply evidence independently matches the original request, attempt,
+connection and RPC. This representation uses existing format 17 message JSON
+and the same 16-to-17 handoff. A restored conversation has no active form handles.
+
+Antigravity stores `native_compaction` as ordered system message patches with
+versioned ACP source metadata. The native session and compaction ID identify
+the timeline entity. A state update can replace or clear its summary in one
+record, and a summary chunk appends one block. Omitted patch fields preserve
+the preceding value. An uncollected replacement clears the old summary and
+records `summary_incomplete: true`. Browser snapshots, live events and typed
+export use the same committed sequences. Each clipped browser patch retains
+its own sequence for opening its saved body and applying later patches in order.
+`during_resume` records the receive phase known to the driver. The original
+Rewind close prefix remains eligible for recording. The subsequent private
+installation load and its tail produce no compaction records. The compaction
+request's terminal stores its durably acknowledged return independently of
+these observations. Typed import, retained history and full verification
+require the record's ACP source and validate the patch and applicable original
+terminal evidence. These records use the same main format 17 and 16-to-17 handoff.
 
 The same resolution may include the submitting `client_command_id`; missing
 legacy correlation stays unknown. Human native optional snooze uses an ordinary
@@ -392,6 +475,123 @@ execution authority. A reloaded card derives its body/status from collected
 messages; the live snapshot is only an additional bounded view. Main-chat
 filtering does not delete child rows or change the global high water.
 
+Complete history reads and full storage inspection understand version 1 of
+`messages.runtime_metadata.record`. Its source distinguishes Codex thread and
+turn, Claude session and observed agent, ACP session and observed input group,
+and a retained AGY transcript record. Work observations retain the card,
+parent and triggering call along with task disposition, observation lifetime
+and coverage. A Codex spawn can identify the child thread before its turn
+binds. The retained observation still identifies the original parent turn
+and item used to verify any declared parent card and triggering call. Within
+the same request, attempt and native root, a bound Codex child thread and turn
+identify one card.
+An Antigravity command card records its first call and subsequent audit
+references in the original request and attempt. The writer links each
+observation to the sequence of the committed audit row from which it derives.
+History reads and storage inspection fold the original tool name, arguments,
+structured output and settlement through that sequence. They verify the
+opening or complete snapshot, observation order, ACP root, session, connection
+generation, input group and child work segment. Closure retains the outcome
+and presentation derived from the committed prefix. Independent tool records
+retain their original identity and settlement.
+A query attached after the command ID is proved keeps its own evidence
+sequence. A launch-linked query must have opened after its launch. The
+writer and history check the original openings and the evidence available
+when the association was saved. A newer possible launch in the same scope
+that opened before the query can block association. History pages select
+that scope and sequence window from the original identity claims. The
+reader then validates each matching launch candidate, including damaged
+rows with recognizable scope or tool name claims. A possible opening in
+the window stays a candidate. Named continuations through association
+require a proved original opening before they can be excluded as outside
+the window. This includes a continuation saved after the query opened.
+History reuses an opening's verification across windows in one read.
+Complete storage inspection validates each original row. Off-page evidence
+uses the full audit row validator before projecting compact fields.
+Observations for each linked call advance in that call's own order.
+A `tool_patch` retains a structured message body, with omitted
+fields unchanged, explicit null clearing scalar fields, and arrays replacing
+content. Its original call and the row's `seq` determine where it applies.
+A call begins with exactly one tool-use row or complete typed snapshot. At most
+one result can settle that call. History and full storage inspection check the
+same opening, settlement and source relationships.
+The ACP adapter interprets omission and null as retaining the latest name,
+raw input and raw output. It forwards actual changes in their original JSON
+types. A provided content array replaces the previous array, including an
+empty array. Patches and file observations retain the original invocation
+after completion and carry no receipt. The session writer assigns the
+sequence before sending the committed observation to browsers.
+An ACP result records whether its original body came from raw output or
+content. The browser keeps the completion fact and uses the current folded
+content when that array supplies the result body.
+Versioned record JSON requires unique object keys, finite numbers and complete
+original input for an anchor. History and storage inspection use the same
+JSON version markers and compare member names in full.
+An ACP result may carry `tool_input.native_response_evidence.version` even
+when there is no proven native root answer. The version selects strict JSON
+for the terminal and its inputs. The evidence separates the terminal attempt
+from prior attempts and binds each disposition to the original connection and
+an opaque RPC key derived before masking the display ID. Within each connection
+each RPC key and each unchanged numeric RPC ID can appear once. The local
+choice, actual protocol action and pipe write evidence remain separate. Older
+opaque extensions keep their legacy interpretation.
+An Owner terminal can reference earlier, ordered, same-session root text.
+Even an empty selection requires the original terminal, native root and
+attempt evidence, including the original input group for ACP and AGY
+transcript sources. New Claude answers also retain the native message ID when
+the result verified that message. A retained message ID must match the selected
+body, and historical session-only Claude references retain their original scope.
+A missing reference makes a successful versioned message answer unavailable.
+When a successful Claude message request has no provable native answer
+source, its original outcome records `native_answer_source_missing` in
+`recording_issues`. Readers report
+the answer as unavailable, including when a declared native final answer
+could not be saved. When a provider rejects a request without declaring an
+answer, the original failure is reported. History selects tool call and work
+card associations before loading matched snapshot bodies. History and the committed result reader
+retrieve answer bodies by their referenced sequences. Full inspection validates
+every retained versioned row. History validates those relations within the
+same read snapshot. The committed result reader decodes the saved terminal
+outside the database transaction. When an answer needs message bodies, it
+reconfirms the original carrier, backend and terminal row in the snapshot
+that supplies those bodies. A damaged reference or selected body leaves a
+proven outcome readable and the answer unavailable. A history page whose
+relation lookup exceeds the decoder's fallback budget returns
+`runtime_record_read_budget_exceeded`.
+The detail and export contracts retain opaque legacy message kinds and their
+payloads. Only `result` uses `final_answer.version` to select the versioned
+branch. The committed result reader ignores fields outside the original legacy
+outcome and reference models. Versioned `tool_use`, `tool_result` and
+`tool_patch` require the original tool-call ID and the appropriate message
+role. Codex tool records also require the original item ID. `tool_patch`
+always requires versioned metadata. An activity attached to a Claude work
+card requires its original agent ID. A versioned terminal belongs to its
+native root and requires the original request and attempt IDs in
+`tool_input.attempt_context`. A pending Codex work card sourced from the
+parent item requires the target and parent thread IDs in `tool_input`, with
+the child turn absent or null until it binds. When constructing a typed
+response row from a raw kind string,
+clients can call
+`isLegacyNonterminalMessageKind` to check that the string belongs to the legacy
+nonterminal branch. The guard preserves the string and checks the kind alone.
+SQLite stores runtime metadata before the message payload. The full verifier
+checks that physical column order. Tool-context reads can match a call without
+traversing the body overflow pages of unrelated messages.
+The writer records scoped Codex, Claude and ACP root answers in the versioned
+representation and binds selected text sequences after their append acknowledgments.
+When the terminal selects text that was initially observed as progress, the
+terminal transaction checks those original rows and changes their purpose.
+The acknowledgment publishes the selected references and original outcome.
+Reconfirming a terminal checks the saved runtime source alongside its body and
+original input context. Retained legacy records keep their original source
+shape. Codex native tools and work observations keep their native source
+fields. Fork and lost-history replay project the final saved tool fields at
+the original opening sequence within their selected history boundary. When
+the opening falls outside the lost-history window, a visible settlement can
+project those fields if its saved output binding selects one of them and the
+opening belongs to the same handoff segment. Settlements with independent
+bodies retain their saved text.
+
 Background-task rows retain nullable `delivery_disposition` (`stopped`/`unknown`)
 and the original `delivery_error`. SQLite stores bounded generated summary
 fields before the original variable-length command, stdout/stderr and other
@@ -413,11 +613,46 @@ execution owner, delivery/native proof and terminal derive consumption; result
 bodies and historical rounds are not copied. Parent responsibility and child
 round admission share the original CAS transaction; final sealing rechecks those
 inputs in its own CAS transaction. Unsealed running snapshots restore as
-interrupted, while a committed completed snapshot retains its seal. Legacy
+interrupted, while a committed completed snapshot retains its seal. Updates
+within one round preserve its stored identity and caller context, including
+any conflicting declarations that history recovery and verification must
+recognize. Explicit follow-up records the new round's own identity. Legacy
 boolean markers are accepted only for reading and never infer completion or get
 written again. There is no DDL, format-marker change, startup backfill or new root.
 Complete backup retains these session facts; account archives exclude them under
 their existing chat/execution-history boundary.
+
+The parent ACP submission retains accepted delegation work in the optional
+`client_submissions.payload.delegation_admissions` array. Each entry contains
+the child session ID, work ID and whether the parent request is verified as
+the direct caller. The direct entry commits with the accepted original child
+input after checking the active round and account. Later rounds and child
+deletion leave that entry with the parent. A verified original ACP tool receipt
+settles the work for history recovery.
+
+An independently authenticated human delegation marks the selected round
+snapshot with `human_caller` and its accepted initial or follow-up child input
+with `client_submissions.payload.delegation_human`. The child input retains the
+source across later rounds. Such an input has no ACP dispatch to settle.
+
+Older accepted child inputs can use the matching round snapshot. A round
+replacement preserves an ambiguous caller reference or a conflict with a
+parent declaration as `client_submissions.payload.delegation_caller_conflict`
+on the matching accepted child input. The boolean true marker commits with
+the replacement. Cold resume and complete verification read it even when
+a later work round is active.
+Before deleting a child, storage checks its original work and caller identities.
+When they agree, the deletion transaction preserves remaining admission
+evidence with the parent using the same check.
+An entry with unknown caller uses the last preceding parent submission only
+as an ordering bound. Complete verification rejects duplicate declarations,
+multiple owners for one round and conflicts with surviving child records,
+including a different request or repeated identity members in the matching
+round's caller reference. For cold resume, ambiguous caller evidence keeps
+HTTP MCP restricted while chat can continue.
+Complete backup retains the entries with the parent input. Account archives
+exclude them with the rest of the conversation. A child deleted by an older
+writer can leave too little evidence to reconstruct a historical admission.
 
 A formal review also records its immutable `review_ticket_id` in
 `sessions.delegation_state`. It is the original batch request ID or the
@@ -449,8 +684,12 @@ retains actual RPC, native thread and turn identities, acceptance proof and
 controller uncertainty. Version-1 Codex entries without a transport or input
 kind remain readable as Codex start evidence. An `antigravity-acp` entry
 retains the ACP session, connection generation and RPC ID. An accepted ACP
-entry carries its own prompt response stop reason. The ACP variant has no
-Codex turn or controller fields.
+entry carries its own prompt response stop reason. An optional
+`response_error_code` or stop reason can also preserve a matched response
+while acceptance is unknown. The optional `write_order` preserves the steer's
+position behind the opening. The values run from 1 through 255 and are unique
+within the original execution attempt. Format 17 readers accept entries that
+omit these fields.
 
 The verifier checks typed entries, input association, attempt uniqueness and
 transport ownership against the joined session's backend. A rejected or unsent
@@ -470,13 +709,18 @@ not restore input or execution authority. Their collection and deduplication
 contract belongs to [Monitor](codex-performance-monitor.md).
 
 App Server outcomes contain nullable `final_answer` and `native_status` within
-existing result-message JSON. `final_answer` contains the bound root thread/turn
-and ordered original message seqs; it stores no copied body. `native_status`
+existing result-message JSON. A versioned `final_answer` contains the original
+attempt, the bound root thread/turn source and ordered original message seqs.
+Each referenced body row supplies its own item identity, and a terminal can
+reference several items. The retained legacy reference has root thread/turn
+and ordered message seqs. Both shapes refer to the original bodies. `native_status`
 retains completed/failed/interrupted provider evidence independently of the
 Owner's business outcome. This adds no column, storage root or format transition.
 Missing fields remain legacy records. Result readers validate referenced rows in
-the same session/request/attempt and report invalid/missing refs explicitly;
-an empty reference list is a legal empty answer. They never repair a bad reference
+the same session/request/attempt and report invalid or required-but-missing
+refs explicitly. Typed transcript import validates explicit legacy and
+versioned references before installing history. An empty reference list is a
+legal empty answer. They never repair a bad reference
 from another request, child, turn or session. Typed metadata on ordinary text does
 not require tool provenance. Timing and consumers belong to the
 [execution/result contract](input-reliability.md#原请求结果读取).
@@ -492,7 +736,8 @@ final refs without remapping historical identities. Existing user-message
 delivery state and native input evidence. It is a historical observation, with
 no copied submission, process identity or recovery permission. Result reads use
 that observation to retain input uncertainty; malformed refs never read a parent
-session to reconstruct text.
+session to reconstruct text. Each rewind keeps copied native delivery evidence
+and shows carrier settlement only if its terminal is inside the copied boundary.
 
 An initializing full-copy fork commits its row before directory allocation.
 `fork_metadata.copy_layout` identifies the account or global layout, and
@@ -577,15 +822,25 @@ keeps business closed. Reentry inspects actual committed facts under the same
 candidate and frozen inputs; it must not overwrite newer files/databases or
 replay model/tool effects. Runtime callbacks cannot be restored from JSON.
 
-The [main-format 15 to 16 converter](../../scripts/upgrade-main-15-to-16.py)
-runs under offline installation ownership after writer retirement. It uses
-the pinned format-15 source verifier and syncs a baseline bound to the
-database, source, candidate, converter and configuration before changing
-storage. One transaction adds the constrained `sessions.configuration_version`
-column at zero for existing sessions and advances `user_version`. Verification
-compares the complete current layout and the original tables, values, row IDs
-and sequences against the baseline. Reentry with committed format 16 requires
-the same baseline and verifies the result read-only before first start.
+The [main-format 16 to 17 converter](../../scripts/upgrade-main-16-to-17.py)
+runs under offline installation ownership after writer retirement. The release
+handoff verifies the complete cold backup before conversion. The converter
+checks that its detached main database matches the pinned format-16 declaration
+and retained facts, then syncs a baseline bound to the original database,
+backup database, source, candidate, converter and configuration. It rebuilds
+`messages` with the current physical column order and advances `user_version`
+in one transaction. It preserves original values, row IDs, indexes, allocation
+high-water mark and foreign-key relationships. Before the first candidate writer
+starts, offline reentry checks the same committed baseline, verified backup and
+writer retirement. Start verification prepares a receipt bound to the verified
+release and the database and WAL on disk. Under the installation lock, the
+managed candidate confirms the receipt and syncs its directory before opening
+writable storage, including when a prior start already made the confirmation
+visible. Reentry after confirmation checks current storage and preserves
+committed startup writes. The publisher records business admission after the
+bound candidate reports ready on the original database, then removes the startup
+receipt. Before removing the previous checkout, publication verifies the paired
+recovery archive and compatible release again.
 
 Only verified current storage permits candidate start and credential writes.
 Do not rotate or clean credentials by opening an uncertain store. A running

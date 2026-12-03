@@ -4,14 +4,34 @@ import fixtures from "../lib/browserProjectionReplay.json";
 import { decodeWsEvent } from "../lib/wsEvents";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { applyTranscript } from "../lib/transcript";
+import { nativeChatMessages } from "../lib/nativeOutput";
 import { useSessionStore } from "../stores/sessionStore";
 import { MessageBubble } from "./MessageBubble";
 import { NativeSubagentDetails } from "./NativeSubagentDetails";
 
 // Python verifies these actual public projections before normalizing long IDs.
-const samples = fixtures as Record<string, { event: unknown; prefix?: unknown[]; full?: unknown; message?: unknown; native?: unknown }>;
+const { equal_width_tool_previews: toolPages, ...wireSamples } = fixtures;
+const samples = wireSamples as Record<string, { event: unknown; prefix?: unknown[]; full?: unknown; message?: unknown; native?: unknown }>;
 beforeEach(() => useSessionStore.setState(useSessionStore.getInitialState(), true));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("preserves known tool text when a real narrower preview has the same string length", () => {
+  const sessionId = "sample-session";
+  const { wide, narrow } = toolPages;
+  const name = wide.messages[0].tool_name!;
+  const body = wide.messages[1].content!;
+  expect(narrow.messages[0].tool_context[0].tool_name).toHaveLength(name.length);
+  expect(narrow.messages[0].content).toHaveLength(body.length);
+
+  expect(applyTranscript(sessionId, wide)).toBe(true);
+  expect(applyTranscript(sessionId, narrow)).toBe(true);
+  const store = useSessionStore.getState();
+  const [call] = nativeChatMessages(store.messages[sessionId]);
+  expect({ name: call.tool_name, body: call.tool_output_message?.content }).toEqual({ name, body });
+  expect(call.tool_input).toEqual({ file_path: "/known-path" });
+  expect(store.messages[sessionId].map((row) => row.seq)).toEqual([3]);
+  expect(store.oldestSeq[sessionId]).toBe(3);
+});
 
 it.each(["recovery", "async_question", "missing_final"])("preserves %s semantics after real server minimization", (kind) => {
   const sample = samples[kind];

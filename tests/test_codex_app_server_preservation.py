@@ -77,7 +77,9 @@ async def test_transcript_export_keeps_native_message_rows_without_exporting_sub
     rows = [json.loads(line) for line in response.text.splitlines()]
     assert len(rows) == len(before)
     root = next(row for row in rows if row["type"] == "text" and json.loads(row["content"]) == "Bound root answer")
-    assert json.loads(root["runtime_metadata"])["native"]["thread_id"] == ROOT
+    source = json.loads(root["runtime_metadata"])["record"]["source"]
+    assert source["thread_id"] == source["root_thread_id"] == ROOT
+    assert source["phase"] == "final_answer" and source.get("parent_thread_id") is None
     child = next(row for row in rows if row["type"] == "text" and json.loads(row["content"]) == "Retained helper partial")
     assert json.loads(child["runtime_metadata"])["native"]["thread_id"] == "child"
     selected = next(json.loads(row["content"]) for row in rows if row["type"] == "result"

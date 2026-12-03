@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from ..harness import get_harness, has_backend
 from ..mcp_identity import McpScope, require_live_scope, scope_is_live
 from ..session_operations import (
     HandoffHumanScope,
@@ -24,6 +25,7 @@ from ..session_operations import (
     handoff_human_scope,
     ticket_started_native_id,
 )
+from ..submission_models import bound_execution_input
 from .base import TICKET_BATCH_ORIGINS, QueuedPrompt
 
 if TYPE_CHECKING:
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
     from .base import Session
 
 
-_CLAUDE_FIRST_INPUT_WAIT_SECONDS = 3.0
+_INSTALLED_HISTORY_WAIT_SECONDS = 3.0
 TICKET_BATCH_RETURN_STATES = frozenset({"registered", "finishing"})
 FINISH_TICKET_INSTRUCTIONS = (
     "The user has limited this batch to acceptance of the current ticket. Complete that ticket's checks and review, "
@@ -240,7 +242,6 @@ async def resolve_handoff_human_scope(manager: SessionManager, chat: Session, pa
 async def continuation_context(manager: SessionManager, chat: Session, request_id: str) -> KnowledgeContext | None:
     from ..knowledge import AdmittedRequest, RequestRef
     from .client_submissions import (
-        acp_execution_input,
         confirmed_execution,
         saved_context,
     )
@@ -276,7 +277,7 @@ async def continuation_context(manager: SessionManager, chat: Session, request_i
             member = parent if start else await db.get_submission_for_request(chat.id, input_id)
             if (member is None or member["execution_owner"] != parent["request_id"]
                     or member["delivery_state"] != "confirmed"
-                    or not acp_execution_input(member, intent.source, "start" if start else "steer", "accepted")):
+                    or not bound_execution_input(member, intent.source, "start" if start else "steer", "accepted")):
                 return None
         carriers = await db.handoff_human_executions(chat.id, origin.request_id)
         if carriers is None:
@@ -447,7 +448,9 @@ def handoff_receipt(row: dict[str, Any], handoff_id: str) -> dict[str, Any]:
               "native_id": fresh, "reason": row["reason_code"]}
     if state == "registered" and (payload.get("handoff_intent") or {}).get("state") == "pending_validation":
         result["pending_validation"] = True
-    if payload.get("handoff_backend") == "antigravity-cli" and fresh:
+    backend_kind = payload.get("handoff_backend")
+    if (fresh and isinstance(backend_kind, str) and has_backend(backend_kind)
+            and get_harness(backend_kind).profile.handoff_opening == "submitted_input"):
         result["native_delivery_state"] = row["delivery_state"]
         result["outcome_status"] = (row["terminal"] or {}).get("status")
     return result
@@ -515,16 +518,17 @@ async def ticket_handoff(manager: SessionManager, scope: McpScope, handoff_id: s
     run = session._run
     backend = run.backend
     settlement = run.settlement
+    opening = backend.profile.handoff_opening if backend else None
     if (pointers is None and row and (row["payload"] or {}).get("source") == "handoff"
-            and session.backend == "antigravity-cli" and settlement and settlement.request_id == row["request_id"]
+            and opening == "submitted_input" and settlement and settlement.request_id == row["request_id"]
             and backend and backend.run_lease_id == scope.run_lease_id):
         row = await manager._session_owner(session).call_runtime(StartTicketHandoff(scope, handoff_id, row["request_id"]))
     if (pointers is None and row and (row["payload"] or {}).get("source") == "handoff"
-            and session.backend == "claude-code" and backend
+            and opening == "installed_history" and backend
             and settlement and settlement.request_id == row["request_id"]
             and backend.run_lease_id == scope.run_lease_id and backend.input_may_have_run):
         clock = asyncio.get_running_loop().time
-        deadline = clock() + _CLAUDE_FIRST_INPUT_WAIT_SECONDS
+        deadline = clock() + _INSTALLED_HISTORY_WAIT_SECONDS
         # Only this live attempt can prove which native opening input was sent.
         while (row and not row["payload"].get("fresh_native_id")
                and session._run is run and run.backend is backend and run.settlement is settlement and scope_is_live(scope)):

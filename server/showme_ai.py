@@ -10,10 +10,7 @@ from typing import Any
 
 from .file_viewer import ALLOWLISTED_BARE_NAMES
 from .harness import HarnessCredential, OneShotContext
-from .harness.native_output import (
-    recorded_acp_file_paths,
-    recorded_file_change_paths,
-)
+from .harness.native_output import recorded_context_file_paths
 from .harness.profile import PARSER_TEXT
 from .models import (
     FileHeadingPosition,
@@ -171,9 +168,9 @@ def _format_messages(messages: list[dict[str, Any]], limit: int = 12) -> str:
             lines.append(f"User: {text}")
         elif role == "assistant" and typ == "text" and isinstance(text, str):
             lines.append(f"Assistant: {text}")
-        elif typ in {"tool_use", "tool_progress", "tool_result"}:
+        elif typ in {"tool_use", "tool_progress", "tool_result", "tool_patch"}:
             tool = msg.get("tool_name") or ""
-            paths = recorded_file_change_paths(msg) or recorded_acp_file_paths(msg, include_reads=True)
+            paths = recorded_context_file_paths(msg)
             tool_input = msg.get("tool_input")
             if not paths and typ == "tool_use" and isinstance(tool_input, dict):
                 paths = [path for key in ("path", "file_path") if isinstance(path := tool_input.get(key), str) and path]

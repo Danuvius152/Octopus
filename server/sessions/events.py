@@ -12,6 +12,7 @@ from typing import Any
 
 from ..harness import HarnessEvent
 from ..models import MessageContent, MessageRole, RuntimeMetadata
+from ..runtime_records import RuntimeRecord
 from .base import (
     _MAX_SUBAGENTS_PER_SESSION,
     Session,
@@ -19,15 +20,43 @@ from .base import (
 )
 
 
+def unbound_answer_text(event: HarnessEvent, *, source_required: bool) -> bool:
+    """An unbound completed block cannot become an answer or replay row."""
+    return source_required and event.type == "text" and event.answer_source is None
+
+
+def prepare_stream_observation(event: HarnessEvent, request_id: str | None, attempt_id: str | None) -> bool:
+    """Bind an observation to its original request and attempt before recording."""
+    if event.observation_source is None or not request_id or not attempt_id:
+        return event.type not in {"tool_patch", "thinking_delta", "native_compaction"}
+    metadata = (RuntimeMetadata.model_validate(event.runtime_metadata) if event.runtime_metadata is not None else
+                RuntimeMetadata(request_id=request_id, attempt_id=attempt_id))
+    event.runtime_metadata = metadata.model_copy(update={
+        "record": RuntimeRecord(version=1, source=event.observation_source, work=event.observation_work,
+                                observation=event.work_observation),
+    }).model_dump()
+    if event.subagent is not None and event.work_observation is not None:
+        event.subagent.runtime_metadata = event.runtime_metadata
+    return True
+
+
 class EventsMixin(SessionManagerBase):
 
     @staticmethod
     def _event_to_message_content(event: HarnessEvent) -> MessageContent | None:
+        if event.type == "native_compaction":
+            return MessageContent(
+                role=MessageRole.system, type=event.type, content=event.raw,
+                runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata),
+            )
         if event.type == "text":
-            if event.content is None or not event.content.strip() and not (event.runtime_metadata or {}).get("native"):
+            if event.content is None or not event.content.strip() and not (
+                (event.runtime_metadata or {}).get("native") or (event.runtime_metadata or {}).get("record")
+            ):
                 return None
             return MessageContent(
-                role=MessageRole.assistant, type="text", content=event.content,
+                role=MessageRole.system if (event.tool_input or {}).get("acp_session_message") else MessageRole.assistant,
+                type="text", content=event.content,
                 tool_input=event.tool_input,
                 runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata) if event.runtime_metadata else None,
             )
@@ -47,6 +76,8 @@ class EventsMixin(SessionManagerBase):
             details.pop("summary", None)
             details.pop("prompt", None)
             details.pop("runtime_metadata", None)  # The typed message field owns this source.
+            if event.raw is not None and "acp_state" in event.raw:
+                details["acp_state"] = event.raw["acp_state"]
             return MessageContent(role=MessageRole.system, type="native_subagent", tool_input=details,
                 runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata))
         if event.type == "tool_use":
@@ -64,6 +95,16 @@ class EventsMixin(SessionManagerBase):
                 tool_input=event.tool_input, tool_use_id=event.tool_use_id,
                 runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata),
             )
+        if event.type == "tool_patch":
+            return MessageContent(
+                role=MessageRole.tool, type="tool_patch", content=event.tool_patch,
+                tool_name=event.tool_name, tool_input=event.tool_input, tool_use_id=event.tool_use_id,
+                runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata),
+            )
+        if event.type == "delivery_notice":
+            return MessageContent(role=MessageRole.system, type=event.type, content=event.content,
+                tool_input=event.tool_input,
+                runtime_metadata=RuntimeMetadata.model_validate(event.runtime_metadata) if event.runtime_metadata else None)
         if event.type == "tool_result":
             return MessageContent(
                 role=MessageRole.tool,
@@ -132,6 +173,8 @@ class EventsMixin(SessionManagerBase):
 
     @staticmethod
     def _event_to_ws_message(session_id: str, event: HarnessEvent) -> dict[str, Any] | None:
+        if event.type == "native_compaction":
+            return {"type": event.type, "session_id": session_id, "content": event.raw}
         if event.type == "text_delta":
             # Broadcast-only (never persisted — `_event_to_message_content`
             # has no branch for it). The client appends these to a scratch
@@ -146,19 +189,26 @@ class EventsMixin(SessionManagerBase):
                 **({"runtime_metadata": event.runtime_metadata} if event.runtime_metadata else {}),
             }
         if event.type == "text":
-            if event.content is None or not event.content.strip() and not (event.runtime_metadata or {}).get("native"):
+            if event.content is None or not event.content.strip() and not (
+                (event.runtime_metadata or {}).get("native") or (event.runtime_metadata or {}).get("record")
+            ):
                 return None
             return {
                 "type": "assistant_text",
                 "session_id": session_id,
                 "content": event.content,
+                **({"observation_only": True} if event.text_purpose == "child"
+                   and not (event.runtime_metadata or {}).get("native") else {}),
                 **({"tool_input": event.tool_input} if event.tool_input else {}),
                 **({"runtime_metadata": event.runtime_metadata} if event.runtime_metadata else {}),
             }
-        if event.type == "thinking":
+        if event.type == "delivery_notice":
+            return {"type": event.type, "session_id": session_id,
+                    "content": event.content, "tool_input": event.tool_input}
+        if event.type in {"thinking", "thinking_delta"}:
             if event.tool_input and event.tool_input.get("provider") == "antigravity-cli":
-                return {"type": "assistant_thinking", "session_id": session_id,
-                        "content": event.content, "tool_input": event.tool_input}
+                return {"type": f"assistant_{event.type}", "session_id": session_id,
+                        "content": event.content, "tool_input": event.tool_input, "runtime_metadata": event.runtime_metadata}
             return None
         if event.type == "tool_use":
             return {
@@ -177,6 +227,9 @@ class EventsMixin(SessionManagerBase):
                 "is_error": event.is_error,
                 **({"tool_input": event.tool_input} if event.tool_input else {}),
             }
+        if event.type == "tool_patch":
+            return {"type": "tool_patch", "session_id": session_id, "content": event.tool_patch,
+                    "tool": event.tool_name, "tool_use_id": event.tool_use_id, "tool_input": event.tool_input}
         if event.type == "subagent" and event.subagent is not None:
             u = event.subagent
             return {
@@ -190,6 +243,8 @@ class EventsMixin(SessionManagerBase):
                 "native_turn_id": u.native_turn_id,
                 "parent_thread_id": u.parent_thread_id,
                 "runtime_metadata": event.runtime_metadata,
+                **({"acp_subagent_invocation": True}
+                   if (event.tool_input or {}).get("acp_subagent_invocation") is True else {}),
                 "status": u.status,
                 "stop_reason": u.stop_reason,
                 "name": u.name,

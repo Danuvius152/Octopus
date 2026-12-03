@@ -9,15 +9,39 @@ from uuid import UUID
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Discriminator,
     Field,
     SerializerFunctionWrapHandler,
+    Tag,
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
+from .acp_form import AcpFormInfo
 from .config import settings
 from .context_models import ContextState
 from .file_viewer import FileKind, ResourceDirectory
+from .runtime_records import (
+    AcpCompactionPatch,
+    AcpRecordSource,
+    CodexPendingWorkPayload,
+    CodexRecordSource,
+    NativeId,
+    NativeWorkStatus,
+    RuntimeFinalTextRecord,
+    RuntimeObservedWorkRecord,
+    RuntimePendingWorkRecord,
+    RuntimePlainRecord,
+    RuntimeProgressRecord,
+    RuntimeRecord,
+    RuntimeTerminalPayload,
+    RuntimeTerminalRecord,
+    RuntimeToolRecord,
+    ToolPatch,
+    VersionedFinalAnswerRef,
+    has_versioned_record,
+)
 from .session_operations import CompactResult, OperationKind, TicketSupplementStatus
 
 
@@ -75,6 +99,7 @@ class CreateAgentSessionRequest(BaseModel):
     # Which AI backend drives this session (codex-backend.md §4.1). None =
     # inherit the owning agent's default backend (resolved in the route).
     backend: BackendKind | None = None
+    defaults_source: SessionDefaultsSource | None = None
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, min_length=1, max_length=32)
     service_tier: Literal["default", "fast"] | None = None
@@ -90,6 +115,7 @@ class SessionUpdate(BaseModel):
     expected_backend: BackendKind | None = None
     expected_configuration_version: int | None = Field(default=None, ge=0, le=9007199254740991, strict=True)
     backend: BackendKind | None = None
+    defaults_source: SessionDefaultsSource | None = None
     credential_id: str | None = Field(default=None)
     name: str | None = None
     # Null restores the saved default source for each override.
@@ -122,7 +148,18 @@ class ImportSessionRequest(BaseModel):
     credential_id: str | None = None
     agent_id: str | None = None  # owner; Default Agent when omitted
     backend: BackendKind = BackendKind.claude_code
-    messages: list[MessageContent] = []
+    messages: list[ToolPatchMessage | MessageContent] = []
+    typed_transcript: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_typed_sequences(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("typed_transcript") is True and isinstance(value.get("messages"), list):
+            for message in value["messages"]:
+                seq = message.get("seq") if isinstance(message, dict) else getattr(message, "seq", None)
+                if type(seq) is not int or not 0 <= seq < 9007199254740991:
+                    raise ValueError("A typed transcript needs original integer message sequences")
+        return value
 
 
 class ForkRevertRecord(BaseModel):
@@ -252,9 +289,18 @@ class TurnRecovery(BaseModel):
 class FinalAnswerRef(BaseModel):
     """Ordered original message rows selected from one bound native root."""
 
+    model_config = ConfigDict(json_schema_extra={"not": {"required": ["version"]}})
+
     thread_id: str
     turn_id: str
     message_seqs: list[int] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_only(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "version" in value:
+            raise ValueError("Versioned final answer cannot use the legacy codec")
+        return value
 
 
 class TurnOutcome(BaseModel):
@@ -269,10 +315,26 @@ class TurnOutcome(BaseModel):
     recording_integrity: Literal["complete", "incomplete"] = "complete"
     recording_issues: dict[str, int] = Field(default_factory=dict)
     recording_locations: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
-    final_answer: FinalAnswerRef | None = None
+    final_answer: VersionedFinalAnswerRef | FinalAnswerRef | None = None
     native_status: Literal["completed", "failed", "interrupted"] | None = None
+    native_stop_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
     compact: CompactResult | None = None
     ticket_supplement: TicketSupplementStatus | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class VersionedTurnOutcome(TurnOutcome):
+    model_config = ConfigDict(extra="allow")
+
+    kind: Literal["outcome"] = Field()
+    operation: OperationKind = Field(default_factory=lambda: "message")
+    recording_integrity: Literal["complete", "incomplete"] = Field(default_factory=lambda: "complete")
+    final_answer: VersionedFinalAnswerRef | None = None
+    ticket_supplement: TicketSupplementStatus | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        row = handler(self)
+        return {key: value for key, value in row.items() if key in self.model_fields_set}
 
 
 class ToolReceipt(BaseModel):
@@ -293,16 +355,56 @@ class NativeSource(BaseModel):
 
 
 class RuntimeMetadata(BaseModel):
+    model_config = ConfigDict(json_schema_extra={
+        "if": {"required": ["record"]},
+        "then": {"properties": {
+            "request_id": {"minLength": 1}, "attempt_id": {"minLength": 1}, "native": {"type": "null"},
+        }},
+    })
+
     request_id: str
     attempt_id: str
     tool_call_id: str | None = None
     receipt: ToolReceipt | None = None
     native: NativeSource | None = None
+    record: RuntimeRecord | SkipJsonSchema[None] = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_record_fields(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "record" in value:
+            if value["record"] is None:
+                raise ValueError("Versioned runtime metadata requires a record object")
+            if value.keys() - cls.model_fields.keys():
+                raise ValueError("Versioned runtime metadata contains unexpected fields")
+        return value
+
+    @model_validator(mode="after")
+    def _check_record_scope(self) -> RuntimeMetadata:
+        if self.record is not None and (self.native is not None or not self.request_id or not self.attempt_id):
+            raise ValueError("Versioned records require one source and an original request and attempt")
+        return self
 
 
 class MessageContent(BaseModel):
+    model_config = ConfigDict(json_schema_extra={
+        "if": {
+            "required": ["runtime_metadata"],
+            "properties": {"runtime_metadata": {
+                "type": "object", "required": ["record"],
+                "properties": {"record": {
+                    "type": "object", "required": ["text_purpose"],
+                    "properties": {"text_purpose": {"enum": ["progress", "final_answer"]}},
+                }},
+            }},
+        },
+        "then": {"required": ["content"], "properties": {
+            "type": {"const": "text"}, "role": {"const": "assistant"}, "content": {"type": "string"},
+        }},
+    })
+
     role: MessageRole
-    type: str  # "text", "tool_use", "tool_result", "error", "result"
+    type: str = Field(json_schema_extra={"not": {"const": "tool_patch"}})
     content: Any = None
     tool_name: str | None = None
     tool_input: dict[str, Any] | None = None
@@ -324,15 +426,241 @@ class MessageContent(BaseModel):
     # messages written before the column existed — there was nothing to backfill
     # it from, and a made-up time is worse than no time.
     created_at: str | None = None
+    terminal_request_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _check_runtime_text(self) -> MessageContent:
+        record = self.runtime_metadata.record if self.runtime_metadata else None
+        if record is not None and record.text_purpose is not None and (
+            self.type != "text" or self.role != MessageRole.assistant or not isinstance(self.content, str)
+        ):
+            raise ValueError("A versioned text purpose requires an assistant text body")
+        return self
+
+
+def _legacy_runtime_metadata_schema(schema: dict[str, Any]) -> None:
+    schema["properties"]["record"] = False
+
+
+class LegacyRuntimeMetadata(RuntimeMetadata):
+    model_config = ConfigDict(json_schema_extra=_legacy_runtime_metadata_schema)
+
+    record: None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class LegacyMessageContent(MessageContent):
+    model_config = ConfigDict(json_schema_extra={"not": {
+        "required": ["type", "content"],
+        "properties": {"type": {"const": "result"}, "content": {
+            "type": "object", "required": ["final_answer"],
+            "properties": {"final_answer": {"type": "object", "required": ["version"]}},
+        }},
+    }})
+    runtime_metadata: LegacyRuntimeMetadata | None = None
+
+
+class VersionedRuntimeMetadata(RuntimeMetadata):
+    request_id: NativeId = Field()
+    attempt_id: NativeId = Field()
+    native: None = None
+    record: RuntimeRecord = Field()
+
+
+class RuntimeTextMetadata(VersionedRuntimeMetadata):
+    record: Annotated[RuntimeProgressRecord | RuntimeFinalTextRecord, Field(discriminator="text_purpose")] = Field()
+
+
+class RuntimeNonTextMetadata(VersionedRuntimeMetadata):
+    record: RuntimePlainRecord = Field()
+
+
+class RuntimeWorkMetadata(VersionedRuntimeMetadata):
+    record: RuntimeObservedWorkRecord = Field()
+
+
+class RuntimePendingWorkMetadata(VersionedRuntimeMetadata):
+    record: RuntimePendingWorkRecord = Field()
+
+
+class RuntimeTerminalMetadata(RuntimeNonTextMetadata):
+    record: RuntimeTerminalRecord = Field()
+
+
+# The persisted v1 message vocabulary. Legacy history can retain other kinds.
+RuntimePlainMessageKind = Literal[
+    "text", "thinking", "tool_progress",
+    "question_request", "question_answer", "question_snoozed", "question_closed", "delivery_notice", "recovery",
+]
+RuntimeMessageKind = Literal[RuntimePlainMessageKind, "tool_use", "tool_result", "native_subagent", "native_compaction", "result"]
+
+
+class RuntimeMessageContent(MessageContent):
+    type: RuntimePlainMessageKind = Field()
+    runtime_metadata: RuntimeNonTextMetadata
+
+
+class RuntimeCompactionMessage(MessageContent):
+    role: Literal[MessageRole.system]
+    type: Literal["native_compaction"] = Field()
+    content: AcpCompactionPatch
+    runtime_metadata: RuntimeNonTextMetadata
+
+    @model_validator(mode="after")
+    def _check_compaction_source(self) -> RuntimeCompactionMessage:
+        source = self.runtime_metadata.record.source
+        if (not isinstance(source, AcpRecordSource) or source.connection_generation is None
+                or source.input_group_id is not None or self.runtime_metadata.tool_call_id is not None
+                or self.runtime_metadata.receipt is not None):
+            raise ValueError("A compaction observation requires its native session and connection")
+        return self
+
+
+class RuntimeTextMessage(MessageContent):
+    role: Literal[MessageRole.assistant]
+    type: Literal["text"] = Field()
+    content: str = Field()
+    runtime_metadata: RuntimeTextMetadata
+
+
+class RuntimeWorkMessage(MessageContent):
+    role: Literal[MessageRole.system]
+    type: Literal["native_subagent"] = Field()
+    runtime_metadata: RuntimeWorkMetadata
+
+
+class RuntimePendingWorkMessage(MessageContent):
+    role: Literal[MessageRole.system]
+    type: Literal["native_subagent"] = Field()
+    runtime_metadata: RuntimePendingWorkMetadata
+    tool_input: CodexPendingWorkPayload = Field()
+
+
+class RuntimeTerminalMessage(MessageContent):
+    role: Literal[MessageRole.system]
+    type: Literal["result"] = Field()
+    content: VersionedTurnOutcome
+    runtime_metadata: RuntimeTerminalMetadata
+    tool_input: RuntimeTerminalPayload = Field()
+
+
+class RuntimeToolMetadata(RuntimeNonTextMetadata):
+    record: RuntimeToolRecord = Field()
+    tool_call_id: NativeId = Field()
+
+
+class RuntimeToolEnvelope(MessageContent):
+    runtime_metadata: RuntimeToolMetadata
+
+
+class RuntimeToolUseMessage(RuntimeToolEnvelope):
+    role: Literal[MessageRole.assistant]
+    type: Literal["tool_use"] = Field()
+
+
+class RuntimeToolResultMessage(RuntimeToolEnvelope):
+    role: Literal[MessageRole.tool]
+    type: Literal["tool_result"] = Field()
+
+
+class ToolPatchMetadata(RuntimeToolMetadata):
+    receipt: None = None
+
+
+class ToolPatchEnvelope(RuntimeToolEnvelope):
+    """Tool patch identity, also checked when its body is outside the page."""
+
+    role: Literal[MessageRole.tool]
+    type: Literal["tool_patch"] = Field()
+    runtime_metadata: ToolPatchMetadata
+
+
+class ToolPatchMessage(ToolPatchEnvelope):
+    """The complete structured body for a tool update or first snapshot."""
+
+    content: ToolPatch
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        row = handler(self)
+        row["content"] = {key: value for key, value in row["content"].items() if key in self.content.model_fields_set}
+        return row
+
+
+def _read_message_tag(value: Any) -> str:
+    kind = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
+    if kind == "tool_patch":
+        return "tool_patch"
+    if kind == "native_compaction":
+        return "native_compaction"
+    metadata = value.get("runtime_metadata") if isinstance(value, dict) else getattr(value, "runtime_metadata", None)
+    content = value.get("content") if isinstance(value, dict) else getattr(value, "content", None)
+    record = metadata.get("record") if isinstance(metadata, dict) else getattr(metadata, "record", None)
+    if record is None and not has_versioned_record(kind, content, metadata):
+        return "legacy"
+    if kind in ("tool_use", "tool_result"):
+        return kind
+    if kind == "result":
+        return "runtime_terminal"
+    if kind == "native_subagent":
+        source = record.get("source") if isinstance(record, dict) else getattr(record, "source", None)
+        if isinstance(source, dict):
+            if source.get("kind") == "codex" and source.get("item_id") is not None:
+                return "runtime_pending_work"
+        elif isinstance(source, CodexRecordSource) and source.item_id is not None:
+            return "runtime_pending_work"
+        return "runtime_work"
+    purpose = record.get("text_purpose") if isinstance(record, dict) else getattr(record, "text_purpose", None)
+    return "runtime_text" if purpose is not None else "runtime"
+
+
+MessageRead = Annotated[
+    Annotated[ToolPatchMessage, Tag("tool_patch")]
+    | Annotated[RuntimeCompactionMessage, Tag("native_compaction")]
+    | Annotated[LegacyMessageContent, Tag("legacy")]
+    | Annotated[RuntimeToolUseMessage, Tag("tool_use")]
+    | Annotated[RuntimeToolResultMessage, Tag("tool_result")]
+    | Annotated[RuntimeMessageContent, Tag("runtime")]
+    | Annotated[RuntimeTerminalMessage, Tag("runtime_terminal")]
+    | Annotated[RuntimeWorkMessage, Tag("runtime_work")]
+    | Annotated[RuntimePendingWorkMessage, Tag("runtime_pending_work")]
+    | Annotated[RuntimeTextMessage, Tag("runtime_text")],
+    Discriminator(_read_message_tag),
+]
+
+
+class BrowserToolContextRef(BaseModel):
+    seq: int
+    type: Literal["tool_use", "tool_result", "tool_patch"]
+    detail_ref: str
+    patch_mode: Literal["snapshot", "update"] | None = None
+    tool_patch_omitted: list[Literal["name", "raw_input", "raw_output", "content"]] | None = None
+    is_error: bool | None = None
+    receipt: ToolReceipt | None = None
+    receipt_deferred: Literal[True] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        result = handler(self)
+        if self.receipt_deferred is None:
+            result.pop("receipt_deferred", None)
+        return result
 
 
 class BrowserMessageContent(MessageContent):
     """A disposable browser representation of an original committed row."""
 
+    type: str = Field()
     body_state: Literal["inline", "preview"]
     detail_ref: str | None = None
     identity_unavailable: bool = False
     native_item_type: Literal["fileChange"] | None = None
+    acp_subagent_invocation: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
+    tool_patch_omitted: list[Literal["name", "raw_input", "raw_output", "content"]] | None = None
+    tool_preview_omitted: list[Literal["content", "tool_input"]] | None = None
+    tool_context: list[BrowserMessageContent] | None = None
+    tool_context_refs: list[BrowserToolContextRef] | None = None
+    tool_context_deferred: bool | None = None
+    tool_receipt_deferred: Literal[True] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler):
@@ -340,12 +668,31 @@ class BrowserMessageContent(MessageContent):
         result = handler(self)
         if self.native_item_type is None:
             result.pop("native_item_type", None)
+        if self.tool_patch_omitted is None:
+            result.pop("tool_patch_omitted", None)
+        if self.tool_preview_omitted is None:
+            result.pop("tool_preview_omitted", None)
+        if self.tool_context is None:
+            result.pop("tool_context", None)
+        if self.tool_context_refs is None:
+            result.pop("tool_context_refs", None)
+        if not self.tool_context_deferred:
+            result.pop("tool_context_deferred", None)
+        if self.tool_receipt_deferred is None:
+            result.pop("tool_receipt_deferred", None)
         return result
+
+
+class BrowserToolHistory(BaseModel):
+    message: BrowserMessageContent
+    predecessors: list[BrowserMessageContent] = Field(max_length=6)
+    references: list[BrowserToolContextRef] = Field(max_length=6)
 
 
 class PendingQuestionInfo(BaseModel):
     question_id: str
     questions: list[dict[str, Any]]
+    form: AcpFormInfo | None = Field(default=None, exclude_if=lambda value: value is None)
     message_seq: int | None = None
     deadline: str | None = None
     request_id: str | None = None
@@ -366,6 +713,13 @@ class DispatchQueueItem(BaseModel):
     source: str
     summary: str
     priority: bool = False
+    reason_code: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class IdleWarning(BaseModel):
+    attempt_id: str
+    after_seconds: int
+    in_flight: str | None
 
 
 class DispatchState(BaseModel):
@@ -374,6 +728,7 @@ class DispatchState(BaseModel):
     paused: bool = False
     active_request_id: str | None = None
     active_operation: OperationKind | None = None
+    idle_warning: IdleWarning | None = Field(default=None, exclude_if=lambda value: value is None)
     items: list[DispatchQueueItem] = []
 
 
@@ -393,7 +748,7 @@ class SubagentRun(BaseModel):
     native_turn_id: str | None = None
     parent_thread_id: str | None = None
     runtime_metadata: RuntimeMetadata | None = None
-    status: Literal["running", "completed", "failed", "cancelled", "interrupted", "unknown"] = "running"
+    status: NativeWorkStatus = "running"
     stop_reason: str | None = None
     name: str = ""
     description: str = ""
@@ -413,7 +768,7 @@ class BrowserSubagentRun(SubagentRun):
     display_truncated: bool
 
 
-class MessagePage(BaseModel):
+class _MessagePageFields(BaseModel):
     """A page of older transcript, oldest-first (polish-2026-09.md §4 B2).
 
     `oldest_loaded_seq` is the lowest seq in this page and the cursor for the
@@ -421,9 +776,12 @@ class MessagePage(BaseModel):
     client never has to guess from a short page.
     """
 
-    messages: Sequence[MessageContent] = []
     oldest_loaded_seq: int | None = None
     has_more_messages: bool = False
+
+
+class MessagePage(_MessagePageFields):
+    messages: Sequence[MessageRead] = []
 
 
 class MessageExportSnapshot(BaseModel):
@@ -445,28 +803,43 @@ class MessageExportPage(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     snapshot: MessageExportSnapshot
-    messages: list[MessageContent]
+    messages: list[MessageRead]
     next_after_seq: int | None = Field(ge=0, strict=True)
     has_more: bool = Field(strict=True)
 
 
-class NativeDetailPage(BaseModel):
+class _NativeDetailPageFields(BaseModel):
     """Collected items for the work resolved from a product transcript reference."""
 
     anchor_seq: int
     child: SubagentRun
     availability: Literal["available", "not_collected"]
-    messages: Sequence[MessageContent] = []
     next_after_seq: int | None = None
     has_more: bool = False
+    audit_through_seq: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
 
 
-class SessionDetail(SessionInfo):
+class NativeDetailPage(_NativeDetailPageFields):
+    messages: Sequence[MessageRead] = []
+
+
+class ThinkingPreviewInput(BaseModel):
+    provider: Literal["antigravity-cli"]
+    thinking_block_id: NativeId
+
+
+class ThinkingPreview(BaseModel):
+    content: str = Field(max_length=16 * 1024)
+    tool_input: ThinkingPreviewInput
+    runtime_metadata: RuntimeNonTextMetadata
+
+
+class _SessionDetailFields(SessionInfo):
     context_state: ContextState | None = None
     context_generation: str | None = None
     context_pending: bool = False
-    messages: Sequence[MessageContent] = []
     active_attempt: dict[str, str] | None = None
+    thinking_previews: list[ThinkingPreview] = []
     # The transcript is windowed to the most recent MESSAGE_WINDOW messages:
     # 46,000 rows live in this database and the largest single session holds
     # 4,873, which the client used to be handed in full on every open. These two
@@ -484,17 +857,21 @@ class SessionDetail(SessionInfo):
     next_message_seq: int = 0
 
 
-class BrowserSessionDetail(SessionDetail):
+class SessionDetail(_SessionDetailFields):
+    messages: Sequence[MessageRead] = []
+
+
+class BrowserSessionDetail(_SessionDetailFields):
     messages: list[BrowserMessageContent] = []
     pending_questions: list[BrowserPendingQuestionInfo] = []
     subagents: list[BrowserSubagentRun] = []
 
 
-class BrowserMessagePage(MessagePage):
+class BrowserMessagePage(_MessagePageFields):
     messages: list[BrowserMessageContent] = []
 
 
-class BrowserNativeDetailPage(NativeDetailPage):
+class BrowserNativeDetailPage(_NativeDetailPageFields):
     messages: list[BrowserMessageContent] = []
     child: BrowserSubagentRun
 

@@ -431,7 +431,7 @@ async def test_recover_purges_initializing(manager, monkeypatch):
     await manager.db.create_fork_session(
         fork_id="orphan01", name="o", working_dir="/repo",
         created_at="2026-06-08T00:00:00+00:00", parent_id=parent.id,
-        backend="claude-code", agent_id=parent.agent_id, credential_id=None,
+        backend="claude-code", agent_id=parent.agent_id, user_id=parent.user_id, credential_id=None,
         resume_id="resume-xyz", fork_after_seq=1,
     )
     harness = get_harness("claude-code")
@@ -1571,6 +1571,7 @@ async def test_a_fork_inherits_the_model_and_the_copied_times(manager):
         backend=parent.backend,
         model=parent.model,
         agent_id=parent.agent_id,
+        user_id=parent.user_id,
         credential_id=parent.credential_id,
         resume_id=None,
         fork_after_seq=0,

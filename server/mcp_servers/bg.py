@@ -130,24 +130,26 @@ def bg_run(
     sid = _session_id()
     hdrs = _headers()
     if not (api and sid and hdrs):
-        return "Error: bg server is misconfigured (env vars missing); cannot start."
+        return _host.rejected("Error: bg server is misconfigured (env vars missing); cannot start.")
     if not command.strip():
-        return "Error: command must be a non-empty shell command string."
+        return _host.rejected("Error: command must be a non-empty shell command string.")
     try:
         limits = BgTaskLimits(
             idle_timeout_seconds=idle_timeout_seconds, timeout_seconds=timeout_seconds,
         )
     except ValidationError:
-        return ("Error: idle_timeout_seconds must be a non-negative integer; "
-                "timeout_seconds must be a positive integer.")
+        return _host.rejected("Error: idle_timeout_seconds must be a non-negative integer; "
+                              "timeout_seconds must be a positive integer.")
     url = f"{api}/api/sessions/{sid}/bg-tasks"
     body = {"command": command, "description": description, **limits.model_dump()}
     try:
-        r = httpx.post(url, json=body, headers=hdrs, timeout=10.0)
+        with _host.observe_write() as observe:
+            r = observe(httpx.post(url, json=body, headers=hdrs, timeout=10.0))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to start bg task: {e}"
     if r.status_code != 201:
-        return f"Error: Octopus rejected the bg task ({r.status_code}): {r.text[:300]}"
+        message = f"Error: Octopus rejected the bg task ({r.status_code}): {r.text[:300]}"
+        return _host.rejected(message) if r.status_code in {400, 401, 403, 404, 409, 422, 429} else message
     data = r.json()
     task_id = data.get("id", "?")
     desc = data.get("description")
@@ -181,7 +183,8 @@ def bg_cancel(task_id: str) -> str:
         return "Error: bg server is misconfigured (env vars missing)."
     url = f"{api}/api/sessions/{sid}/bg-tasks/{task_id}/cancel"
     try:
-        r = httpx.post(url, headers=hdrs, timeout=10.0)
+        with _host.observe_write() as observe:
+            r = observe(httpx.post(url, headers=hdrs, timeout=10.0))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to cancel bg task {task_id}: {e}"
     if r.status_code == 404:

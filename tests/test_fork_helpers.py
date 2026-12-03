@@ -20,7 +20,7 @@ import pytest
 from server import fork_git
 from server import fork_helpers as fh
 from server.database import Database
-from server.models import MessageContent, MessageRole
+from server.models import MessageContent, MessageRole, ToolPatchMessage
 
 # ------------------------------------------------------------------ fixtures
 
@@ -1131,7 +1131,7 @@ async def test_file_revert_starts_git_with_the_verified_repository(git_repo, tmp
     common_locator = Path(git_directory) / "commondir"
     original_locator = common_locator.read_bytes() if common_locator.is_file() else None
 
-    async def observe(args, *, directory_fd, repository_env=None, executable="git"):
+    async def observe(args, *, directory_fd, scope, stopping, repository_env=None, executable="git"):
         if args == ("rev-parse", "--show-toplevel"):
             assert repository_env is None
         else:
@@ -1155,12 +1155,14 @@ async def test_file_revert_starts_git_with_the_verified_repository(git_repo, tmp
             statuses.append(args)
         if "stash" not in args or "push" not in args:
             return await original_spawn(
-                args, directory_fd=directory_fd, repository_env=repository_env, executable=executable,
+                args, directory_fd=directory_fd, scope=scope, stopping=stopping,
+                repository_env=repository_env, executable=executable,
             )
         common_locator.write_text(str(alternate / ".git") + "\n")
         try:
             process = await original_spawn(
-                args, directory_fd=directory_fd, repository_env=repository_env, executable=executable,
+                args, directory_fd=directory_fd, scope=scope, stopping=stopping,
+                repository_env=repository_env, executable=executable,
             )
             assert await asyncio.to_thread(process.wait, 3) == 0
             return process
@@ -2252,6 +2254,71 @@ def _msg(i: int, role=MessageRole.user, type_="text", content=None):
     return MessageContent(
         role=role, type=type_, content=content or f"message {i}", seq=i
     )
+
+
+def _replay_tool_patches():
+    metadata = {
+        "request_id": "request", "attempt_id": "attempt", "tool_call_id": "call",
+        "record": {"version": 1, "source": {
+            "kind": "acp", "session_id": "root", "root_session_id": "root", "input_group_id": "group",
+        }},
+    }
+    return [
+        ToolPatchMessage.model_validate({
+            "seq": seq, "role": "tool", "type": "tool_patch", "runtime_metadata": metadata, "content": content,
+        })
+        for seq, content in enumerate([
+            {"mode": "snapshot", "name": "InitialName", "raw_input": {"path": "fixture.txt"},
+             "raw_output": "stale-output", "content": ["stale-content"]},
+            {"mode": "update", "name": "ReadPatched", "raw_output": False, "content": []},
+        ], start=1)
+    ]
+
+
+def test_fork_and_lost_history_replay_the_latest_saved_tool_fields_at_the_opening():
+    messages = [_msg(0, content="Inspect the file"), *_replay_tool_patches()]
+
+    lost_prompt, kept, omitted = fh.build_lost_history_replay("Continue", messages)
+    assert (kept, omitted) == (2, 0)
+    for prompt in (lost_prompt, fh.wrap_for_fork_replay("Continue", messages)):
+        tool, = (line for line in prompt.splitlines() if line.startswith("[seq 1]"))
+        assert "ReadPatched" in tool and "fixture.txt" in tool and "false" in tool
+        assert "InitialName" not in prompt and "stale-" not in prompt and "[seq 2]" not in prompt
+
+
+def test_patched_tool_replay_shares_the_line_budget_across_fields():
+    opening, _ = _replay_tool_patches()
+    body = opening.content.model_copy(update={
+        "raw_input": "input-" * 400, "raw_output": "output-" * 400, "content": ["content-" * 400],
+    })
+    messages = [opening.model_copy(update={"content": body})]
+
+    lost_prompt, _, _ = fh.build_lost_history_replay("Continue", messages)
+    for prompt in (lost_prompt, fh.wrap_for_fork_replay("Continue", messages)):
+        tool, = (line for line in prompt.splitlines() if line.startswith("[seq 1]"))
+        fields = tool.split(": ", 1)[1]
+        assert len(fields) <= fh._REPLAY_LINE_CAP
+        assert fields.index('raw_input="input-') < fields.index('raw_output="output-') < fields.index('content=["content-')
+        assert "[truncated]" in fields
+
+
+def test_replay_update_cannot_reopen_a_call_from_before_the_handoff_or_window():
+    opening, update = _replay_tool_patches()
+    handoff = _msg(2).model_copy(update={"tool_input": {"request_context": {"source": "handoff"}}})
+    after_handoff = [opening, handoff, update.model_copy(update={"seq": 3})]
+    for prompt in (fh.build_lost_history_replay("Continue", after_handoff)[0],
+                   fh.wrap_for_fork_replay("Continue", after_handoff)):
+        assert "ticket handoff" in prompt and "ReadPatched" not in prompt and "InitialName" not in prompt
+    result = MessageContent(seq=4, role=MessageRole.tool, type="tool_result", content="Original settlement",
+                            runtime_metadata=opening.runtime_metadata)
+    prompt, kept, omitted = fh.build_lost_history_replay("Continue", [*after_handoff, result])
+    assert (kept, omitted) == (2, 0)
+    assert "Original settlement" in prompt and "raw_output=false" not in prompt
+
+    outside_window = [opening, *(_msg(i) for i in range(2, 63)), update.model_copy(update={"seq": 63})]
+    prompt, kept, omitted = fh.build_lost_history_replay("Continue", outside_window)
+    assert (kept, omitted) == (60, 2)
+    assert "ReadPatched" not in prompt and "InitialName" not in prompt
 
 
 def test_lost_history_replays_all_60_dialogue_messages_from_90_rows():

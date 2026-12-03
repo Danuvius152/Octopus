@@ -118,7 +118,7 @@ Octo 根据完整消息判断哪些要求及限定语一起适用、哪些可以
 
 SessionOwner 等原轮成功、旧 Harness 和读写资源退出，复核原人类请求及已确认的修改，再保存续办输入和清理边界。原聊天、工作目录和可见记录保留。Codex 新建原生线程，以该首输入的接纳凭证确认。Claude 新开进程，以新历史中匹配的消息 UUID 和正文确认。该执行查自己的原 ID 时，会短暂等待首输入证据落盘，超时保持 `unknown`。回放和历史失联恢复从所选范围内最后一次交接开始，其中保留当时的人类约束。
 
-Antigravity 的 ACP 原生接纳由对应 `session/prompt` 响应证明。响应仍在途时，源端可以登记精确绑定到原执行和输入的 `handoff_intent`，工具返回 `registered` 和 `pending_validation`。原轮成功、依赖输入逐条获得原生接纳且旧写者退休后，Owner 复核当前授权和原文条款，再激活交接。Stop、失败、拒收、投递未知或授权变化会使待核验提案失效，保留原编号和原因。`begin_ticket_batch` 与 `finish_ticket_batch` 遇到仍在途的人工 steer 时提示等待。
+Antigravity 的 ACP 原生接纳使用对应 `session/prompt` 响应。重叠输入还需要该输入的独立接纳证据，历史安装沿原输入核验。响应仍在途时，源端可以登记精确绑定到原执行和输入的 `handoff_intent`，工具返回 `registered` 和 `pending_validation`。原轮成功、依赖输入逐条获得原生接纳且旧写者退休后，Owner 复核当前授权和原文条款，再激活交接。Stop、失败、拒收、投递未知或授权变化会使待核验提案失效，保留原编号和原因。`begin_ticket_batch` 与 `finish_ticket_batch` 遇到仍在途的人工 steer 时提示等待。
 
 离线核验分别检查领域回执、在途意图及正式采纳记录。正式采纳仍须满足原
 输入、原执行和终态的证据条件。完整恢复保留原聊天中的证明、启动回执和
@@ -258,11 +258,39 @@ publisher。后两者失败不会清掉提交事实、补选另一结果或重�
 Manager 接管原对象的完成与资源责任。`done` 表示已结算，可以是 `done + failed`；
 重启未结算 claim 及未确认 steer 仍为 unknown，主成功不能替它们确认送达。
 
+故障接管核对原队列的提交结论后，归档才取得最终派发修订。归档等待原资源和写入
+事实，订阅者排空由原发布器继续负责。无来源会话的一次性调度若已提交接纳和消费，
+故障接管会在原会话登记暂停的队列，用户可按原请求查阅或归档。原 Agent 操作
+保留该会话的登记责任，直到故障接管确认提交结果。调度重查沿用原会话和回执，
+执行准入保持关闭。
+
+Claude steer 在 stdin 写前先保留可能送达的标记。原写任务证明尚未到达写入边界时，
+Owner 将输入撤回并在同一事务清除标记。已保存的聊天内容仍可读取，撤回不会自动再发送。
+如果本地写入及 `drain` 的送达确认已提交，取消原写任务后仍沿该确认结算。
+模型处理与根请求终态各有自己的证据。
+Owner 故障时，Manager 等待原写任务及资源收束，通过原输入和载体确认上述持久事实，
+提交结算后再结束原 steer 回执。尚在准备且未创建写任务的 steer 先收束原准备，
+再持久撤回并移除对应队列项。Owner 在保存 steer 正文时收到取消会将认领交给 Manager。
+正文已提交时仍保留原行。根终态提交回执丢失时，Manager 按原根身份查询已提交终态。
+快速查询的短预算仅适用于事务锁等待，SQL 启动后沿用存储期限。若锁等待到期，
+Manager 在原资源收束后限时取得锁并读回原根终态，再逐条结算原关联输入。每条输入在自己的事务
+提交后完成回执。锁等待耗尽时保留待核实输入，应用在投影 Owner 故障前按原根请求查证已提交结果，
+并在健康锁竞争期间保留原投影任务。
+根回执和已确认送达的 steer 回执沿用已查证的同一终态，通知状态沿原发布证据判定。
+直接经 stdin 写入的 steer 若仍在准备阶段，可退回 `pending` 并清除原轮认领。原 `steered`
+回执保留到它被独立认领，此前 Stop 仍可关闭原批次。
+
+Owner 故障时立即用已确认的派发快照发布暂停。原资源收束后，Manager 按原队列和
+接纳中断点保留的请求 ID 核对已提交状态，再发布修正的队列。提交期间的取消可能
+先完成 SQLite COMMIT 再回到调用方。核对可移除已提交撤回的项，也可补入已提交
+接纳的项。锁竞争时原接管任务继续核对同一组 ID，其间保留最后确认的快照。
+核对成功后，原发布器交付修订，条件归档以该队列为准。该交接不重放请求。
+
 Owner 故障交接在首次移除完成注册前，一次捕获全部原回执 ID 为不可变 tuple，
 同次交接的每个 `RequestCompletion.ended_owner_inputs` 共用它。它只表达已结束
-Owner 的交接成员，不是持久执行状态或资源退出证明。App 的 unavailable 诊断可
-用其中精确 ID 排除遗留 pending/running；集合外输入仍受原事务门禁，已提交
-outcome／recording_state 不因附带此信息改变，也不授予 hook 或完成时间更新。
+Owner 的交接成员，不是持久执行状态或资源退出证明。App 投影用其中精确 ID 排除
+遗留 pending/running，覆盖已查证的终态和不可用诊断。集合外输入仍受原事务门禁，
+应用仍需独立的已提交终态证据才能更新时间或触发 hook。
 无快照的旧完成路径保留自身／已确认 carrier 关联规则。其消费者边界见
 [应用构建投影](applications.md#lifecycle)。
 
@@ -284,6 +312,14 @@ outcome／recording_state 不因附带此信息改变，也不授予 hook 或完
 公开永久删除默认以验权时捕获的 live 对象为准。`DELETE /api/sessions/{id}`
 带 `archived_only=true` 时要求账户凭据，Manager 在同一会话生命周期锁下核对
 归档绑定及账户。若恢复已先完成，包括由合法返回触发的恢复，归档删除跳过该目标。
+委派子会话的旧归属证据发生冲突时，永久删除在登记和退役前返回 `409`，原因为
+`delegation_admission_conflict`。已接纳的证据与原会话仍可检查，后续授权续轮可继续。
+预检返回后，Manager 在登记删除前再次核对原会话及 fork／归档预留。
+Manager 核对归属后，在同一生命周期锁内登记永久删除预检。已登记的 BG 在创建进程前
+按原会话 ID 等待该预检，归档与恢复后沿用同一 ID。删除获准时先封闭原会话的 BG
+启动，再释放等待者。预检拒绝时，剩余预算和启动资格仍有效的 BG 可继续启动。
+通过检查的删除在 SQLite 删行事务中再次核对归属并保全证据。
+[委派接纳存储](current-storage-format.md#json-facts-and-unknown-values)
 删除先登记时即封闭新工作、恢复和新返回接管。在登记有效期间，原账户可加入
 在途的归档删除，或在收尾失败后接续原操作。
 BG、Research 和委派的负责人在锁外确认执行退出并结算持久记录及原回执。观察者
@@ -321,6 +357,8 @@ BG、Research 和委派的负责人在锁外确认执行退出并结算持久记
 mailbox、控制入口及顺序 publisher 按实际内容计预算，背压到达 producer。
 合法大命令可独占空控制通道；未接纳的容量等待者取消后不执行，Owner 失败释放
 等待者。超时只结束等待，不丢弃原命令、句柄或数据库责任。
+Claude 复用宿主时，Owner 继续保存当前轮的必要输出和终态，并按提交顺序暂存有限的
+通知前缀。暂存超额沿原回执报告通知失败，已提交的结果仍可读取。
 
 每个原 receipt 只有一个 completion Future；构建、App ask/SSE、委派、Research、
 Wiki 与 scheduler 都消费该原请求事实。App 的成功 done 另需原正文通知前缀已送达，
@@ -386,6 +424,19 @@ existing replay rules. Regression entry points include
 `tests/test_import_api.py`, `tests/test_request_configuration.py` and
 `tests/test_cli_message_export.py`.
 
+An import with `typed_transcript: true` uses the original backend and the
+complete ordered records from
+`message-export`. It keeps sparse sequences and matching historical terminal
+IDs, then resumes message numbering at the highest sequence plus one.
+Export carries `terminal_request_id` on bound result rows for restoration.
+The message detail endpoint keeps its display payload. Import checks
+references, relation anchors, sequence order and unique request identities
+before installation. A legacy Codex reference requires its original backend,
+terminal request and nonempty attempt ID, an explicit list of integer
+sequences, and a unique original item for each body row.
+Imported terminal records support historical
+lookup. They create no client submission or live native-input proof.
+
 ## 原执行的观察
 
 原接纳回执的 `execution` 持有 `RequestObservation`：原 input request/work、
@@ -428,13 +479,15 @@ fork 复制原 terminal request key、seq 和原生来源，不重映射历史 I
 不复制执行提交或恢复权；原输入 unknown、已接纳未消费的事实不会因分支而消失。
 截断或损坏的引用不向父会话或其他请求补正文，删除源会话不影响已复制的完整记录。
 
-新 App Server terminal 的 `final_answer` 仅保存绑定根 thread/turn 和有序原消息
-seq。Owner 只在完整根 `final_answer` item 已提交后纳入引用；commentary、child、
+新 App Server terminal 的 `final_answer` 保存 `version: 1`、原 attempt、绑定的
+Codex 根来源，以及有序原消息 `seq`。根来源包含 thread 和 turn。每条正文记录
+分别证明其 item，一个 terminal 可以引用多个已确认的 item。
+Owner 只在完整根 `final_answer` item 已提交后纳入引用。commentary、child、
 工具文本和其他根均不属于答案，不追加总结轮。`SessionResult` 与 `LiveReply`
 共同校验原 request/attempt、根身份、阶段、消息类型、顺序和 terminal 之前的
 范围。引用为空表示合法空答；坏引用返回 `answer_reference_invalid`，不借用其他
-行。完整空文本 item 仍保留原记录和引用。既有无引用记录沿原关联读取，不能
-把旧空值升级为新格式的完整性证明。
+行。完整空文本 item 仍保留原记录和引用。读取历史时支持旧式根 thread/turn
+引用，既有无引用记录沿原关联读取。旧空值缺少新格式的完整性证明。
 
 | 消费者 | 保留的正文及完成语义 |
 | --- | --- |
@@ -448,10 +501,31 @@ commentary 都会回传，也不改变本节的关联与校验规则。原工作
 会话与轮次的区别归[委派合同](agent-collaboration.md#invocation-and-identity)。
 
 实时消费保留事件流，不强制改为事后 DB 查询；重建 receipt 不虚构 delivered。
-新原生正文的共同格式为忽略空片段、按双换行连接后整体 strip；完整记录仍保留
+原生正文忽略空片段，按双换行连接后整体 strip。版本化 ACP 正文沿原输出顺序
+连接，同一段内因工具更新或大小上限产生的切片不插入换行。完整记录保留
 原始空白。旧格式的合法空答和正文行后来丢失不能普遍区分；可识别的 terminal、
-会话或输入关联缺失仍显式保留。Claude idle 迟到文本可以保存展示，不提升为
-完整尾部交付保证。
+会话或输入关联缺失仍显式保留。Claude idle 迟到文本在来源可证时可以保存展示，
+其覆盖范围按原观察记录。
+
+版本化答复由 Driver 提供正文归属，原 writer 确认保存的 `seq` 后纳入引用。
+Codex 复核根 thread、turn、item、`final_answer` 和摘要约束，有限收尾内收到的
+完整 item 仍可纳入。Claude 用已绑定结果核对当前根正文摘要。正文帧省略输入
+UUID 时，另需相同原生消息 ID 的完整起止事件。已确认的消息 ID 仍归原 attempt。
+AGY 普通单输入范围按匹配的根 session 和 prompt 分组。新工具调用划分进展和
+后续正文，原响应原因独立保存。
+
+正文若先以进展保存，原请求的终态事务确认其答复用途。提交回执和通知仍遵循
+原发布顺序。WebSocket 终态携带已确认提升的序号，浏览器接收终态时更新同一
+attempt 的已加载正文行。实时、重载和委派按相同的请求、attempt、来源和有序引用检查，
+显式空引用得到空正文。坏引用、成功终态缺引用以及已声明最终正文未能保存均使
+答复不可用。版本化 Claude 的临时文字通过 App 进展事件投递。无原生范围证据的
+完整文字不进入正文或重放记录。成功终态缺少答复来源时原 writer 保存
+`native_answer_source_missing`，实时与重载据此返回 `answer_reference_missing`。
+正常拒绝等原生失败可无正文引用，App 按原失败原因结束该轮。刷新保留其他轮
+的已证正文，请求状态保留单轮的答复不可用原因。
+Codex 已确认接纳的轮次断连时，Driver 保留原根来源供 Owner 引用已保存的
+完整最终正文。缺少匹配正文时不生成空答复证明，原失败结论保留。
+原请求结论、原生接纳和历史安装分别使用各自的证据。
 
 审计新执行按非空 `terminal_request_id` 及唯一性关联，不按时间或
 `request.content_id` 计数；复制的历史身份不表示新执行。
@@ -485,6 +559,30 @@ expired、closed；显式关闭保留 `question_closed` 和 reason，系统到�
 回答、到期和关闭只处置一次，晚答不能消费新 attempt。claim 后保存失败走原 Owner/
 存储故障边界，不发布或返回未保存的成功答案，不用撤回 claim 处理普通校验错误。
 这些事实沿现有消息 JSON 保存，不新增活回调、持久问题队列或存储根。
+
+ACP 原生表单共用原 Question Owner。开启表单的配方从 `elicitation/create` 的原连接和已验证范围提问。
+浏览器保留原 schema 和独立草稿，REST 与 WS 通过 `answers` 提交 `version=1`、`kind=acp_form`
+和 `action`。仅 `accept` 带 `content`，保留原枚举值、布尔、数字、数组及可选字段省略。
+数字须能在通常的 JSON 数字编码中保留同一十进制值。浏览器在提交前检查草稿，REST／WS 在交给
+Owner 前核对原始 JSON，避免整数性和范围判定使用舍入后的值。失去精度的 schema 数字以
+`unsupported_schema` 原路取消，失去精度的答复保留原问题可答。
+Owner 以原 schema 校验后 claim，使用原 `client_command_id` 保存已选动作，重复或失效的提交不能再结算。
+人工表单只接受原会话账户凭据提交或关闭。系统到期、Stop 和原运行时收尾仍由原 Owner 处理。
+人工表单阻塞期间暂停 idle，已捕获的 overall 和显式答题截止继续生效。
+当前父代理的答复入口接收标签和文本。无人值守的原生表单由原 Owner 以 `needs_input` 关闭。
+
+ACP 驱动将可用表单关联到根、已证活跃 child 或同一连接的原出站请求。所有回复指向入站 RPC ID。
+出站 RPC 返回时撤销其 request-scoped 表单。已绑定工具进入终态时关闭该次工具的表单。根会话
+表单仍可在同一执行处理子结果时受理，在执行完成前缀确认后撤销尚未结算的问题。
+Harness 在接收时登记取消义务，最终写锁内才选实际协议动作。原生范围结束、取消与 Stop 可在
+写出前选 `cancel`。写出已开始时保留原动作和写出证据。产品保存的选择可先于实际协议动作，
+重载通过原问题及其结算读取结果。终态界面通过问题身份展示原选择、实际协议动作和写出证据，
+拒收时显示原因。终态保留在预览中，超出预览预算的处置记录按原消息详情读取。明显索取认证挑战、付款凭据
+或政府身份号码的表单按 `sensitive_input` 原路取消。检查覆盖提示、字段名称和说明，也使用当前运行时
+的脱敏判定过滤已知敏感值。文本检查只能识别已知提示，配方开放仍需验证非敏感用途。URL mode
+和无法无损呈现的 schema 不进入问答界面。无法保留原换行的文本默认值和浏览器无法区分的枚举标签
+以 `unsupported_schema` 取消。普通 AGY 配方的表单声明保持关闭，开放需要同一握手下
+可验证的子工作与 workflow 归属及实机结算证据。见 [ACP Elicitation](https://agentclientprotocol.com/protocol/v1/elicitation)。
 
 ## 原工作交互策略与等待
 
@@ -522,11 +620,11 @@ unattended 不创建长期人工表单：根问题立即以 `needs_input` 关闭
 
 ## Independent returns and one-shot schedules
 
-BG, Research and delegation return as independent later inputs under the
-[complete return operation](#公共返回接管). Source completion does not prove parent
-processing. Shutdown ends live delivery observations while preserving source
-results and input facts; restart does not replay uncertain returns. Native idle
-output only appends to its original conversation and cannot reopen a receipt.
+BG, Research and delegation use the [complete return operation](#公共返回接管).
+Each original delivery has its own admission, native delivery and parent
+settlement evidence. Shutdown ends live delivery observations while preserving
+source results and input facts; restart does not replay uncertain returns.
+Native idle output only appends to its original conversation.
 
 A one-shot's target session, input and schedule consumption commit together.
 Human backlog does not consume an unaccepted fire. Startup catches up an
@@ -552,6 +650,10 @@ existing overlap policy.
 缺失 binding 仍可确认已有 receipt，但不能创建新输入。delivery 身份保持
 `bg:{task_id}`、`research:{job_id}`、`agent-terminal:{work_id}` 和
 `agent-question:{work_id}:{question_id}`。
+
+有作用域的调用在返回绑定保存原执行尝试身份。只含请求及 work 身份的历史记录
+仍按原合同独立派发。接纳为轮内输入时，输入行另记已核验的返回尝试，供恢复、
+证据读取和票务的人工输入重建使用。
 
 `prepare` 每次调用至多一次；已有回执或确定不能新接管时可以不调用。它只读取、
 构造 `ReturnBody`，或用 `ReturnSkipped(reason)` 表达来源不再需要新投递。空正文
@@ -619,9 +721,25 @@ BG/Research/委派来源通过公共返回操作解释一次接管；生命周�
 会话模块内部 `_restore_task_return`。Wiki/schedule
 仍可使用 `source_receipt` 和通用 `start_message`；Wiki outbox、schedule 首次
 触发、App、人工输入保持各自入口。本操作不引入通用任务框架、执行表、持久队列、
-恢复机制或 provider 迁移，现有输入、导出及恢复表示不变。独立返回按成功接纳
-顺序逐条派发；来源完成时间不决定队列位置。Stop 保留暂停 backlog，人工纠偏
-不隐式 Resume，显式 Resume 后继续，来源 work 不并入当前请求的原生尾部。
+恢复机制或 provider 迁移。回传按成功接纳顺序派发，来源完成时间不决定队列位置。
+Stop 暂停队列并保留确定未写的输入，人工纠偏后仍由显式 Resume 恢复积压。
+
+BG 与命名委派终态在原请求、work、执行尝试、队列和配置均适用时可以轮内派发。
+Codex 使用指定活动轮的保证。AGY 的 `session_scoped` 目标须来自同时合格的原生引导和
+托管用途配方。Owner 在接纳与准备时检查用途，ACP writer 在实际写前再次核对原请求、
+尝试、连接及根 session。当前生产 AGY 配方的轮内引导与托管回传资格均未开放。
+
+机器正文供模型参考，沿已经绑定的运行及 Wiki 权限处理。原限制与活跃上下文相容时，
+两者保留原有可信人工正文和授权。需不同权限时，保存原身份并走独立输入。已登记批次
+的回传等待输入和队列结算，并复核原人工授权和确认变更。发生 AGY 交接时还须有原生
+首输入接纳与接收轮成功的证据。
+
+浏览器队列显示待派发返回，回传卡按原提交身份读接纳、原生投递及父轮结算。
+发布核验要求托管 steer 的来源和 `delivery_id` 与原回执的客户端键一致。
+ACP 的原输入与轮内回传可各自保留写后未知，核验根据原请求、尝试、连接、根 session
+和同组各自唯一的 RPC 确认归属。已证明未写的有效输入可用同一身份退回原队列。
+可能写出时保留未知，已收到 ACP 响应的回传仍归原载体，迟到的明确拒绝进入原输入的
+人工恢复入口。父轮结算与原生接纳或模型处理各有独立证据。
 
 回归通过真实隔离 SQLite/Owner 和可控本地后端观察原输入、receipt、启动与来源
 记录，不替换最终接纳事务：`test_return_admission.py` 覆盖原回执、并发纯准备、
@@ -630,6 +748,8 @@ BG/Research/委派来源通过公共返回操作解释一次接管；生命周�
 `test_return_admission_lifecycle.py` 验证真实归档等待及单次委派接纳；
 `test_delegation_return_admission.py` 验证准备前不唤醒、准备/恢复期间 work 或问题
 关闭，以及 unknown 后材料丢失、Owner 失败仍得到原输入。
+`test_antigravity_acp.py` 通过产品入口和 ACP 夹具验证回传资格、写前复核、未知回传
+与持久核验，以及 AGY 委派子工作详情和父端根答复的归属。
 `test_research_return_admission.py` 覆盖同样的报告材料丢失场景；委派重试、诊断
 失败重入和删除材料的边界由 `test_delegation_return_retry.py`、
 `test_delegation_text_deletion.py` 保持。
@@ -703,19 +823,102 @@ Stop and question-answer confirmations clear their pending frontend notice on
 success. Failed or unconfirmed commands remain visible; their **Dismiss** only
 hides that frontend prompt. Question answers remain in the conversation history.
 
+## Antigravity history recovery
+
+Cold resume reads the bound native history and its original input evidence in
+one snapshot after the preceding local writer retires. The ACP adapter checks
+each possible send against its own request, attempt, native session, connection
+and RPC. The Owner uses the resulting assessment for the next use of that
+history. The current connection still has to confirm the native session.
+
+A definite non-send adds no replay risk. A matching terminal with proven exit
+and settled effects can qualify an ordinary completion, a refusal, a token
+limit or a confirmed Stop. A matched cancellation can resolve replay risk for
+that original opening while its delivery remains unknown. An unconfirmed
+compaction can qualify when its own command returned and the saved evidence
+rules out unsettled effects. This leaves the compaction's reported effect
+unchanged. Later successes and new input tokens cannot settle an independent
+older input or effect. Fork, rewind and handoff continue to require their own
+input and history evidence.
+
+An older ordinary success can qualify from its original `end_turn` and
+matching terminal. When versioned, its terminal source must match the native
+opening. Cold resume reads the original command calls and card observations
+from the same snapshot as input and terminal evidence. The audit checks the
+original tool settlement, command identity, launch and query order, and exit
+evidence. A status query contributes only the exit proof that still belongs
+to the command when recording closes. An incomplete tool or a launch without its own settled disposition
+keeps the original attempt restricted. A rename preserves the observed launch
+for this decision. A generic tool exit or a conflicting command ID leaves
+the launch unresolved, including when the saved command card displays an exit
+value under its original attribution rules. Standard native child
+observations use the original input scope and require a confirmed disposition
+without truncated observation. Child command
+launches still need exit evidence when the provider omits a work segment.
+When a background start was committed under the original turn, its scoped ACP
+receipt must match the persisted task identity. A malformed or mismatched return binding
+leaves the effect uncertain when the saved execution origin still points to
+the selected request. A model delegate's accepted input leaves its round
+identity on the parent request. A surviving caller for the same child round
+must agree with the parent evidence. A later round or deletion of the child
+leaves the parent's evidence available to cold resume. An independently
+authenticated human delegation records its source on the child input across
+later rounds and needs no ACP tool receipt. When an older admission has lost
+its direct caller, the audit checks any possibly relevant work against the
+recorded ACP receipt. The installed handoff and a verified earlier receipt
+can place that work in a prior native history. The receipt applies only to
+the exact delegation and work IDs.
+
+An authenticated HTTP MCP call that the SDK rejects before entering its
+registered tool settles without effects. Errors after the tool starts require
+the original tool or domain's disposition.
+
+The compatibility audit resolves eligible attempts in one scan. Its row,
+payload and time budgets cover input selection, audit reads and validation,
+leaving room for the shared SQLite transaction to finish. The read selects the
+currently installed native history before projecting terminal bodies. Valid
+tool and child metadata outside the selected request and attempt is excluded
+before decoding the audit.
+Exhausting a budget carries forward uncertain effects while leaving native
+chat available to resume.
+
+When a history carries unresolved risk, the Owner seals Octopus HTTP MCP
+admission for that attempt. The saved diagnostic and model instructions give
+the same scope, reason and recovery path. The chat remains available if the
+native session resumes. The diagnostic opens normal conversation creation with
+the same agent and working directory. A new human input can run while dispatch
+is paused, leaving earlier unknown delivery and paused automatic work in place.
+
 ## Native compaction requests
 
-Codex App Server and Claude stream-JSON admit compact for resumable native
+Codex App Server, Claude stream-JSON and Antigravity ACP admit compact for resumable native
 history, both idle and busy. The original Owner applies ownership, readiness,
 reservations, capacity, quota and retired-writer gates, then execution reloads
 its durable payload. Unsupported runtimes/environments and absent history are
 refused. No prompt, attachments, Wiki task, history replay or continuation/retry
 is manufactured.
 
-Antigravity refuses native compaction before sending anything to ACP. Its
-`compact` advertisement and ordinary `end_turn` response provide no
-confirmation that the native command ran. Antigravity also keeps the context
-meter disabled pending a verified current root-window reading.
+Antigravity cold-resumes the captured history on a new connection and checks
+the bound root's latest command advertisement again under the business write
+lock. It sends one `/compact` text block with the original prompt RPC and no
+input challenge or attachments. The matched resume adopts the known root's
+latest complete advertisement on that connection, including one received before
+the response. A missing, withdrawn or malformed root advertisement leaves the
+input unwritten until a usable snapshot is available again.
+A matched `end_turn` records `compact.request_returned` once its input ACK commits.
+When the return is clean and the saved evidence is complete, the browser
+reports that the request returned with its effect unconfirmed. Tool activity
+observed before the matching response qualifies the result, including a
+permission request without a displayed tool row. A tool update with missing
+invocation context leaves observations and effects unconfirmed. Cold resume
+checks the original input, retirement and effects independently of the
+command result, preserving any other unresolved MCP restriction.
+
+In AGY 1.5.22 the command path has live evidence. ACP compaction observations
+carry a session and compaction ID, and a same-root automatic compaction can
+report completion while a manual request is active. This profile keeps manual
+completion unconfirmed pending a causal association. Current root-window
+observation has its own evidence requirement. See [ACP session compaction](https://agentclientprotocol.com/protocol/v1/prompt-turn#session-compaction).
 
 The existing pending queue retains its ordinary order. Its sole selection point
 first applies paused/priority eligibility, then chooses an eligible compact ahead

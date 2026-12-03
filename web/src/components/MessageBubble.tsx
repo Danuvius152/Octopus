@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   IconChevronDown,
   IconChevronRight,
@@ -17,6 +17,7 @@ import {
   type Message,
 } from "../stores/sessionStore";
 import { BgTaskChip } from "./BgTaskChip";
+import { AcpCompactionSummary } from "./AcpCompactionSummary";
 import {
   AgentDelegationEventCard,
   parseDelegationEvent,
@@ -28,7 +29,11 @@ import { projectToolCall, readRuntimeMetadata } from "../lib/toolIdentity";
 import { questionClosure } from "../lib/questionPresentation";
 import { backgroundResultMessage, requestSource } from "../lib/injectedTurns";
 import { MessageDetails, SavedMessageRecord } from "./MessageDetails";
+import { versionedToolOrigin, withFullToolRecord } from "../lib/versionedTool";
+import { SavedToolUpdates } from "./SavedToolUpdates";
+import { CopiedManagedReturnStatus, ManagedReturnStatus } from "./ManagedReturnStatus";
 import { ToolInputDetails } from "./ToolInputDetails";
+import { effectiveToolInput } from "../lib/messagePresentation";
 import { nativeWorkKey } from "../lib/nativeOutput";
 import { chatRehypePlugins, chatRemarkPlugins } from "./chatMarkdown";
 import { markdownImageOptions } from "./MarkdownImage";
@@ -53,6 +58,7 @@ const CompletedMarkdown = memo(function CompletedMarkdown({ source, sessionId }:
 });
 
 import { normalizeMessage, presentOutcome } from "../lib/turnOutcome";
+import { acpFormReplyNotices } from "../lib/acpForms";
 
 function hasAsyncQuestions(value: unknown): boolean {
   if (!value || typeof value !== "object" || !("type" in value) || value.type !== "agentMessage" ||
@@ -81,29 +87,59 @@ interface MessageBubbleProps {
   // rewind target seq.
   onFork?: (seq: number) => void;
   onRestoreInput?: (message: Message) => void;
+  onStartNewConversation?: () => void;
   restoreInputDisabled?: boolean;
+  showLegacyHelper?: boolean;
+  formPrompts?: ReadonlyMap<string, string>;
 }
 
-function OutcomeResult({ message, onRestoreInput, restoreInputDisabled }: Pick<MessageBubbleProps, "message" | "onRestoreInput" | "restoreInputDisabled">) {
-  const { outcome, label, primary, supplement } = presentOutcome(message);
+function OutcomeResult({ message, onRestoreInput, restoreInputDisabled, formPrompts }: Pick<MessageBubbleProps,
+  "message" | "onRestoreInput" | "restoreInputDisabled" | "formPrompts">) {
+  const { label, primary, supplement, answerUnavailable, showFailure } = presentOutcome(message);
   const rejected = message.tool_input?.rejected_input as { attachment_ids?: unknown } | undefined;
   const hasFiles = Array.isArray(rejected?.attachment_ids) && rejected.attachment_ids.length > 0;
+  const formReplies = acpFormReplyNotices(message.tool_input?.native_response_evidence);
   return <div className="msg msg-system flex flex-col items-center gap-1 py-1">
     <span className={`result-badge rounded-full px-3 py-1 font-mono text-[11px] uppercase tracking-wider ${
-      outcome.status === "failed" ? "bg-danger-bg text-destructive" : "bg-gray-100 text-gray-700"
+      showFailure ? "bg-danger-bg text-destructive" : "bg-gray-100 text-gray-700"
     }`}>
       {label}{message.cost != null ? ` · $${message.cost.toFixed(4)}` : ""}
     </span>
     {primary && <div className="max-w-[85%] whitespace-pre-wrap break-words text-sm">{primary}</div>}
+    {answerUnavailable && <div className="text-sm text-muted-foreground">The reply is unavailable.</div>}
     {supplement && <div className="text-sm text-muted-foreground">{supplement}</div>}
+    {message.tool_input?.form_replies_deferred === true && <p className="text-sm text-muted-foreground">
+      Open the full message to see Antigravity form replies.
+    </p>}
+    {formReplies.length > 0 && <ul aria-label="Antigravity form replies" className="max-w-[85%] space-y-2 text-sm">
+      {formReplies.map(({ key, questionId, reason, delivery, savedChoice }) => {
+        const prompt = questionId ? formPrompts?.get(questionId) : undefined;
+        return <li key={key} className="rounded border border-border p-2">
+          <p className="truncate font-medium" title={prompt}>{prompt ?? "Antigravity form"}</p>
+          {reason && <p>{reason}</p>}
+          {savedChoice && <p>{savedChoice}</p>}
+          <p>{delivery}</p>
+        </li>;
+      })}
+    </ul>}
     {rejected && onRestoreInput &&
       <button type="button" className="text-sm text-primary underline" disabled={restoreInputDisabled}
         onClick={() => onRestoreInput(message)}>{hasFiles ? "Restore draft and re-upload files" : "Restore draft"}</button>}
   </div>;
 }
 
-function RecoveryMessage({ message }: { message: Message }) {
+function RecoveryMessage({ message, onStartNewConversation }: Pick<MessageBubbleProps, "message" | "onStartNewConversation">) {
   const recovery = normalizeMessage(message).recovery!;
+  if (recovery.code === "resume_tools_restricted") {
+    return <div role="status" className="msg msg-recovery rounded-lg border border-border px-3 py-2 text-sm">
+      <p>{recovery.message}</p>
+      {onStartNewConversation && (
+        <button type="button" className="mt-1 text-primary underline" onClick={onStartNewConversation}>
+          New chat in this directory
+        </button>
+      )}
+    </div>;
+  }
   return <details className="msg msg-recovery rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">
     <summary className="cursor-pointer">
       {recovery.phase === "retrying" ? "Recovering" : recovery.phase === "recovered" ? "Recovered" : "Backend notification"}
@@ -174,17 +210,43 @@ function AttachmentList({
   );
 }
 
+const noToolSettlement: Message = { role: "tool", type: "tool_result" };
+
 export function MessageBubble(props: MessageBubbleProps) {
+  if (props.message.type === "native_compaction") {
+    return props.message.compactionView ? <div className="msg msg-system py-1 text-sm text-muted-foreground">
+      <AcpCompactionSummary sessionId={props.sessionId} view={props.message.compactionView} />
+    </div> : null;
+  }
   const work = props.message.type === "native_subagent" ? nativeWorkKey(props.message.runtime_metadata,
     props.message.tool_input?.native_thread_id, props.message.tool_input?.native_turn_id) : undefined;
-  return <MessageDetails key={work ? JSON.stringify([props.sessionId, "native", work])
-    : `${props.sessionId}:${props.message.seq}:${props.message.detail_ref}`}
-    sessionId={props.sessionId} message={props.message}
-    expandWithMessage={props.message.type === "tool_use" || props.message.type === "tool_result"}>{(message, loadDetail) =>
-      message !== props.message && (message.type === "native_subagent" || props.message.identity_unavailable)
-        ? <SavedMessageRecord message={message} label={props.message.identity_unavailable ? "Full saved message record" : "Full saved helper record"} />
-        : <MessageBody {...props} message={normalizeMessage(message)} onExpand={loadDetail} />
-    }</MessageDetails>;
+  const call = props.message.type === "tool_use" || props.message.type === "tool_result"
+    ? versionedToolOrigin(props.message.runtime_metadata) : undefined;
+  return <SavedToolUpdates key={JSON.stringify([props.sessionId, work ?? call ?? props.message.seq,
+    work ? "native" : call ? "tool" : props.message.detail_ref])} sessionId={props.sessionId} message={props.message}>
+    {(projected, updates) => <MessageDetails sessionId={props.sessionId} message={projected}
+      toolRecord={projected.tool_records?.find((row) => row.seq === projected.seq)}
+      expandWithMessage={projected.type === "tool_use" || projected.type === "tool_result"}>{(message, loadDetail) => {
+        if (message !== projected && (message.type === "native_subagent" || projected.identity_unavailable)) {
+          return <SavedMessageRecord message={message} label={projected.identity_unavailable ? "Full saved message record" : "Full saved helper record"} />;
+        }
+        const visible = message === projected ? normalizeMessage(message) : withFullToolRecord(projected, normalizeMessage(message));
+        if (!visible.tool_records && !visible.tool_output_message) return <>
+          <MessageBody {...props} message={visible} onExpand={loadDetail} updates={updates} />
+          {visible.type === "tool_use" && <ToolReceiptControls message={visible} sessionId={props.sessionId} />}
+        </>;
+        const result = visible.tool_output_message ?? (visible.type === "tool_result" ? visible : undefined);
+        return <MessageDetails sessionId={props.sessionId} message={result ?? noToolSettlement}
+          toolRecord={result} expandWithMessage>{(settlement, loadResult) => {
+            const shown = result && settlement !== result ? withFullToolRecord(visible, normalizeMessage(settlement)) : visible;
+            return <>
+              <MessageBody {...props} message={shown} onExpand={loadDetail} onExpandResult={loadResult} updates={updates} />
+              <ToolReceiptControls message={shown} sessionId={props.sessionId} />
+            </>;
+          }}
+        </MessageDetails>;
+      }}</MessageDetails>}
+  </SavedToolUpdates>;
 }
 
 function StreamingMessageText({ text }: { text: string }) {
@@ -201,8 +263,13 @@ function MessageBody({
   onFork,
   onRestoreInput,
   restoreInputDisabled,
+  onStartNewConversation,
+  showLegacyHelper = true,
+  formPrompts,
   onExpand,
-}: MessageBubbleProps & { onExpand?: () => void }) {
+  onExpandResult,
+  updates,
+}: MessageBubbleProps & { onExpand?: () => void; onExpandResult?: () => void; updates: ReactNode }) {
   const assistantLabel = agentName || "Assistant";
   // Mirror the header's avatar treatment: show the agent's emoji, falling
   // back to the default octopus when an agent exists but set no avatar.
@@ -212,13 +279,20 @@ function MessageBody({
   switch (message.type) {
     case "native_subagent":
       return typeof message.tool_input?.card_id === "string"
-        ? <NativeSubagentCard sessionId={sessionId} cardId={message.tool_input.card_id} /> : null;
+        ? <NativeSubagentCard sessionId={sessionId} cardId={message.tool_input.card_id}
+            owner={message.runtime_metadata?.record?.work ? nativeWorkKey(message.runtime_metadata) : undefined} /> : null;
     case "thinking":
       return message.tool_input?.provider === "antigravity-cli"
         ? <p className="msg msg-thinking whitespace-pre-wrap break-words border-l border-border pl-3 text-sm text-muted-foreground"
             aria-label="Antigravity reasoning">{message.content}</p>
         : null;
     case "text":
+      if (message.role === "system" && message.tool_input?.acp_session_message) {
+        return <div className="msg msg-system space-y-1 py-1 text-sm text-muted-foreground">
+          <div className="font-medium">Session message</div>
+          <div className="whitespace-pre-wrap break-words">{message.content}</div>
+        </div>;
+      }
       if (message.role === "user") {
         const source = requestSource(message);
         if (source === "handoff" && typeof message.content === "string") {
@@ -229,7 +303,15 @@ function MessageBody({
           </details>;
         }
         const bgResult = backgroundResultMessage(message);
-        if (bgResult) return <BgTaskResultMessage {...bgResult} />;
+        const rawContext = message.tool_input?.request_context;
+        const context = rawContext && typeof rawContext === "object" ? rawContext as Record<string, unknown> : {};
+        const { copied_return: copied, return_client_id: clientId, request_id: requestId } = context;
+        const returnStatus = copied && typeof copied === "object"
+          ? <CopiedManagedReturnStatus evidence={copied} />
+          : typeof clientId === "string" && typeof requestId === "string"
+            ? <ManagedReturnStatus key={requestId} sessionId={sessionId} clientId={clientId} requestId={requestId} />
+            : undefined;
+        if (bgResult) return <BgTaskResultMessage {...bgResult} status={returnStatus} />;
         if (source === "wiki" && typeof message.content === "string" &&
             message.content.startsWith("[wiki-maintenance-result]")) {
           return <div className="msg msg-system py-1 text-center text-xs text-muted-foreground">
@@ -243,7 +325,7 @@ function MessageBody({
           typeof message.content === "string" ? message.content : undefined
         );
         if (delegationEvent) {
-          return <AgentDelegationEventCard event={delegationEvent} />;
+          return <AgentDelegationEventCard event={delegationEvent} status={returnStatus} />;
         }
         return (
           /* No "You" label: the design says who spoke with the bubble's side
@@ -336,10 +418,11 @@ function MessageBody({
       );
 
     case "tool_use":
-      return <ToolUseBlock message={message} sessionId={sessionId} onExpand={onExpand} />;
+      return <ToolUseBlock message={message} sessionId={sessionId} onExpand={onExpand} onExpandResult={onExpandResult}
+        showLegacyHelper={showLegacyHelper} updates={updates} />;
 
     case "tool_result":
-      return <ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpand} />;
+      return <><ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpandResult ?? onExpand} />{updates}</>;
 
     case "tool_approval_request":
       return (
@@ -389,10 +472,11 @@ function MessageBody({
     }
 
     case "result":
-      return <OutcomeResult message={message} onRestoreInput={onRestoreInput} restoreInputDisabled={restoreInputDisabled} />;
+      return <OutcomeResult message={message} onRestoreInput={onRestoreInput} restoreInputDisabled={restoreInputDisabled}
+        formPrompts={formPrompts} />;
 
     case "recovery":
-      return <RecoveryMessage message={message} />;
+      return <RecoveryMessage message={message} onStartNewConversation={onStartNewConversation} />;
 
     // Client hints and durable notices for retained results share the same
     // presentation, without attributing them to the user or the assistant.
@@ -433,44 +517,25 @@ function ToolUseBlock({
   message,
   sessionId,
   onExpand,
+  onExpandResult,
+  showLegacyHelper,
+  updates,
 }: {
   message: Message;
   sessionId: string;
   onExpand?: () => void;
+  onExpandResult?: () => void;
+  showLegacyHelper: boolean;
+  updates: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const input = effectiveToolInput(message);
   const preview = (() => {
-    const input = message.tool_input;
-    if (input && "command" in input) return String(input.command).slice(0, 80);
-    if (input && "file_path" in input) return String(input.file_path);
+    if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+    if ("command" in input) return String(input.command).slice(0, 80);
+    if ("file_path" in input) return String(input.file_path);
     return null;
   })();
-
-  const isBgRun = message.tool_name === "mcp__bg__run";
-  // Agent-to-agent delegation kick-off (agent-collaboration.md §6).
-  // The MCP tool's full name is `mcp__<config-key>__<tool-name>`; the
-  // ask_agent server is config-key `ask_agent` and exposes its start
-  // tool as `ask`, so this matches `mcp__ask_agent__ask`.
-  const isAskAgent = message.tool_name === "mcp__ask_agent__ask";
-  const askAgentInput = isAskAgent
-    ? (message.tool_input as
-        | { name?: unknown; delegation_id?: unknown; request?: unknown; files?: unknown }
-        | undefined)
-    : undefined;
-  const askAgentName =
-    askAgentInput && typeof askAgentInput.name === "string"
-      ? askAgentInput.name
-      : "";
-  const askAgentRequest =
-    askAgentInput && typeof askAgentInput.request === "string"
-      ? askAgentInput.request
-      : "";
-  const askAgentFiles =
-    askAgentInput && Array.isArray(askAgentInput.files)
-      ? (askAgentInput.files as unknown[]).filter(
-          (f): f is string => typeof f === "string"
-        )
-      : undefined;
 
   return (
     <div className="space-y-1.5">
@@ -496,30 +561,60 @@ function ToolUseBlock({
             </code>
           )}
         </button>
-        {expanded && <ToolInputDetails message={message} />}
+        {expanded && <>
+          <ToolInputDetails message={message} />
+          {message.tool_content && <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
+            {JSON.stringify(message.tool_content, null, 2)}
+          </pre>}
+          {!message.tool_output_message && Object.hasOwn(message, "tool_raw_output") && message.tool_raw_output !== null &&
+            <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
+              {JSON.stringify(message.tool_raw_output, null, 2)}
+            </pre>}
+          {updates}
+        </>}
       </div>
-      {isBgRun && <BgChipForToolUse sessionId={sessionId} message={message} />}
+      {message.tool_output_message && <ToolResultBlock sessionId={sessionId} onExpand={onExpandResult} message={message.tool_output_message} />}
       {/* Native sub-agents (native-subagents.md). Deliberately NOT matched on
         * the tool's name: Claude Code has called it `Task` and now `Agent`,
         * and Codex's is `subagent:<tool>`. The run is keyed by tool_call_id,
         * so the card renders exactly when there is a run to show and nothing
         * otherwise — no name list to keep in step with two CLIs. */}
-      <SubagentCard sessionId={sessionId} toolCallId={readRuntimeMetadata(message.runtime_metadata)?.tool_call_id} />
-      {isAskAgent && askAgentRequest && (
-        <AgentDelegationRequestCard
-          sessionId={sessionId}
-          message={message}
-          agentName={askAgentName}
-          continued={typeof askAgentInput?.delegation_id === "string"}
-          request={askAgentRequest}
-          files={askAgentFiles}
-        />
-      )}
+      {showLegacyHelper && <SubagentCard sessionId={sessionId} toolCallId={readRuntimeMetadata(message.runtime_metadata)?.tool_call_id} />}
     </div>
   );
 }
 
-/** The receipt names the task; the command remains a readable description. */
+function delegationInput(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const fields = value as Record<string, unknown>;
+  if (fields.ServerName === "ask_agent" && fields.ToolName === "ask") {
+    const args = fields.Arguments;
+    return args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : undefined;
+  }
+  return fields;
+}
+
+/** Task controls follow the original settlement, even in a cold window. */
+function ToolReceiptControls({ sessionId, message }: { sessionId: string; message: Message }) {
+  const settlement = message.runtime_metadata?.record ? projectToolCall(message, undefined) : undefined;
+  if (settlement?.result?.tool_receipt_deferred) {
+    return <p className="px-3 py-2 text-xs text-muted-foreground">The task receipt is available in the full saved result.</p>;
+  }
+  const receipt = settlement?.receipt;
+  if (receipt?.kind === "bg" && receipt.task_id) return <BgTaskChip sessionId={sessionId} taskId={receipt.task_id} />;
+  if (!receipt && message.type === "tool_use" && message.tool_name === "mcp__bg__run") {
+    return <BgChipForToolUse sessionId={sessionId} message={message} />;
+  }
+  if (receipt?.kind !== "delegation" && (message.type !== "tool_use" || message.tool_name !== "mcp__ask_agent__ask")) return null;
+  const input = message.type === "tool_use" ? delegationInput(effectiveToolInput(message)) : undefined;
+  const request = typeof input?.request === "string" ? input.request : "";
+  if (!receipt && !request) return null;
+  return <AgentDelegationRequestCard sessionId={sessionId} message={message}
+    agentName={typeof input?.name === "string" ? input.name : ""}
+    continued={typeof input?.delegation_id === "string"} request={request}
+    files={Array.isArray(input?.files) ? input.files.filter((file): file is string => typeof file === "string") : undefined} />;
+}
+
 function BgChipForToolUse({ sessionId, message }: { sessionId: string; message: Message }) {
   const messages = useSessionStore((s) => s.messages[sessionId]);
   const projection = useMemo(() => projectToolCall(message, messages), [message, messages]);
@@ -530,7 +625,7 @@ function BgChipForToolUse({ sessionId, message }: { sessionId: string; message: 
   </div>;
 }
 
-function BgTaskResultMessage({ body, summary }: { body: string; summary: string }) {
+function BgTaskResultMessage({ body, summary, status }: { body: string; summary: string; status?: ReactNode }) {
   const [expanded, setExpanded] = useState(false);
   return (
     <div className="msg msg-bg-result flex justify-end">
@@ -539,6 +634,7 @@ function BgTaskResultMessage({ body, summary }: { body: string; summary: string 
           <IconRobot size={12} className="text-muted-foreground" />
           <span>Auto · bg-task result</span>
         </div>
+        {status}
         <button
           type="button"
           onClick={() => setExpanded((e) => !e)}

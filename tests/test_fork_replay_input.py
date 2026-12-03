@@ -3,13 +3,18 @@
 import asyncio
 import json
 import re
+import threading
 
 import pytest
 
 from server.config import settings
+from server.harness import claude_code
+from server.harness import run as harness_run
+from server.harness.claude_code import ClaudeDriver
 from server.sessions.client_submissions import submit_client_message
 from server.workspace import paths_for
 from tests.claude_runtime import claude_runtime as claude_runtime
+from tests.claude_runtime import inject as inject_claude
 from tests.claude_runtime import inputs
 from tests.native_app_server import inject, item, terminal, until, wire_frames
 from tests.native_app_server import native_runtime as native_runtime
@@ -107,6 +112,159 @@ async def test_claude_stop_commits_installed_opening_without_a_result(claude_run
     saved = next(row for row in await db.load_sessions() if row["id"] == child.id)
     assert saved["fork_needs_replay"] == 0
     assert await db.get_session_resume_id(child.id) == "exact-claude-session"
+
+
+@pytest.mark.parametrize("long_history", [False, True], ids=["new", "bounded-tail"])
+async def test_claude_cold_tagged_init_binds_result_and_opening_history(claude_runtime, tmp_path, monkeypatch, long_history):
+    manager, db, parent, _, _ = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    child = await branch(manager, parent)
+    assert await db.get_session_resume_id(child.id) is None
+    if long_history:
+        monkeypatch.setattr(claude_code, "_INPUT_HISTORY_TAIL_BYTES", 4096)
+        history = tmp_path / "claude-home" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", child.working_dir)
+        history.mkdir(parents=True)
+        (history / "exact-claude-session.jsonl").write_text("old-unreadable-record " + "x" * 8192 + "\n")
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"tag_init": True, "save_input_history": True}))
+    accepted = await submit_client_message(manager, child.id, "Install this opening", [], "first", wiki_mode=None)
+    sent, = await inputs(tmp_path, 1)
+    assert "--resume" not in sent["argv"]
+    assert "Install this opening" in sent["input"]["message"]["content"]
+    async with asyncio.timeout(3):
+        await wait_dispatch_idle(manager, child.id)
+    submission = await db.get_client_submission(child.id, "first")
+    assert submission["delivery_state"] == "confirmed" and not child.fork_needs_replay
+    assert await db.get_session_resume_id(child.id) == "exact-claude-session"
+    result = await db.read_session_result(child.id, accepted["request_id"])
+    assert submission["terminal"]["status"] == "success" and result.reply_text() == "Native answer"
+
+
+async def test_claude_history_recording_error_retires_the_original_root(claude_runtime, tmp_path, monkeypatch):
+    manager, db, parent, _, _ = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    child = await branch(manager, parent)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"tag_init": True, "save_input_history": True}))
+    record = db.record_input_history
+    failures = []
+
+    async def fail_install(session_id, request_id, attempt_id, generation, backend, native_id, may_have_run):
+        if session_id == child.id and native_id is not None:
+            failures.append(native_id)
+            raise OSError("The history receipt could not be saved")
+        await record(session_id, request_id, attempt_id, generation, backend, native_id, may_have_run)
+
+    monkeypatch.setattr(db, "record_input_history", fail_install)
+    accepted = await submit_client_message(manager, child.id, "History recording fails", [], "record-failure", wiki_mode=None)
+    async with asyncio.timeout(3):
+        await wait_dispatch_idle(manager, child.id)
+    submission = await db.get_client_submission(child.id, "record-failure")
+    outcome = submission["terminal"]
+    assert outcome["status"] == "failed" and outcome["code"] == "replay_installation_unknown"
+    assert outcome["recording_issues"] == {"native_collection_incomplete": 1}
+    assert failures == ["exact-claude-session"]
+    assert outcome == await db.get_committed_terminal(child.id, accepted["request_id"])
+    assert child.fork_needs_replay and child._run.backend is None
+
+
+async def test_claude_retirement_joins_the_timed_out_history_reader(claude_runtime, tmp_path, monkeypatch):
+    manager, _, parent, _, _ = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    monkeypatch.setattr(harness_run, "_NATIVE_COLLECTION_GRACE", .5)
+    child = await branch(manager, parent)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"save_input_history": True, "hold_after_history": True}))
+    loop = asyncio.get_running_loop()
+    entered, leaving, process_retired = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    did_stop = []
+    read = ClaudeDriver.installed_input_history
+    stop_process = harness_run.HarnessRun._stop_process
+
+    def pause_read(driver, *, should_stop=None):
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(4)
+            did_stop.append(should_stop is not None and should_stop())
+            return read(driver, should_stop=should_stop)
+        finally:
+            loop.call_soon_threadsafe(leaving.set)
+
+    async def stopped_process(run):
+        await stop_process(run)
+        if run is original:
+            process_retired.set()
+
+    monkeypatch.setattr(ClaudeDriver, "installed_input_history", pause_read)
+    monkeypatch.setattr(harness_run.HarnessRun, "_stop_process", stopped_process)
+    receipt = await manager.start_message(child.id, "Wait for the original history reader")
+    try:
+        opening = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        original = child._run.backend
+        assert original is not None
+        inject_claude(tmp_path, {"type": "result", "subtype": "success", "session_id": "exact-claude-session",
+                                 "user_message_uuid": opening})
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(process_retired.wait(), 3)
+        assert original.retirement_state != "proven"
+        assert not leaving.is_set()
+    finally:
+        release.set()
+    await asyncio.wait_for(leaving.wait(), 2)
+    await asyncio.wait_for(original.wait_retirement(), 3)
+    assert original.retirement_state == "proven" and did_stop == [True]
+    result = await asyncio.wait_for(receipt.wait(), 3)
+    assert result.outcome.status == "failed" and child.fork_needs_replay
+
+
+@pytest.mark.parametrize("ending", ["eof", "stop"])
+async def test_claude_scan_timeout_without_root_result_allows_retirement(claude_runtime, tmp_path, monkeypatch, ending):
+    manager, db, parent, _, _ = claude_runtime
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    monkeypatch.setattr(harness_run, "_NATIVE_COLLECTION_GRACE", .25)
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    child = await branch(manager, parent)
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"save_input_history": True, "hold_after_history": True}))
+    loop = asyncio.get_running_loop()
+    budget_spent = asyncio.Event()
+    release = threading.Event()
+    workers = []
+
+    def slow_read(driver, *, should_stop=None):
+        exited = threading.Event()
+        workers.append(exited)
+        try:
+            assert should_stop is not None
+            while not should_stop():
+                if release.wait(.005):
+                    return None
+            loop.call_soon_threadsafe(budget_spent.set)
+            release.wait(.04)
+            return None
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(ClaudeDriver, "installed_input_history", slow_read)
+    receipt = await manager.start_message(child.id, "Finish without a native terminal")
+    try:
+        await inputs(tmp_path, 1)
+        run = child._run.backend
+        reader = run._stdout_task
+        if ending == "stop":
+            await manager.interrupt(child.id)
+        else:
+            inject_claude(tmp_path, {"__exit": True})
+        await asyncio.wait_for(budget_spent.wait(), 2)
+        result = await asyncio.wait_for(receipt.wait(), 3)
+        await asyncio.wait_for(run.wait_retirement(), 3)
+        assert result.outcome.status == ("interrupted" if ending == "stop" else "failed")
+        assert (await db.get_committed_terminal(child.id, receipt.request_id))["status"] == result.outcome.status
+        assert child.fork_needs_replay and run.retirement_state == "proven"
+        assert reader.done() and (reader.cancelled() or reader.exception() is None)
+        assert workers and all(exited.is_set() for exited in workers)
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("retire", ["stop", "archive"])

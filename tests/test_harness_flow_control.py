@@ -39,12 +39,11 @@ def _profile(script: Path, *arguments: Path | str) -> RuntimeProfile:
         tools_prompt="",
         credential_style="env_secret",
         premature_exit_recovery=False,
-        new_driver=ArgvDriver,
+        new_driver=lambda runtime: ArgvDriver(runtime, _Parser()),
         build_turn_argv=lambda context: (
             [sys.executable, "-u", str(script), *map(str, arguments)],
             {"cwd": context.working_dir},
         ),
-        new_event_parser=_Parser,
         oneshot=OneshotAdapter.strict(lambda context: ([sys.executable], {}), lambda stdout: stdout),
     )
 
@@ -154,7 +153,7 @@ async def test_full_stream_buffer_preserves_terminal_and_end_after_consumption_r
             return output
 
     script, progress = _writer(tmp_path, count=256, payload_bytes=0)
-    run = Harness(replace(_profile(script, progress), new_event_parser=TerminalParser)).create_run()
+    run = Harness(replace(_profile(script, progress), new_driver=lambda runtime: ArgvDriver(runtime, TerminalParser()))).create_run()
     try:
         await run.start("prompt", str(tmp_path))
         await asyncio.wait_for(terminal_seen.wait(), 2)
@@ -392,6 +391,10 @@ async def test_harness_closes_a_backpressured_native_stream(tmp_path, finish):
             record = _native_started(identifier)
             record["payload"]["item"]["agent_thread_id"] = f"018f0000-aaaa-4bbb-8ccc-{index:012x}"
             records.append(record)
+        first_child = records[0]["payload"]["item"]["agent_thread_id"]
+        completion = _native_started(f"subagent-completed-{_TURN}")
+        completion["payload"]["item"].update(kind="completed", agent_thread_id=first_child)
+        records.insert(1, completion)
         _append_native(source, *records)
         release.touch()
         polling = asyncio.create_task(observer.poll_once())
@@ -407,6 +410,9 @@ async def test_harness_closes_a_backpressured_native_stream(tmp_path, finish):
         if finish == "resume":
             assert stdout_indices == list(range(256))
             assert [event.tool_use_id for event in calls] == identifiers
+            assert [event.subagent.status for event in events if event.subagent
+                    and event.subagent.task_id == first_child] == ["running", "completed"]
+            assert not any(event.type == "collection_error" for event in events)
             assert events[-1].type == "result"
         else:
             assert stdout_indices == list(range(len(stdout_indices)))

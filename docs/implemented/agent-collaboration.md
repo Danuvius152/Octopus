@@ -94,8 +94,10 @@ A plain ValueError, connection failure or lost receipt remains
 unknown even with an empty in-memory queue; a durable input may already exist.
 It retains the original round, command and child responsibility instead of
 claiming no execution, injecting a false failure or replaying. Follow-up keeps
-its separate original CAS and rollback rules. Real filesystem and durable
-admission interleavings are covered by `test_delegation_restart_admission.py`
+its separate original CAS and rollback rules. The follow-up endpoint marks a
+confirmed admission refusal explicitly. The HTTP MCP caller retains unresolved
+effect evidence when a conflict response carries no confirmed refusal. Real
+filesystem and durable admission interleavings are covered by `test_delegation_restart_admission.py`
 alongside the existing command and nested-parent withdrawal tests.
 
 Initial and explicit follow-up inputs carry the same runtime delegation protocol

@@ -9,6 +9,9 @@ import { schedules } from "../lib/scheduleList";
 import { sessions } from "../lib/sessionList";
 import commandCasesData from "../../../tests/fixtures/wiki-command-cases.json";
 import { deferred } from "../test-support/deferred";
+import { antigravityCatalogFixture } from "../test-support/backendCatalog";
+import { handleWsMessage } from "../hooks/useWebSocket";
+import { applySessionSnapshot } from "../lib/hydrateSession";
 
 const commandCases = commandCasesData as { message: string; mode: "read" | "maintain" | null }[];
 
@@ -33,6 +36,53 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
+it("opens a fresh Antigravity conversation from the restricted resume notice", async () => {
+  useSessionStore.getState().setToken("resume-account");
+  const old: SessionInfo = {
+    ...session, agent_id: "agy-agent", backend: "antigravity-cli", defaults_source: "backend",
+    claude_session_id: "older-native-history", has_inputs: true,
+  };
+  const fresh = { ...old, id: "fresh-agy-session", name: "Fresh chat", claude_session_id: null, has_inputs: false };
+  useSessionStore.setState({
+    sessions: [old], activeSessionId: old.id, mainView: "chat",
+    backendCatalog: { status: "ready", catalog: { ...antigravityCatalogFixture(), available: ["antigravity-cli"] } },
+  });
+  applySessionSnapshot(old.id, { ...old, next_message_seq: 2, oldest_loaded_seq: 0, has_more_messages: false, dispatch_state: {
+    generation: "resume-service", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [],
+  }, messages: [{ role: "user", type: "text", seq: 0, content: "Continue the earlier discussion" }, {
+    role: "system", type: "recovery", seq: 1, content: {
+      kind: "recovery", request_id: "original", phase: "diagnostic", code: "resume_tools_restricted",
+      message: "Octopus HTTP MCP tools are restricted for this resumed conversation.",
+    },
+  }] });
+  expect(useSessionStore.getState().messages[old.id]?.[1]?.recovery?.code).toBe("resume_tools_restricted");
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+    if (input === "/api/agents/agy-agent/sessions" && init?.method === "POST") {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json(fresh, { status: 201 });
+    }
+    if (input.includes("/models")) return Response.json({ models: [], models_verified: true });
+    if (input.includes(`/api/sessions/${fresh.id}`) && !input.includes("/submissions")) {
+      return Response.json({ ...fresh, messages: [] });
+    }
+    return Response.json({ items: [] });
+  }));
+  try {
+    renderChat();
+    // The test viewport does not certify initial positioning.
+    fireEvent.click(screen.getByRole("button", { name: "Browse loaded content" }));
+    fireEvent.click(await screen.findByRole("button", { name: "New chat in this directory" }));
+    const dialog = await screen.findByRole("dialog", { name: "New chat in this directory" });
+    expect(within(dialog).getByText(old.working_dir)).toBeVisible();
+    fireEvent.click(within(dialog).getByRole("button", { name: "New session with Antigravity" }));
+    await waitFor(() => expect(useSessionStore.getState().activeSessionId).toBe(fresh.id));
+    expect(writes).toEqual([expect.objectContaining({ backend: "antigravity-cli", working_dir: old.working_dir })]);
+    expect(useSessionStore.getState().sessions.find((row) => row.id === old.id)?.claude_session_id).toBe(old.claude_session_id);
+    expect(useSessionStore.getState().sessions.find((row) => row.id === fresh.id)?.claude_session_id).toBeNull();
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it("shows the configured runtime default after clearing a conversation model", async () => {
   useSessionStore.getState().setToken("model-account");
   const selected = { ...session, model: "original-model", credential_id: "codex-login", defaults_source: "backend" } as SessionInfo;
@@ -54,6 +104,44 @@ it("shows the configured runtime default after clearing a conversation model", a
     expect(fetchMock.mock.calls.filter(([url]) => url.includes("/models"))).toEqual([
       ["/api/backends/codex/models?credential_id=codex-login&saved_model=original-model", expect.any(Object)],
     ]);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("updates the Antigravity heading when the settings dialog receives a target refusal without a model list", async () => {
+  useSessionStore.getState().setToken("model-account");
+  const selected: SessionInfo = { ...session, backend: "antigravity-cli", model: "fixture-next", defaults_source: "backend" };
+  useSessionStore.setState({ sessions: [selected], activeSessionId: selected.id, mainView: "chat",
+    backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+  const message = "model from session override. Antigravity could not verify the selected model. Edit session /model settings.";
+  const savedReads: boolean[] = [];
+  let refused = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const url = new URL(String(input), window.location.origin);
+    const preview = JSON.parse(url.searchParams.get("preview") ?? "{}");
+    if (preview.mode === "update") refused = true;
+    if (preview.mode === "saved") savedReads.push(refused);
+    if (url.pathname.endsWith("/models")) return Response.json({
+      models: refused ? [] : [{ id: "fixture-next", name: "Fixture Next" }],
+      models_verified: !refused, selected_model_verified: !refused,
+      catalog_error: refused ? "Antigravity could not verify the selected model." : null,
+      effective_configuration: {
+        model: { value: "fixture-next", source: "session" },
+        reasoning_effort: { value: null, source: "host" }, service_tier: { value: null, source: "host" },
+        credential_id: { value: null, source: "host" },
+        issue: refused ? { field: "model", message } : null,
+      },
+    });
+    return Response.json([]);
+  }));
+  try {
+    renderChat();
+    const heading = screen.getByRole("button", { name: /Conversation settings: Antigravity · fixture-next/ });
+    await waitFor(() => expect(savedReads).toEqual([false]));
+    expect(heading).not.toHaveAttribute("title", message);
+    fireEvent.click(heading);
+    expect(await screen.findByText(message)).toBeVisible();
+    await waitFor(() => expect(heading).toHaveAttribute("title", message));
+    expect(savedReads).toEqual([false, true]);
   } finally { vi.unstubAllGlobals(); }
 });
 
@@ -296,6 +384,34 @@ it("shows pause independently while a correction runs, including an empty pendin
   expect(screen.getByRole("button", { name: "Resume processing" })).toBeTruthy();
   expect(screen.getByText(/Your next message takes priority/)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+});
+
+it("shows the current attempt's idle warning in the heading and preserves a later clear", () => {
+  useSessionStore.setState({ sessions: [{ ...session, status: "running" }], activeAttempts: {} });
+  const request = { request_id: "original-request", attempt_id: "first-attempt" };
+  const warning = { attempt_id: request.attempt_id, after_seconds: 300, in_flight: "Tool · inspect" };
+  const dispatch = { generation: "service-ui", revision: 1, paused: false, active_request_id: request.request_id,
+    active_operation: "message", items: [], idle_warning: warning };
+  const snapshot = { status: "running", messages: [], dispatch_state: dispatch, active_attempt: request };
+  act(() => { applySessionSnapshot(session.id, snapshot); });
+  renderChat();
+  const label = "No new activity for 300s · Tool · inspect";
+  const notice = screen.getByText(label);
+  expect(notice).toBeVisible();
+  expect(notice.closest(".chat-header")).toBeTruthy();
+  expect(screen.getAllByText(label)).toHaveLength(1);
+  expect(useSessionStore.getState().messages[session.id] ?? []).toEqual([]);
+  act(() => {
+    handleWsMessage({ type: "dispatch_state", session_id: session.id,
+      dispatch_state: { ...dispatch, revision: 2, idle_warning: null } });
+    applySessionSnapshot(session.id, snapshot);
+  });
+  expect(screen.queryByText(label)).toBeNull();
+  act(() => {
+    handleWsMessage({ type: "attempt_started", session_id: session.id, ...request, attempt_id: "second-attempt" });
+    handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: { ...dispatch, revision: 3 } });
+  });
+  expect(screen.queryByText(label)).toBeNull();
 });
 
 it("keeps the queue paused and reports a failed resume", async () => {
@@ -564,6 +680,20 @@ it("keeps a withdrawn receipt read-only when the server does not allow input rec
 });
 
 describe("shared Wiki without a composer switch", () => {
+  it("shows why a steering input was queued under its original request", () => {
+    setup();
+    act(() => useSessionStore.setState({
+      dispatchStates: { [session.id]: { generation: "service", revision: 1, paused: false,
+        active_request_id: "opening", active_operation: "message", items: [{
+          request_id: "correction", operation: "message", source: "human", summary: "Original correction",
+          priority: false, reason_code: "steer_retention_limit",
+        }] } },
+    }));
+    const queue = screen.getByLabelText("Queued messages");
+    expect(queue).toHaveTextContent("Original correction");
+    expect(queue).toHaveTextContent("The running turn reached its steering limit.");
+  });
+
   it.each(["pending", "running"])("labels ordinary input during %s compact as queued", (phase) => {
     const { input, sendMessage } = setup();
     act(() => useSessionStore.setState({ sessions: [{ ...session, status: "running", can_steer: true }],

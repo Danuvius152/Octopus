@@ -11,6 +11,12 @@ const SOURCE_LABELS: Record<string, string> = {
   schedule: "Schedule", app: "App",
 };
 
+const STEER_QUEUE_REASONS = new Map([
+  ["steer_pending_limit", "The running turn has too many pending steering inputs."],
+  ["steer_retention_limit", "The running turn reached its steering limit."],
+  ["managed_return_inline", "Waiting to send to the running turn"],
+]);
+
 /** Render the server's queue order and change the gate only on explicit Resume. */
 export function DispatchQueue({ sessionId, readOnly = false, archived = false, onCancelCompact }: {
   sessionId: string; readOnly?: boolean; archived?: boolean;
@@ -24,6 +30,7 @@ export function DispatchQueue({ sessionId, readOnly = false, archived = false, o
   const items = snapshot?.items ?? [];
   const paused = snapshot?.paused ?? false;
   const compacting = snapshot?.active_operation === "compact";
+  const inlineReturnWaiting = items.some((item) => item.reason_code === "managed_return_inline");
 
   const cancelCompact = async (requestId: string, generation: string) => {
     setCancelling(requestId);
@@ -63,7 +70,8 @@ export function DispatchQueue({ sessionId, readOnly = false, archived = false, o
     {unavailable && <p role="alert" className="text-destructive">Queue state unavailable. Current processing state could not be confirmed.</p>}
     {compacting && <p role="status">Compacting native context…</p>}
     <div className="queue-list-label flex flex-wrap items-center justify-between gap-2 text-muted-foreground mb-2">
-      <span>{paused ? `Paused · ${items.length} pending` : `Queued (${items.length}) — will fire after the current turn`}</span>
+      <span>{paused ? `Paused · ${items.length} pending` : inlineReturnWaiting ? `Queued (${items.length})`
+        : `Queued (${items.length}) — will fire after the current turn`}</span>
       {paused && !readOnly && <Button type="button" size="sm" variant="outline"
         className="btn-resume-dispatch h-8" disabled={resuming} onClick={resume}>
         {resuming ? "Resuming…" : "Resume processing"}
@@ -75,6 +83,7 @@ export function DispatchQueue({ sessionId, readOnly = false, archived = false, o
         {SOURCE_LABELS[item.source] ?? item.source}{item.priority ? " · Priority" : ""}
       </span>}
       <span className="queue-content truncate">{item.summary}</span>
+      {item.reason_code && <span className="text-muted-foreground">{STEER_QUEUE_REASONS.get(item.reason_code)}</span>}
       {item.operation === "compact" && <>
         <span className="text-muted-foreground">Waiting to compact after current work</span>
         {!readOnly && onCancelCompact && <Button type="button" size="sm" variant="outline"

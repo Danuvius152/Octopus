@@ -12,8 +12,10 @@ import pytest
 
 from server.harness import Harness, get_harness
 from server.research.leaf import LeafRetirementError, run_web_leaf
+from server.research.schemas import parse_search
 from tests.claude_runtime import PEER
 from tests.harness_profiles import process_profile
+from tests.native_app_server import until
 
 
 async def test_unowned_claude_leaf_keeps_echoed_input_terminal_and_cost(tmp_path):
@@ -24,6 +26,62 @@ async def test_unowned_claude_leaf_keeps_echoed_input_terminal_and_cost(tmp_path
         working_dir=str(tmp_path), credential=None, model=None, timeout=.5)
     assert result.error is None
     assert result.text == "Native answer" and result.cost == .002
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["success", "cancel"])
+async def test_codex_web_leaf_uses_real_exec_parser_and_retires(tmp_path, monkeypatch, cancel, _hermetic_execution_boundary):
+    peer = tmp_path / "codex"
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    started = tmp_path / "exec-invocation.json"
+    payload = '[{"claim":"Verified by the fixture","url":"https://example.test/source"}]'
+    records = [
+        {"type": "thread.started", "thread_id": "web-1"}, {"type": "turn.started"},
+        {"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": payload}},
+        {"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 8}},
+    ]
+    peer.write_text(f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "assert not sys.stdin.read()\n"
+        f"marker = Path({str(started)!r})\n"
+        "marker.with_suffix('.tmp').write_text(json.dumps({"
+        "'argv': sys.argv[1:], 'cwd': os.getcwd(), 'home': os.environ['CODEX_HOME'], 'pid': os.getpid()}))\n"
+        "marker.with_suffix('.tmp').replace(marker)\n"
+        f"{'time.sleep(60)' if cancel else ''}\n"
+        f"for frame in {records!r}:\n"
+        "    print(json.dumps(frame), flush=True)\n")
+    peer.chmod(0o700)
+    _hermetic_execution_boundary.allow_fake_executable(peer)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    operation = asyncio.create_task(run_web_leaf(get_harness("codex"), prompt="Check the source",
+        working_dir=str(tmp_path), credential=None, model="fixture-model"))
+    try:
+        await until(started.exists)
+    except BaseException:
+        operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
+        raise
+    launch = json.loads(started.read_text())
+    if cancel:
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(operation, 6)
+    else:
+        result = await asyncio.wait_for(operation, 6)
+        assert result.error is None and result.text == payload
+        findings, truncated = parse_search(result.text, angle="fixture angle", max_findings=1)
+        assert [(item.claim, item.url, item.angle) for item in findings] == [
+            ("Verified by the fixture", "https://example.test/source", "fixture angle")]
+        assert not truncated
+    argv = launch["argv"]
+    assert argv[:2] == ["exec", "--json"] and argv[-2:] == ["--", "Check the source"]
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert "mcp_servers={}" in argv and "tools.web_search=true" in argv
+    assert launch["cwd"] == str(tmp_path) and launch["home"] == str(home)
+    with pytest.raises(ProcessLookupError):
+        os.killpg(launch["pid"], 0)
 
 
 @pytest.mark.parametrize("ending", ["zero_exit", "error_exit", "success"])

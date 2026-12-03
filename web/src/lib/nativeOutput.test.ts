@@ -1,13 +1,96 @@
 import { beforeEach, expect, test } from "vitest";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { useSessionStore, type Message } from "../stores/sessionStore";
-import { nativeAnswer, nativeCardState, nativeChatMessages, nativeDetailAnchor } from "./nativeOutput";
+import { nativeAnswer, nativeCardState, nativeChatMessages, nativeDetailAnchor, nativeRootPreviews, nativeWorkPreviews, nativeWorkKey } from "./nativeOutput";
 import { projectToolCall } from "./toolIdentity";
 import { applyTranscript } from "./transcript";
+import { foldAcpCompactions } from "./acpCompaction";
 
 const identity = (thread: string) => ({ request_id: "r", attempt_id: "a", native: {
   thread_id: thread, turn_id: "t", item_id: "same", root_thread_id: "root", root_turn_id: "t",
 } });
+
+test("a current ACP observation replaces the previous foreground state and its reason", () => {
+  const session = "child-state";
+  const send = (seq: number, status: "cancelled" | "running", name: string, description: string) => handleWsMessage({
+    type: "subagent", session_id: session, seq, task_id: "child", card_id: "card", status, description,
+    stop_reason: status === "cancelled" ? "cancelled" : null, name, runtime_metadata: {
+      request_id: "request", attempt_id: "attempt", record: {
+        version: 1, source: { kind: "acp", session_id: "child", root_session_id: "root" },
+        work: { card_id: "card" }, observation: { status, observation_status: "open", coverage: "partial",
+          presentation: { name, description },
+          ...(status === "cancelled" && { stop_reason: "cancelled" }) },
+      },
+    },
+  });
+  send(1, "cancelled", "First work", "Previous assignment");
+  send(2, "running", "ACP child session", "");
+  const store = useSessionStore.getState();
+  const cached = store.subagents[session].card;
+  expect(cached).toMatchObject({ status: "running", stop_reason: null, name: "ACP child session", description: "" });
+  for (const live of [cached, undefined]) {
+    expect(nativeCardState(store.messages[session], "card", live))
+      .toMatchObject({ status: "running", stop_reason: null, name: "ACP child session", description: "" });
+  }
+});
+
+test("ACP session messages replace or append content at the original transcript position", () => {
+  const identity = { request_id: "request", attempt_id: "attempt", record: { version: 1 as const,
+    source: { kind: "acp" as const, session_id: "root", root_session_id: "root", input_group_id: "group" } } };
+  const patch = (seq: number, content: string, values: Record<string, unknown>): Message => ({
+    role: "system", type: "text", seq, content, runtime_metadata: identity,
+    tool_input: { acp_session_message: { message_id: "notice", ...values } },
+  });
+  const root: Message = { role: "assistant", type: "text", seq: 2, content: "Root answer" };
+  const rows = nativeChatMessages([
+    patch(1, "Previous wording", { mode: "patch", replace_content: true, recipient_session_id: "old" }), root,
+    patch(3, "New wording", { mode: "patch", replace_content: true, recipient_session_id: null }),
+    patch(4, " with context", { mode: "append" }),
+  ]);
+  expect(rows.map(({ seq, content }) => [seq, content])).toEqual([[1, "New wording with context"], [2, "Root answer"]]);
+  expect(rows[0].tool_input?.acp_session_message).toMatchObject({ recipient_session_id: null });
+});
+
+test("ACP compaction patches keep their first position across pages, connections and live delivery", () => {
+  const session = "compaction-pages";
+  const patch = (seq: number, root: string, fields: Record<string, unknown>) => ({
+    role: "system" as const, type: "native_compaction", seq, content: { compaction_id: "same", during_resume: false, ...fields },
+    runtime_metadata: { request_id: `request-${seq}`, attempt_id: `attempt-${seq}`, record: { version: 1 as const,
+      source: { kind: "acp" as const, session_id: root, root_session_id: root, connection_generation: `conn-${seq}` },
+    } },
+  });
+  const append = (text: string) => ({ mode: "append", block: { type: "text", text } });
+  const ordinary = { role: "assistant" as const, type: "text", seq: 2, content: "Ordinary reply" };
+  applyTranscript(session, { messages: [
+    ordinary, patch(3, "root", append("tail")),
+    patch(4, "other-root", { mode: "update", status: "completed" }),
+  ], next_message_seq: 5, oldest_loaded_seq: 2, has_more_messages: true });
+  const rows = () => nativeChatMessages(useSessionStore.getState().messages[session]);
+  const entity = rows()[1].compactionView!;
+  expect(foldAcpCompactions(entity.records)).toEqual({ blocks: [{ type: "text", text: "tail" }] });
+  const store = useSessionStore.getState();
+  store.prependMessages(session, [patch(1, "root", append("First "))], 1, false, {
+    window: store.messageWindows[session], beforeSeq: 2,
+  });
+  expect(rows().map(({ seq }) => seq)).toEqual([1, 2, 4]);
+  expect(rows()[0].compactionView?.key).toBe(entity.key);
+  const summary = (index = 0) => foldAcpCompactions(rows()[index].compactionView!.records);
+  expect(summary().blocks.map((block) => block.text)).toEqual(["First ", "tail"]);
+
+  const receive = (seq: number, fields: Record<string, unknown>) => {
+    handleWsMessage({ ...patch(seq, "root", fields), session_id: session });
+  };
+  receive(5, { mode: "update", status: "in_progress", summary: [{ type: "text", text: "Replacement" }], error: "Previous error" });
+  receive(6, append(" continues"));
+  receive(7, { mode: "update", status: "completed", error: null });
+  expect(summary()).toMatchObject({ status: "completed", error: null,
+    blocks: [{ text: "Replacement" }, { text: " continues" }] });
+  receive(8, { mode: "update", status: "completed", summary: [] });
+  expect(rows().map(({ seq }) => seq)).toEqual([1, 2, 4]);
+  expect(summary().blocks).toEqual([]);
+  expect(rows()[1].content).toEqual("Ordinary reply");
+  expect(summary(2).status).toBe("completed");
+});
 
 test("hidden root reasoning has no chat rows while transcript sequences and child observations survive", () => {
   const messages = [
@@ -37,6 +120,63 @@ test("tool progress stays in the saved transcript without creating a chat row", 
   const stored = useSessionStore.getState().messages.s;
   expect(stored).toEqual(messages);
   expect(nativeChatMessages(stored).map(({ seq }) => seq)).toEqual([1, 3]);
+});
+
+test("late tool fields update the original card across socket, reload and older history", () => {
+  const session = "tool-updates";
+  const metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: { version: 1 as const,
+    source: { kind: "acp" as const, session_id: "root", root_session_id: "root", input_group_id: "group" } } };
+  const start = { role: "assistant" as const, type: "tool_use", seq: 2, tool_name: "ACP tool", runtime_metadata: metadata };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 4, runtime_metadata: metadata,
+    content: { mode: "update", name: "inspect", raw_input: [0, false, ""], raw_output: false, content: [] } };
+  const show = () => nativeChatMessages(useSessionStore.getState().messages[session]).map((row) =>
+    [row.seq, row.tool_name, row.tool_raw_input, row.tool_raw_output, row.tool_content]);
+  applyTranscript(session, { messages: [start], next_message_seq: 3 });
+  handleWsMessage({ ...patch, session_id: session });
+  expect(show()).toEqual([[2, "inspect", [0, false, ""], false, []]]);
+  handleWsMessage({ ...patch, seq: 5, session_id: session, content: { mode: "update", name: "wrong work" },
+    runtime_metadata: { ...metadata, record: { ...metadata.record, source: { ...metadata.record.source, input_group_id: "other" } } } });
+  expect(show()).toEqual([[2, "inspect", [0, false, ""], false, []]]);
+  useSessionStore.setState(useSessionStore.getInitialState(), true);
+  applyTranscript(session, { messages: [patch], next_message_seq: 5, oldest_loaded_seq: 4, has_more_messages: true });
+  expect(show()).toEqual([[4, "inspect", [0, false, ""], false, []]]);
+  const store = useSessionStore.getState();
+  store.prependMessages(session, [start], 2, false, { window: store.messageWindows[session], beforeSeq: 4 });
+  expect(show()).toEqual([[2, "inspect", [0, false, ""], false, []]]);
+});
+
+test("sealed root and child thinking blocks reject delayed previews independently", () => {
+  const session = "thinking";
+  const attempt = { request_id: "request", attempt_id: "attempt" };
+  const source = { kind: "acp" as const, root_session_id: "root", session_id: "root" };
+  const root = { ...attempt, record: { version: 1 as const, source } };
+  const child = { ...attempt, record: { version: 1 as const,
+    source: { ...source, session_id: "child", parent_session_id: "root" }, work: { card_id: "detail" } } };
+  const delta = { type: "assistant_thinking_delta", session_id: session, runtime_metadata: root,
+    content: "Root", tool_input: { provider: "antigravity-cli", thinking_block_id: "same-wire-block" } };
+  const childDelta = { ...delta, content: "Child", runtime_metadata: child };
+  useSessionStore.getState().setActiveAttempt(session, attempt);
+  handleWsMessage(delta);
+  handleWsMessage(childDelta);
+  const previews = () => useSessionStore.getState().streamingItems[session];
+  expect(Object.values(nativeRootPreviews(previews())).map((row) => row.content)).toEqual(["Root"]);
+  expect(Object.values(nativeWorkPreviews(previews(), nativeWorkKey(child))).map((row) => row.content)).toEqual(["Child"]);
+  handleWsMessage({ ...delta, type: "assistant_thinking", seq: 4 });
+  handleWsMessage({ ...delta, content: "Root late" });
+  expect(nativeRootPreviews(previews())).toEqual({});
+  expect(Object.values(previews())).toHaveLength(1);
+  handleWsMessage({ ...childDelta, type: "assistant_thinking", seq: 5 });
+  handleWsMessage(childDelta);
+  expect(previews()).toEqual({});
+  expect(useSessionStore.getState().messages[session].map((row) => row.content)).toEqual(["Root", "Child"]);
+  applyTranscript(session, { messages: [{ role: "assistant", type: "text", seq: 8, content: "New window" }],
+    next_message_seq: 9, oldest_loaded_seq: 8, has_more_messages: true });
+  expect(useSessionStore.getState().messages[session].map((row) => row.seq)).toEqual([8]);
+  handleWsMessage(delta);
+  handleWsMessage(childDelta);
+  expect(previews() ?? {}).toEqual({});
+  handleWsMessage({ ...childDelta, tool_input: { ...childDelta.tool_input, thinking_block_id: "next-block" } });
+  expect(Object.values(previews())).toHaveLength(1);
 });
 
 test("snooze events retain their history identities across paging and replay without taking up chat rows", () => {

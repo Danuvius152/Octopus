@@ -18,13 +18,16 @@ session, account and run authority independently of account bearer changes.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
-import secrets
-from collections.abc import Awaitable, Callable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import field as dataclass_field
+from typing import TYPE_CHECKING, Literal
 
 from .crypto import is_sha256_hexdigest
 
@@ -38,48 +41,191 @@ if TYPE_CHECKING:
 # different sessions cannot observe each other's scope.
 _current: ContextVar[McpScope | None] = ContextVar("octopus_mcp_scope", default=None)
 _closed_works: set[str] = set()
-_run_leases: dict[str, tuple[str, str | None, str | None]] = {}
-_acp_inputs: dict[str, AcpMcpInput] = {}
-ACP_INPUT_FIELD = "octopus_input_token"
+_run_leases: dict[str, _RunLease] = {}
 
 
-class AcpMcpInput:
+@dataclass(frozen=True)
+class McpInputBinding:
+    field: str
+    challenge: str = dataclass_field(repr=False)
+
+
+@dataclass(frozen=True)
+class McpInputAuthorization:
+    owner_request_id: str
+    attempt_id: str
+    input_id: str
+    purpose: Literal["opening", "steer"]
+
+
+@dataclass
+class McpCallEffect:
+    """Domain facts from this call, shared with a synchronous tool worker."""
+
+    outcome: Literal["rejected", "unknown"] | None = None
+    entered_tool: bool = False
+
+
+@dataclass
+class _PendingInputAuthorization:
+    settled: asyncio.Future[None]
+    calls: int = 0
+
+
+_call_effect: ContextVar[McpCallEffect | None] = ContextVar("octopus_mcp_call_effect", default=None)
+
+
+@contextmanager
+def observe_call_effect() -> Iterator[McpCallEffect]:
+    effect = McpCallEffect()
+    token = _call_effect.set(effect)
+    try:
+        yield effect
+    finally:
+        _call_effect.reset(token)
+
+
+def note_call_effect(outcome: Literal["rejected", "unknown"]) -> None:
+    effect = _call_effect.get()
+    if effect is not None and effect.outcome != "unknown":
+        effect.outcome = outcome
+
+
+def note_tool_entry() -> None:
+    effect = _call_effect.get()
+    if effect is not None:
+        effect.entered_tool = True
+
+
+class McpInputGate:
     """The exact run's HTTP tool gate and already returned business receipts."""
 
-    def __init__(self, authorize: Callable[[], Awaitable[None]]) -> None:
-        self.challenge = secrets.token_hex(24)
+    def __init__(self, binding: McpInputBinding, authorize: Callable[[], Awaitable[None]]) -> None:
+        self.binding = binding
         self.authorize = authorize
-        self.open = False
-        self.opening_input_seen = False
-        self._receipts: set[tuple[str, str]] = set()
+        self._inputs: dict[bytes, McpInputAuthorization] = {}
+        self._observed: set[str] = set()
+        self._authorizing: dict[str, _PendingInputAuthorization] = {}
+        self._observations: dict[str, Callable[[], None]] = {}
+        self.sealed = False
+        self._opening_id: str | None = None
+        self._unsettled_calls = 0
+        self._receipts: Counter[tuple[str, str]] = Counter()
+        self._receipt_count = 0
 
-    async def permits(self, scope: McpScope, challenge: object) -> bool:
-        if (not self.open or not isinstance(challenge, str) or not challenge.isascii()
-                or not hmac.compare_digest(challenge, self.challenge)):
-            return False
+    async def permits(self, scope: McpScope, challenge: object) -> McpInputAuthorization | None:
+        if (self.sealed or not isinstance(challenge, str)
+                or len(challenge) != len(self.binding.challenge) or not challenge.isascii()):
+            return None
+        key = hashlib.sha256(challenge.encode()).digest()
+        input_auth = self._inputs.get(key)
+        if input_auth is None:
+            return None
+        input_id = input_auth.input_id
+        pending = self._authorizing.get(input_id)
+        if pending is None and not self.input_seen(input_id):
+            pending = self._authorizing[input_id] = _PendingInputAuthorization(asyncio.get_running_loop().create_future())
+        if pending is not None:
+            pending.calls += 1
         try:
             await self.authorize()
+            if (self.sealed or not scope_is_live(scope) or mcp_input_gate(scope) is not self
+                    or self._inputs.get(key) is not input_auth):
+                return None
+            self._observed.add(input_id)
+            self._unsettled_calls += 1
+            if notify := self._observations.pop(input_id, None):
+                notify()
+            return input_auth
         except (RuntimeError, ValueError, PermissionError):
-            return False
-        if not self.open or not scope_is_live(scope):
-            return False
-        self.opening_input_seen = True
-        return True
+            return None
+        finally:
+            if pending is not None:
+                pending.calls -= 1
+                if not pending.settled.done() and (not pending.calls or self.input_seen(input_id)):
+                    self._authorizing.pop(input_id)
+                    pending.settled.set_result(None)
+
+    def input_written(self, owner: str, attempt: str, input_id: str, challenge: str | None = None) -> None:
+        if self.sealed:
+            return
+        purpose: Literal["opening", "steer"] = "opening" if challenge is None else "steer"
+        if challenge is None:
+            self._opening_id = input_id
+            challenge = self.binding.challenge
+        self._inputs[hashlib.sha256(challenge.encode()).digest()] = McpInputAuthorization(owner, attempt, input_id, purpose)
+
+    @property
+    def opening_input_seen(self) -> bool:
+        return self._opening_id is not None and self.input_seen(self._opening_id)
+
+    def input_seen(self, input_id: str) -> bool:
+        return input_id in self._observed
+
+    @property
+    def input_seen_in_run(self) -> bool:
+        return bool(self._observed)
+
+    def pending_authorization(self, input_id: str) -> asyncio.Future[None] | None:
+        pending = self._authorizing.get(input_id)
+        return pending.settled if pending is not None else None
+
+    def when_input_observed(self, input_id: str, notify: Callable[[], None]) -> None:
+        if not self.sealed:
+            self._observations[input_id] = notify
+
+    def reject_input(self, input_id: str) -> None:
+        self._inputs = {key: grant for key, grant in self._inputs.items() if grant.input_id != input_id}
+        self._observations.pop(input_id, None)
+
+    def seal(self) -> None:
+        self.sealed = True
+        self._inputs.clear()
+        self._observations.clear()
+        for pending in self._authorizing.values():
+            pending.settled.set_result(None)
+        self._authorizing.clear()
 
     def remember_receipt(self, tool: str, receipt: ToolReceipt) -> None:
-        if len(self._receipts) < 256:
-            self._receipts.add((tool, receipt.model_dump_json()))
+        if self._receipt_count < 256:
+            self._receipts[tool, receipt.model_dump_json()] += 1
+            self._receipt_count += 1
+
+    def call_completed(self) -> None:
+        self._unsettled_calls -= 1
+
+    @property
+    def effects_settled(self) -> bool:
+        return self._unsettled_calls == 0
 
     def take_receipt(self, tool: str, receipt: ToolReceipt) -> bool:
         identity = (tool, receipt.model_dump_json())
         if identity not in self._receipts:
             return False
-        self._receipts.remove(identity)
+        self._receipts[identity] -= 1
+        if not self._receipts[identity]:
+            del self._receipts[identity]
+        self._receipt_count -= 1
+        self.call_completed()
         return True
 
 
-def acp_mcp_input(scope: McpScope | None) -> AcpMcpInput | None:
-    return _acp_inputs.get(scope.run_lease_id) if scope is not None and scope.run_lease_id else None
+@dataclass(frozen=True)
+class _RunLease:
+    session_id: str
+    user_id: str | None
+    work_id: str | None
+    input_gate: McpInputGate | None
+
+    def owns(self, scope: McpScope) -> bool:
+        return (self.session_id, self.user_id, self.work_id) == (scope.session_id, scope.user_id, scope.work_id)
+
+
+def mcp_input_gate(scope: McpScope | None) -> McpInputGate | None:
+    if scope is None or scope.run_lease_id is None:
+        return None
+    lease = _run_leases.get(scope.run_lease_id)
+    return lease.input_gate if lease is not None and lease.owns(scope) else None
 
 
 def work_is_open(work_id: str | None) -> bool:
@@ -89,27 +235,22 @@ def work_is_open(work_id: str | None) -> bool:
 
 def close_work(work_id: str) -> None:
     _closed_works.add(work_id)
-    for lease, (_, _, owner) in list(_run_leases.items()):
-        if owner == work_id:
-            revoke_run(lease)
+    for lease_id, lease in list(_run_leases.items()):
+        if lease.work_id == work_id:
+            revoke_run(lease_id)
 
 
 def register_run(run_lease_id: str, session_id: str, user_id: str | None, work_id: str | None, *,
-                 acp_input: AcpMcpInput | None = None) -> None:
+                 input_gate: McpInputGate | None = None) -> None:
     if work_is_open(work_id):
-        _run_leases[run_lease_id] = (session_id, user_id, work_id)
-        if acp_input is not None:
-            _acp_inputs[run_lease_id] = acp_input
+        _run_leases[run_lease_id] = _RunLease(session_id, user_id, work_id, input_gate)
 
 
 def revoke_run(run_lease_id: str | None) -> None:
     if run_lease_id:
-        _run_leases.pop(run_lease_id, None)
-        acp = _acp_inputs.pop(run_lease_id, None)
-        if acp is not None:
-            acp.open = False
-
-
+        lease = _run_leases.pop(run_lease_id, None)
+        if lease is not None and lease.input_gate is not None:
+            lease.input_gate.seal()
 
 
 @dataclass(frozen=True)
@@ -137,9 +278,8 @@ def scope_is_live(scope: McpScope) -> bool:
         return False
     if scope.run_lease_id is None:
         return scope.work_id is None
-    return _run_leases.get(scope.run_lease_id) == (
-        scope.session_id, scope.user_id, scope.work_id,
-    )
+    lease = _run_leases.get(scope.run_lease_id)
+    return lease is not None and lease.owns(scope)
 
 
 async def scope_is_authorized(scope: McpScope) -> bool:
@@ -160,7 +300,7 @@ async def scope_rejection_reason(scope: McpScope) -> str | None:
         lease = _run_leases.get(scope.run_lease_id)
         if lease is None:
             return "retired_run_lease"
-        if lease != (scope.session_id, scope.user_id, scope.work_id):
+        if not lease.owns(scope):
             return "mismatched_run_lease"
     if not await owner_is_available(scope.user_id):
         return "owner_unavailable"

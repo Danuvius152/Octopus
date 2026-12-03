@@ -26,6 +26,7 @@ import httpx
 
 from ...connectors.errors import ConnectorTokenError, TokenFailureKind
 from ...connectors.grants import GrantDisposition
+from ...mcp_identity import note_call_effect
 from .. import _host
 
 logger = logging.getLogger(__name__)
@@ -151,6 +152,8 @@ def logical_resource(ctx: ConnectorContext) -> Iterator[ResourceResult]:
 
 def request_failure(reason: str, *, retry_safe: bool, operation: str, check: str) -> str:
     """Preserve the original write and its reconciliation target for the caller."""
+    if not retry_safe:
+        note_call_effect("unknown")
     # Bound fields separately so long tool arguments cannot hide the outcome
     # or the check target. Even JSON escaping control characters stays <32 KiB.
     return "Error: " + to_text({

@@ -15,6 +15,7 @@ from server.routers import agents, schedules
 from server.scheduler import ScheduleRunner
 from server.session_manager import SessionManager
 from server.users import UserManager
+from tests.accounts import create_account
 from tests.schedule_support import dispatch_schedule
 
 
@@ -188,6 +189,40 @@ async def test_http_does_not_disclose_or_execute_another_owners_origin(domain, m
     assert response.status_code == 404
     parse.assert_not_called()
     assert await db.load_schedules() == []
+
+
+async def test_antigravity_schedule_offers_explicit_form_before_spawning(domain, monkeypatch):
+    db, _, _, _, _ = domain
+    owner, token = await create_account(db, username="agy-scheduler")
+    agent = await AgentManager(db).create_agent(name="Scheduled Antigravity", backend="antigravity-cli",
+                                                user_id=owner["id"])
+    base = f"/api/agents/{agent['id']}/schedules"
+    spawn = AsyncMock(side_effect=AssertionError("The restricted parser must not start a subprocess"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": f"Bearer {token}"}) as client:
+        denied = await client.post(f"{base}/from_text", json={"text": "Check the build every weekday morning"})
+        assert denied.status_code == 422, denied.text
+        assert denied.json()["detail"] == (
+            "Natural-language scheduling is unavailable because this engine has no verified launch isolation. "
+            'Use the explicit form, e.g. "/schedule 30m check the build".'
+        )
+        assert await db.load_schedules() == []
+
+        explicit = await client.post(f"{base}/from_text", json={"text": "30m check the build"})
+        assert explicit.status_code == 201, explicit.text
+        assert explicit.json()["interval_seconds"] == 1800
+        assert explicit.json()["prompt"] == "check the build"
+        stored = await client.get(base)
+        assert stored.status_code == 200, stored.text
+        saved, = stored.json()
+        assert saved["id"] == explicit.json()["id"]
+        assert saved["agent_id"] == agent["id"]
+        assert saved["interval_seconds"] == 1800
+        assert saved["prompt"] == "check the build"
+
+    spawn.assert_not_called()
 
 
 async def test_archive_closes_creation_restore_and_existing_session_sends(domain, monkeypatch):

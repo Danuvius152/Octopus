@@ -996,6 +996,79 @@ async def test_run_at_schedule_deleted_after_fire_with_origin_session(setup, mon
     assert await db.load_schedules() == []
 
 
+@pytest.mark.parametrize("busy_reads", [0, 2])
+async def test_consumed_one_shot_is_visible_after_owner_cancel_during_commit(setup, monkeypatch, busy_reads):
+    from server.db.base import DatabaseBusy
+    from server.sessions.owner import SessionOwnerUnavailable
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    run_at = "2020-01-01T01:00:00Z"
+    await save_schedule(db, schedule_id="commit-cancel", agent_id=agent["id"], name="Commit before cancellation",
+                        prompt="Run once", created_at="2019-01-01T00:00:00Z", run_at=run_at)
+    schedule = await db.get_schedule_definition("commit-cancel")
+    context = for_account(session_id="definition", request_id="commit-cancel", user_id=agent["user_id"], prompt="Run once")
+    entered, release = asyncio.Event(), asyncio.Event()
+    execute, commit = db.conn.execute, db.conn.commit
+    read = db.unsettled_submission_ids
+    original = None
+    checks = 0
+
+    async def observe_sql(sql, *args, **kwargs):
+        nonlocal original
+        cursor = await execute(sql, *args, **kwargs)
+        if sql.startswith("DELETE FROM schedules WHERE id="):
+            original = next(owner for owner in manager._session_owners.values() if owner.task is db._write_owner)
+        return cursor
+
+    async def hold_commit():
+        if original is not None and not entered.is_set():
+            entered.set()
+            await release.wait()
+        await commit()
+
+    monkeypatch.setattr(db.conn, "execute", observe_sql)
+    monkeypatch.setattr(db.conn, "commit", hold_commit)
+
+    async def read_after_contention(*args, **kwargs):
+        nonlocal checks
+        checks += 1
+        if checks <= busy_reads:
+            raise DatabaseBusy("Controlled failure to acquire the queue read")
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(db, "unsettled_submission_ids", read_after_contention)
+    admission = asyncio.create_task(dispatch_schedule(runner, "commit-cancel") if busy_reads else
+                                    manager.start_one_shot(schedule, "Run once", context))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert manager.get_session(original.session.id) is None
+        original.task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        if busy_reads:
+            await asyncio.wait_for(admission, 3)
+        else:
+            with pytest.raises(SessionOwnerUnavailable):
+                await asyncio.wait_for(admission, 3)
+        await asyncio.wait_for(asyncio.shield(original.cleanup), 3)
+        assert checks == busy_reads + 1
+        sid, receipt = await manager.start_one_shot(schedule, "Run once", context)
+        assert sid == original.session.id and receipt.accepted
+        assert (await receipt.wait()).state == "unavailable"
+        assert await db.get_schedule_definition("commit-cancel") is None
+        assert manager.get_session(sid, agent["user_id"]) is original.session
+        snapshot = manager.dispatch_snapshot(sid)
+        assert snapshot["paused"] and [item["request_id"] for item in snapshot["items"]] == [receipt.request_id]
+        assert (await db.get_submission_for_request(sid, receipt.request_id))["execution_state"] == "pending"
+        await manager.archive_session(sid, replace=False, only_request_id=receipt.request_id)
+        assert manager.get_session(sid) is None and not manager.drain_blockers()
+        assert (await manager.source_receipt("schedule", f"schedule:commit-cancel:{run_at}"))[1].request_id == receipt.request_id
+    finally:
+        release.set()
+        await asyncio.gather(admission, return_exceptions=True)
+
+
 @pytest.mark.parametrize("backend", ["claude-code", "codex"])
 async def test_rewind_keeps_the_relationship_pending_between_fork_reservation_and_archive(setup, monkeypatch, backend):
     manager, db, runner = setup

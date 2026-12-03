@@ -96,7 +96,8 @@ async def test_reply_without_final_reference_keeps_associated_fragment_policy(pr
             {"type": "system", "subtype": "init", "session_id": "legacy-thread"},
             {"type": "assistant", "message": {"content": [
                 {"type": "text", "text": "  first "}, {"type": "text", "text": "second\n"}]}},
-            {"type": "result", "subtype": "success", "is_error": False, "session_id": "legacy-thread"},
+            # The legacy producer does not identify the terminal's native source.
+            {"type": "result", "subtype": "success", "is_error": False},
         ]
     code = "import json\n"
     if backend == "claude-code":

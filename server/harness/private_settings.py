@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import tempfile
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from .managed_process import ManagedProcesses
+
+
+class PrivateLaunchSettings(Protocol):
+    async def prepare(self, *, deadline: float | None,
+                      track_retirement: Callable[[asyncio.Future[None]], None],
+                      processes: ManagedProcesses | None) -> None: ...
+    def materialize(self, argv: list[str], *, working_dir: str) -> list[str]: ...
+    def confirm_launch(self, process: asyncio.subprocess.Process,
+                       admit: Callable[[], None]) -> Coroutine[Any, Any, None] | None: ...
+    def close(self) -> None: ...
 
 
 @dataclass
@@ -17,7 +32,15 @@ class PrivateSettings:
     values: dict[str, Any] = field(repr=False)
     _directory: Path | None = field(default=None, init=False, repr=False)
 
-    def materialize(self, argv: list[str]) -> list[str]:
+    async def prepare(self, *, deadline: float | None,
+                      track_retirement: Callable[[asyncio.Future[None]], None],
+                      processes: ManagedProcesses | None) -> None:
+        """The supplied settings need no host reads before launch."""
+
+    def confirm_launch(self, process: asyncio.subprocess.Process, admit: Callable[[], None]) -> None:
+        """The one-shot settings need no launch handshake."""
+
+    def materialize(self, argv: list[str], *, working_dir: str | None = None) -> list[str]:
         """Called only after spawn authorization; rendering remains pure."""
         directory = self._directory = Path(tempfile.mkdtemp(prefix="octopus-cli-settings-"))
         path = directory / "settings.json"

@@ -28,7 +28,7 @@ from typing import Any
 from .codex_activity import CodexActivityObserver, diagnostic_environment
 from .codex_control import controller_message, turn_message
 from .driver import ArgvDriver
-from .events import HarnessCredential, HarnessEvent, SubagentUpdate
+from .events import ChildToolCall, HarnessCredential, HarnessEvent, SubagentUpdate
 from .harness import Harness
 from .login import LoginMethod, OAuthCompletion, OAuthCredentialWriter
 from .model_settings import ModelOption, ModelSettings
@@ -274,7 +274,9 @@ def _mcp_config_args(ctx: TurnContext) -> list[str]:
     for e in ctx.mcp_servers:
         base = f"mcp_servers.{e.key}"
         if e.tool_timeout_seconds is not None:
-            args += ["-c", f"{base}.tool_timeout_sec={e.tool_timeout_seconds}"]
+            # App Server has no documented numeric infinity value.
+            native_timeout = e.tool_timeout_seconds or 2**31 - 1
+            args += ["-c", f"{base}.tool_timeout_sec={native_timeout}"]
         if e.is_http:
             # Codex takes a URL plus the NAME OF AN ENV VAR to read the bearer
             # from — `--env` is stdio-only here, so unlike Claude there is no
@@ -409,11 +411,6 @@ class CodexEventParser(EventParser):
 
     def __init__(self) -> None:
         self._captured_thread_id: str | None = None
-        # child thread id -> the `spawn_agent` item that created it, so every
-        # later `wait` / `send_input` on that thread updates the same card.
-        self._collab_owner: dict[str, str] = {}
-        self._collab_status: dict[str, str] = {}
-        self._collab_completed: set[tuple[str, str]] = set()
         self._activity_last_item = -1
         self._activity_open_items: set[int] = set()
         self._activity_turn_started = False
@@ -578,6 +575,20 @@ class CodexEventParser(EventParser):
 
         events: list[HarnessEvent] = []
         spawning = tool == "spawn_agent"
+        observes_children = tool in {"wait", "wait_agent", "close_agent"}
+        continues_work = tool in {"send_input", "resume_agent"}
+        accepted = completed and bool(item_id) and item.get("status") == "completed"
+        state_targets = tuple(
+            child for child, state in states.items()
+            if isinstance(child, str) and child and isinstance(state, dict)
+            and any(isinstance(value, str) and value for value in (state.get("status"), state.get("message")))
+        ) if completed else ()
+        call = ChildToolCall(item_id, f"subagent:{tool}", tuple(receivers), completed, state_targets)
+        continuations = tuple(
+            child for child in receivers
+            if isinstance(state := states.get(child, {}), dict)
+            and state.get("status") in (None, "", "pending_init", "running", "completed")
+        ) if accepted and continues_work else ()
 
         # The tool call itself, so the transcript shows the work and the card
         # has something to attach to (Claude's `Task` is a real tool call;
@@ -586,79 +597,56 @@ class CodexEventParser(EventParser):
             events.append(
                 HarnessEvent(
                     type="tool_use",
-                    tool_name=f"subagent:{tool}",
+                    tool_name=call.name,
                     tool_use_id=item_id,
                     tool_input={"prompt": prompt, "agents": receivers} if prompt or receivers else {},
+                    opens_child=spawning,
+                    opened_children=call.targets if spawning else (),
+                    child_tool=call,
                     raw=item,
                 )
             )
+        tool_result = None
         if completed:
             done = [
                 str(st.get("message") or "")
                 for st in states.values()
                 if isinstance(st, dict) and st.get("message")
             ]
-            events.append(
-                HarnessEvent(
-                    type="tool_result",
-                    tool_use_id=item_id,
-                    content="\n\n".join(done) if done else tool,
-                    raw=item,
-                )
+            tool_result = HarnessEvent(
+                type="tool_result",
+                tool_use_id=item_id,
+                content="\n\n".join(done) if done else tool,
+                child_tool=call,
+                opened_children=call.targets if spawning and accepted else (),
+                continued_children=continuations,
+                raw=item,
             )
+            events.append(tool_result)
 
-        # Which card each child thread belongs to.
-        targets: list[tuple[str | None, str]]
-        if spawning:
-            for tid in receivers:
-                self._collab_owner[tid] = item_id
-            targets = [(item_id, tid) for tid in receivers]
-        else:
-            targets = [
-                (self._collab_owner.get(tid), tid) for tid in receivers
-            ]
-
-        for owner, tid in targets:
-            call = (tid, item_id)
-            if call in self._collab_completed:
-                continue
-            if completed and item_id:
-                self._collab_completed.add(call)
+        for tid in dict.fromkeys(receivers):
             raw_state = states.get(tid)
             state = raw_state if isinstance(raw_state, dict) else {}
             raw_status = str(state.get("status") or "")
             status, stop_reason = _COLLAB_STATUSES.get(raw_status, ("unknown", None))
-            previous = self._collab_status.get(tid)
-            accepted_execution = (
-                completed and bool(item_id) and item.get("status") == "completed"
-                and tool in {"spawn_agent", "send_input", "resume_agent"}
-            )
-            accepted_continuation = accepted_execution and not spawning
-            if accepted_execution and spawning and not raw_status:
+            unavailable = raw_status == "not_found" or status in {"failed", "interrupted", "cancelled"}
+            if spawning and accepted and not raw_status:
                 status = "running"
-            elif accepted_continuation and raw_status not in {
-                "not_found", "failed", "error", "errored", "interrupted", "shutdown", "cancelled",
-            }:
-                if previous == "running":
-                    status, stop_reason = "unknown", "overlapping_execution"
-                elif previous in {"completed", "failed", "cancelled", "interrupted"}:
-                    status, stop_reason = "running", None
-                else:
-                    status, stop_reason = "unknown", None
-            elif not spawning:
-                if previous in {"completed", "failed", "cancelled", "interrupted"} and status in {"running", "unknown"}:
-                    continue
-                if not raw_status and previous is not None:
-                    continue
-                if status == "running" and previous != "running":
-                    status = "unknown"
-            self._collab_status[tid] = status
+            status_observed = bool(raw_status) or (spawning and accepted) or tid in continuations
+            if not spawning and not status_observed:
+                continue
             events.append(
                 HarnessEvent(
                     type="subagent",
+                    child_tool=call,
+                    opens_child=spawning,
+                    opened_children=call.targets if spawning else (),
+                    observes_child=observes_children or (completed and continues_work and unavailable),
+                    subagent_status_observed=status_observed,
+                    continues_child=tid in continuations,
                     subagent=SubagentUpdate(
                         task_id=tid,
-                        tool_use_id=owner,
+                        tool_use_id=item_id if spawning else None,
                         status=status,
                         stop_reason=stop_reason,
                         name=_short_thread(tid),
@@ -669,6 +657,8 @@ class CodexEventParser(EventParser):
                     raw=item,
                 )
             )
+        if tool_result is not None:
+            tool_result.observed_children = tuple(event.subagent.task_id for event in events if event.subagent is not None)
         return events
 
     def _item_events(self, kind: str, obj: dict[str, Any]) -> list[HarnessEvent]:
@@ -978,6 +968,11 @@ _CODEX_TRANSIENT_ERROR_PATTERNS = (
 )
 
 
+class CodexExecDriver(ArgvDriver):
+    def __init__(self, profile: RuntimeProfile) -> None:
+        super().__init__(profile, CodexEventParser())
+
+
 def select_transport(base: RuntimeProfile, transport: str) -> RuntimeProfile:
     if transport == "exec":
         return CODEX_WEB_LEAF
@@ -1001,14 +996,13 @@ CODEX_WEB_LEAF = RuntimeProfile(
     # Single combined search-and-read tool, enabled per-leaf via the
     # web_research render path (-c tools.web_search=true). native-deep-research.md §4.
     web=WebCapability(tool_names=("web_search",), combined=True),
-    new_driver=ArgvDriver,
+    new_driver=CodexExecDriver,
     select_transport=select_transport,
     can_steer=False,
     reusable=False,
     can_continue=False,
     build_turn_argv=build_turn_argv,
     activity_observer=CodexActivityObserver,
-    new_event_parser=CodexEventParser,
     oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
     display_name="Codex",
     # Codex has no usable native memory in exec, so it reads/writes the shared

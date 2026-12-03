@@ -401,19 +401,20 @@ async def test_terminal_errors_keep_native_reason_in_query_live_and_restored_his
     assert result["outcome"]["compact"]["reason"] == reason
     assert result["outcome"]["compact"]["effect"] == effect
     live = [event for event in events if event.get("request_id") == receipt.request_id and event.get("terminal")][-1]
-    history = [message for message in (await get_session(manager, session.id, user_id=session.user_id)).messages
-        if message.type == "result" and message.content.get("request_id") == receipt.request_id][-1]
-    assert live["content"]["compact"]["reason"] == history.content["compact"]["reason"] == reason
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    history = [message for message in detail.model_dump(mode="json")["messages"]
+        if message["type"] == "result" and message["content"].get("request_id") == receipt.request_id][-1]
+    assert live["content"]["compact"]["reason"] == history["content"]["compact"]["reason"] == reason
     await manager.stop_all_held_processes()
     restarted = SessionManager()
     try:
         await restarted.initialize(database, previous_writers_retired=True)
         restored = await get_submission_status(restarted, session.id, "compact-original", user_id=session.user_id)
         assert restored["outcome"] == result["outcome"]
-        messages = (await get_session(restarted, session.id, user_id=session.user_id)).messages
-        retained = [message for message in messages if message.type == "result"
-            and message.content.get("request_id") == receipt.request_id][-1]
-        assert retained.content["compact"]["reason"] == reason
+        detail = await get_session(restarted, session.id, user_id=session.user_id)
+        retained = [message for message in detail.model_dump(mode="json")["messages"]
+            if message["type"] == "result" and message["content"].get("request_id") == receipt.request_id][-1]
+        assert retained["content"]["compact"]["reason"] == reason
     finally:
         await restarted.close_session_owners()
 
@@ -446,6 +447,7 @@ async def test_native_failure_reason_survives_missing_terminal(claude_runtime, t
     assert result["outcome"]["compact"]["reason"] == "Native hook refused compaction"
     assert completion.outcome.compact.reason == "Native hook refused compaction"
     live = next(e for e in events if e["type"] == "result" and e.get("request_id") == receipt.request_id)
-    history = next(m for m in (await get_session(manager, session.id, user_id=session.user_id)).messages
-        if m.type == "result" and m.content.get("request_id") == receipt.request_id)
-    assert live["content"]["compact"]["reason"] == history.content["compact"]["reason"] == "Native hook refused compaction"
+    detail = await get_session(manager, session.id, user_id=session.user_id)
+    history = next(message for message in detail.model_dump(mode="json")["messages"]
+        if message["type"] == "result" and message["content"].get("request_id") == receipt.request_id)
+    assert live["content"]["compact"]["reason"] == history["content"]["compact"]["reason"] == "Native hook refused compaction"

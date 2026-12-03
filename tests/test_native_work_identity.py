@@ -2,7 +2,7 @@
 
 import pytest
 
-from server.harness.native_output import NativeOutput
+from server.harness.codex_output import CodexNativeOutput
 
 
 def spawn():
@@ -23,7 +23,7 @@ def child(turn, *, completed=False):
 
 @pytest.mark.parametrize("direct_terminal", ["before_wait", "after_wait", "absent"])
 def test_old_pending_wait_can_complete_only_its_original_round(direct_terminal):
-    output = NativeOutput("request", "attempt", "root", "root-turn")
+    output = CodexNativeOutput("request", "attempt", "root", "root-turn")
     events = []
     for frame in [spawn(), waiting(), child("first")]:
         events.extend(output.observe(*frame))
@@ -45,7 +45,7 @@ def test_old_pending_wait_can_complete_only_its_original_round(direct_terminal):
 
 
 def test_wait_that_finishes_before_child_binding_retains_its_completed_card():
-    output = NativeOutput("request", "attempt", "root", "root-turn")
+    output = CodexNativeOutput("request", "attempt", "root", "root-turn")
     events = []
     for frame in [spawn(), waiting(), waiting(completed=True), child("first")]:
         events.extend(output.observe(*frame))
@@ -57,7 +57,7 @@ def test_wait_that_finishes_before_child_binding_retains_its_completed_card():
 
 
 def test_two_waits_and_direct_terminal_converge_on_the_same_bound_work():
-    output = NativeOutput("request", "attempt", "root", "root-turn")
+    output = CodexNativeOutput("request", "attempt", "root", "root-turn")
     events = []
     for frame in [spawn(), waiting("one"), waiting("two"), child("first"), child("first", completed=True)]:
         events.extend(output.observe(*frame))

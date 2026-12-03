@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { SessionUpdate } from "../api";
 import { AgentFormPage } from "./AgentFormPage";
 import { HarnessPage } from "./HarnessPage";
 import { ModelPickerDialog } from "./ModelPickerDialog";
@@ -153,14 +154,21 @@ it("refreshes Antigravity controls for the selected model and keeps effort while
   const session = { id: "antigravity-session", name: "Chat", status: "idle", backend: "antigravity-cli",
     model: "fixture", reasoning_effort: "high", configuration_version: 0, defaults_source: "backend" } as SessionInfo;
   const reads: URL[] = [];
-  const alternate = deferred<Response>();
+  const alternate = deferred<void>();
   const models = [{ id: "fixture", name: "Fixture" }, { id: "alternate", name: "Alternate" }];
+  const preview = (url?: URL): { mode: string; settings: SessionUpdate } | null =>
+    JSON.parse(url?.searchParams.get("preview") ?? "null");
   const fetch = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
     if (url.pathname === "/api/backends") return Response.json(antigravityCatalogFixture());
     if (url.pathname.endsWith("/models")) {
       reads.push(url);
-      if (url.searchParams.get("model") === "alternate") return alternate.promise;
+      if (preview(url)?.settings.model === "alternate") {
+        await alternate.promise;
+        return Response.json({
+          models, reasoning_effort_support: "unknown", catalog_error: "Antigravity could not verify the selected model.",
+        });
+      }
       return Response.json({ models: [{ ...models[0], reasoning_efforts: ["high"], reasoning_effort_labels: { high: "Deep" },
         reasoning_effort_support: "supported" }, models[1]] });
     }
@@ -170,18 +178,22 @@ it("refreshes Antigravity controls for the selected model and keeps effort while
   render(<ModelPickerDialog open onOpenChange={() => {}} session={session} />);
   expect(await screen.findByRole("option", { name: "Deep" })).toBeInTheDocument();
   expect(reads.at(-1)?.searchParams.get("session_id")).toBe(session.id);
-  expect(reads.at(-1)?.searchParams.get("model")).toBe("fixture");
+  expect(reads.at(-1)?.searchParams.getAll("saved_model")).toEqual(["fixture"]);
+  expect(preview(reads.at(-1))).toEqual({ mode: "update", settings: {
+    expected_backend: "antigravity-cli", expected_configuration_version: 0,
+  } });
 
   fireEvent.change(screen.getByLabelText("Model"), { target: { value: "alternate" } });
-  await act(async () => alternate.resolve(Response.json({
-    models, reasoning_effort_support: "unknown", catalog_error: "Antigravity could not verify the selected model.",
-  })));
-  expect(reads.at(-1)?.searchParams.get("model")).toBe("alternate");
+  await act(async () => alternate.resolve());
+  expect(preview(reads.at(-1))).toEqual({ mode: "update", settings: {
+    model: "alternate", expected_backend: "antigravity-cli", expected_configuration_version: 0,
+  } });
   expect(screen.getByLabelText("Model")).toHaveValue("alternate");
   expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
   expect(screen.getByRole("option", { name: /high.*verification pending/i })).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "" } });
-  expect(screen.getByLabelText("Reasoning effort")).toHaveValue("");
+  expect(await screen.findByLabelText("Reasoning effort")).toHaveValue("");
+  expect(preview(reads.at(-1))?.settings.reasoning_effort).toBeNull();
 });
 
 it("keeps inheritance available during failure and sends only a discovered explicit override", async () => {

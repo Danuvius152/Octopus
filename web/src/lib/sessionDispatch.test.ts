@@ -41,6 +41,22 @@ it("loads dispatch pause on selection and keeps a newer live snapshot", async ()
   expect(useSessionStore.getState().dispatchStates.selected.items[0].summary).toBe("completed command");
 });
 
+it("applies the same warning with a null work label from REST and WebSocket", async () => {
+  const warned = { ...snapshot(), active_request_id: "request", active_operation: "message",
+    idle_warning: { attempt_id: "attempt", after_seconds: 300, in_flight: null } };
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(
+    new URL(url, window.location.origin).pathname.endsWith("/api/sessions/selected") ? {
+      id: "selected", messages: [], dispatch_state: warned,
+      active_attempt: { request_id: "request", attempt_id: "attempt" },
+    } : []
+  ))));
+  await selectSession("selected");
+  expect(useSessionStore.getState().dispatchStates.selected).toEqual(warned);
+  handleWsMessage({ type: "dispatch_state", session_id: "selected",
+    dispatch_state: { ...warned, revision: 3 } });
+  expect(useSessionStore.getState().dispatchStates.selected).toEqual({ ...warned, revision: 3 });
+});
+
 it("accepts a restarted service and rejects a delayed retired service across sessions", () => {
   handleWsMessage({ type: "dispatch_state", session_id: "selected", dispatch_state: snapshot() });
   handleWsMessage({ type: "dispatch_state", session_id: "selected", dispatch_state: { ...snapshot("service-b", 0, false), items: [] } });

@@ -27,6 +27,7 @@ from .fork_git import (
     GitResult,
     GitRetirementCancelled,
     GitRetirementPending,
+    GitWorktreeAuthorizer,
     StashObservation,
     WorktreeChanged,
     git_scope,
@@ -39,16 +40,24 @@ from .fork_git import (
 )
 from .fork_git import run_git as _git
 from .harness.native_output import (
-    ACP_FILE_KINDS,
-    ACP_READ_ONLY_KINDS,
-    acp_file_path_groups,
-    recorded_acp_file_paths,
-    recorded_acp_tool_metadata,
     recorded_file_change_paths,
+    recorded_paired_file_paths,
+    recorded_tool_effect_reader,
 )
 from .knowledge import decode_context
 from .models import MessageContent, MessageRole
-from .tool_pairs import pair_tool_records
+from .runtime_records import (
+    ClaudeRecordSource,
+    CodexRecordSource,
+    child_key,
+)
+from .tool_pairs import (
+    VersionedToolKey,
+    is_tool_opening,
+    pair_tool_records,
+    saved_tool_key,
+    versioned_tool_key,
+)
 
 if TYPE_CHECKING:
     from .database import Database
@@ -79,6 +88,7 @@ _INTERNAL_MCP_PREFIXES = ("mcp__ask__", "mcp__ask_agent__")
 
 # How much transcript text to keep per line in the replay block.
 _REPLAY_LINE_CAP = 2000
+_REPLAY_TRUNCATION = " …[truncated]"
 
 _FORK_HISTORY_HEADER = (
     "Below is the conversation history this fork branched from.\n"
@@ -178,6 +188,7 @@ async def _index_observable(top: str, git: GitCall) -> bool:
 async def capture_git_anchor(
     working_dir: str, *, db: Database | None = None, session_id: str | None = None,
     fork_metadata: str | None = None,
+    authorize_worktree: GitWorktreeAuthorizer | None = None,
 ) -> tuple[str | None, bool | None, str | None]:
     """One matching status observation owns clean and historical ignored paths.
 
@@ -185,34 +196,45 @@ async def capture_git_anchor(
     observation cannot prove absence, but does not erase a reliable HEAD/clean.
     These observations are not an atomic filesystem snapshot.
     """
-    try:
-        worktree = worktree_for(working_dir)
-        require_rewind_worktree(working_dir, fork_metadata, worktree=worktree)
-    except WorktreeChanged:
-        return (None, None, None)
+    async def anchored_git(directory: str, *args: str) -> GitResult:
+        result = await _git(directory, *args)
+        if authorize_worktree is not None and result.binding_failed:
+            raise WorktreeChanged(result.diagnostic())
+        return result
+
+    if authorize_worktree is None:
+        try:
+            worktree = worktree_for(working_dir)
+            require_rewind_worktree(working_dir, fork_metadata, worktree=worktree)
+        except WorktreeChanged:
+            return (None, None, None)
+    else:
+        worktree = await authorize_worktree(None)
+        if worktree.repository is None:
+            return (None, None, None)
     lock = worktree_lock(worktree)
     if not lock.locked():
         async with lock:
             try:
                 blocked = await worktree_blocked(db, worktree) if db is not None else worktree_retiring(worktree)
                 if not blocked:
-                    with git_scope(worktree, db, session_id):
-                        return await _capture_git_anchor(working_dir)
+                    with git_scope(worktree, db, session_id, authorize_worktree=authorize_worktree):
+                        top = (await _git_toplevel(working_dir, _git) if authorize_worktree is None
+                               else str(worktree.path))
+                        if top is not None:
+                            return await _capture_git_anchor(top, anchored_git)
             except (DatabaseBusy, GitRetirementPending):
                 pass
     return (None, None, None)
 
 
-async def _capture_git_anchor(working_dir: str) -> tuple[str | None, bool | None, str | None]:
-    top = await _git_toplevel(working_dir, _git)
-    if top is None:
-        return (None, None, None)
-    head_result = await _git(top, "rev-parse", "HEAD")
+async def _capture_git_anchor(top: str, git: GitCall) -> tuple[str | None, bool | None, str | None]:
+    head_result = await git(top, "rev-parse", "HEAD")
     if head_result.failed or not head_result.stdout.strip():
         return (None, None, None)
     head = head_result.stdout.strip()
-    status = await _git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
-    if status.failed or head_result.stderr or status.stderr or not await _index_observable(top, _git):
+    status = await git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
+    if status.failed or head_result.stderr or status.stderr or not await _index_observable(top, git):
         return (head, None, None)
     try:
         dirty, ignored = _porcelain_status(status.stdout)
@@ -269,27 +291,6 @@ def _absolute_file_effect_path(path: Any) -> str | None:
     return os.path.normpath(path)
 
 
-def _unambiguous_acp_file_paths(start: dict[str, Any], result: dict[str, Any]) -> set[str]:
-    opening, terminal = recorded_acp_tool_metadata(start), recorded_acp_tool_metadata(result)
-    if (opening.get("kind") not in ACP_FILE_KINDS or opening["kind"] != terminal.get("kind")
-            or terminal.get("status") != "completed" or result.get("is_error") is not False):
-        return set()
-    for row in (start, result):
-        name = row.get("tool_name") or ""
-        if name in ("run_command", "call_mcp_tool") or name.startswith("mcp__"):
-            return set()
-    for metadata in (opening, terminal):
-        if metadata.get("version") != 1 or metadata.get("ambiguous_paths") is not False:
-            return set()
-    # Every populated source must identify the same files. Compare before
-    # normalization so contradictory path spellings fail closed.
-    groups = [set(group) for metadata in (opening, terminal) for group in acp_file_path_groups(metadata) if group]
-    if not groups or any(group != groups[0] for group in groups[1:]):
-        return set()
-    paths = {_absolute_file_effect_path(path) for path in groups[0]}
-    return {path for path in paths if path is not None} if None not in paths else set()
-
-
 def _parse_bg_task_id(content: Any) -> str | None:
     """Pull the `task_id` the `mcp__bg__run` tool returns out of a tool_result
     row's content (it's surfaced as plain text: ``Started bg task `<id>` …``)."""
@@ -317,21 +318,22 @@ async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: s
     raw_calls = Counter(
         ((m.get("runtime_metadata") or {}).get("request_id"),
          (m.get("runtime_metadata") or {}).get("attempt_id"), m.get("tool_use_id"))
-        for m in messages if m["type"] == "tool_use"
+        for m in messages if is_tool_opening(m.get("type"), m.get("content"))
     )
     rows = [m for m in messages if m["seq"] >= from_seq]
     pairs = pair_tool_records(rows)
     starts = {result: start for start, result in pairs.items()}
-    starts_by_call: dict[str, int] = {}
-    calls_with_progress: set[str] = set()
-    if backend == "antigravity-cli":
+    starts_by_call: dict[tuple[Any, ...], int] = {}
+    calls_with_progress: set[tuple[Any, ...]] = set()
+    read_effect = recorded_tool_effect_reader(backend)
+    if read_effect is not None:
         for index, row in enumerate(rows):
-            call_id = (row.get("runtime_metadata") or {}).get("tool_call_id")
-            if not isinstance(call_id, str) or not call_id:
+            call_id = saved_tool_key(row)
+            if call_id is None:
                 continue
-            if row["type"] == "tool_use":
+            if is_tool_opening(row.get("type"), row.get("content")):
                 starts_by_call[call_id] = index
-            elif row["type"] == "tool_progress":
+            elif row["type"] in {"tool_progress", "tool_patch"} and (effect := read_effect(row)) and effect.paths:
                 calls_with_progress.add(call_id)
 
     file_turns: dict[str, set[int]] = {}
@@ -350,31 +352,31 @@ async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: s
         result_identity = result.get("runtime_metadata") or {}
         keys = ("request_id", "attempt_id", "tool_call_id")
         raw_key = (identity.get("request_id"), identity.get("attempt_id"), raw_id)
-        if (not raw_id or raw_id != result.get("tool_use_id") or raw_calls[raw_key] != 1
+        if (start["type"] != "tool_use" or not raw_id or raw_id != result.get("tool_use_id") or raw_calls[raw_key] != 1
                 or not all(identity.get(key) and identity[key] == result_identity.get(key) for key in keys)):
             return None
         return result
 
     for index, m in enumerate(rows):
-        acp_kind = recorded_acp_tool_metadata(m).get("kind") if backend == "antigravity-cli" else None
-        saved_call_id = (m.get("runtime_metadata") or {}).get("tool_call_id")
-        call_id = saved_call_id if isinstance(saved_call_id, str) else None
-        if acp_kind in ACP_READ_ONLY_KINDS:
+        effect = read_effect(m) if read_effect is not None else None
+        call_id = saved_tool_key(m)
+        opening = is_tool_opening(m.get("type"), m.get("content"))
+        if effect is not None and effect.kind == "read_only":
             continue
-        if acp_kind in ACP_FILE_KINDS:
-            paths = recorded_acp_file_paths(m)
-            if paths:
+        if effect is not None and effect.kind == "file_change":
+            if effect.paths:
                 start_index = starts.get(index, index)
-                if m["type"] == "tool_progress" and call_id is not None:
+                if m["type"] in {"tool_progress", "tool_patch"} and call_id is not None:
                     start_index = starts_by_call.get(call_id, index)
                 seq = rows[start_index]["seq"]
-                for observed_path in paths:
+                for observed_path in effect.paths:
                     file_turns.setdefault(observed_path, set()).add(seq)
-            elif m["type"] == "tool_use" and call_id not in calls_with_progress:
-                name = m.get("tool_name") or "ACP file tool"
-                other_counts[name] = other_counts.get(name, 0) + 1
-            if m["type"] == "tool_use" and (result := paired_result(index)) is not None:
-                touched_paths.update(_unambiguous_acp_file_paths(m, result))
+            elif opening and call_id not in calls_with_progress:
+                other_counts[effect.name] = other_counts.get(effect.name, 0) + 1
+            if opening and (result := paired_result(index)) is not None:
+                verified = {_absolute_file_effect_path(path) for path in recorded_paired_file_paths(backend, m, result)}
+                if None not in verified:
+                    touched_paths.update(path for path in verified if path is not None)
             continue
         native_paths = recorded_file_change_paths(m)
         if native_paths:
@@ -385,14 +387,13 @@ async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: s
                 if (absolute := _absolute_file_effect_path(raw_path)) is not None:
                     touched_paths.add(absolute)
             continue
-        if m["type"] != "tool_use":
+        if not opening:
             continue
         name = m.get("tool_name") or ""
         ti = m.get("tool_input") or {}
         seq = m["seq"]
-        if backend == "antigravity-cli" and not name.startswith("mcp__"):
-            shell_command = ti.get("CommandLine") if acp_kind == "execute" or name == "run_command" else None
-            targets = _bash_write_targets(shell_command) if isinstance(shell_command, str) else []
+        if effect is not None:
+            targets = _bash_write_targets(effect.command) if effect.command is not None else []
             if targets:
                 for guessed_path in targets:
                     file_turns.setdefault(guessed_path, set()).add(seq)
@@ -499,7 +500,7 @@ def _fmt_tool_input(tool_name: str | None, tool_input: dict[str, Any] | None) ->
 def _trunc(text: Any, cap: int = _REPLAY_LINE_CAP) -> str:
     s = text if isinstance(text, str) else (json.dumps(text) if text is not None else "")
     s = s.replace("\n", " ").strip()
-    return s if len(s) <= cap else s[:cap] + " …[truncated]"
+    return s if len(s) <= cap else s[:cap] + _REPLAY_TRUNCATION
 
 
 def _handoff_context(message: MessageContent) -> dict[str, Any] | None:
@@ -513,22 +514,67 @@ def _handoff_context(message: MessageContent) -> dict[str, Any] | None:
 
 
 def _replay_kind(message: MessageContent) -> str | None:
+    metadata = message.runtime_metadata
     if message.type == "text" and message.role in (MessageRole.user, MessageRole.assistant):
         if (message.tool_input or {}).get("handoff_withdrawn") is True:
             return None
+        if message.role == MessageRole.assistant and metadata and metadata.record:
+            return "assistant" if metadata.record.text_purpose == "final_answer" else "assistant_progress"
         return message.role.value
-    if message.type in ("native_subagent", "tool_use", "tool_result"):
+    if is_tool_opening(message.type, message.content):
+        return "tool_use"
+    if message.type in ("native_subagent", "tool_result"):
         return message.type
-    if message.type == "result" and message.runtime_metadata and message.runtime_metadata.native:
+    if message.type == "result" and metadata and (metadata.native or metadata.record):
         return "result"
     return None
 
 
-def render_replay_history(parent_messages: list[MessageContent]) -> str:
+def _replay_tool_body(
+    patch: dict[str, Any], *, fallback_input: str | None = None, cap: int = _REPLAY_LINE_CAP,
+) -> str:
+    parts = []
+    if fallback_input is not None and "raw_input" not in patch:
+        parts.append(("", fallback_input.replace("\n", " ").strip()))
+    fields = ("raw_input", "raw_output", "content") if fallback_input is not None else ("raw_output", "content")
+    parts.extend((f"{field}=", json.dumps(patch[field], ensure_ascii=False)) for field in fields if field in patch)
+    labels = sum(len(label) for label, _ in parts) + max(len(parts) - 1, 0)
+    lengths = [len(value) for _, value in parts]
+    budget = cap - labels
+    if sum(lengths) > budget:
+        budget -= len(parts) * len(_REPLAY_TRUNCATION)
+        for remaining, index in enumerate(sorted(range(len(parts)), key=lengths.__getitem__)):
+            lengths[index] = min(lengths[index], budget // (len(parts) - remaining))
+            budget -= lengths[index]
+    return " ".join(label + _trunc(value, length) for (label, value), length in zip(parts, lengths, strict=True))
+
+
+def render_replay_history(
+    parent_messages: list[MessageContent], *, kept: list[MessageContent] | None = None,
+) -> str:
     """Render the truncated parent transcript as readable lines for the
     ``<fork-history>`` block. Empty body when there are no messages (M=0)."""
+    visible = parent_messages if kept is None else kept
+    visible_openings = {key for message in visible if is_tool_opening(message.type, message.content)
+                        and (key := versioned_tool_key(message.runtime_metadata)) is not None}
+    visible_results = {key for message in visible if message.type == "tool_result"
+                       and (key := versioned_tool_key(message.runtime_metadata)) is not None}
+    projected = visible_openings | visible_results
+    openings: dict[VersionedToolKey, int] = {}
+    fields: dict[VersionedToolKey, dict[str, Any]] = {}
+    for message in parent_messages:
+        key = versioned_tool_key(message.runtime_metadata)
+        if key not in projected or key is None or message.seq is None:
+            continue
+        if is_tool_opening(message.type, message.content):
+            openings[key] = message.seq
+        if message.type != "tool_patch" or key not in openings or message.seq < openings[key]:
+            continue
+        patch = message.model_dump(include={"content"})["content"]
+        fields.setdefault(key, {}).update({field: value for field, value in patch.items() if field != "mode"})
+
     lines: list[str] = []
-    for m in parent_messages:
+    for m in visible:
         kind = _replay_kind(m)
         if kind is None:
             continue
@@ -540,6 +586,17 @@ def render_replay_history(parent_messages: list[MessageContent]) -> str:
                       f" thread={native.thread_id} turn={native.turn_id}")
             if native.phase:
                 source += f" phase={native.phase}"
+        elif m.runtime_metadata and (record := m.runtime_metadata.record) is not None:
+            subject = record.source
+            role = "root" if child_key(subject) is None else "child"
+            if isinstance(subject, CodexRecordSource):
+                source = f" {role} thread={subject.thread_id} turn={subject.turn_id}"
+                if subject.phase:
+                    source += f" phase={subject.phase}"
+            else:
+                source = f" {role} session={subject.session_id}"
+                if isinstance(subject, ClaudeRecordSource) and subject.message_id:
+                    source += f" message={subject.message_id}"
         if kind == "user":
             evidence = (m.tool_input or {}).get("copied_input")
             observed = f" input_observation={json.dumps(evidence, ensure_ascii=False)}" if evidence else ""
@@ -555,17 +612,35 @@ def render_replay_history(parent_messages: list[MessageContent]) -> str:
                 lines.append(f"[seq {seq}] user{observed}: {_trunc(m.content)}")
         elif kind == "assistant":
             lines.append(f"[seq {seq}] assistant{source}: {_trunc(m.content)}")
+        elif kind == "assistant_progress":
+            lines.append(f"[seq {seq}] assistant progress{source}: {_trunc(m.content)}")
         elif kind == "native_subagent":
             card = m.tool_input or {}
             lines.append(f"[seq {seq}] native_subagent{source}: status={card.get('status')} "
                          f"stop_reason={card.get('stop_reason')} partial={card.get('status') != 'completed'}")
         elif kind == "tool_use":
+            key = versioned_tool_key(m.runtime_metadata)
+            patch = fields.get(key, {}) if key is not None else {}
+            name = patch.get("name", m.tool_name)
+            if patch:
+                body = _replay_tool_body(patch, fallback_input=_fmt_tool_input(name, m.tool_input))
+                lines.append(f"[seq {seq}] tool_use {name or 'tool'}{source}: {body}")
+                continue
             lines.append(
                 f"[seq {seq}] tool_use {m.tool_name}{source}: "
                 f"{_trunc(_fmt_tool_input(m.tool_name, m.tool_input))}"
             )
         elif kind == "tool_result":
-            lines.append(f"[seq {seq}] tool_result{source} (truncated): {_trunc(m.content)}")
+            key = versioned_tool_key(m.runtime_metadata)
+            patch = fields.get(key, {}) if key is not None else {}
+            output_field = (m.tool_input or {}).get("acp_output")
+            if isinstance(output_field, str) and output_field in patch:
+                outcome = "error" if m.is_error else "observed"
+                observed = _replay_tool_body(patch, cap=_REPLAY_LINE_CAP - len(outcome) - 1) if key not in visible_openings else ""
+                body = f"{outcome} {observed}" if observed else outcome
+                lines.append(f"[seq {seq}] tool_result{source}: {body}")
+            else:
+                lines.append(f"[seq {seq}] tool_result{source} (truncated): {_trunc(m.content)}")
         elif kind == "result":
             lines.append(f"[seq {seq}] result{source}: {_trunc(m.content)}")
     return "\n".join(lines)
@@ -591,14 +666,15 @@ def build_lost_history_replay(prompt: str, messages: list[MessageContent]) -> tu
     The last ticket handoff anchors the active segment and takes one slot if
     the segment exceeds the window. Only the dispatched prompt is wrapped.
     """
-    renderable = [m for m in _model_history(messages) if _replay_kind(m) is not None]
+    history = _model_history(messages)
+    renderable = [m for m in history if _replay_kind(m) is not None]
     if not renderable:
         return prompt, 0, 0
     kept = renderable[-_LOST_HISTORY_MAX_MESSAGES:]
     omitted = len(renderable) - len(kept)
     if omitted and _handoff_context(renderable[0]):
         kept[0] = renderable[0]
-    body = render_replay_history(kept)
+    body = render_replay_history(history, kept=kept)
     header = _LOST_HISTORY_HEADER
     if omitted:
         header += (

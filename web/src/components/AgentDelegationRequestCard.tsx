@@ -158,16 +158,16 @@ export function AgentDelegationRequestCard({
       <div className="flex-1 min-w-0 space-y-0.5">
         <div className="flex items-center gap-2 flex-wrap">
           <span className="font-medium truncate">
-            {continued ? "Continued" : "Asked"} {displayName}
+            {request ? continued ? "Continued" : "Asked" : "Delegation to"} {displayName}
           </span>
           <span className="inline-flex items-center gap-1 text-muted-foreground">
             {state && <StatusIcon state={state} />}
             <span>{label}</span>
           </span>
         </div>
-        <div className="text-muted-foreground truncate" title={request}>
+        {request && <div className="text-muted-foreground truncate" title={request}>
           “{request}”
-        </div>
+        </div>}
         <TaskControlFeedback control={control} onRefresh={() => { void control.refresh(() => refreshDelegations(sessionId)); }} />
         {unavailable === observationKey && !terminal && <div className="mt-1">
           <div role="alert">Delegation status could not be confirmed.</div>

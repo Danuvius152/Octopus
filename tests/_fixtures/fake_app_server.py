@@ -190,6 +190,19 @@ for line in frames():
             result["thread"]["id"] = thread_id
         if mode == "fork_foreign_path":
             result["thread"]["path"] = "/foreign-store/fork.jsonl"
+        if mode.startswith("fork_conflict_"):
+            acknowledgment = {"id": frame["id"], "result": result}
+            rejection = {"id": frame["id"], "error": {"code": -32600, "message": "Native fork refused"}}
+            different = {"id": frame["id"], "result": {
+                **result, "thread": {**result["thread"], "id": "different-native-fork"}}}
+            first, second = {
+                "fork_conflict_error_then_ack": (rejection, acknowledgment),
+                "fork_conflict_ack_then_error": (acknowledgment, rejection),
+                "fork_conflict_ack_then_different": (acknowledgment, different),
+            }[mode]
+            send(first)
+            send(second)
+            continue
     if method in {"thread/read", "thread/delete"}:
         path = root / f"{params['threadId']}.jsonl"
         if params["threadId"] == thread_id:
@@ -405,7 +418,7 @@ for line in frames():
         elif mode == "steer_user_message":
             send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
                 "item": {"type": "userMessage", "id": "steered-input", "content": [], "clientId": params["clientUserMessageId"]}}})
-        elif mode != "steer_lost":
+        elif mode != "steer_lost" and not (root / "native-drop-steer-ack").exists():
             send({"id": frame["id"], "result": {"turnId": turn_id}})
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
             "item": {"id": "native-wait", "type": "collabAgentToolCall", "tool": "wait", "status": "completed",

@@ -142,9 +142,10 @@ completion through `SessionManager.on_request_complete`, including direct
 chat in the build session. An acknowledged business outcome triggers the
 existing entrypoint check: present means ready, absent means failed with the
 turn's error when available. A turn can fail after writing a usable app;
-the entrypoint rule still applies. An unavailable/unconfirmed outcome instead
-produces failed with an explicit reason. Failed result notification cannot
-leave the build permanently building. The shared ownership and completion
+the entrypoint rule still applies. A failure with no confirmed outcome produces
+failed with an explicit reason. The build observer can recover the exact
+committed root outcome after Owner failure even when the original receipt
+remains unavailable. The shared ownership and completion
 rules are in the [original completion contract](input-reliability.md#原请求完成与失败交接);
 deployment is verified separately.
 
@@ -160,19 +161,45 @@ deletion and builder binding. Changing `entrypoint` while work is admitted may
 save metadata, but cannot project a terminal state or advance `last_built_at`.
 The narrow terminal transaction checks the same owner/binding/entrypoint, latest
 independent message and pending/running inputs against their actual committed
-terminal associations. It compares a committed completion's exact outcome;
-carried steer completions do not evaluate again or grant another backend hook.
+terminal associations. The transaction verifies the committed outcome by
+session and original root request. A steer becomes an independent build
+input when it is independently claimed or returned to the ordinary queue
+with the accepted disposition. This includes an RPC rejection and Stop
+after the Codex steer writer is scheduled and before it enters. Stop during
+steer preparation can preserve the original steered disposition. An unsent
+steer can still block projection as active work. Once its withdrawal
+commits, including during shutdown, the observer rechecks the latest
+independent build's committed terminal if the application is still building
+and the root execution has retired. If the root is still retiring, its own
+completion drives the evaluation. Carried steer completions do not evaluate
+again or grant another backend hook.
 Only an eligible artifact evaluation can update build time and grant that hook.
 The timestamp remains a build projection, not backend health or deployment proof.
 
-An unavailable or recording-failed completion instead saves an explicit failure
-diagnostic without build time or hook. When the original Owner has ended, its
-shared immutable `ended_owner_inputs` snapshot allows unavailable diagnostics to
-ignore exactly those leftover inputs within the same session, including queued
-and carried members. Snapshot-external work still blocks an old diagnostic;
-carrier links do not expand that set. The snapshot changes neither committed
-outcomes nor persistent input state. This distinction lets a failed Owner's
-latest input converge instead of remaining `building` indefinitely.
+An unavailable or recording-failed completion with no confirmed outcome saves
+a failure diagnostic without build time or a backend hook. The build observer
+reads the current application and any recoverable root terminal together.
+Healthy SQLite lock contention keeps the original observer pending and it
+rechecks current eligibility on retry. Session admission can close while
+accepted completions still project. The session drain ends pending observer
+lock waits. An acquired transaction keeps its normal storage deadline,
+and a committed projection still hands off its backend rebuild effect for
+drain to join. The application manager retains interrupted completion
+observations through service shutdown. After the original writers and
+application backends retire, it rechecks those original completions before
+closing SQLite. Its budget counts time spent acquiring the process-local
+transaction lock. Each transaction attempt has the normal SQL deadline.
+If the lock wait is exhausted or SQLite refuses to start a transaction,
+shutdown retains the connection and the outstanding completion, and reports
+the unsettled recording. The final write uses the same binding and latest
+request checks after the filesystem evaluation.
+
+After Owner failure, both a verified completion and a failure diagnostic use
+the shared immutable `ended_owner_inputs` snapshot to ignore exactly those
+leftover inputs in the same session, including queued and carried members.
+Newer independent requests and active work outside the snapshot still block an
+old projection. Carrier links do not expand the set. The snapshot itself does
+not supply an outcome or change persistent input state.
 
 For App Server, completion follows the bound root and its original resource
 retirement. A remaining helper partial neither proves a valid app nor forces a
@@ -187,6 +214,8 @@ changes do not create build notices. Each App's notification owner serializes
 updated/deleted delivery and rereads the current row after awaited subscribers.
 It holds no App projection lock across subscribers, so reentrant new input or
 delete can complete and the final notification reflects their newer fact.
+Healthy contention during the publisher's reread retains the pending notice
+until it can read the current row or observer admission closes.
 Backend retirement is separately owned and does not delay notification; an old
 terminal snapshot is not retained across its hook wait. Captured resource
 identity and retirement rules are in [backend lifecycle](application-backends.md#lifecycle).

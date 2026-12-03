@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import Any
@@ -21,6 +21,8 @@ from ..workspace import WorkspaceError
 from .base import Session, SessionManagerBase
 from .presentation import session_info
 from .runtime_types import SessionOwnerUnavailable
+
+CONFIGURATION_FIELDS = {"backend", "defaults_source", *model_settings.SESSION_OVERRIDE_FIELDS}
 
 
 class SessionConfigurationError(ValueError):
@@ -48,6 +50,7 @@ class ConfigurationSnapshot:
     reasoning_effort: str | None
     service_tier: str | None
     credential_id: str | None
+    defaults_backend: str | None
     discovery_revision: Hashable | None
 
 
@@ -56,8 +59,10 @@ def configuration_snapshot(candidate: Session, agent: dict[str, Any] | None) -> 
     return ConfigurationSnapshot(
         candidate.user_id, candidate.backend, candidate.working_dir, candidate.defaults_source,
         effective["model"], effective["reasoning_effort"], effective["service_tier"], effective["credential_id"],
+        (agent or {}).get("backend") if candidate.backend == "antigravity-cli" and candidate.defaults_source == "agent" else None,
         model_settings.model_discovery_revision(
             candidate.backend, candidate.user_id, candidate.working_dir, effective["reasoning_effort"],
+            model=effective["model"],
         ),
     )
 
@@ -65,20 +70,33 @@ def configuration_snapshot(candidate: Session, agent: dict[str, Any] | None) -> 
 async def validate_session_settings(
     db: Database, candidate: Session, agent: dict[str, Any] | None, *, bearer: str | None,
     require_live: model_settings.ModelAdmission | None = None,
-) -> None:
-    effective = model_settings.effective_settings(candidate, agent)
+) -> Callable[[], None] | None:
+    effective, sources = model_settings.settings_with_sources(candidate, agent)
     try:
-        await model_settings.validate_saved_controls(
+        verify = await model_settings.validate_saved_controls(
             db, candidate.backend, effective["credential_id"], candidate.user_id, working_dir=candidate.working_dir,
             model=effective["model"], effort=effective["reasoning_effort"], tier=effective["service_tier"],
             account_bearer=bearer, require_live=require_live,
         )
     except model_settings.ModelControlError as error:
+        if candidate.backend == "antigravity-cli":
+            raise SessionConfigurationError(error.describe_session(candidate.backend, sources[error.field])) from error
         raise SessionConfigurationError(error.describe(
             candidate.backend, inherited=not bool(getattr(candidate, error.field)),
         )) from error
     except (HarnessOneshotError, WorkspaceError) as error:
         raise SessionConfigurationError(f"Model settings cannot be verified right now. {error}") from error
+
+    if verify is None:
+        return None
+
+    def verify_commit() -> None:
+        try:
+            verify()
+        except HarnessOneshotError as error:
+            raise SessionConfigurationConflict() from error
+
+    return verify_commit
 
 
 def validate_session_tool_policy(backend: str, agent: dict[str, Any] | None) -> None:
@@ -154,7 +172,8 @@ class ConfigurationMixin(SessionManagerBase):
         fields = dict(fields)
         snapshot = None
         preflight_error = None
-        if {"backend", *model_settings.SESSION_OVERRIDE_FIELDS} & fields.keys():
+        verify_evidence = None
+        if CONFIGURATION_FIELDS & fields.keys():
             assert self.db is not None
             def ensure_current() -> None:
                 self.require_independent_session_admission(session)
@@ -166,7 +185,7 @@ class ConfigurationMixin(SessionManagerBase):
                     candidate = replace(session, **updates)
                     snapshot = configuration_snapshot(candidate, agent)
                 try:
-                    await validate_session_settings(
+                    verify_evidence = await validate_session_settings(
                         self.db, candidate, agent, bearer=bearer,
                         require_live=model_settings.ModelAdmission(("Session", id(session)), ensure_current),
                     )
@@ -178,14 +197,16 @@ class ConfigurationMixin(SessionManagerBase):
                 raise SessionConfigurationError("Storage is busy. Try saving again shortly.", 503) from error
         if self.get_session(session_id, user_id) is not session:
             raise SessionConfigurationError("Session not found", 404)
-        return await self._session_owner(session).call_runtime(UpdateConfiguration(fields, user_id, snapshot, preflight_error))
+        return await self._session_owner(session).call_runtime(
+            UpdateConfiguration(fields, user_id, snapshot, preflight_error, verify_evidence)
+        )
 
     async def _configuration_candidate(
         self, session: Session, fields: dict[str, Any], user_id: str | None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, tuple[str, int] | None, bool | None]:
         assert self.db is not None
         precondition = None
-        if {"backend", *model_settings.SESSION_OVERRIDE_FIELDS} & fields.keys():
+        if CONFIGURATION_FIELDS & fields.keys():
             expected = fields.get("expected_backend")
             version = fields.get("expected_configuration_version")
             if expected is None or version is None:
@@ -225,11 +246,17 @@ class ConfigurationMixin(SessionManagerBase):
             if switching:
                 validate_session_tool_policy(backend, agent)
                 updates["defaults_source"] = "agent" if agent is not None and agent["backend"] == backend else "backend"
+            if "defaults_source" in fields:
+                source = fields["defaults_source"]
+                if backend != "antigravity-cli" or source not in ("agent", "backend"):
+                    raise SessionConfigurationError("Select Agent defaults or host defaults for Antigravity.")
+                updates["defaults_source"] = source
         return updates, agent, precondition, has_inputs
 
     async def _save_session_configuration(
         self, session_id: str, fields: dict[str, Any], user_id: str | None,
         snapshot: ConfigurationSnapshot | None, preflight_error: ValueError | None,
+        verify_evidence: Callable[[], None] | None = None,
     ) -> SessionInfo:
         session = self.get_session(session_id, user_id)
         if session is None:
@@ -249,7 +276,7 @@ class ConfigurationMixin(SessionManagerBase):
             if updates:
                 target = context_target(candidate, agent)
                 state = align_context(state, target)
-                if state is None and context_target(session, agent) != target:
+                if state is None and candidate.backend != "antigravity-cli" and context_target(session, agent) != target:
                     state = invalidate_context(None, target, "configuration_changed", binding=True)
         if fields.get("name") is not None:
             name = str(fields["name"]).strip()
@@ -266,7 +293,9 @@ class ConfigurationMixin(SessionManagerBase):
                 await self.db.update_session_field(session_id, **updates)
             else:
                 saved_version = await self.db.update_session_field(
-                    session_id, configuration_precondition=precondition, **updates,
+                    session_id, configuration_precondition=precondition,
+                    verify_configuration=verify_evidence,
+                    **updates,
                 )
                 if saved_version is None:
                     raise SessionConfigurationConflict()

@@ -12,7 +12,44 @@ from server.database import Database
 from server.deps import get_session_manager
 from server.routers.sessions import router
 from server.sessions import SessionManager
+from server.sessions.publication import SessionPublisher
 from tests.accounts import create_account
+
+
+async def test_publication_keeps_latest_clearance_ahead_of_new_warnings():
+    gate = asyncio.Event()
+    published = []
+
+    async def broadcast(event, **_):
+        await gate.wait()
+        published.append(event)
+
+    publisher = SessionPublisher(broadcast, lambda: None, lambda _marker, error: str(error))
+
+    def snapshot(revision, *, warning=False, event_type="dispatch_state"):
+        state = {"revision": revision}
+        if warning:
+            state["idle_warning"] = {"attempt_id": "original"}
+        return {"type": event_type, "dispatch_state": state}
+
+    try:
+        earlier = {"type": "ordinary-prefix"}
+        assert publisher.offer(earlier, None) is not None
+        deferred = snapshot(1, warning=True, event_type="queued")
+        publisher.offer_dispatch_observation(snapshot(1, warning=True), None)
+        publisher.offer_dispatch_observation(snapshot(2), None)
+        assert publisher.offer(deferred, None) is not None
+        for revision in range(3, 50):
+            publisher.offer_dispatch_observation(snapshot(revision, warning=bool(revision % 2)), None)
+        cleared = snapshot(50)
+        publisher.offer_dispatch_observation(cleared, None)
+        latest = snapshot(51, warning=True)
+        publisher.offer_dispatch_observation(latest, None)
+    finally:
+        gate.set()
+        await publisher.close()
+    assert published == [earlier, deferred, cleared, latest]
+    assert publisher.dispatch_clearance.snapshot == cleared["dispatch_state"]
 
 
 @pytest.fixture

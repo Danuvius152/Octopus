@@ -8,19 +8,27 @@ import os
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from .antigravity_acp import (
+from ..file_viewer import WorkingDirectoryUnavailable
+from ._agy_acp_codec import (
+    AcpCapabilities,
     AcpConnection,
     AcpProtocolError,
-    _encode,
-    _initialize_params,
-    _require_envelope,
-    _validate_initialize,
+    AcpRpcError,
+    client_info,
+    encode_frame,
+    initialize_params,
+    require_envelope,
 )
-from .model_settings import ModelOption, ModelSettings
-from .profile import ManagedProbeRunner
-from .run import _which_with_fallback, parse_json_line
+from ._agy_mcp_config import file_revision
+from .model_settings import ModelOption, ModelSettings, NativeModelDefaults
+from .profile import ManagedProbeRunner, SpawnAuthorizer
+from .run import (
+    _which_with_fallback,
+    parse_json_line,
+    require_process_working_directory,
+)
 
 ACP_ARGS = ("acp", "--process-per-session", "--dangerously-skip-permissions")
 
@@ -31,64 +39,98 @@ class Select:
     labels: dict[str, str]
 
 
+class InvalidAcpControl(AcpProtocolError):
+    def __init__(self, field: Literal["model", "reasoning_effort"], message: str) -> None:
+        self.field = field
+        super().__init__(message)
+
+
+_CONTROL_FIELDS: dict[str, Literal["model", "reasoning_effort"]] = {
+    "model": "model",
+    "thought_level": "reasoning_effort",
+}
+
+
 @dataclass(frozen=True)
 class AcpModelOptions:
     model: Select
     thought: Select | None
+    thought_verified: bool = True
 
     @classmethod
-    def read(cls, result: dict[str, Any]) -> AcpModelOptions:
+    def read(cls, result: dict[str, Any], *, allow_unknown_effort: bool = False) -> AcpModelOptions:
         options = result.get("configOptions")
         if not isinstance(options, list) or any(not isinstance(value, dict) for value in options):
             raise AcpProtocolError("Antigravity did not return complete model controls")
         by_id: dict[str, dict[str, Any]] = {}
+        duplicated: set[str] = set()
         for fields in options:
             identifier = fields.get("id")
-            if not isinstance(identifier, str) or not identifier or identifier in by_id:
+            if not isinstance(identifier, str) or not identifier:
                 raise AcpProtocolError("Antigravity did not return complete control identities")
+            if identifier in by_id:
+                if identifier not in _CONTROL_FIELDS:
+                    raise AcpProtocolError("Antigravity did not return complete control identities")
+                duplicated.add(identifier)
             by_id[identifier] = fields
 
         def select(identifier: str) -> Select | None:
             field = by_id.get(identifier)
             if field is None:
                 return None
+            setting = _CONTROL_FIELDS[identifier]
+            if identifier in duplicated:
+                raise InvalidAcpControl(setting, f"Antigravity returned duplicate {identifier} controls")
             choices = field.get("options")
             if field.get("type") != "select" or not isinstance(choices, list):
-                raise AcpProtocolError(f"Antigravity did not return complete {identifier} choices")
+                raise InvalidAcpControl(setting, f"Antigravity did not return complete {identifier} choices")
             labels: dict[str, str] = {}
             for choice in choices:
                 value, name = (choice.get("value"), choice.get("name")) if isinstance(choice, dict) else (None, None)
                 if (not isinstance(value, str) or not value or value in labels
                         or not isinstance(name, str) or not name):
-                    raise AcpProtocolError(f"Antigravity returned invalid {identifier} choices")
+                    raise InvalidAcpControl(setting, f"Antigravity returned invalid {identifier} choices")
                 labels[value] = name
             current = field.get("currentValue")
             if not isinstance(current, str) or current not in labels:
-                raise AcpProtocolError(f"Antigravity did not confirm the current {identifier}")
+                raise InvalidAcpControl(setting, f"Antigravity did not confirm the current {identifier}")
             return Select(current, labels)
 
         model = select("model")
         if model is None:
-            raise AcpProtocolError("Antigravity did not confirm the current model")
-        return cls(model, select("thought_level"))
+            raise InvalidAcpControl("model", "Antigravity did not confirm the current model")
+        try:
+            thought = select("thought_level")
+        except InvalidAcpControl:
+            if not allow_unknown_effort:
+                raise
+            return cls(model, None, thought_verified=False)
+        return cls(model, thought)
+
+    def native_defaults(self) -> NativeModelDefaults:
+        return NativeModelDefaults(self.model.current, self.thought.current if self.thought is not None else None)
+
+    def selected_option(self, defaults: NativeModelDefaults | None) -> ModelOption:
+        model = self.model.current
+        if not self.thought_verified:
+            return ModelOption(model, self.model.labels[model], service_tier_support="unsupported")
+        labels = self.thought.labels if self.thought is not None else {}
+        return ModelOption(
+            model, self.model.labels[model], reasoning_efforts=list(labels), service_tier_support="unsupported",
+            reasoning_effort_support="supported" if labels else "unsupported", reasoning_effort_labels=labels,
+            default_reasoning_effort=defaults.reasoning_effort if defaults is not None and model == defaults.model else None,
+        )
 
     def catalog(self, initial: AcpModelOptions, target: str) -> ModelSettings:
-        selected = self.model.current
-        verified = target == selected
-        models = []
-        for identifier, name in self.model.labels.items():
-            evidence = verified and identifier == selected
-            labels = self.thought.labels if evidence and self.thought is not None else {}
-            models.append(ModelOption(
-                identifier, name, reasoning_efforts=list(labels), service_tier_support="unsupported",
-                reasoning_effort_support=("supported" if labels else "unsupported") if evidence else "unknown",
-                reasoning_effort_labels=labels,
-                default_reasoning_effort=initial.thought.current
-                if initial.thought is not None and initial.thought.current in labels else None,
-            ))
+        verified = target == self.model.current
+        defaults = initial.native_defaults()
+        models = [
+            self.selected_option(defaults) if verified and identifier == target
+            else ModelOption(identifier, name, service_tier_support="unsupported")
+            for identifier, name in self.model.labels.items()
+        ]
         return ModelSettings(
-            models=models, default_model=initial.model.current,
-            default_reasoning_effort=initial.thought.current if initial.thought is not None else None,
+            models=models, default_model=defaults.model, default_reasoning_effort=defaults.reasoning_effort,
             reasoning_effort_support="unknown",
             models_verified=True,
             selected_model_verified=verified,
@@ -99,12 +141,11 @@ class AcpModelOptions:
 def discovery_identity(binary: str, cwd: str | None) -> tuple[object, ...]:
     def revision(path: Path) -> tuple[int, int, int, int, int] | None:
         try:
-            info = path.stat()
-            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            return file_revision(path.stat())
         except OSError:
             return None
 
-    executable = Path(_which_with_fallback(binary) or binary)
+    executable = Path(_which_with_fallback(binary) or os.path.join(os.getcwd(), binary))
     home = Path.home()
     config_root = home / ".gemini" / "antigravity-cli"
     project = Path(cwd) if cwd else None
@@ -114,7 +155,7 @@ def discovery_identity(binary: str, cwd: str | None) -> tuple[object, ...]:
     return (
         executable, revision(executable), os.getuid(), config_root, revision(config_root / "settings.json"),
         revision(config_root / "antigravity-oauth-token"), project_revisions,
-        _initialize_params()["clientInfo"]["version"],
+        client_info()["version"],
     )
 
 
@@ -153,14 +194,29 @@ async def _discard_output(stream: asyncio.StreamReader) -> None:
         pass
 
 
-async def _acp_catalog(process: asyncio.subprocess.Process, model: str) -> ModelSettings:
+async def _acp_catalog(
+    process: asyncio.subprocess.Process, model: str, working_dir: str, authorize: SpawnAuthorizer,
+) -> ModelSettings:
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     writer, reader = process.stdin, process.stdout
     connection = AcpConnection()
     discard = asyncio.create_task(_discard_output(process.stderr))
 
-    async def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def require_directory() -> None:
+        directory = await authorize()
+        if directory is None:
+            raise WorkingDirectoryUnavailable()
+        try:
+            with directory as fd:
+                require_process_working_directory(process.pid, working_dir, os.fstat(fd))
+        except OSError as error:
+            raise WorkingDirectoryUnavailable() from error
+
+    async def request(method: str, params: dict[str, Any], *, bind_cwd: bool = False) -> dict[str, Any]:
         async with connection.request(method, params) as (data, response):
+            assert isinstance(data, bytes)
+            if bind_cwd:
+                await require_directory()
             writer.write(data)
             await writer.drain()
             while not response.done():
@@ -168,23 +224,22 @@ async def _acp_catalog(process: asyncio.subprocess.Process, model: str) -> Model
                 frame = parse_json_line(raw.decode(), strict=True) if raw else None
                 if frame is None:
                     raise AcpProtocolError("Antigravity returned incomplete discovery output")
-                _require_envelope(frame)
+                require_envelope(frame)
                 if "method" not in frame:
                     connection.resolve(frame)
                 elif "id" in frame:
                     if frame["method"] == "session/request_permission":
-                        reply = _encode(id=frame["id"], result={"outcome": {"outcome": "cancelled"}})
+                        reply = encode_frame(id=frame["id"], result={"outcome": {"outcome": "cancelled"}})
                     else:
-                        reply = _encode(id=frame["id"], error={"code": -32601, "message": "Unsupported probe request"})
+                        reply = encode_frame(id=frame["id"], error={"code": -32601, "message": "Unsupported probe request"})
                     writer.write(reply)
                     await writer.drain()
             return await response
 
     try:
-        _validate_initialize(await request("initialize", _initialize_params()), resume=False)
-        # The child inherited its cwd through the authorized directory FD.
-        # Bind the wire request to that same directory, even if its path moves.
-        opened = await request("session/new", {"cwd": "/proc/self/cwd", "mcpServers": []})
+        initialized = await request("initialize", initialize_params({}))
+        capabilities = AcpCapabilities.read(initialized)
+        opened = await request("session/new", {"cwd": working_dir, "mcpServers": []}, bind_cwd=True)
         session = opened.get("sessionId")
         if not isinstance(session, str) or not session:
             raise AcpProtocolError("Antigravity did not return a discovery session")
@@ -193,39 +248,59 @@ async def _acp_catalog(process: asyncio.subprocess.Process, model: str) -> Model
             target = model or initial.model.current
             selected = initial
             if target != initial.model.current and target in initial.model.labels:
-                selected = AcpModelOptions.read(await request("session/set_config_option", {
-                    "sessionId": session, "configId": "model", "value": target,
-                }))
+                try:
+                    changed = await request("session/set_config_option", {
+                        "sessionId": session, "configId": "model", "value": target,
+                    })
+                except AcpRpcError as error:
+                    # Invalid parameters confirms a target refusal. Auth and
+                    # other errors cannot verify the target.
+                    if error.error_code != "-32602":
+                        raise
+                else:
+                    selected = AcpModelOptions.read(changed, allow_unknown_effort=True)
+            await require_directory()
             return selected.catalog(initial, target)
         finally:
             # Retirement still owns the subprocess if the peer will not close.
-            with suppress(AcpProtocolError, OSError, TimeoutError, ValueError):
-                async with asyncio.timeout(1.0):
-                    await request("session/close", {"sessionId": session})
+            if capabilities.close:
+                with suppress(AcpProtocolError, OSError, TimeoutError, ValueError):
+                    async with asyncio.timeout(1.0):
+                        await request("session/close", {"sessionId": session})
     finally:
         connection.close()
         discard.cancel()
         await asyncio.gather(discard, return_exceptions=True)
 
 
-async def discover(binary: str, model: str | None, probe: ManagedProbeRunner) -> ModelSettings:
+async def discover(
+    binary: str, model: str | None, working_dir: str | None, probe: ManagedProbeRunner, authorize: SpawnAuthorizer | None,
+    *, defaults_only: bool = False,
+) -> ModelSettings:
     # Reserve time in the interactive discovery budget for readable CLI candidates.
     precise_budget = asyncio.timeout(8.0)
     try:
         if model is not None:
+            if authorize is None or working_dir is None:
+                raise WorkingDirectoryUnavailable()
+            bound_authority = authorize
+            bound_dir = working_dir
             async with precise_budget:
-                return await probe([binary, *ACP_ARGS], {}, lambda process: _acp_catalog(process, model), interactive=True)
+                return await probe([binary, *ACP_ARGS], {},
+                                   lambda process: _acp_catalog(process, model, bound_dir, bound_authority), interactive=True)
         return await _cli_candidates(binary, probe)
     except (AcpProtocolError, OSError, ValueError, TimeoutError) as error:
         if isinstance(error, TimeoutError) and not precise_budget.expired():
             raise
         # Never use peer error bodies as catalog labels or validation messages.
         message = "Antigravity model settings are unavailable. Check the host login and try again."
-        if model is not None:
+        catalog = ModelSettings(reasoning_effort_support="unknown", models_verified=False)
+        if model is not None and not defaults_only:
             try:
-                candidates = await _cli_candidates(binary, probe)
-                candidates.catalog_error = message
-                return candidates
+                catalog = await _cli_candidates(binary, probe)
             except (OSError, ValueError):
                 pass
-        return ModelSettings(catalog_error=message, reasoning_effort_support="unknown", models_verified=False)
+        catalog.catalog_error = message
+        if isinstance(error, InvalidAcpControl):
+            catalog.unverified_control = error.field
+        return catalog

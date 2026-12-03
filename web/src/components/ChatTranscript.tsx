@@ -13,10 +13,12 @@ import type { QuestionCommandTarget, SubmissionReply } from "../lib/submission";
 import { Button } from "./ui/button";
 import { MessageBubble } from "./MessageBubble";
 import { MessageDetails, SavedMessageRecord } from "./MessageDetails";
+import { versionedToolOrigin } from "../lib/versionedTool";
 import { MessageTime } from "./MessageTime";
-import { QuestionPrompt, type AnswerPayload } from "./QuestionPrompt";
+import { QuestionPrompt, type QuestionAnswerPayload } from "./QuestionPrompt";
+import { isAcpForm } from "../lib/acpForms";
 import { TranscriptIntegrityNotice } from "./TranscriptIntegrityNotice";
-import { TranscriptOutputLayout, backgroundOutputOutside, chatProjection, chatProjectionIndex, collapsedBackgroundHasChangedText,
+import { TranscriptOutputLayout, backgroundOutputOutside, chatProjection, chatProjectionIndex, isLegacyHelperAnchor, collapsedBackgroundHasChangedText,
   collapsedHelperHasChangedText, matchTranscriptTransfers,
   readableChangeOutside, readableSpansOutside, recordTranscriptOutput,
   savedOutputHasBody, savedOutputOutside, scrollportBounds,
@@ -255,7 +257,8 @@ function ChatFooter({ context }: { context?: ChatFooterContext }) {
           sessionId={sid ?? ""} agentName={context?.agentName} agentAvatar={context?.agentAvatar ?? undefined} plain />
       </div>}
       {rootItems.map(([key, item]) => <div key={key} data-live-output={key} className="px-4 pb-3">
-        <MessageBubble message={{ role: "assistant", type: "text", ...item }}
+        <MessageBubble message={{ role: "assistant", type: item.kind ?? "text", ...item,
+          ...(item.kind === "thinking" && { tool_input: { provider: "antigravity-cli" } }) }}
           sessionId={sid ?? ""} agentName={context?.agentName} agentAvatar={context?.agentAvatar ?? undefined} plain />
       </div>)}
     </div>
@@ -273,11 +276,16 @@ const localMessageKeys = new WeakMap<Message, string>();
 let localMessageSerial = 0;
 
 function chatMessageKey(message: Message): string {
+  if (message.compactionView) return `compaction:${message.compactionView.key}`;
   if (message.type === "native_subagent") {
     const source = message.runtime_metadata;
     return source && message.tool_input?.native_thread_id && message.tool_input?.native_turn_id
       ? JSON.stringify(["child", source.request_id, source.attempt_id, message.tool_input.native_thread_id, message.tool_input.native_turn_id])
       : `child:${message.tool_input?.card_id}`;
+  }
+  if (message.type === "tool_use" || message.type === "tool_result") {
+    const call = versionedToolOrigin(message.runtime_metadata);
+    if (call) return `tool:${call}`;
   }
   if (message.seq !== undefined) return `message:${message.seq}`;
   let key = localMessageKeys.get(message);
@@ -423,16 +431,17 @@ interface Props {
   session?: SessionInfo;
   onFork?: (seq: number) => void;
   onRestoreInput?: (message: Message) => void;
+  onStartNewConversation?: () => void;
   restoreInputDisabled: boolean;
   preparation?: TranscriptPreparation;
   minimumViewportHeight?: string;
-  answerQuestion: (sessionId: string, questionId: string, answers: AnswerPayload[],
+  answerQuestion: (sessionId: string, questionId: string, answers: QuestionAnswerPayload,
     target?: QuestionCommandTarget) => void | Promise<SubmissionReply>;
   snoozeQuestion?: (sessionId: string, questionId: string, target: QuestionCommandTarget) => void | Promise<SubmissionReply>;
 }
 
 export function ChatTranscript({ sessionId: activeSessionId, session: activeSession, answerQuestion,
-  snoozeQuestion, onFork, onRestoreInput, restoreInputDisabled, preparation, minimumViewportHeight }: Props) {
+  snoozeQuestion, onFork, onRestoreInput, onStartNewConversation, restoreInputDisabled, preparation, minimumViewportHeight }: Props) {
   const transcriptBaseline = useSessionStore((s) => hasTranscriptBaseline(s, activeSessionId));
   const empty = useSessionStore((s) => !!activeSession && hasEmptyTranscript(s, activeSession));
   const transcriptReadError = useSessionStore((s) => s.transcriptReadErrors[activeSessionId]);
@@ -1829,6 +1838,16 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     }
   }, [atTop, pagingReady, hasOlder, loadingOlder, olderStalled, loadOlder]);
 
+  const formPrompts = useMemo(() => {
+    const prompts = new Map<string, string>();
+    for (const message of chatMessages) {
+      const form = message.tool_input?.form;
+      if (message.type === "question_request" && message.tool_use_id && isAcpForm(form))
+        prompts.set(message.tool_use_id, form.message);
+    }
+    return prompts;
+  }, [chatMessages]);
+
   // The body per message shape. Wrapped by `renderMessage` below, which is
   // where the hover-revealed timestamp is attached — one place, so every shape
   // gets it rather than each branch of MessageBubble growing its own.
@@ -1855,18 +1874,20 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         // chat history shows what was asked.
         const questions =
           (msg.tool_input?.questions as PendingQuestion["questions"]) || [];
+        const form = isAcpForm(msg.tool_input?.form) ? msg.tool_input.form : undefined;
         return (
           <div className="msg msg-question msg-question-done rounded-lg border-[0.7px] border-dashed border-border bg-muted/30 overflow-hidden opacity-75">
             <div className="question-header flex items-center gap-2 px-3 py-2 text-sm text-muted-foreground">
               <span aria-hidden className="text-xs">?</span>
-              <strong>{agentLabel} asked</strong>
-              {msg.tool_input?.interaction_policy === "human" && msg.tool_input?.wait_mode === "blocking" &&
+              <strong>{form?.source.label ?? agentLabel} asked</strong>
+              {msg.tool_input?.interaction_policy === "human" && msg.tool_input?.wait_mode === "blocking" && !msg.tool_input?.deadline &&
                 <span>Human blocking question · no automatic question deadline</span>}
               {msg.tool_input?.interaction_policy === "human" && msg.tool_input?.wait_mode === "optional" &&
                 <span>Human optional question</span>}
               {typeof msg.tool_input?.deadline === "string" && <span>Original question deadline: {msg.tool_input.deadline}</span>}
             </div>
             <div className="question-body px-3 pb-3 space-y-1">
+              {form && <p className="whitespace-pre-wrap text-sm text-foreground">{form.message}</p>}
               {questions.map((q, i) => (
                 <div className="question-item" key={i}>
                   <div className="question-text text-sm text-foreground leading-relaxed">
@@ -1882,21 +1903,27 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         <MessageBubble
           message={msg}
           sessionId={activeSessionId ?? ""}
+          showLegacyHelper={isLegacyHelperAnchor(chatMessages, msg)}
           agentName={activeAgent?.name}
           agentAvatar={activeAgent?.avatar}
           onFork={onFork}
           onRestoreInput={onRestoreInput}
+          onStartNewConversation={onStartNewConversation}
           restoreInputDisabled={restoreInputDisabled}
+          formPrompts={msg.type === "result" ? formPrompts : undefined}
         />
       );
     },
     [
       activeSessionId,
+      chatMessages,
+      formPrompts,
       answerQuestion,
       snoozeQuestion,
       pendingQuestions,
       onFork,
       onRestoreInput,
+      onStartNewConversation,
       restoreInputDisabled,
       activeAgent?.name,
       activeAgent?.avatar,

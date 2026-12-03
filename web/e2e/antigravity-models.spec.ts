@@ -1,5 +1,6 @@
-import { rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { DispatchState } from "../src/lib/sessionDispatch";
 import { test, expect, type Page } from "./test";
 import { accountToken, enterAccountCredentials } from "./current-account";
 
@@ -20,7 +21,7 @@ async function createAntigravitySession(page: Page, name: string, agentName = "O
     page.locator("button.btn-create").click(),
   ]);
   expect(created.status()).toBe(201);
-  const session: { backend: string; working_dir: string } = await created.json();
+  const session: { id: string; backend: string; working_dir: string } = await created.json();
   expect(session.backend).toBe("antigravity-cli");
   await expect(page.locator(".chat-header .crumb-current")).toHaveText(name);
   return session;
@@ -70,7 +71,60 @@ test("Antigravity uses model-specific controls and restores defaults on resume",
   await expect(page.getByText("Fixture applied fixture / low.")).toBeVisible();
 });
 
+test("Antigravity chat heading follows host effort on cold resume with the same native session", async ({ page, request }) => {
+  await page.goto("/");
+  await enterAccountCredentials(page);
+  const session = await createAntigravitySession(page, "Antigravity host defaults");
+  const settings = page.getByRole("button", { name: /Conversation settings: Antigravity/ });
+  const composer = page.locator(".chat-input-bar textarea");
+  const project = path.join(session.working_dir, ".gemini");
+  const projectSettings = path.join(project, "settings.json");
+  const effort = path.join(session.working_dir, "fixture-host-effort");
+  const inspect = async () => {
+    const response = await request.get(`http://localhost:8765/api/sessions/${session.id}`, {
+      headers: { Authorization: `Bearer ${accountToken()}` },
+    });
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+
+  await composer.fill("Observe the original host settings");
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await expect(page.getByText("Fixture applied fixture / low.")).toBeVisible();
+  await expect(page.locator(".chat-header .status-idle")).toBeVisible();
+  await expect(settings).toHaveAccessibleName(/fixture.*(?:Light|low)/i);
+  const before = await inspect();
+  expect(before.claude_session_id).toBeTruthy();
+  await mkdir(project, { recursive: true });
+  try {
+    await writeFile(effort, "high");
+    await writeFile(projectSettings, "{}");
+    await composer.fill("Resume with updated host settings");
+    await page.getByRole("button", { name: "Send message", exact: true }).click();
+    await expect(page.getByText("Fixture applied fixture / high.")).toBeVisible();
+    await expect(page.locator(".chat-header .status-idle")).toBeVisible();
+    const after = await inspect();
+    expect(after.claude_session_id).toBe(before.claude_session_id);
+    expect(after.configuration_version).toBe(before.configuration_version);
+    await expect(settings).toHaveAccessibleName(/fixture.*(?:Deep|high)/i);
+  } finally {
+    await rm(projectSettings, { force: true });
+    await rm(effort, { force: true });
+  }
+});
+
 test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable", async ({ page }) => {
+  const frames: {
+    type: string;
+    session_id?: string;
+    request_id?: string;
+    content?: unknown;
+    terminal?: boolean;
+    dispatch_state?: DispatchState;
+  }[] = [];
+  page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
+    frames.push(JSON.parse(payload.toString()));
+  }));
   await page.goto("/");
   await enterAccountCredentials(page);
   await page.locator(".btn-agent-add").click();
@@ -109,6 +163,9 @@ test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable",
   await page.getByRole("button", { name: "Queue message" }).click();
   const queue = page.getByLabel("Queued messages", { exact: true });
   await expect(queue).toContainText("A follow-up");
+  const followUp = () => frames.find((frame) =>
+    frame.session_id === session.id && frame.type === "queued" && frame.content === "A follow-up");
+  await expect.poll(() => followUp()?.request_id).toEqual(expect.any(String));
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(queue).toContainText("Paused · 1 pending");
 
@@ -120,9 +177,39 @@ test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable",
   await expect(detail).toBeVisible();
   await expect.poll(() => detail.textContent()).toBe(originalInput);
 
+  const compactReceipt = page.waitForResponse((response) =>
+    response.request().method() === "POST" && response.url().endsWith(`/sessions/${session.id}/submissions`));
+  await writeFile(path.join(session.working_dir, "advertise-compact"), "");
   await send("/compact");
-  await expect(page.getByText("This runtime does not support native compaction.", { exact: true })).toBeVisible();
-  await expect(composer).toHaveValue("/compact");
+  const response = await compactReceipt;
+  expect(response.ok()).toBe(true);
+  const receipt = await response.json();
+  expect(receipt).toMatchObject({ accepted: true, disposition: "accepted" });
+  const { client_request_id: clientId } = response.request().postDataJSON();
+  await expect.poll(async () => {
+    const saved = await page.request.get(`${response.url()}/${encodeURIComponent(clientId)}`, {
+      headers: { Authorization: `Bearer ${accountToken()}` },
+    });
+    expect(saved.ok()).toBe(true);
+    return saved.json();
+  }).toMatchObject({
+    request_id: receipt.request_id,
+    outcome: { operation: "compact", status: "failed", code: "compact_unconfirmed",
+      compact: { effect: "unknown", request_returned: true } },
+  });
+  await expect(page.getByText("Compaction request returned. Effect unconfirmed.", { exact: true })).toBeVisible();
+  await expect.poll(() => {
+    const settled = frames.findIndex((frame) => frame.session_id === session.id && frame.type === "result"
+      && frame.request_id === receipt.request_id && frame.terminal === true);
+    if (settled < 0) return undefined;
+    return frames.slice(settled + 1).find((frame) => frame.session_id === session.id && frame.type === "dispatch_state"
+      && frame.dispatch_state?.active_request_id === null)?.dispatch_state;
+  }).toMatchObject({
+    paused: true,
+    items: [{ request_id: followUp()?.request_id, summary: "A follow-up" }],
+  });
+  await expect(composer).toHaveValue("");
+  await expect(queue).toContainText("Paused · 1 pending");
 });
 
 test("Antigravity text helpers report unavailable isolation and keep explicit inputs", async ({ page, request }) => {

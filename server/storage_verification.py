@@ -10,6 +10,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -52,14 +53,18 @@ def verify_main_layout_and_facts(db: sqlite3.Connection) -> int:
         raise RuntimeError("Primary database does not match the current storage format")
     catalog = "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
     actual = {(kind, name): definition(kind, sql) for kind, name, sql in db.execute(catalog)}
-    task_columns = "SELECT name FROM pragma_table_xinfo('bg_tasks') ORDER BY cid"
+    physical_columns = "SELECT name FROM pragma_table_xinfo(?) ORDER BY cid"
     with closing(sqlite3.connect(":memory:")) as reference:
         for statement in statements(_SCHEMA):
             reference.execute(statement)
         expected = {(kind, name): definition(kind, sql) for kind, name, sql in reference.execute(catalog)}
-        # Bounded summary reads rely on the compact fields preceding body fields.
-        bg_layout_matches = [row[0] for row in db.execute(task_columns)] == [row[0] for row in reference.execute(task_columns)]
-    if actual != expected or not bg_layout_matches:
+        # Metadata scans depend on the relation fields preceding the bodies.
+        ordered_layouts_match = all(
+            [row[0] for row in db.execute(physical_columns, (table,))]
+            == [row[0] for row in reference.execute(physical_columns, (table,))]
+            for table in ("bg_tasks", "messages")
+        )
+    if actual != expected or not ordered_layouts_match:
         raise RuntimeError("Primary database does not have the complete current structure")
     _verify_main_facts(db)
     for (identity,) in db.execute("SELECT external_account_id FROM connector_installations WHERE kind='github'"):
@@ -97,6 +102,9 @@ def verify_main(db: sqlite3.Connection) -> int:
     version = verify_main_layout_and_facts(db)
     verify_agent_configurations(db)
     _verify_compact_results(db)
+    _verify_runtime_records(db)
+    _verify_acp_forms(db)
+    _verify_acp_resume_exits(db)
     backends = set(all_backends())
     origins = {"user", "schedule", "wiki", "delegation", "fork", "application", "app"}
     with _configuration_text(db):
@@ -106,6 +114,137 @@ def verify_main(db: sqlite3.Connection) -> int:
             if origin not in origins:
                 raise RuntimeError(f"Session {session_id}: invalid origin")
     return version
+
+
+def _verify_runtime_records(db: sqlite3.Connection) -> None:
+    from .runtime_record_reads import (
+        FACT_COLUMNS,
+        RuntimeHistory,
+        decode_terminal_input,
+        has_native_response_evidence,
+        inspect_runtime_fact,
+        is_versioned_fact_row,
+        runtime_fact_row,
+        validate_native_response_terminal,
+    )
+    from .runtime_records import REQUIRED_VERSIONED_MESSAGE_TYPES
+
+    try:
+        required_types = ",".join("?" for _ in REQUIRED_VERSIONED_MESSAGE_TYPES)
+        rows = db.execute(f"""
+            SELECT m.session_id, s.backend, {FACT_COLUMNS}, m.tool_name, m.is_error
+            FROM messages m JOIN sessions s ON s.id=m.session_id
+            WHERE m.type = 'result' OR m.type IN ({required_types}) OR m.runtime_metadata IS NOT NULL
+            ORDER BY m.session_id,m.seq
+        """, REQUIRED_VERSIONED_MESSAGE_TYPES)
+        for (_, backend), retained in groupby(rows, key=lambda row: (row[0], row[1])):
+            history = RuntimeHistory()
+            for raw in retained:
+                row = raw[2:-2]
+                if is_versioned_fact_row(row):
+                    history.add(inspect_runtime_fact({
+                        **runtime_fact_row(row), "tool_name": raw[-2],
+                        "is_error": None if raw[-1] is None else bool(raw[-1]),
+                    }, backend))
+                elif row[2] == "result" and has_native_response_evidence(decode_terminal_input(row[5])):
+                    validate_native_response_terminal(runtime_fact_row(row), backend)
+            history.check(history.facts.values())
+    except (ValueError, TypeError):
+        raise RuntimeError("Primary database contains an invalid versioned runtime record") from None
+
+
+def _verify_acp_forms(db: sqlite3.Connection) -> None:
+    from .acp_form import SavedAcpFormBindings
+    from .runtime_record_reads import validate_typed_transcript_json
+
+    try:
+        rows = db.execute("""
+            WITH form_openers AS MATERIALIZED (
+                SELECT id,session_id,tool_use_id FROM messages
+                WHERE type='question_request' AND CASE WHEN json_valid(tool_input) THEN
+                    json_extract(tool_input,'$.native_question.kind')='acp_form' OR (
+                        json_type(tool_input,'$.form.version') IS NOT NULL AND
+                        json_type(tool_input,'$.form.requested_schema') IS NOT NULL) END
+            ), form_question_ids AS MATERIALIZED (
+                SELECT DISTINCT session_id,tool_use_id FROM form_openers
+            )
+            SELECT m.session_id,s.backend,m.type,m.tool_use_id,m.tool_input,m.terminal_request_id,
+                (SELECT q.tool_input FROM messages q
+                    WHERE q.session_id=m.session_id AND q.type='question_request'
+                        AND q.tool_use_id=m.tool_use_id AND q.seq<m.seq ORDER BY q.seq DESC LIMIT 1)
+            FROM messages m JOIN sessions s ON s.id=m.session_id
+            LEFT JOIN form_openers opener ON opener.id=m.id
+            LEFT JOIN form_question_ids form ON
+                m.session_id=form.session_id AND (
+                    (m.type IN ('question_request','question_answer','question_closed') AND m.tool_use_id=form.tool_use_id)
+                    OR (m.type IN ('question_answer','question_closed') AND CASE WHEN json_valid(m.tool_input) THEN
+                        json_extract(m.tool_input,'$.question_resolution.question_id')=form.tool_use_id END)
+                )
+            WHERE opener.id IS NOT NULL OR form.tool_use_id IS NOT NULL
+                OR CASE WHEN json_valid(m.tool_input) THEN
+                    (m.type IN ('question_answer','question_closed') AND
+                        json_extract(m.tool_input,'$.question_resolution.form_answer.kind')='acp_form') OR
+                    (m.type='result' AND json_type(m.tool_input,'$.native_response_evidence.version') IS NOT NULL) END
+            ORDER BY m.session_id,m.seq
+        """)
+        for (_, backend), retained in groupby(rows, key=lambda row: (row[0], row[1])):
+            forms = SavedAcpFormBindings(backend)
+            for _, _, kind, question_id, raw, request_id, original in retained:
+                if raw is not None:
+                    validate_typed_transcript_json(raw.encode())
+                details = json.loads(raw) if raw is not None else {}
+                forms.observe(kind, question_id, details, request_id=request_id,
+                              original=json.loads(original) if original is not None else None)
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        raise RuntimeError("Primary database contains an invalid ACP form record") from None
+
+
+def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
+    from .runtime_record_reads import (
+        ACP_EXIT_JOIN_INPUTS,
+        FACT_COLUMNS,
+        acp_exit_steer_groups,
+        claims_acp_resume_exit,
+        decode_terminal_input,
+        runtime_fact_row,
+        validate_acp_exit_group,
+        validate_acp_resume_exit_terminal,
+    )
+
+    try:
+        rows = db.execute(f"""
+            WITH acp_steers AS MATERIALIZED ({acp_exit_steer_groups()})
+            SELECT m.session_id,s.backend,opening.native_inputs,steers.inputs,{FACT_COLUMNS}
+            FROM messages m JOIN sessions s ON s.id=m.session_id
+            {ACP_EXIT_JOIN_INPUTS}
+            WHERE CASE WHEN json_valid(m.tool_input) THEN
+                json_type(m.tool_input,'$.acp_resume_exit') IS NOT NULL
+                AND (m.terminal_request_id IS NOT NULL OR m.type='result') END
+        """, {"bounded": 0})
+        for session_id, backend, opening, steers, *raw in rows:
+            _, _, kind, _, _, inputs, request_id = raw
+            if not claims_acp_resume_exit(kind, request_id, decode_terminal_input(inputs, terminal_request_id=request_id)):
+                continue
+            terminal = runtime_fact_row(raw)
+            proof = validate_acp_resume_exit_terminal(terminal, backend)
+            if proof is None:
+                raise ValueError("ACP exit has no matching original input")
+            if opening is None and steers is None and proof.owner_session_id != session_id:
+                # Older message exits can still be identified by their original
+                # input carrier. Imports strip it and forks mark it as copied.
+                carrier = db.execute("""
+                    SELECT 1 FROM messages
+                    WHERE session_id=? AND seq<? AND role='user' AND type='text'
+                      AND CASE WHEN json_valid(tool_input) THEN
+                          json_extract(tool_input,'$.request_context.request_id')=?
+                          AND json_type(tool_input,'$.copied_input') IS NULL END
+                    LIMIT 1
+                """, (session_id, terminal["seq"], request_id)).fetchone()
+                if carrier is None:
+                    continue
+            validate_acp_exit_group(proof, terminal, session_id, opening, steers)
+    except (KeyError, ValueError, TypeError):
+        raise RuntimeError("Primary database contains invalid ACP resume exit evidence") from None
 
 
 def _verify_main_facts(db: sqlite3.Connection) -> None:
@@ -118,10 +257,21 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
         TICKET_ACCEPTANCE_EVIDENCE,
         verify_ticket_acceptance_evidence,
     )
+    from .db.delegation_evidence import verify_delegation_admissions
     from .delegations import _PersistedRound
     from .fork_helpers import decode_ignored_baseline
-    from .session_operations import decode_payload
-    from .submission_models import NATIVE_INPUT_BACKENDS, decode_native_input
+    from .session_operations import (
+        TicketExecutionBinding,
+        decode_payload,
+        source_submission_client_id,
+    )
+    from .submission_models import (
+        NATIVE_INPUT_BACKENDS,
+        AcpNativeInputEvidence,
+        CodexNativeInputEvidence,
+        decode_native_input,
+        native_input_allows_requeue,
+    )
 
     profiles = {backend: get_harness(backend).profile.credential_style for backend in all_backends()}
     for (backend,) in db.execute("SELECT DISTINCT backend FROM backend_credentials"):
@@ -169,20 +319,80 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
     except ValidationError:
         raise RuntimeError("Primary database contains an invalid current delegation snapshot") from None
     try:
-        for request_id, raw, payload, execution, backend in db.execute(
-            "SELECT i.request_id,i.native_inputs,i.payload,i.execution_state,s.backend "
-            "FROM client_submissions i JOIN sessions s ON s.id=i.session_id"
+        ordered_inputs: set[tuple[str, str, int]] = set()
+        acp_rpcs: set[tuple[TicketExecutionBinding, str]] = set()
+        previous_session = None
+        for session, client_id, request_id, raw, payload, execution, backend, owner, carrier_inputs in db.execute(
+            "SELECT i.session_id,i.client_id,i.request_id,i.native_inputs,i.payload,i.execution_state,s.backend,"
+            "i.execution_owner,carrier.native_inputs "
+            "FROM client_submissions i JOIN sessions s ON s.id=i.session_id "
+            "LEFT JOIN client_submissions carrier ON carrier.session_id=i.session_id "
+            "AND carrier.request_id=i.execution_owner AND i.execution_owner<>i.request_id "
+            "AND CASE WHEN json_valid(i.payload) THEN json_type(i.payload,'$.return_attempt_id')='text' END "
+            "ORDER BY i.session_id"
         ):
+            if session != previous_session:
+                ordered_inputs.clear()
+                acp_rpcs.clear()
+                previous_session = session
             entries = [decode_native_input(item) for item in json.loads(raw)]
             if (any(item.input_id != request_id or NATIVE_INPUT_BACKENDS[item.transport] != backend for item in entries)
                     or len({item.attempt_id for item in entries}) != len(entries)):
                 raise ValueError("Native evidence belongs to a different input or backend, or repeats an attempt")
-            operation = decode_payload(json.loads(payload))["operation"] if payload is not None else None
+            for item in entries:
+                if isinstance(item, AcpNativeInputEvidence):
+                    if (slot := item.ordered_slot) is not None:
+                        if slot in ordered_inputs:
+                            raise ValueError("ACP inputs repeat an original execution write order")
+                        ordered_inputs.add(slot)
+                    if item.rpc_id is not None and (binding := item.ticket_execution) is not None:
+                        rpc = (binding, item.rpc_id)
+                        if rpc in acp_rpcs:
+                            raise ValueError("ACP inputs repeat an RPC in the original execution")
+                        acp_rpcs.add(rpc)
+            submitted = decode_payload(json.loads(payload)) if payload is not None else {}
+            source = submitted.get("source")
+            if source in ("bg", "delegation"):
+                return_attempt = submitted.get("return_attempt_id")
+                steers = [item for item in entries if item.kind == "steer"]
+                if return_attempt or steers:
+                    delivery_id = submitted.get("delivery_id")
+                    if not isinstance(delivery_id, str) or client_id != source_submission_client_id(source, delivery_id):
+                        raise ValueError("Managed return steer does not resolve to its original source receipt")
+                for steer in steers:
+                    if steer.attempt_id != return_attempt:
+                        raise ValueError("Managed return steer does not belong to its original attempt")
+                    if owner in (None, request_id):
+                        if not native_input_allows_requeue(steer):
+                            raise ValueError("Possibly delivered managed steer has no original carrier")
+                        # A confirmed unsent steer may keep its evidence after
+                        # requeue and a later independent start.
+                        continue
+                    opening = next((item for raw_opening in json.loads(carrier_inputs or "[]")
+                                    if (item := decode_native_input(raw_opening)).attempt_id == return_attempt), None)
+                    if opening is None or opening.kind != "start" or opening.input_id != owner:
+                        raise ValueError("Managed return carrier does not own the original attempt")
+                    if isinstance(steer, CodexNativeInputEvidence) and (
+                        not isinstance(opening, CodexNativeInputEvidence)
+                        or opening.state != "accepted"
+                        or (steer.connection_generation, steer.thread_id, steer.target_turn_id)
+                        != (opening.connection_generation, opening.thread_id, opening.turn_id)
+                    ):
+                        raise ValueError("Managed Codex steer does not target its original root")
+                    if isinstance(steer, AcpNativeInputEvidence) and (
+                        not isinstance(opening, AcpNativeInputEvidence)
+                        or opening.state not in {"unknown", "accepted"}
+                        or steer.ticket_execution != opening.ticket_execution
+                        or (steer.state != "not_sent" and steer.write_order is None)
+                    ):
+                        raise ValueError("Managed ACP steer does not target its original carrier")
+            operation = submitted.get("operation")
             if operation is not None and operation["kind"] == "compact":
                 if any(item.kind != "compact" for item in entries):
                     raise ValueError("Compaction contains ordinary message evidence")
                 if execution == "withdrawn" and any(item.state in {"accepted", "unknown"} for item in entries):
                     raise ValueError("A possibly executed compaction cannot be withdrawn")
+        verify_delegation_admissions(db)
     except (ValueError, TypeError, KeyError):
         raise RuntimeError("Primary database contains invalid current native input evidence") from None
     verify_ticket_acceptance_evidence(db.execute(TICKET_ACCEPTANCE_EVIDENCE, (None, None)))
@@ -200,9 +410,9 @@ def _verify_ticket_intents(db: sqlite3.Connection) -> None:
         decode_payload,
         handoff_start,
     )
-    from .sessions.client_submissions import acp_execution_input, saved_context
+    from .sessions.client_submissions import saved_context
     from .sessions.handoff import confirmed_handoff_opening
-    from .submission_models import AcpNativeInputEvidence
+    from .submission_models import AcpNativeInputEvidence, bound_execution_input
 
     def stored_input(session_id: str, request_id: str) -> dict:
         row = db.execute(
@@ -232,7 +442,7 @@ def _verify_ticket_intents(db: sqlite3.Connection) -> None:
 
     def matching_acp_input(row: dict, binding, kind: str) -> dict:
         for state in ("accepted", "rejected", "unknown"):
-            if evidence := acp_execution_input(row, binding, kind, state):
+            if evidence := bound_execution_input(row, binding, kind, state):
                 return evidence
         raise ValueError("Missing bound ACP input")
 
@@ -378,7 +588,12 @@ def _verify_ticket_intents(db: sqlite3.Connection) -> None:
 
 def _verify_compact_results(db: sqlite3.Connection) -> None:
     from .models import RuntimeMetadata, TurnOutcome
-    from .submission_models import NATIVE_INPUT_BACKENDS, decode_native_input
+    from .session_operations import validate_compact_effect
+    from .submission_models import (
+        NATIVE_INPUT_BACKENDS,
+        AcpNativeInputEvidence,
+        decode_native_input,
+    )
 
     try:
         rows = db.execute("""
@@ -395,6 +610,8 @@ def _verify_compact_results(db: sqlite3.Connection) -> None:
              WHERE json_extract(i.payload, '$.operation.kind')='compact'
                 OR CASE WHEN json_valid(m.runtime_metadata)
                     THEN json_type(m.runtime_metadata, '$.compact_copy_request_id') END IS NOT NULL
+                OR CASE WHEN m.type='result' AND m.terminal_request_id IS NOT NULL AND json_valid(m.tool_input)
+                    THEN json_type(m.tool_input, '$.imported_compact') END IS NOT NULL
                 OR (s.origin='fork' AND m.seq<=s.fork_after_seq AND m.terminal_request_id IS NOT NULL
                     AND m.role='system' AND m.type='result' AND i.request_id IS NULL
                     AND CASE WHEN json_valid(m.tool_input)
@@ -408,8 +625,7 @@ def _verify_compact_results(db: sqlite3.Connection) -> None:
             outcome = TurnOutcome.model_validate_json(raw)
             if (request_id is None or role != "system" or message_type != "result" or outcome.request_id != request_id
                     or outcome.operation != "compact"
-                    or "kind" not in outcome.model_fields_set
-                    or (operation != "compact" if input_id is not None else not copied)):
+                    or "kind" not in outcome.model_fields_set):
                 raise ValueError("Compact outcome does not match its stored operation")
             # Match the historical reader's outer types before treating a
             # missing member as a legacy omission.
@@ -424,12 +640,20 @@ def _verify_compact_results(db: sqlite3.Connection) -> None:
             copy_request = metadata.pop("compact_copy_request_id", None) if metadata is not None else None
             if metadata is not None and (metadata or not has_copy_request):
                 RuntimeMetadata.model_validate(metadata)
+            imported = "imported_compact" in tool_input
+            if imported:
+                if (tool_input["imported_compact"] is not True or input_id is not None or has_copy_request
+                        or "copied_compact" in tool_input or outcome.final_answer is not None):
+                    raise ValueError("Imported Compact history cannot carry original execution evidence")
+            elif (input_id is not None and operation != "compact") or (input_id is None and not copied):
+                raise ValueError("Compact outcome does not match its stored operation")
             context = tool_input.get("attempt_context")
             if "attempt_context" in tool_input and (not isinstance(context, dict) or context.get("request_id") != request_id
                                                     or not isinstance(context.get("attempt_id"), str) or not context["attempt_id"]):
                 raise ValueError("Compact terminal has invalid attempt context")
             inputs = json.loads(native_inputs) if native_inputs is not None else []
-            if has_copy_request or (copied and input_id is None and "copied_compact" in tool_input):
+            copied_proof = has_copy_request or (copied and input_id is None and "copied_compact" in tool_input)
+            if copied_proof:
                 if not copied or input_id is not None or copy_request != request_id:
                     raise ValueError("Compact fork terminal has no matching copy evidence")
                 proof = tool_input.get("copied_compact")
@@ -457,17 +681,16 @@ def _verify_compact_results(db: sqlite3.Connection) -> None:
                         # An interrupted or failed result can predate stronger native proof.
                         if (reported is not None or compact.effect == "applied") and reported != getattr(original, field, None):
                             raise ValueError("Compact result disagrees with its native connection or target")
-            if (backend == "codex" and (input_id is not None or copy_request is not None)
+            if (compact is not None and compact.request_returned and (input_id is not None or copied_proof)
+                    and (not isinstance(original, AcpNativeInputEvidence)
+                         or original.state != "accepted" or original.stop_reason != "end_turn")):
+                raise ValueError("A returned compact request needs its accepted ACP response")
+            if (backend == "codex" and (input_id is not None or copied_proof)
                     and compact is not None and (compact.effect == "applied" or outcome.status == "success")
                     and (compact.effect != "applied" or original is None or original.state != "accepted" or not compact.turn_id
                          or not compact.item_ids or any(not item.strip() for item in compact.item_ids))):
                 raise ValueError("Codex compaction requires an accepted root and a completed item")
-            # Collect command completion only from a verified native source
-            # bound to the original attempt. No enabled engine supplies one.
-            if compact is not None and (compact.command_completed is True or compact.command_source is not None):
-                raise ValueError("Compact command completion has no supported native source")
-            if outcome.status == "success" and (compact is None or compact.unconfirmed):
-                raise ValueError("Compact success requires a confirmed effect or command completion")
+            validate_compact_effect(compact, outcome.status)
     except (ValueError, TypeError, KeyError):
         raise RuntimeError("Primary database contains an invalid current compact result") from None
 

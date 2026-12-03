@@ -15,8 +15,36 @@ every tool body for no additional saving.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+
+import httpx
+
 from ..config import settings
-from ..mcp_identity import McpScope, current_scope
+from ..mcp_identity import McpScope, current_scope, note_call_effect
+
+
+def rejected(message: str) -> str:
+    """Return a decision made before this tool attempted its write."""
+    note_call_effect("rejected")
+    return message
+
+
+def _write_response(response: httpx.Response) -> httpx.Response:
+    """Record loss of a definitive response from the local domain owner."""
+    status = response.status_code
+    if status == 408 or 300 <= status < 400 or 500 <= status < 600:
+        note_call_effect("unknown")
+    return response
+
+
+@contextmanager
+def observe_write() -> Iterator[Callable[[httpx.Response], httpx.Response]]:
+    try:
+        yield _write_response
+    except httpx.HTTPError:
+        note_call_effect("unknown")
+        raise
 
 
 def api_base() -> str:

@@ -5,8 +5,7 @@ from dataclasses import replace
 from typing import Any
 
 from server.harness.claude_code import ClaudeDriver
-from server.harness.codex import CODEX_WEB_LEAF
-from server.harness.driver import ArgvDriver
+from server.harness.codex import CODEX_WEB_LEAF, CodexEventParser, CodexExecDriver
 from server.harness.profile import OneshotAdapter, RuntimeProfile, TurnContext
 from server.submission_models import NativeInputEvidence
 
@@ -28,9 +27,12 @@ def process_profile(profile: RuntimeProfile, **changes: Any) -> RuntimeProfile:
     These Python peers do not implement native RPC or provider input proofs.
     Real App Server wire, uncertainty and retirement use its controlled peer.
     """
-    selected: dict[str, Any] = {"select_transport": None, "native_input_transport": None}
+    selected: dict[str, Any] = {
+        "select_transport": None, "native_input_transport": None,
+        "resume_input_proof": None, "requires_native_answer_source": False,
+    }
     if profile.backend == "codex":
-        selected.update(new_driver=ArgvDriver, can_steer=False, can_continue=True,
+        selected.update(new_driver=CodexExecDriver, can_steer=False, can_continue=True,
             inline_large_inputs=False, activity_observer=None, prepare_resume=None, fork_copy=None,
             auth_error_patterns=CODEX_WEB_LEAF.auth_error_patterns,
             transient_error_patterns=CODEX_WEB_LEAF.transient_error_patterns,
@@ -38,7 +40,10 @@ def process_profile(profile: RuntimeProfile, **changes: Any) -> RuntimeProfile:
             stale_session_patterns=CODEX_WEB_LEAF.stale_session_patterns)
     selected.update(changes)
     if selected.get("new_driver", profile.new_driver) is ClaudeDriver:
-        selected["new_driver"] = JsonlProcessDriver
+        selected["new_driver"] = (
+            (lambda runtime: JsonlProcessDriver(runtime, CodexEventParser()))
+            if profile.backend == "codex" else JsonlProcessDriver
+        )
     return replace(profile, **selected)
 
 

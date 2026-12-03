@@ -17,7 +17,7 @@ import { observeSession } from "../lib/hydrateSession";
  * answer a delegated agent's question; the parent agent's model is.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   IconArrowBackUp,
   IconChevronDown,
@@ -119,8 +119,10 @@ const KIND_BORDER: Record<DelegationEventKind, string> = {
 
 export function AgentDelegationEventCard({
   event,
+  status,
 }: {
   event: ParsedDelegationEvent;
+  status?: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(event.kind !== "reply");
   const sessions = useSessionStore((s) => s.sessions);
@@ -186,6 +188,7 @@ export function AgentDelegationEventCard({
           <IconArrowBackUp size={12} className="text-muted-foreground" />
           <span>From delegation · {event.delegationId.slice(0, 8)}</span>
         </div>
+        {status}
         <div
           className={`agent-delegation-card rounded-lg border px-3 py-2.5 text-sm ${KIND_BORDER[event.kind]}`}
         >

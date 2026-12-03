@@ -1,7 +1,8 @@
-import { backendCatalogFixture } from "../src/test-support/backendCatalog";
+import { antigravityCatalogFixture, backendCatalogFixture } from "../src/test-support/backendCatalog";
 import { enterAccountCredentials } from "./current-account";
 import { expect, test, type Page, type WebSocketRoute } from "./test";
 import type { PendingQuestion } from "../src/stores/sessionStore";
+import { isEmptyChatCollection, mockChatHttp, mockChatTest } from "./mock-chat";
 
 // Browser projection and actual keyboard/pointer events. The original native
 // Owner's deadline, cancellation and expiry arbitration use the process tests.
@@ -99,4 +100,110 @@ test("optional input pauses only on user interaction and both pages read the pau
     await expect(second.getByText(/Automatic expiry paused/)).toBeVisible();
     expect(sent.get(second)!.filter((entry) => entry.type === "snooze_question")).toHaveLength(0);
   } finally { await second.close(); }
+});
+
+mockChatTest("Antigravity form preserves an edited multiline value and loads saved reply dispositions", async ({ page }) => {
+  const token = "form-browser-token";
+  const session = { id: "form-browser", agent_id: "form-agent", name: "Native form", backend: "antigravity-cli",
+    status: "running", archived: false, working_dir: "/working", created_at: "2026-11-04T00:00:00Z" };
+  const base = `/api/sessions/${session.id}`;
+  const question = { question_id: "native-form", message_seq: 2, request_id: "request", attempt_id: "attempt",
+    answer_target: "human", interaction_policy: "human", wait_mode: "blocking", questions: [], form: {
+      version: 1, message: "Review these notes.", source: { scope: "root", session_id: "root", label: "Antigravity" },
+      requested_schema: { type: "object", title: "Review details", description: "Draft context\nVisible to the reviewer.",
+        required: ["note", "decision", "count", "ratio"], properties: {
+          note: { type: "string", title: "Notes", default: "First\nsecond" },
+          decision: { type: "string", title: "Decision", oneOf: [{ const: "decision-value", title: "Choose…" }] },
+          count: { type: "integer", title: "Count" },
+          ratio: { type: "number", title: "Ratio", maximum: 1 },
+        } },
+    } };
+  const result = { role: "system", type: "result", seq: 1, content: { kind: "outcome", status: "success", operation: "message" } };
+  const evidence = { version: 1, current: Array.from({ length: 300 }, (_, index) => ({
+    attempt_id: "earlier-attempt", connection_generation: "earlier-connection", session_id: "root",
+    method: "elicitation/create", rpc_key: String(index).padStart(64, "0"), rpc_id: `form-${index}`,
+    local_choice: "unsupported", protocol_action: "cancel", delivery: "drained",
+    reason: index === 299 ? "attempt_ended" : "unsupported_schema",
+  })) };
+  const detailRef = `${base}/messages/1`;
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
+    const request = route.request();
+    const { pathname, search } = new URL(request.url());
+    let body: unknown;
+    if (pathname === "/api/auth/login" && request.method() === "POST") body = { token };
+    else if (request.method() !== "GET") return route.fallback();
+    else if (pathname === "/api/auth/state") body = { accounts_exist: true };
+    else if (pathname === "/api/auth/identity") body = { user_id: "form-user", label: "Reader", is_admin: false };
+    else if (pathname === "/api/agents") body = [{ id: session.agent_id, name: "Octo", backend: session.backend, pinned: true, is_system: true }];
+    else if (pathname === "/api/backends") body = { ...antigravityCatalogFixture(), available: [session.backend], default: session.backend };
+    else if (pathname === `/api/backends/${session.backend}/models`) body = { model_options: [] };
+    else if (pathname === "/api/sessions") body = [session];
+    else if (isEmptyChatCollection(pathname, [session.id])) body = [];
+    else if (pathname === `${base}/submissions`) body = { items: [], next_cursor: null };
+    else if (pathname === detailRef && search === "?view=browser") body = { ...result, tool_input: { native_response_evidence: evidence } };
+    else if (pathname === base) body = { ...session, next_message_seq: 3, oldest_loaded_seq: 1, has_more_messages: false,
+      pending_questions: [question], subagents: [], active_attempt: { request_id: "request", attempt_id: "attempt" },
+      dispatch_state: { generation: "service", revision: 1, paused: false, active_request_id: "request", active_operation: "message", items: [] },
+      messages: [{ ...result, body_state: "preview", detail_ref: detailRef, tool_input: { form_replies_deferred: true } },
+        { role: "assistant", type: "question_request", seq: 2, tool_use_id: question.question_id, tool_input: question }],
+    };
+    return body === undefined ? route.fallback() : route.fulfill({ json: body });
+  });
+  const sent: Record<string, unknown>[] = [];
+  await page.routeWebSocket(`**/ws?token=${token}`, (socket) => {
+    socket.onMessage((raw) => {
+      const command = JSON.parse(String(raw));
+      expect(command.type).toBe("answer_question");
+      sent.push(command);
+      socket.send(JSON.stringify({ type: "command_receipt", session_id: session.id, operation: command.type,
+        client_command_id: command.client_command_id, accepted: true }));
+      socket.send(JSON.stringify({ type: "question_answer", session_id: session.id, seq: 3,
+        question_id: question.question_id, content: "First\nsecond updated", tool_input: { question_resolution: {
+          version: 1, question_id: question.question_id, request_id: question.request_id, attempt_id: question.attempt_id,
+          disposition: "answered", source: { kind: "account" }, client_command_id: command.client_command_id,
+          form_answer: command.answers,
+        } } }));
+    });
+  });
+  await page.goto("/");
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
+  await page.locator(".agent-item", { hasText: "Octo" }).click();
+  await page.locator(".session-item", { hasText: session.name }).click();
+  await expect(page.getByText("Review details", { exact: true })).toBeVisible();
+  await expect(page.getByText("Draft context Visible to the reviewer.", { exact: true })).toBeVisible();
+  const note = page.getByRole("textbox", { name: "Notes" });
+  await expect(note).toHaveValue("First\nsecond");
+  await note.fill("First\nsecond updated");
+  const decision = page.getByRole("combobox", { name: "Decision" });
+  await expect(decision).toHaveValue("");
+  await expect(decision.getByRole("option", { name: "Choose…", exact: true })).toHaveCount(1);
+  await decision.selectOption({ label: "Choose…" });
+  const count = page.getByRole("textbox", { name: "Count" });
+  const ratio = page.getByRole("textbox", { name: "Ratio" });
+  const submit = page.getByRole("button", { name: "Submit", exact: true });
+  await ratio.fill("0.1");
+  await count.fill("9007199254740990.5");
+  await expect(count).toHaveValue("9007199254740990.5");
+  await expect(submit).toBeDisabled();
+  await count.fill("9.007199254740991e15");
+  await expect(submit).toBeEnabled();
+  await ratio.fill("1.00000000000000001");
+  await expect(ratio).toHaveValue("1.00000000000000001");
+  await expect(submit).toBeDisabled();
+  await ratio.fill("+.100e0");
+  await submit.click();
+  await expect.poll(() => sent[0]?.answers).toEqual({
+    kind: "acp_form", version: 1, action: "accept", content: {
+      note: "First\nsecond updated", decision: "decision-value", count: Number.MAX_SAFE_INTEGER, ratio: 0.1,
+    },
+  });
+  await expect(page.getByText("Done", { exact: true })).toBeVisible();
+  await expect(page.getByRole("list", { name: "Antigravity form replies" })).toHaveCount(0);
+  const detail = page.getByRole("button", { name: "View full message", exact: true });
+  await detail.focus();
+  await detail.press("Enter");
+  const replies = page.getByRole("list", { name: "Antigravity form replies" });
+  await expect(replies.getByRole("listitem")).toHaveCount(300);
+  await expect(replies.getByRole("listitem").last()).toContainText("The execution ended before an answer could be sent.");
+  await expect(replies.getByRole("listitem").last()).toContainText("Cancel was written to Antigravity.");
 });

@@ -129,6 +129,15 @@ export function chatProjectionIndex(rows: Message[]): ChatProjectionIndex {
   return indexed;
 }
 
+export function isLegacyHelperAnchor(rows: Message[], row: Message): boolean {
+  if (row.type !== "tool_use") return false;
+  const owner = helperOutputOwner(row);
+  if (!owner) return false;
+  const index = chatProjectionIndex(rows);
+  const position = index.positions.get(row);
+  return position !== undefined && index.helpers.get(owner.work)?.index === position;
+}
+
 function backgroundOutputHasBody(change: LiveOutputChange) {
   const { start, end } = changedCharacters(change.text, change.previous);
   return Boolean(change.text.slice(start, end).trim());

@@ -66,6 +66,7 @@ if str(_REPO_ROOT) not in sys.path:
 import httpx  # noqa: E402
 from mcp.server.fastmcp import Context, FastMCP
 
+from ..delegations import DELEGATION_ADMISSION_HEADER
 from ..knowledge import capture
 from ..sessions.handoff import (
     HandoffPointers,
@@ -290,17 +291,17 @@ async def ask_agent(
     sid = _session_id()
     hdrs = _headers()
     if not (api and sid and hdrs):
-        return (
+        return _host.rejected(
             "Error: ask_agent server is misconfigured (env vars "
             "missing); cannot start a delegation."
         )
     if not (request or "").strip():
-        return "Error: `request` must be a non-empty description of the ask."
+        return _host.rejected("Error: `request` must be a non-empty description of the ask.")
 
     name = (name or "").strip() or None
     delegation_id = (delegation_id or "").strip() or None
     if (name is None) == (delegation_id is None):
-        return (
+        return _host.rejected(
             "Error: exactly one of `name` (fresh delegation) or "
             "`delegation_id` (continue prior) must be provided."
         )
@@ -318,7 +319,7 @@ async def ask_agent(
             # Pin the logical request before awaiting the loopback call.
             body["caller_request_id"] = capture(session, scope, prompt=request).reference.request_id
         except ValueError as error:
-            return f"Cannot delegate: {error}"
+            return _host.rejected(f"Cannot delegate: {error}")
 
     if delegation_id is not None:
         # Continuation mode — same child session, model resumes with
@@ -329,20 +330,26 @@ async def ask_agent(
         )
         try:
             async with httpx.AsyncClient(timeout=10.0) as http:
-                r = await http.post(url, json=body, headers=hdrs)
+                with _host.observe_write() as observe:
+                    r = observe(await http.post(url, json=body, headers=hdrs))
         except httpx.HTTPError as e:
             return (
                 f"Error: failed to reach Octopus to continue "
                 f"delegation {delegation_id}: {e}"
             )
-        if r.status_code == 404:
+        if r.status_code in (404, 409) and r.headers.get(DELEGATION_ADMISSION_HEADER) != "rejected":
             return (
+                f"Continuation of `{delegation_id}` is unconfirmed. Check the existing delegation before "
+                f"starting another round. {r.text[:300]}"
+            )
+        if r.status_code == 404:
+            return _host.rejected(
                 f"No delegation `{delegation_id}` for this session — "
                 f"maybe it's from a different parent. Pass `name` "
                 f"instead to start fresh."
             )
         if r.status_code == 409:
-            return (
+            return _host.rejected(
                 f"Cannot continue `{delegation_id}` right now: "
                 f"{r.text[:300]}. Pass `name` instead to start a "
                 f"fresh delegation."
@@ -371,13 +378,14 @@ async def ask_agent(
         body["files"] = files
     try:
         async with httpx.AsyncClient(timeout=10.0) as http:
-            r = await http.post(url, json=body, headers=hdrs)
+            with _host.observe_write() as observe:
+                r = observe(await http.post(url, json=body, headers=hdrs))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to start the delegation: {e}"
     if r.status_code == 404:
-        return f"No agent named {name!r}, and no parent session match."
+        return _host.rejected(f"No agent named {name!r}, and no parent session match.")
     if r.status_code == 409:
-        return f"Cannot delegate: {r.text[:300]}"
+        return _host.rejected(f"Cannot delegate: {r.text[:300]}")
     if r.status_code != 201:
         return (
             f"Error: Octopus rejected the delegation "
@@ -426,7 +434,8 @@ def cancel_agent_task(
     if work_id is not None:
         body["work_id"] = work_id
     try:
-        r = httpx.post(url, json=body, headers=hdrs, timeout=10.0)
+        with _host.observe_write() as observe:
+            r = observe(httpx.post(url, json=body, headers=hdrs, timeout=10.0))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to cancel {delegation_id}: {e}"
     if r.status_code == 404:
@@ -498,7 +507,8 @@ def answer_agent_question(
     if question_id is not None:
         body["question_id"] = question_id
     try:
-        r = httpx.post(url, json=body, headers=hdrs, timeout=10.0)
+        with _host.observe_write() as observe:
+            r = observe(httpx.post(url, json=body, headers=hdrs, timeout=10.0))
     except httpx.HTTPError as e:
         return f"Error: failed to reach Octopus to answer {delegation_id}: {e}"
     if r.status_code == 404:

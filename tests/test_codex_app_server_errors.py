@@ -87,7 +87,7 @@ async def test_native_retry_and_child_errors_are_diagnostics_even_if_root_later_
 @pytest.mark.parametrize("budget", [0, 2])
 async def test_native_idle_continuation_uses_the_configured_logical_budget(native_runtime, tmp_path, monkeypatch, budget):
     manager, database, session, mode, starts, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     monkeypatch.setattr(settings, "turn_idle_max_retries", budget)
     mode[0] = "control_output"
     receipt = await manager.start_message(session.id, "One execution")
@@ -98,11 +98,8 @@ async def test_native_idle_continuation_uses_the_configured_logical_budget(nativ
 
     await native_tests.wait_until(accepted)
     assert session._run.backend.active_turn is not None
-    # Apply the short budget to accepted execution, not process startup or
-    # initialization. Real content wakes the Owner after the budget changes.
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .2)
     inject(tmp_path, item(ROOT, "turn-1", "progress", "Accepted before idle"))
-    completion = await asyncio.wait_for(receipt.wait(), 4)
+    completion = await asyncio.wait_for(receipt.wait(), 5)
     assert completion.outcome.status == "failed" and completion.outcome.code == "turn_timeout"
     assert len(starts) == 1 + budget and completion.outcome.recovery["idle"] == budget
     assert len((tmp_path / "native-business.jsonl").read_text().splitlines()) == 1 + budget
@@ -113,7 +110,7 @@ async def test_native_idle_continuation_uses_the_configured_logical_budget(nativ
 async def test_repeated_native_errors_cannot_extend_idle_budget(native_runtime, tmp_path, monkeypatch, noise):
     manager, database, session, mode, starts, _ = native_runtime
     mode[0] = "control_output"
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
     monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     monkeypatch.setattr(settings, "turn_max_seconds", 3)
     receipt = await manager.start_message(session.id, "Keep the original idle deadline")
@@ -121,7 +118,6 @@ async def test_repeated_native_errors_cannot_extend_idle_budget(native_runtime, 
     inject(tmp_path, child_start())
     if noise == "ended_child_retry":
         inject(tmp_path, child_end())
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .2)
     error = {"message": "Still retrying without progress", "codexErrorInfo": "serverOverloaded"}
     if noise == "child_terminal":
         repeated = child_end()
@@ -131,7 +127,7 @@ async def test_repeated_native_errors_cannot_extend_idle_budget(native_runtime, 
         repeated = {"method": "error", "params": {"error": error, "willRetry": noise == "ended_child_retry",
             "threadId": ROOT if noise == "root_nonretry" else "child",
             "turnId": "turn-1" if noise == "root_nonretry" else "child-turn"}}
-    for _ in range(12):
+    for _ in range(18):
         inject(tmp_path, repeated)
         await asyncio.sleep(.04)
     assert not session._run.backend or not session._run.backend.question_admission_open

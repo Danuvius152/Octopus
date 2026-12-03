@@ -739,17 +739,19 @@ async def test_uncertain_steer_write_is_owned_saved_and_never_requeued(runtime, 
         prepare_resume=None, activity_observer=None,
     ))
     attempted = []
-    send = HarnessRun.send_input
+    write = HarnessRun.write_business_input
     initial = None
 
-    async def lose_frame_ack(backend, text, *, input_id=None):
+    async def lose_frame_ack(backend, scope, data, **kwargs):
+        text = json.loads(data)["message"]["content"]
         if text != "Do not send twice":
-            return await send(backend, text, input_id=input_id)
+            await write(backend, scope, data, **kwargs)
+            return
         stored = await db.get_client_submission(session.id, "live-steer")
         assert stored["execution_owner"] == initial.request_id
         assert stored["reason_code"] == "steer_delivery_unknown"
         attempted.append(text)
-        await send(backend, text, input_id=input_id)
+        await write(backend, scope, data, **kwargs)
         raise OSError("write acknowledgement lost")
 
     async def observe(event):
@@ -759,7 +761,7 @@ async def test_uncertain_steer_write_is_owned_saved_and_never_requeued(runtime, 
             if event.get("type") == "dispatch_state":
                 changed.set()
 
-    monkeypatch.setattr(HarnessRun, "send_input", lose_frame_ack)
+    monkeypatch.setattr(HarnessRun, "write_business_input", lose_frame_ack)
     manager.on_broadcast("uncertain-steer-observer", observe)
     try:
         initial = await manager.start_message(session.id, "Original task")

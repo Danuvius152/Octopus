@@ -7,12 +7,13 @@ publication tasks report their original results without mutating Session.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -40,19 +41,22 @@ from ..harness import (
 )
 from ..harness.model_settings import (
     ModelAdmission,
-    NativeModelDefaults,
-    effective_settings,
+    NativeModelEvidence,
     model_settings_for,
+    settings_with_sources,
 )
+from ..harness.native_output import missing_recorded_final_outputs
 from ..models import (
-    FinalAnswerRef,
     MessageContent,
     MessageRole,
     RuntimeMetadata,
+    ThinkingPreview,
     TurnRecovery,
 )
 from ..monitor import Event as _MonEvent
+from ..runtime_records import RuntimeRecord
 from ..service_health import ServiceUnavailable
+from ..session_operations import is_managed_terminal_return, source_submission_client_id
 from .base import (
     _BACKEND_RETIRE_TIMEOUT,
     _DELTA_FLUSH_SECONDS,
@@ -65,6 +69,7 @@ from .base import (
     _split_tool_list,
     logger,
 )
+from .events import prepare_stream_observation, unbound_answer_text
 from .observation import RequestObservation
 from .owner import RetainResultNotice, SessionOwner, SessionOwnerUnavailable
 from .owner_runtime import (
@@ -134,7 +139,17 @@ class TurnsMixin(SessionManagerBase):
         return self._session_dispatch_snapshot(self.sessions[session_id])
 
     def _session_dispatch_snapshot(self, session: Session) -> dict[str, Any]:
-        return {
+        return deepcopy(session._dispatch_projection if session._dispatch_projection is not None
+                        else self._project_dispatch(session))
+
+    def _project_dispatch(self, session: Session) -> dict[str, Any]:
+        inline_returns = {item.request_id for item in session._steer_queue
+                          if is_managed_terminal_return(item.source, item.delivery_id)}
+        waiting = sorted((
+            *session._pending_queue,
+            *(item for item in session._steer_queue if item.request_id in inline_returns),
+        ), key=lambda item: item.order)
+        snapshot = {
             "generation": self._dispatch_generation,
             "revision": session._dispatch_revision,
             "paused": session._dispatch_paused,
@@ -145,14 +160,31 @@ class TurnsMixin(SessionManagerBase):
             "items": [{
                 "request_id": item.request_id, "source": item.source, "operation": item.operation,
                 "summary": item.summary, "priority": item.priority,
-            } for item in session._pending_queue],
+                **({"reason_code": "managed_return_inline"} if item.request_id in inline_returns else
+                   {"reason_code": item.reason_code} if item.reason_code is not None else {}),
+            } for item in waiting],
         }
+        return snapshot
 
-    def _dispatch_event(self, session: Session) -> dict[str, Any]:
+    def _dispatch_event(
+        self, session: Session, *, observation: Literal["warning", "owner_failed"] | None = None,
+    ) -> dict[str, Any]:
+        # Observation changes revise the confirmed projection, even if an
+        # unfinished command was working on other dispatch fields.
+        snapshot = self._project_dispatch(session) if observation is None else self._session_dispatch_snapshot(session)
+        if observation == "owner_failed":
+            snapshot["paused"] = True
         session._dispatch_revision += 1
+        snapshot["revision"] = session._dispatch_revision
+        if (warning := session._run.idle_warning) is not None:
+            snapshot["idle_warning"] = warning.model_dump()
+        else:
+            snapshot.pop("idle_warning", None)
+        session._dispatch_projection = snapshot
         return {
             "type": "dispatch_state", "session_id": session.id,
-            "dispatch_state": self._session_dispatch_snapshot(session),
+            "dispatch_state": snapshot,
+            **({"_dispatch_observation": True} if observation is not None else {}),
         }
 
 
@@ -324,13 +356,16 @@ class TurnsMixin(SessionManagerBase):
             await asyncio.shield(task)
 
     def close_admission(self) -> None:
-        """Seal request admission synchronously before other owners stop."""
+        """Seal new session requests while original completions settle."""
         self._admission_closed = True
         for notification in tuple(self._notification_tasks):
             notification.cancel()
 
     async def drain_turns(self, timeout: float = 5.0) -> int:
         self.close_admission()
+        # The application shutdown writer takes over completion observers
+        # that still need the transaction lock.
+        self.completion_storage_admission.close()
         owners = tuple(self._session_owners.values())
         active = sum(owner.runtime.current is not None for owner in owners)
         async def close_original(owner: Any) -> None:
@@ -428,7 +463,7 @@ class TurnsMixin(SessionManagerBase):
             from ..submission_models import SubmissionConflict
             from .client_submissions import input_digest
 
-            identity = client_request_id or (f"{source}:{delivery_id}" if delivery_id else request_id)
+            identity = client_request_id or (source_submission_client_id(source, delivery_id) if delivery_id else request_id)
             if identity:
                 row = await database.get_client_submission(session.id, identity)
                 if row is not None:
@@ -546,7 +581,7 @@ class TurnsMixin(SessionManagerBase):
             _, context = resolved
             receipt = await self.start_message(
                 target.session_id, body.prompt, source=target.source, delivery_id=target.delivery_id,
-                work_id=target.work_id, knowledge_context=context,
+                work_id=target.work_id, knowledge_context=context, steerable=body.question_id is None,
                 question_session_id=body.question_session_id, question_id=body.question_id,
                 return_parent=target.owned.return_binding if target.owned else None,
             )
@@ -604,7 +639,13 @@ class TurnsMixin(SessionManagerBase):
                 return candidate.id, receipt
             finally:
                 if candidate.id not in self.sessions:
-                    await owner.close()
+                    if owner.failed:
+                        # The Agent operation still owns this possibly committed
+                        # target. Keep it registered through the failed Owner's
+                        # queue check, including retries after lock contention.
+                        await self._join_session_owner_commands(candidate, timeout=None)
+                    else:
+                        await owner.close()
 
         try:
             if relationship is not None:
@@ -660,6 +701,15 @@ class TurnsMixin(SessionManagerBase):
         else:
             async with asyncio.timeout(timeout):
                 await wait()
+
+    def active_request_retirement(self, session_id: str, request_id: str) -> asyncio.Future[None] | None:
+        """Return the original resource barrier while this exact request is still owned."""
+        session = self.sessions.get(session_id)
+        owner = self._session_owners.get(id(session)) if session is not None else None
+        current = owner.runtime.current if owner is not None else None
+        if current is not None and current.request.request_id == request_id:
+            return current.retired
+        return None
 
     def session_is_executing(self, session: Session) -> bool:
         owner = self._session_owners.get(id(session))
@@ -738,8 +788,11 @@ class TurnsMixin(SessionManagerBase):
                 return ReturnSkipped("The source has stopped new submission; observe its original receipt only")
             return ReturnBody(render_delivery_prompt(rec))
 
+        owned = decode_owned(rec.knowledge_context)
+        if owned is not None and rec._return_attempt_id is not None:
+            owned = replace(owned, return_binding=replace(owned.return_binding, attempt_id=rec._return_attempt_id))
         result = await self.admit_return(
-            ReturnTarget(rec.session_id, "bg", f"bg:{rec.id}", rec.work_id, decode_owned(rec.knowledge_context)),
+            ReturnTarget(rec.session_id, "bg", f"bg:{rec.id}", rec.work_id, owned),
             prepare=prepare,
         )
         if (isinstance(result, ReturnRefused) and result.reason in {"binding_unavailable", "admission_closed"}
@@ -806,8 +859,7 @@ class TurnsMixin(SessionManagerBase):
         inherit, so those shut it down and the next turn spawns fresh.
         """
         return (
-            attempt.backend.reusable
-            and attempt.backend.is_alive()
+            attempt.backend.can_reuse
             and attempt.result is not None
             and not attempt.failed
             and attempt.timeout is None
@@ -926,38 +978,32 @@ class TurnsMixin(SessionManagerBase):
         if event.type == "model_measurement":
             # The verified native adapter emits metadata only. Keep these
             # observations out of transcripts, activity signals and WS frames.
-            if session.backend == "codex" and session._run.backend is attempt.backend:
+            if session._run.backend is attempt.backend:
                 detail = dict(event.raw or {})
                 kind = detail.pop("kind", None)
                 completed = detail.pop("completed_at", None)
-                if kind in {"codex_response", "codex_turn_latency"} and isinstance(completed, (int, float)):
+                if isinstance(kind, str) and kind and isinstance(completed, (int, float)):
                     detail.update(attempt_id=attempt.attempt_id,
                                   request_id=session._run.settlement.request_id if session._run.settlement else None)
                     _monitor.record(_MonEvent(kind=kind, ts=completed, session_id=session.id,
-                                              agent_id=session.agent_id, backend="codex",
+                                              agent_id=session.agent_id, backend=session.backend,
                                               duration_ms=event.duration_ms, detail=detail))
             return []
         if event.type == "native_completion":
+            if event.answer_source is not None and event.answer_group is not None:
+                attempt.retired_answer_scope = event
             expected = event.raw or {}
             if not expected:
                 return []
             assert self.db is not None and session._run.settlement is not None
             assert event.runtime_metadata is not None
             rows = await self.db.load_committed_request_messages(session.id, session._run.settlement.request_id)
-            root = event.runtime_metadata["native"]
-            references = set(attempt.final_answer.message_seqs if attempt.final_answer else [])
-            recorded = {}
-            for row in rows:
-                metadata = row.get("runtime_metadata") or {}
-                native = metadata.get("native") or {}
-                if (row["seq"] in references and metadata.get("attempt_id") == attempt.attempt_id
-                        and native.get("thread_id") == root["thread_id"] and native.get("turn_id") == root["turn_id"]
-                        and native.get("phase") == "final_answer" and isinstance(row.get("content"), str)):
-                    recorded[native.get("item_id")] = hashlib.sha256(row["content"].encode()).hexdigest()
-            missing = [identifier for identifier, digest in expected.items() if recorded.get(identifier) != digest]
+            references = set(attempt.answer_rows)
+            missing = missing_recorded_final_outputs(attempt.backend.profile.backend, rows,
+                references=references, attempt_id=attempt.attempt_id, root=event.runtime_metadata["native"], expected=expected)
             if missing:
                 gap_detail = f"Completed final answers declared by the native summary were not saved with their original references: {missing}"
-                attempt.backend._note_protocol_issue("native_final_missing", gap_detail)
+                attempt.backend.note_protocol_issue("native_final_missing", gap_detail)
                 return [await self._recovery_frame(session, code="native_final_missing", phase="diagnostic", message=gap_detail)]
             return []
         if event.type == "collection_error":
@@ -967,7 +1013,8 @@ class TurnsMixin(SessionManagerBase):
                 session, code=event.error_code or "native_collection_incomplete", phase="diagnostic",
                 message=event.content or "Native records could not be collected", source=event,
             )]
-        if event.type == "subagent" and session._run.backend is not attempt.backend and not (event.runtime_metadata or {}).get("native"):
+        if (event.type == "subagent" and session._run.backend is not attempt.backend
+                and not (event.runtime_metadata or {}).get("native") and not attempt.backend.captures_retirement_output):
             return []
         if event.type == "context_observation":
             await self._accept_context(session, attempt, event)
@@ -976,16 +1023,30 @@ class TurnsMixin(SessionManagerBase):
             # These observations characterize the current native execution.
             # Saving Octopus model overrides remains a configuration operation.
             return []
+        if event.type == "command_observations_closed":
+            closed_frames: list[dict[str, Any]] = []
+            if event.content:
+                for closure in attempt.acp_commands.close(event.content):
+                    closed_frames.extend(await self._handle_stream_event(session, attempt, closure))
+            return closed_frames
         from ..harness.tool_identity import ToolIdentityTracker
         tracker = getattr(attempt.backend, "_tool_identity_tracker", None)
         if tracker is None:
             tracker = ToolIdentityTracker()
             attempt.backend._tool_identity_tracker = tracker
-        tracker.normalize(event, session._run.settlement.request_id if session._run.settlement else "untracked",
-                          attempt.attempt_id)
-        native = (event.runtime_metadata or {}).get("native")
-        if native and attempt.final_answer is None:
-            attempt.final_answer = FinalAnswerRef(thread_id=native["root_thread_id"], turn_id=native["root_turn_id"])
+        request_id = session._run.settlement.request_id if session._run.settlement else None
+        tracker.normalize(event, request_id or "untracked", attempt.attempt_id)
+        if not prepare_stream_observation(event, request_id, attempt.attempt_id):
+            return []
+        if event.type in {"text", "text_delta"} and event.answer_source is not None:
+            assert session._run.settlement is not None
+            purpose: Literal["final_answer", "progress"] | None = None
+            if event.type == "text":
+                purpose = "final_answer" if event.text_purpose == "root_final" else "progress"
+            record = RuntimeRecord(version=1, source=event.answer_source, text_purpose=purpose)
+            event.runtime_metadata = RuntimeMetadata(
+                request_id=session._run.settlement.request_id, attempt_id=attempt.attempt_id, record=record,
+            ).model_dump()
         if event.type == "text_delta":
             flushed = self._coalesce_delta(session, attempt, event)
             return [flushed] if flushed is not None else []
@@ -998,6 +1059,8 @@ class TurnsMixin(SessionManagerBase):
         if flushed is not None:
             attempt.delta_last_flush = time.monotonic()
             frames.append(flushed)
+        if unbound_answer_text(event, source_required=attempt.backend.profile.requires_native_answer_source):
+            return frames
 
         # session_started arrives on the CLI's init event, before any tool
         # work. Persist the resume id immediately so the recovery path can use
@@ -1034,7 +1097,7 @@ class TurnsMixin(SessionManagerBase):
         if event.type == "error":
             # Native notifications (including internal retries and children)
             # are diagnostics. Only the bound root terminal selects failure.
-            if not native:
+            if not (event.runtime_metadata or {}).get("native"):
                 self._capture_error_text(attempt, event)
             frames.append(await self._recovery_frame(
                 session, code=event.error_code or "backend_diagnostic", phase="diagnostic",
@@ -1052,8 +1115,7 @@ class TurnsMixin(SessionManagerBase):
         msg_content = self._event_to_message_content(event)
         msg_seq: int | None = None
         if msg_content is not None:
-            source = (event.runtime_metadata or {}).get("native")
-            if event.type == "text" and (not source or source["thread_id"] == source["root_thread_id"]):
+            if event.type == "text" and event.text_purpose != "child":
                 msg_content.tool_input = {**(msg_content.tool_input or {}), "attempt_context": {
                     "request_id": session._run.settlement.request_id if session._run.settlement else "untracked",
                     "attempt_id": attempt.attempt_id,
@@ -1068,13 +1130,20 @@ class TurnsMixin(SessionManagerBase):
                     "interaction_policy": pending_question.interaction_policy, "wait_mode": pending_question.wait_mode,
                 }
             msg_seq = await self._persist_message(session, msg_content)
-            if (event.type == "text" and msg_seq is not None and source
-                    and source["thread_id"] == source["root_thread_id"]
-                    and source["turn_id"] == source["root_turn_id"] and source.get("phase") == "final_answer"):
-                assert attempt.final_answer is not None
-                attempt.final_answer.message_seqs.append(msg_seq)
+            if (msg_seq is not None and event.answer_group is not None
+                    and msg_content.runtime_metadata and msg_content.runtime_metadata.record):
+                attempt.answer_rows[msg_seq] = event.answer_group, msg_content.runtime_metadata
         # Translate into the WS message shape the front-end expects.
         ws_event = self._event_to_ws_message(session.id, event)
+        work = event.observation_work.card_id if event.observation_work is not None else None
+        if ws_event is not None and event.type == "thinking_delta":
+            session._run.thinking_previews[work] = ThinkingPreview.model_validate(ws_event)
+        if event.type == "thinking" and msg_seq is not None:
+            preview = session._run.thinking_previews.get(work)
+            if preview is not None and preview.runtime_metadata.attempt_id == attempt.attempt_id and (
+                (event.tool_input or {}).get("thinking_block_id") == preview.tool_input.thinking_block_id
+            ):
+                session._run.thinking_previews.pop(work, None)
         if ws_event is not None and pending_question is not None:
             ws_event.update(
                 deadline=pending_question.deadline,
@@ -1087,6 +1156,9 @@ class TurnsMixin(SessionManagerBase):
             self._tag_persisted(ws_event, msg_seq, msg_content)
         if ws_event is not None:
             frames.append(ws_event)
+        if msg_content is not None and msg_seq is not None:
+            for observation in attempt.acp_commands.committed(msg_content, msg_seq):
+                frames.extend(await self._handle_stream_event(session, attempt, observation))
         return frames
 
     # ------------------------------------------------------------------ #
@@ -1117,8 +1189,6 @@ class TurnsMixin(SessionManagerBase):
         if attempt.timeout is None:
             return None
         reason, limit = attempt.timeout
-        if attempt.overall_expired_at_end(turn.settlement, observed_at=time.monotonic()):
-            reason, limit = "overall", turn.settlement.overall_limit
         maximum = max(0, settings.turn_idle_max_retries)
         recovery = turn.settlement.recovery
         next_prompt = self._recovery_prompt(turn, attempt, idle=True)
@@ -1126,6 +1196,7 @@ class TurnsMixin(SessionManagerBase):
             reason == "idle"
             and recovery["idle"] < maximum
             and next_prompt is not None
+            and not turn.settlement.overall_expired_at(time.monotonic())
         ):
             recovery["idle"] += 1
             return _Decision.again(
@@ -1153,7 +1224,7 @@ class TurnsMixin(SessionManagerBase):
         if turn.operation == "compact":
             return None
         native = getattr(getattr(attempt.backend, "profile", None), "native_input_transport", None)
-        if native == "antigravity-acp" and (attempt.backend.input_may_have_run
+        if turn.harness.profile.retry_unwritten_transient_only and (attempt.backend.input_may_have_run
                 or attempt.failure_code not in turn.harness.profile.transient_error_codes):
             return None
         if native and (attempt.preparation_failed or attempt.backend.native_terminal_status == "failed"):
@@ -1352,15 +1423,6 @@ class TurnsMixin(SessionManagerBase):
                  if attempt.result is not None and not attempt.result.is_error else
                  "Backend protocol ownership could not be established; execution stopped.")
                 + (f" {detail}" if detail else "")})
-        ended_at = attempt.admission_closed_at
-        if attempt.timeout is None and attempt.overall_expired_at_end(turn.settlement, observed_at=time.monotonic()):
-            attempt.watchdog["tripped"] = ("overall", turn.settlement.overall_limit)
-            if session._run.backend is attempt.backend:
-                self._session_owners[id(session)].runtime.retire(attempt.backend, "parent_timeout")
-        elif (ended_at is not None and attempt.timeout is None and settings.turn_idle_timeout_seconds > 0
-              and not attempt.watchdog.get("waiting_questions")
-              and ended_at - attempt.watchdog["last"] >= settings.turn_idle_timeout_seconds):
-            attempt.watchdog["tripped"] = ("idle", settings.turn_idle_timeout_seconds)
         if (session.fork_needs_replay and getattr(attempt.backend, "input_may_have_run", True)
                 and (attempt.failed or attempt.timeout is not None)):
             return auth or _Decision.stop({"code": "replay_installation_unknown", "message":
@@ -1396,7 +1458,7 @@ class TurnsMixin(SessionManagerBase):
                 if decision is not None:
                     return decision
                 return _Decision.stop({"code": "preparation_failed", **({"message": safe_diagnostic(blob)}
-                    if attempt.backend.profile.native_input_transport == "antigravity-acp" and blob else {})})
+                    if attempt.backend.profile.report_preparation_detail and blob else {})})
             decision = await self._stale_session_decision(session, turn, attempt, blob)
             if decision is not None:
                 return decision
@@ -1479,27 +1541,18 @@ class TurnsMixin(SessionManagerBase):
         to (`get_harness(session.backend).create_run(config)`) renders it the
         way its profile dictates — no backend-kind branching here."""
         system_prompt: str | None = None
-        model: str | None = None
-        reasoning_effort: str | None = None
-        service_tier: str | None = None
         mcp_servers: list[str] | None = None
         tool_allow: list[str] | None = None
         tool_deny: list[str] | None = None
         if agent:
             system_prompt = agent.get("system_prompt") or None
-            model = agent.get("model") or None
-            reasoning_effort = agent.get("reasoning_effort") or None
-            service_tier = agent.get("service_tier") or None
             servers = agent.get("mcp_servers")
             mcp_servers = list(servers) if servers is not None else None
             tool_allow = _split_tool_list(agent.get("tool_allow"))
             tool_deny = _split_tool_list(agent.get("tool_deny"))
         # `/model` — a per-session override, applied after the agent's so it
         # wins. Both unset means the backend picks, which is the default.
-        effective = effective_settings(session, agent)
-        model = effective["model"]
-        reasoning_effort = effective["reasoning_effort"]
-        service_tier = effective["service_tier"]
+        effective, sources = settings_with_sources(session, agent)
 
         # Per-agent native memory (docs/implemented/memory.md): derive the agent's
         # canonical memory dir. Managed preparation provisions it outside the
@@ -1537,25 +1590,25 @@ class TurnsMixin(SessionManagerBase):
 
         database, user_id = self.db, session.user_id
         credential_id, backend = effective["credential_id"], session.backend
+        binds_directory = get_harness(backend).profile.binds_working_directory
 
         async def authorize_spawn() -> None:
             assert database is not None, "Execution requires its admitted input database"
             await database.require_run_authority(user_id, credential_id, backend)
             current = self.sessions.get(session.id, session)
-            require_rewind_worktree(session.working_dir, current.fork_metadata)
+            if not binds_directory:
+                require_rewind_worktree(session.working_dir, current.fork_metadata)
 
         async def discover_native_defaults(
-            directory: os.stat_result, require_live: ModelAdmission, timeout: float,
-        ) -> NativeModelDefaults | None:
+            working_dir: str, directory: os.stat_result, require_live: ModelAdmission, timeout: float,
+        ) -> NativeModelEvidence | None:
             assert database is not None
             catalog = await model_settings_for(
-                database, backend, credential_id, user_id, working_dir=session.working_dir,
+                database, backend, credential_id, user_id, working_dir=working_dir,
                 model="", native_defaults_only=True,
                 expected_cwd=directory, require_live=require_live, timeout=timeout,
             )
-            if catalog.default_model:
-                return NativeModelDefaults(catalog.default_model, catalog.default_reasoning_effort)
-            return None
+            return catalog.native_evidence
 
         return RunConfig(
             session_id=session.id,
@@ -1566,9 +1619,10 @@ class TurnsMixin(SessionManagerBase):
             work_id=session._run.work_id,
             system_prompt=system_prompt,
             turn_instructions=knowledge_instructions,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            service_tier=service_tier,
+            model=effective["model"],
+            reasoning_effort=effective["reasoning_effort"],
+            service_tier=effective["service_tier"],
+            setting_sources=sources,
             mcp_servers=mcp_servers,
             tool_allow=tool_allow,
             tool_deny=tool_deny,

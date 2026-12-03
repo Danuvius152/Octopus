@@ -11,14 +11,20 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from ..context_models import ContextObservation
 from ..credential_use import CredentialUse
+from ..runtime_records import NativeWorkObservation, NativeWorkRef, RecordSource
 
 # Bound both retained object overhead and serialized output payload.
 EVENT_BUFFER_COUNT = 256
 EVENT_BUFFER_BYTES = 1024 * 1024
+WORK_OBSERVATION_LIMIT = 32
+# Four bounded original identities, the raw state and two copies of the
+# stop reason can coexist in a normalized work event under ASCII escaping.
+WORK_STATE_EVENT_BYTES = 96 * 1024
+ObservationQueueBudget = Literal["work_anchor", "work_state", "work_detail", "coverage"]
 
 
 @dataclass(frozen=True)
@@ -35,6 +41,33 @@ class NativeQuestionRef:
     item_id: str
     question_ids: tuple[str, ...]
     blocking: bool
+
+
+@dataclass(frozen=True)
+class AcpFormQuestionRef:
+    """The original server RPC and its captured execution."""
+
+    question_id: str
+    connection_generation: str
+    server_request_id: str | int
+    request_id: str
+    attempt_id: str
+    blocking: Literal[True] = True
+
+
+QuestionRef = NativeQuestionRef | AcpFormQuestionRef
+
+
+@dataclass(frozen=True)
+class QuestionCleanupTarget:
+    """The driver's correlation of a local question with one root tool item."""
+
+    thread_id: str
+    turn_id: str
+    item_id: str
+    type: str
+    server: str
+    tool: str
 
 
 class HarnessPreparationError(RuntimeError):
@@ -126,6 +159,9 @@ class SubagentUpdate:
                     "steps": self.steps or ([self.description] if self.description else []),
                 }
             )
+        record = (self.runtime_metadata or {}).get("record") or {}
+        observation = record.get("observation")
+        presentation = (observation or {}).get("presentation") or {}
         return SubagentUpdate(
             task_id=self.task_id or older.task_id,
             tool_use_id=self.tool_use_id or older.tool_use_id,
@@ -136,9 +172,9 @@ class SubagentUpdate:
             parent_thread_id=self.parent_thread_id or older.parent_thread_id,
             runtime_metadata=self.runtime_metadata or older.runtime_metadata,
             status=self.status or older.status,
-            stop_reason=self.stop_reason or older.stop_reason,
-            name=self.name or older.name,
-            description=self.description or older.description,
+            stop_reason=observation.get("stop_reason") if observation is not None else self.stop_reason or older.stop_reason,
+            name=presentation.get("name", self.name or older.name),
+            description=presentation.get("description", self.description or older.description),
             prompt=self.prompt or older.prompt,
             summary=self.summary or older.summary,
             tokens=self.tokens if self.tokens is not None else older.tokens,
@@ -170,6 +206,24 @@ def _extend_steps(steps: list[str], description: str) -> list[str]:
     return [*steps, description][-MAX_SUBAGENT_STEPS:]
 
 
+@dataclass(frozen=True)
+class SupplementalChildObservation:
+    child_key: str
+    relation: Literal["opened", "continued", "finished", "interrupted", "message"]
+    completion_key: str | None = None
+
+
+@dataclass(frozen=True)
+class ChildToolCall:
+    """One decoded child tool frame shared by the events it produces."""
+
+    key: str
+    name: str
+    targets: tuple[str, ...]
+    completed: bool
+    state_targets: tuple[str, ...] = ()
+
+
 @dataclass
 class HarnessEvent:
     """Normalized event emitted by any harness run.
@@ -190,8 +244,35 @@ class HarnessEvent:
     tool_name: str | None = None
     tool_input: dict[str, Any] | None = None
     tool_use_id: str | None = None
+    tool_call_id: str | None = field(default=None, kw_only=True)
+    observation_source: RecordSource | None = field(default=None, kw_only=True, repr=False)
+    observation_work: NativeWorkRef | None = field(default=None, kw_only=True, repr=False)
+    work_observation: NativeWorkObservation | None = field(default=None, kw_only=True, repr=False)
+    # The driver bounds optional work details before handing them off.
+    # Card anchors and state changes use their own reliable reserve.
+    observation_budget: ObservationQueueBudget | None = field(default=None, kw_only=True, repr=False)
+    tool_patch: dict[str, Any] | None = field(default=None, kw_only=True)
+    host_tool_key: tuple[str, str, str, str, str | None] | None = field(default=None, kw_only=True)
+    child_tool: ChildToolCall | None = field(default=None, kw_only=True)
+    opens_child: bool = field(default=False, kw_only=True)
+    opened_children: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
+    # A result lists the targets of its accompanying child observations.
+    observed_children: tuple[str, ...] = field(default=(), kw_only=True)
+    continued_children: tuple[str, ...] = field(default=(), kw_only=True)
+    observes_child: bool = field(default=False, kw_only=True)
+    subagent_status_observed: bool = field(default=True, kw_only=True)
+    continues_child: bool = field(default=False, kw_only=True)
+    supplemental_child: SupplementalChildObservation | None = field(default=None, kw_only=True)
     runtime_metadata: dict[str, Any] | None = None
-    native_question: NativeQuestionRef | None = None
+    # Runtime-only classification of a completed text block. Drivers that
+    # distinguish child output and final answers set it before publication.
+    text_purpose: Literal["root_final", "child"] | None = field(default=None, kw_only=True)
+    # Text and terminal facts share a driver-owned group only when the driver
+    # can prove which already observed root text belongs to the reply.
+    answer_source: RecordSource | None = field(default=None, kw_only=True, repr=False)
+    answer_group: int | None = field(default=None, kw_only=True, repr=False)
+    native_stop_reason: str | None = field(default=None, kw_only=True, repr=False)
+    native_question: QuestionRef | None = None
     identity_checked: bool = field(default=False, repr=False)
     is_error: bool = False
     error_code: str | None = None
@@ -201,6 +282,7 @@ class HarnessEvent:
     num_turns: int | None = None
     # Set only on `subagent` events.
     subagent: SubagentUpdate | None = None
+    child_identity: str | None = field(default=None, kw_only=True)
     raw: dict[str, Any] | None = field(default=None, repr=False)
     # Provider error payload, interpreted by the driver and retained as a
     # diagnostic even when the business outcome was selected before it arrived.

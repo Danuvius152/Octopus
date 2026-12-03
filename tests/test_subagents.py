@@ -28,6 +28,7 @@ from server.harness.claude_code import (
 )
 from server.harness.codex import CodexEventParser
 from server.harness.profile import TurnContext
+from server.harness.tool_identity import ToolIdentityTracker
 from tests import test_question_lifecycle as question_tests
 from tests.harness_profiles import process_profile
 
@@ -54,11 +55,12 @@ def _ctx(**over) -> TurnContext:
     return TurnContext(**base)
 
 
-def _subagent_events(parser, objs) -> list[SubagentUpdate]:
+def _subagent_events(parser, objs, *, tracker: ToolIdentityTracker | None = None) -> list[SubagentUpdate]:
     out: list[SubagentUpdate] = []
     for obj in objs:
         out += [
-            e.subagent for e in parser.parse(obj).events if e.type == "subagent"
+            e.subagent for e in parser.parse(obj).events
+            if (tracker is None or tracker.normalize(e, "request", "attempt")) and e.subagent is not None
         ]
     return out
 
@@ -279,12 +281,14 @@ CODEX_RUN = [
 
 def test_codex_collab_calls_track_one_sub_agent_across_items():
     parser = CodexEventParser()
-    updates = _subagent_events(parser, CODEX_RUN)
+    updates = _subagent_events(parser, CODEX_RUN, tracker=ToolIdentityTracker())
 
     # `spawn_agent` and `wait` are separate tool calls describing the SAME
     # sub-agent, so they retain one exact child identity and spawning call.
     assert {u.task_id for u in updates} == {"01a0ad62-b228-74d1-a2c3-1328858cca57"}
     assert {u.tool_use_id for u in updates} == {"item_0"}
+    assert {u.tool_call_id for u in updates} == {updates[0].tool_call_id}
+    assert updates[0].tool_call_id is not None
     assert [u.status for u in updates] == [
         "running",
         "completed",
@@ -308,34 +312,24 @@ def test_codex_collab_calls_are_also_real_tool_calls():
 
 def test_codex_late_child_result_keeps_original_spawn_after_many_agents():
     parser = CodexEventParser()
+    frames = []
     for i in range(200):
-        parser.parse(
-            {
-                "type": "item.completed",
-                "item": {
-                    "id": f"item_{i}",
-                    "type": "collab_tool_call",
-                    "tool": "spawn_agent",
-                    "receiver_thread_ids": [f"thread-{i}"],
-                    "agents_states": {},
-                },
-            }
-        )
-    updates = _subagent_events(parser, [{
-        "type": "item.completed",
-        "item": {
-            "id": "item_200",
-            "type": "collab_tool_call",
-            "tool": "wait",
-            "receiver_thread_ids": ["thread-0"],
-            "agents_states": {"thread-0": {"status": "completed", "message": "late result"}},
-        },
-    }])
-    assert len(updates) == 1
-    assert updates[0].task_id == "thread-0"
-    assert updates[0].tool_use_id == "item_0"
-    assert updates[0].status == "completed"
-    assert updates[0].summary == "late result"
+        spawn = {"id": f"item_{i}", "type": "collab_tool_call", "tool": "spawn_agent"}
+        frames.extend([
+            {"type": "item.started", "item": spawn},
+            {"type": "item.completed", "item": {**spawn, "status": "completed", "receiver_thread_ids": [f"thread-{i}"]}},
+        ])
+    wait = {"id": "item_200", "type": "collab_tool_call", "tool": "wait", "receiver_thread_ids": ["thread-0"]}
+    frames.extend([
+        {"type": "item.started", "item": wait},
+        {"type": "item.completed", "item": {**wait, "status": "completed",
+            "agents_states": {"thread-0": {"status": "completed", "message": "late result"}}}},
+    ])
+    updates = _subagent_events(parser, frames, tracker=ToolIdentityTracker())
+    original, *_, late = updates
+    assert len({update.task_id for update in updates}) == 200
+    assert (late.task_id, late.tool_use_id, late.status, late.summary) == ("thread-0", "item_0", "completed", "late result")
+    assert late.tool_call_id is not None and late.tool_call_id == original.tool_call_id
 
 
 # ------------------------------------------------------- session bookkeeping

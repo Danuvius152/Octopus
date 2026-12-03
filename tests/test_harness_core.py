@@ -64,11 +64,10 @@ def _stream_profile(
         tools_prompt="TOOLS",
         credential_style="env_secret",
         premature_exit_recovery=False,
-        new_driver=new_driver,
+        new_driver=lambda runtime: new_driver(runtime, _RawParser()),
         can_steer=True,
         reusable=True,
         build_turn_argv=build_turn_argv,
-        new_event_parser=_RawParser,
         oneshot=OneshotAdapter.strict(lambda ctx: ([sys.executable], {}), lambda s: s),
     )
 

@@ -170,8 +170,8 @@ from dataclasses import replace
 from pathlib import Path
 from server.config import settings
 from server.harness import get_harness
-from server.harness.driver import ArgvDriver
 from server.harness.claude_code import ClaudeDriver
+from server.harness.codex import CodexEventParser
 from server.main import app
 import uvicorn
 
@@ -185,7 +185,8 @@ model.write_text("import json,os,sys\\nfrom pathlib import Path\\n"
                  "sys.stdin.read()\\n")
 harness=get_harness('codex')
 harness.profile=replace(harness.profile,binary=sys.executable,prepare_resume=None,activity_observer=None,
-    new_driver=ClaudeDriver, can_steer=True, reusable=True, native_input_transport=None,
+    new_driver=lambda runtime: ClaudeDriver(runtime,CodexEventParser()),
+    can_steer=True, reusable=True, native_input_transport=None,
     build_turn_argv=lambda context: ([sys.executable,'-u',str(model)],{'cwd':str(root)}))
 spawn=asyncio.create_subprocess_exec
 async def interrupted_spawn(*args,**kwargs):

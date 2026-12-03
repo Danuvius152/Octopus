@@ -769,9 +769,13 @@ async def test_ancestor_walk_reads_only_original_chain(
         await db.conn.set_trace_callback(None)
     assert record.state == "running"
     assert record.parent_session_id == caller.id
-    ancestor_reads = [
+    ancestry_queries = [
         sql for sql in statements if sql.startswith("SELECT") and " FROM sessions" in sql and "parent_session_id" in sql
     ]
+    admission_reads = [sql for sql in ancestry_queries
+                       if sql.startswith("SELECT delegation_state,parent_session_id,user_id FROM sessions")]
+    assert len(admission_reads) == 1 and f"id='{record.delegation_id}'" in admission_reads[0]
+    ancestor_reads = [sql for sql in ancestry_queries if sql not in admission_reads]
     assert len(ancestor_reads) == (2 if archived else 0), ancestor_reads
     if archived:
         assert all(sql.startswith(projection + " WHERE ") for sql in ancestor_reads)

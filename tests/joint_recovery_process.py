@@ -89,8 +89,8 @@ async def main(configuration, phase):
         agent = await db.get_system_agent(user["id"])
         await db.save_session("legacy", "Ordinary completed delegation", settings.default_working_dir,
                               "2026-10-20", agent_id=agent["id"], user_id=user["id"], origin="delegation", backend="codex")
-        await db.append_message("legacy", 0, "assistant", "result",
-                                json.dumps({"request_id": "exact", "status": "succeeded"}), terminal_request_id="exact")
+        await db.append_message("legacy", 0, "system", "result",
+                                {"kind": "outcome", "request_id": "exact", "status": "success"}, terminal_request_id="exact")
         memory = Path(settings.users_root) / user["id"] / "agents" / agent["id"] / "memory"
         memory.mkdir(parents=True, exist_ok=True)
         (memory / "MEMORY.md").write_text("Retain the original account memory.\n")

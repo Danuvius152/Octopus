@@ -1,0 +1,391 @@
+{
+  "empty": {
+    "event": {
+      "attempt_id": "agy-attempt",
+      "body_state": "inline",
+      "claude_session_id": "00000000-0000-4000-8000-000000000001",
+      "code": null,
+      "content": {
+        "code": null,
+        "compact": null,
+        "final_answer": {
+          "attempt_id": "agy-attempt",
+          "message_seqs": [],
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "kind": "outcome",
+        "message": null,
+        "native_status": "completed",
+        "native_stop_reason": "end_turn",
+        "operation": "message",
+        "provider_code": null,
+        "recording_integrity": "complete",
+        "recording_issues": {},
+        "recording_locations": [],
+        "recovery": {
+          "idle": 0,
+          "premature_exit": 0,
+          "stale_session": 0,
+          "transient": 0
+        },
+        "request_id": "agy-request",
+        "status": "success"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": false,
+      "message": null,
+      "request_id": "agy-request",
+      "runtime_metadata": {
+        "attempt_id": "agy-attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "request_id": "agy-request",
+        "tool_call_id": null
+      },
+      "seq": 5,
+      "session_id": "agy-session",
+      "terminal": true,
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "agy-attempt",
+          "request_id": "agy-request"
+        }
+      },
+      "turns": null,
+      "type": "result",
+      "work_id": null
+    },
+    "message": {
+      "attachments": [],
+      "body_state": "inline",
+      "content": {
+        "code": null,
+        "compact": null,
+        "final_answer": {
+          "attempt_id": "agy-attempt",
+          "message_seqs": [],
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "kind": "outcome",
+        "message": null,
+        "native_status": "completed",
+        "native_stop_reason": "end_turn",
+        "operation": "message",
+        "provider_code": null,
+        "recording_integrity": "complete",
+        "recording_issues": {},
+        "recording_locations": [],
+        "recovery": {
+          "idle": 0,
+          "premature_exit": 0,
+          "stale_session": 0,
+          "transient": 0
+        },
+        "request_id": "agy-request",
+        "status": "success"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": false,
+      "role": "system",
+      "runtime_metadata": {
+        "attempt_id": "agy-attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "request_id": "agy-request",
+        "tool_call_id": null
+      },
+      "seq": 5,
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "agy-attempt",
+          "request_id": "agy-request"
+        }
+      },
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "result"
+    },
+    "next_message_seq": 6
+  },
+  "refusal": {
+    "event": {
+      "attempt_id": "agy-attempt",
+      "body_state": "inline",
+      "claude_session_id": "00000000-0000-4000-8000-000000000001",
+      "code": null,
+      "content": {
+        "code": null,
+        "compact": null,
+        "final_answer": null,
+        "kind": "outcome",
+        "message": "Antigravity prompt ended: refusal",
+        "native_status": "failed",
+        "native_stop_reason": "refusal",
+        "operation": "message",
+        "provider_code": null,
+        "recording_integrity": "complete",
+        "recording_issues": {},
+        "recording_locations": [],
+        "recovery": {
+          "idle": 0,
+          "premature_exit": 0,
+          "stale_session": 0,
+          "transient": 0
+        },
+        "request_id": "agy-request",
+        "status": "failed"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": true,
+      "message": "Antigravity prompt ended: refusal",
+      "request_id": "agy-request",
+      "runtime_metadata": {
+        "attempt_id": "agy-attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "request_id": "agy-request",
+        "tool_call_id": null
+      },
+      "seq": 2,
+      "session_id": "agy-session",
+      "terminal": true,
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "agy-attempt",
+          "request_id": "agy-request"
+        }
+      },
+      "turns": null,
+      "type": "result",
+      "work_id": null
+    },
+    "message": {
+      "attachments": [],
+      "body_state": "inline",
+      "content": {
+        "code": null,
+        "compact": null,
+        "final_answer": null,
+        "kind": "outcome",
+        "message": "Antigravity prompt ended: refusal",
+        "native_status": "failed",
+        "native_stop_reason": "refusal",
+        "operation": "message",
+        "provider_code": null,
+        "recording_integrity": "complete",
+        "recording_issues": {},
+        "recording_locations": [],
+        "recovery": {
+          "idle": 0,
+          "premature_exit": 0,
+          "stale_session": 0,
+          "transient": 0
+        },
+        "request_id": "agy-request",
+        "status": "failed"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": true,
+      "role": "system",
+      "runtime_metadata": {
+        "attempt_id": "agy-attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "request_id": "agy-request",
+        "tool_call_id": null
+      },
+      "seq": 2,
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "agy-attempt",
+          "request_id": "agy-request"
+        }
+      },
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "result"
+    },
+    "next_message_seq": 3
+  },
+  "unproven": {
+    "event": {
+      "attempt_id": "agy-attempt",
+      "body_state": "inline",
+      "claude_session_id": "00000000-0000-4000-8000-000000000001",
+      "code": null,
+      "content": {
+        "code": null,
+        "compact": null,
+        "final_answer": null,
+        "kind": "outcome",
+        "message": null,
+        "native_status": "completed",
+        "native_stop_reason": "end_turn",
+        "operation": "message",
+        "provider_code": null,
+        "recording_integrity": "complete",
+        "recording_issues": {},
+        "recording_locations": [],
+        "recovery": {
+          "idle": 0,
+          "premature_exit": 0,
+          "stale_session": 0,
+          "transient": 0
+        },
+        "request_id": "agy-request",
+        "status": "success"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": false,
+      "message": null,
+      "request_id": "agy-request",
+      "runtime_metadata": {
+        "attempt_id": "agy-attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "request_id": "agy-request",
+        "tool_call_id": null
+      },
+      "seq": 5,
+      "session_id": "agy-session",
+      "terminal": true,
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "agy-attempt",
+          "request_id": "agy-request"
+        }
+      },
+      "turns": null,
+      "type": "result",
+      "work_id": null
+    },
+    "message": {
+      "attachments": [],
+      "body_state": "inline",
+      "content": {
+        "code": null,
+        "compact": null,
+        "final_answer": null,
+        "kind": "outcome",
+        "message": null,
+        "native_status": "completed",
+        "native_stop_reason": "end_turn",
+        "operation": "message",
+        "provider_code": null,
+        "recording_integrity": "complete",
+        "recording_issues": {},
+        "recording_locations": [],
+        "recovery": {
+          "idle": 0,
+          "premature_exit": 0,
+          "stale_session": 0,
+          "transient": 0
+        },
+        "request_id": "agy-request",
+        "status": "success"
+      },
+      "cost": null,
+      "detail_ref": null,
+      "identity_unavailable": false,
+      "is_error": false,
+      "role": "system",
+      "runtime_metadata": {
+        "attempt_id": "agy-attempt",
+        "native": null,
+        "receipt": null,
+        "record": {
+          "source": {
+            "input_group_id": "agy-group",
+            "kind": "acp",
+            "root_session_id": "00000000-0000-4000-8000-000000000001",
+            "session_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "version": 1
+        },
+        "request_id": "agy-request",
+        "tool_call_id": null
+      },
+      "seq": 5,
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "tool_input": {
+        "attempt_context": {
+          "attempt_id": "agy-attempt",
+          "request_id": "agy-request"
+        }
+      },
+      "tool_name": null,
+      "tool_use_id": null,
+      "type": "result"
+    },
+    "next_message_seq": 6
+  }
+}

@@ -8,11 +8,13 @@ changed.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .applications import require_application_writable
 from .base import DatabaseBase
 from .projection import RecordProjection
+from .transaction import OptionalReadBudgetExceeded, Transaction
 
 _SUMMARY = RecordProjection(
     "id", "session_id", "status", "exit_code", "truncated", "started_at", "completed_at",
@@ -21,6 +23,45 @@ _SUMMARY = RecordProjection(
     ("stop_reason", "stop_reason_preview"), ("delivery_error", "delivery_error_preview"),
     "output_preview", "has_output", "preview_truncated",
 )
+
+
+async def read_resume_bg_starts(
+    tx: Transaction, session_id: str, requests: set[str],
+) -> dict[str, set[str]]:
+    """Read domain starts captured under the original requesting turn."""
+    # The execution origin can identify a possible effect when a saved
+    # return binding is malformed. Only a scoped tool receipt can settle it.
+    rows = await tx.fetch_all("""
+        WITH bindings AS MATERIALIZED (
+            SELECT b.id,
+                CASE WHEN json_valid(b.knowledge_context) THEN
+                    CASE WHEN json_type(b.knowledge_context,'$.version')='integer'
+                              AND json_extract(b.knowledge_context,'$.version')=1 THEN
+                        CASE
+                            WHEN json_type(b.knowledge_context,'$.value.return_binding.reference.session_id')='text'
+                                 AND json_extract(b.knowledge_context,'$.value.return_binding.reference.session_id')=s.id
+                                 AND json_type(b.knowledge_context,'$.value.return_binding.reference.request_id')='text'
+                                 AND json_extract(b.knowledge_context,'$.value.return_binding.reference.request_id')<>''
+                                 AND json_type(b.knowledge_context,'$.value.return_binding.reference.user_id') IN ('null','text')
+                                 AND json_extract(b.knowledge_context,'$.value.return_binding.reference.user_id') IS s.user_id
+                                THEN json_extract(b.knowledge_context,'$.value.return_binding.reference')
+                            WHEN json_type(b.knowledge_context,'$.value.execution.origin')='object'
+                                THEN json_extract(b.knowledge_context,'$.value.execution.origin')
+                        END END END AS caller,
+                s.user_id
+            FROM bg_tasks b JOIN sessions s ON s.id=b.session_id WHERE b.session_id=?
+        )
+        SELECT json_extract(caller,'$.request_id'), id FROM bindings
+        WHERE json_extract(caller,'$.session_id')=? AND json_extract(caller,'$.user_id') IS user_id
+          AND json_extract(caller,'$.request_id') IN (SELECT value FROM json_each(?))
+        LIMIT 4097
+    """, (session_id, session_id, json.dumps(sorted(requests))))
+    if len(rows) > 4096:
+        raise OptionalReadBudgetExceeded()
+    effects: dict[str, set[str]] = {}
+    for request_id, task_id in rows:
+        effects.setdefault(request_id, set()).add(task_id)
+    return effects
 
 
 class BgTasksMixin(DatabaseBase):

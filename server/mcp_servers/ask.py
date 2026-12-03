@@ -8,6 +8,7 @@ from typing import Any
 
 import anyio
 import httpx
+from anyio.lowlevel import checkpoint_if_cancelled
 from mcp.server.fastmcp import Context, FastMCP
 
 from ..sessions.mcp_questions import McpQuestionCall
@@ -100,6 +101,9 @@ async def ask_user(questions: list[dict[str, Any]], ctx: Context) -> str:
     manager = request.scope.get("octopus.session_manager")
     if manager is None:
         raise ValueError("Original MCP host is unavailable")
+    response_done: asyncio.Future[None] | None = request.scope.get("octopus.ask_response_done")
+    if response_done is not None and response_done.done():
+        raise ValueError("Original MCP question response already closed")
     metadata = ctx.request_context.meta
     call = manager.register_mcp_question_call(scope, {
         "rpc_id": ctx.request_context.request_id,
@@ -110,8 +114,22 @@ async def ask_user(questions: list[dict[str, Any]], ctx: Context) -> str:
     call.task = asyncio.create_task(_run_call(call, questions), name=f"mcp-question-{call.id}")
     call.task.add_done_callback(lambda _: call.owner.wake())
     manager._own_task(call.task)
+
+    def cancel_on_response_end(_: asyncio.Future[None]) -> None:
+        call.cancel()
+
+    if response_done is not None:
+        response_done.add_done_callback(cancel_on_response_end)
     try:
-        return await asyncio.shield(call.task)
+        if response_done is None:
+            return await asyncio.shield(call.task)
+        # Wait for the runner without transferring its cancellation into
+        # the SDK session. Cancellation of this handler still propagates.
+        await asyncio.wait((call.task,))
+        await checkpoint_if_cancelled()
+        if response_done.done() and call.task.cancelled():
+            raise ValueError("Original MCP question response closed before completion")
+        return call.task.result()
     except anyio.get_cancelled_exc_class():
         call.cancel()
         # SDK cancellation is an AnyIO level-triggered scope. Protect the
@@ -121,6 +139,9 @@ async def ask_user(questions: list[dict[str, Any]], ctx: Context) -> str:
         if call.error is not None:
             logger.error("Original MCP question cleanup failed call=%s: %s", call.id, call.error)
         raise
+    finally:
+        if response_done is not None:
+            response_done.remove_done_callback(cancel_on_response_end)
 
 
 if __name__ == "__main__":

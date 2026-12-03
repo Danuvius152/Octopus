@@ -6,13 +6,14 @@ import asyncio
 import json
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..acp_form import AcpFormAccept, AcpFormAnswer, AcpFormInfo, validate_form_answer
 from ..config import settings
 from ..harness import HarnessRun
-from ..harness.events import HarnessEvent
+from ..harness.events import AcpFormQuestionRef, HarnessEvent, NativeQuestionRef
 from ..mcp_identity import McpScope, require_live_scope
 from ..models import MessageContent, MessageRole
 from ..question_resolution import (
@@ -26,7 +27,7 @@ from ..question_resolution import (
 from .base import PendingQuestion
 from .mcp_questions import McpQuestionCall
 from .publication import Publication
-from .runtime_types import SessionMailboxFull
+from .runtime_types import AttemptClock, SessionMailboxFull
 from .submission import SubmissionReceipt
 
 if TYPE_CHECKING:
@@ -92,7 +93,7 @@ class AttachQuestionParent:
 @dataclass(frozen=True)
 class BeginQuestionAttempt:
     attempt_id: str
-    watchdog: dict[str, Any]
+    clock: AttemptClock
 
 
 @dataclass(frozen=True)
@@ -190,18 +191,30 @@ class OwnerQuestions:
             pending = self.owner.session._questions.get(command.question_id)
             if pending is None or pending.state != "pending":
                 return False
+            if pending.form is not None and not self._account_owns_form(command.source):
+                return False
             if pending.answer_target != "human" and (
                 pending.answer_target != "parent" or command.source.kind != "agent"
                 or command.source.delegation_id != self.owner.session.id
                 or command.source.parent_session_id != self.owner.session.parent_session_id
             ):
                 return False
-            answers = validate_answers(pending.questions, command.answers)
+            form_answer = validate_form_answer(pending.form, command.answers) if pending.form is not None else None
+            answers = validate_answers(pending.questions, command.answers) if form_answer is None else None
             if not pending.is_current(self.owner.session._run.question_attempt_id):
                 await self._close(pending, self.closure_reason(pending))
                 return False
             if await self._expire(pending):
                 return False
+            if isinstance(form_answer, AcpFormAccept):
+                content = json.dumps(form_answer.content, ensure_ascii=False)
+                return await self._answer(pending, content, auto=False, source=command.source,
+                                          form_answer=form_answer, client_command_id=command.client_command_id)
+            if form_answer is not None:
+                reason = "declined" if form_answer.action == "decline" else "user_cancelled"
+                return await self._close(pending, reason, source=command.source, form_answer=form_answer,
+                                         client_command_id=command.client_command_id)
+            assert answers is not None
             return await self._answer(pending, format_answers(pending.questions, answers), auto=False,
                 source=command.source, answers=structured_answers(pending.questions, answers),
                 client_command_id=command.client_command_id)
@@ -210,6 +223,9 @@ class OwnerQuestions:
             return await self._snooze(pending, command.source) if pending is not None else False
         if isinstance(command, CloseQuestion):
             pending = self.owner.session._questions.get(command.question_id)
+            if (pending is not None and pending.form is not None
+                    and command.source.kind != "system" and not self._account_owns_form(command.source)):
+                return False
             return await self._close(pending, command.reason, source=command.source) if pending is not None else False
         if isinstance(command, AttachQuestionParent):
             pending = self.owner.session._questions.get(command.question_id)
@@ -234,9 +250,7 @@ class OwnerQuestions:
                              if record.attempt_id == session._run.question_attempt_id)
             await self._end(captured, session._run.question_attempt_id, "attempt_ended")
             session._run.question_attempt_id = command.attempt_id
-            session._run.question_watchdog = command.watchdog
-            command.watchdog["waiting_questions"] = set()
-            command.watchdog["last"] = time.monotonic()
+            session._run.question_clock = command.clock
             return None
         if isinstance(command, EndQuestionAttempt):
             await self._end(command.captured, command.attempt_id, command.reason)
@@ -253,17 +267,20 @@ class OwnerQuestions:
     def _owned(self, pending: PendingQuestion) -> bool:
         return self.owner.session._questions.get(pending.question_id) is pending
 
+    def _account_owns_form(self, source: AnswerSource) -> bool:
+        return source.kind == "account" and source.user_id == self.owner.session.user_id
+
     def closure_reason(self, pending: PendingQuestion) -> str:
         """Explain the original wait's observed end without replacing its result."""
         session, backend = self.owner.session, pending.backend
         if pending.attempt_id != session._run.question_attempt_id:
             return "attempt_ended"
-        tripped = (session._run.question_watchdog or {}).get("tripped")
-        if tripped:
+        clock = session._run.question_clock
+        if clock is not None and (tripped := clock.timeout):
             return "hard_cap" if tripped[0] == "overall" else "idle_timeout"
-        if backend is not None and backend.captures_retirement_output:
+        if backend is not None and (backend.captures_retirement_output or pending.form is not None):
             if backend.native_end_reason in {"user_stop", "parent_stop"}:
-                return "interrupted"
+                return "parent_stopped" if pending.form is not None else "interrupted"
             if backend.native_end_reason == "service_shutdown":
                 return "service_shutdown"
             status = backend.native_terminal_status
@@ -296,13 +313,17 @@ class OwnerQuestions:
                     or command.scope.work_id != session._run.settlement.work_id
                     or session._run.question_attempt_id is None):
                 raise ValueError("Model run is no longer active")
-        native_ref = command.event.native_question if isinstance(command, RegisterNativeQuestion) and command.event else None
+        native_event = command.event if isinstance(command, RegisterNativeQuestion) else None
+        native_ref = native_event.native_question if native_event is not None else None
+        event_input = (native_event.tool_input or {}) if native_event is not None else {}
+        form = AcpFormInfo.model_validate(event_input["form"]) if isinstance(native_ref, AcpFormQuestionRef) else None
         if command.attempt_id is not None and command.attempt_id != session._run.question_attempt_id and native_ref is None:
             return None
         if native_ref is not None:
             retained = [record for record in session._questions.values() if record.native_ref is not None]
-            payload = sum(len(json.dumps([record.questions, record.answer], ensure_ascii=True).encode()) for record in retained)
-            incoming = len(json.dumps(command.questions, ensure_ascii=True).encode())
+            payload = sum(len(json.dumps([record.questions, record.form.model_dump() if record.form else None,
+                                         record.answer], ensure_ascii=True).encode()) for record in retained)
+            incoming = len(json.dumps(event_input or command.questions, ensure_ascii=True).encode())
             if len(retained) >= _MAX_NATIVE_QUESTIONS or payload + incoming > 1024 * 1024:
                 assert isinstance(command, RegisterNativeQuestion) and command.backend is not None
                 command.backend.fail_stream("native_question_overflow", "Retained native questions exceeded capacity")
@@ -315,14 +336,19 @@ class OwnerQuestions:
         interaction_policy = context.interaction_policy if context is not None else None
         wait_mode: Literal["blocking", "optional", "mcp"] = (
             "blocking" if native_ref is not None and native_ref.blocking else "optional" if native_ref else "mcp")
-        if interaction_policy == "human" and wait_mode == "blocking":
+        if form is not None:
+            timeout = timeout if "ask_user_question_timeout_seconds" in settings.model_fields_set else 0
+        elif interaction_policy == "human" and wait_mode == "blocking":
             timeout = 0
         elif interaction_policy == "human" and wait_mode == "optional":
             timeout = 120
         answer_target: Literal["human", "parent", "none"] = "human"
         if interaction_policy == "unattended":
             request = session._run.request
-            answer_target = "parent" if session.parent_session_id and request is not None and request.source == "delegation" else "none"
+            if form is None and session.parent_session_id and request is not None and request.source == "delegation":
+                answer_target = "parent"
+            else:
+                answer_target = "none"
             timeout = 0
         pending = PendingQuestion(
             question_id=question_id, questions=command.questions,
@@ -333,7 +359,7 @@ class OwnerQuestions:
             work_id=session._run.settlement.work_id if session._run.settlement else None,
             backend=command.backend if isinstance(command, RegisterNativeQuestion) and command.backend is not None else
                 session._run.backend,
-            native_ref=command.event.native_question if isinstance(command, RegisterNativeQuestion) and command.event else None,
+            native_ref=native_ref, form=form,
             interaction_policy=interaction_policy, wait_mode=wait_mode,
             snoozed=False if interaction_policy == "human" and wait_mode == "optional" else None,
             answer_target=answer_target,
@@ -345,11 +371,14 @@ class OwnerQuestions:
             "snoozed": pending.snoozed,
             "answer_target": pending.answer_target,
         }
-        if pending.native_ref is not None:
-            from dataclasses import asdict
-            details["native_question"] = asdict(pending.native_ref)
+        if isinstance(native_ref, AcpFormQuestionRef):
+            assert form is not None
+            details["form"] = form.model_dump(mode="json")
+            details["native_question"] = {**event_input["native_question"], "request_id": native_ref.request_id,
+                                           "attempt_id": native_ref.attempt_id}
+        elif native_ref is not None:
+            details["native_question"] = asdict(native_ref)
         if call is not None:
-            from dataclasses import asdict
             details["mcp_call"] = {"scope": asdict(call.scope), **call.identity}
         event = {"type": "question_request", "session_id": session.id, "question_id": question_id, **details}
         if (isinstance(command, CreateQuestion)
@@ -359,8 +388,10 @@ class OwnerQuestions:
         pending.waiters_released.set()
         if call is not None:
             call.pending = pending
-        if session._run.question_watchdog is not None and (native_ref is None or native_ref.blocking):
-            session._run.question_watchdog.setdefault("waiting_questions", set()).add(question_id)
+        clock = session._run.question_clock
+        if (clock is not None and pending.answer_target == "human" and pending.wait_mode != "optional"
+                and pending.is_current(session._run.question_attempt_id) and clock.pause(question_id)):
+            self.owner.runtime.clear_idle_warning(pending.attempt_id)
         if isinstance(command, CreateQuestion) or pending.native_ref is not None:
             message = MessageContent(role=MessageRole.assistant, type="question_request",
                                      tool_name="AskUserQuestion", tool_use_id=question_id, tool_input=details)
@@ -373,7 +404,8 @@ class OwnerQuestions:
             # The task owns only time. Its original record remains the fact;
             # the callback neither mutates it nor starts an enqueue task.
             pending.timer.add_done_callback(lambda _done: self.owner.wake())
-        if pending.backend is not None and pending.backend.captures_retirement_output and not pending.is_current(session._run.question_attempt_id):
+        if (pending.backend is not None and (pending.backend.captures_retirement_output or pending.form is not None)
+                and not pending.is_current(session._run.question_attempt_id)):
             await self._close(pending, self.closure_reason(pending))
         elif pending.answer_target == "none":
             await self._close(pending, "needs_input")
@@ -424,8 +456,9 @@ class OwnerQuestions:
         timer, pending.timer = pending.timer, None
         if timer is not None and not timer.done():
             timer.cancel()
-        if session._run.question_watchdog is not None:
-            session._run.question_watchdog.setdefault("waiting_questions", set()).add(pending.question_id)
+        clock = session._run.question_clock
+        if clock is not None and clock.pause(pending.question_id):
+            self.owner.runtime.clear_idle_warning(pending.attempt_id)
         details = {"request_id": pending.request_id, "attempt_id": pending.attempt_id,
                    "deadline": None, "snoozed": True, "interaction_policy": pending.interaction_policy,
                    "wait_mode": pending.wait_mode}
@@ -440,7 +473,7 @@ class OwnerQuestions:
         session = self.owner.session
         if session._run.question_attempt_id == attempt_id:
             session._run.question_attempt_id = None
-            session._run.question_watchdog = None
+            session._run.question_clock = None
         for pending in captured:
             if self._owned(pending):
                 self._retain_prefix(pending)
@@ -458,24 +491,26 @@ class OwnerQuestions:
         if timer is not None and not timer.done():
             timer.cancel()
         session = self.owner.session
-        watchdog = session._run.question_watchdog
-        if watchdog is not None and pending.attempt_id == session._run.question_attempt_id:
-            waiting = watchdog.get("waiting_questions", set())
-            had_waiting = bool(waiting)
-            waiting.discard(pending.question_id)
-            if had_waiting and not waiting:
-                watchdog["last"] = time.monotonic()
+        clock = session._run.question_clock
+        if clock is not None and pending.attempt_id == session._run.question_attempt_id:
+            clock.resume(pending.question_id)
         return True
 
     def _resolution(self, pending: PendingQuestion, disposition: str, source: AnswerSource,
-                    *, answers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        return {"version": 1, "question_id": pending.question_id, "request_id": pending.request_id,
+                    *, answers: list[dict[str, Any]] | None = None, form_answer: AcpFormAnswer | None = None,
+                    client_command_id: str | None = None) -> dict[str, Any]:
+        resolution: dict[str, Any] = {"version": 1, "question_id": pending.question_id, "request_id": pending.request_id,
                 "attempt_id": pending.attempt_id, "work_id": pending.work_id,
                 "disposition": disposition, "source": source.details(), "answers": answers}
+        if form_answer is not None:
+            resolution["form_answer"] = form_answer.model_dump(mode="json")
+        if client_command_id is not None:
+            resolution["client_command_id"] = client_command_id
+        return resolution
 
     async def _answer(self, pending: PendingQuestion, answer: str, *, auto: bool,
                       source: AnswerSource = SYSTEM_SOURCE, answers: list[dict[str, Any]] | None = None,
-                      client_command_id: str | None = None) -> bool:
+                      client_command_id: str | None = None, form_answer: AcpFormAccept | None = None) -> bool:
         if pending.native_ref is not None:
             assert pending.backend is not None
             retained = sum(len(json.dumps([record.questions, record.answer], ensure_ascii=True).encode())
@@ -488,10 +523,8 @@ class OwnerQuestions:
             return False
         message = MessageContent(role=MessageRole.user, type="question_answer",
             tool_use_id=pending.question_id, content=answer,
-            tool_input={"question_resolution": self._resolution(pending, "expired" if auto else "answered", source, answers=answers)})
-        if client_command_id is not None:
-            assert message.tool_input is not None
-            message.tool_input["question_resolution"]["client_command_id"] = client_command_id
+            tool_input={"question_resolution": self._resolution(pending, "expired" if auto else "answered", source,
+                answers=answers, form_answer=form_answer, client_command_id=client_command_id)})
         event: dict[str, Any] = {
             "type": "question_answer", "session_id": self.owner.session.id,
             "question_id": pending.question_id, "content": answer, "tool_input": message.tool_input,
@@ -499,7 +532,10 @@ class OwnerQuestions:
         if auto:
             event["auto"] = True
         await self._persist(pending, message, event)
-        if pending.native_ref is not None:
+        if isinstance(pending.native_ref, AcpFormQuestionRef):
+            assert pending.backend is not None and form_answer is not None
+            pending.backend.reply_form_question(pending.native_ref, {"action": form_answer.action, "content": form_answer.content})
+        elif isinstance(pending.native_ref, NativeQuestionRef):
             assert pending.backend is not None
             # A system expiry records an empty answer list, while the native
             # adapter's unanswered response is None (wire answers={}).
@@ -509,24 +545,34 @@ class OwnerQuestions:
         pending.ready.set()
         return True
 
-    async def _close(self, pending: PendingQuestion, reason: str, *, source: AnswerSource = SYSTEM_SOURCE) -> bool:
+    async def _close(self, pending: PendingQuestion, reason: str, *, source: AnswerSource = SYSTEM_SOURCE,
+                     form_answer: AcpFormAnswer | None = None, client_command_id: str | None = None) -> bool:
         if not self._claim(pending, "closed"):
             return False
+        if pending.form is not None and reason == "interrupted":
+            reason = "parent_stopped"
         human = question_close_text(reason)
         if reason == "needs_input":
             human = ("This unattended work needs a user decision. No answer or new authorization was received. "
                      "Report the completed work and missing decision, stop dependent steps, and continue only independent authorized work. "
                      "The user can explicitly continue with a new input; do not reopen or replay this request.")
-            human += "\n\nMissing decision:\n" + "\n".join(str(question.get("question", "")) for question in pending.questions)
+            question_text = (pending.form.message if pending.form is not None else
+                             "\n".join(str(question.get("question", "")) for question in pending.questions))
+            human += "\n\nMissing decision:\n" + question_text
         message = MessageContent(role=MessageRole.system, type="question_closed", content=human,
             tool_use_id=pending.question_id, tool_input={"reason": reason,
-                "question_resolution": self._resolution(pending, "closed", source)})
+                "question_resolution": self._resolution(pending, "closed", source, form_answer=form_answer,
+                                                        client_command_id=client_command_id)})
         event = {
             "type": "question_closed", "session_id": self.owner.session.id,
             "question_id": pending.question_id, "message": human, "reason": reason, "tool_input": message.tool_input,
         }
         await self._persist(pending, message, event)
-        if pending.native_ref is not None:
+        if isinstance(pending.native_ref, AcpFormQuestionRef):
+            assert pending.backend is not None
+            pending.backend.reply_form_question(pending.native_ref, {"action": form_answer.action if form_answer else "cancel"},
+                                                reason=reason)
+        elif isinstance(pending.native_ref, NativeQuestionRef):
             assert pending.backend is not None
             pending.backend.reply_question(pending.native_ref, None)
         pending.answer = human
@@ -542,6 +588,8 @@ class OwnerQuestions:
             return False
         if not pending.is_current(self.owner.session._run.question_attempt_id):
             return await self._close(pending, self.closure_reason(pending))
+        if pending.form is not None:
+            return await self._close(pending, "expired")
         return await self._answer(pending, self.owner.manager.AUTO_ANSWER_TEXT, auto=True,
             answers=[] if pending.interaction_policy == "human" and pending.wait_mode == "optional" else None)
 
@@ -558,7 +606,7 @@ class OwnerQuestions:
                     (event.tool_input or {})["questions"], backend, event))
                 self.owner.wake()
         for pending in tuple(self.owner.session._questions.values()):
-            if (pending.backend is not None and pending.backend.captures_retirement_output
+            if (pending.backend is not None and (pending.backend.captures_retirement_output or pending.form is not None)
                     and pending.state == "pending" and not pending.is_current(self.owner.session._run.question_attempt_id)):
                 await self._close(pending, self.closure_reason(pending))
                 self.owner.wake()

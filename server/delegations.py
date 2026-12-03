@@ -144,14 +144,19 @@ TerminalDisposition = Literal[
 DelegationPurpose = Literal["consultation", "ticket_review"]
 
 
+DELEGATION_ADMISSION_HEADER = "X-Octopus-Delegation-Admission"
+_LEGACY_RELAY_FIELDS = {"awaiting_sub_relay", "deferred_request_id"}
+
+
 class DelegationError(Exception):
     """Surface-level error for the REST layer. Carries an HTTP status so
     the routes can translate uniformly (404 for resolution failures,
     409 for guard violations)."""
 
-    def __init__(self, message: str, *, status_code: int = 400) -> None:
+    def __init__(self, message: str, *, status_code: int = 400, admission_uncertain: bool = False) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.admission_uncertain = admission_uncertain
 
 
 class _ParentAdmissionRefused(DelegationError):
@@ -176,6 +181,7 @@ class _PersistedRound(BaseModel):
     terminal_disposition: TerminalDisposition | None
     terminal_delivery_error: str | None
     knowledge_context: str | None = None
+    human_caller: bool = False
     review_ticket_id: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="before")
@@ -185,7 +191,7 @@ class _PersistedRound(BaseModel):
         # their representation; they never prove consumption or a final result.
         if isinstance(value, dict) and "candidate_request_id" not in value:
             return {key: field for key, field in value.items()
-                    if key not in {"awaiting_sub_relay", "deferred_request_id"}}
+                    if key not in _LEGACY_RELAY_FIELDS}
         return value
 
 
@@ -293,6 +299,7 @@ class DelegationRunState:
     _publication: _RoundPublication = field(repr=False)
     parent_work_id: str | None = None
     owned_context: OwnedTaskContext | None = field(default=None, repr=False)
+    human_caller: bool = False
     review_ticket_id: str | None = None
     created_at: str = field(
         default_factory=lambda: datetime.now(UTC).isoformat()
@@ -406,19 +413,43 @@ class DelegationManager:
         self._retire_delivery_failures()
 
     def _snapshot(self, rec: DelegationRunState) -> str:
-        snapshot = {
-            "work_id": rec.work_id, "parent_work_id": rec.parent_work_id,
-            "target_agent_name": rec.target_agent_name, "request": rec.request,
-            "created_at": rec.created_at, "state": rec.state,
+        progress = {
+            "state": rec.state,
             "finished_at": rec.finished_at, "error": rec.error,
             "child_work_ids": sorted(rec._child_work_ids),
             "candidate_request_id": rec._candidate_request_id,
             "terminal_disposition": rec._terminal_disposition,
             "terminal_delivery_error": rec.terminal_delivery_error,
+        }
+        if rec._persisted_state is not None:
+            # Same-round writes own progress only. Keep every stored identity
+            # member, including repetitions and the original context string.
+            # Decoding it into the live record can fold conflicting claims.
+            members: list[tuple[str, Any]] = []
+
+            def remember_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                # The outer object is visited last.
+                nonlocal members
+                members = pairs
+                return dict(pairs)
+
+            json.loads(rec._persisted_state, object_pairs_hook=remember_object)
+            retained = [(key, value) for key, value in members if key not in progress and key not in _LEGACY_RELAY_FIELDS]
+            fields = sorted([*retained, *progress.items()], key=lambda pair: pair[0])
+            encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+            return "{" + ",".join(encoder.encode({key: value})[1:-1] for key, value in fields) + "}"
+
+        snapshot: dict[str, Any] = {
+            **progress,
+            "work_id": rec.work_id, "parent_work_id": rec.parent_work_id,
+            "target_agent_name": rec.target_agent_name, "request": rec.request,
+            "created_at": rec.created_at,
             "knowledge_context": encode(rec.owned_context) if rec.owned_context is not None else None,
         }
         if rec.review_ticket_id is not None:
             snapshot["review_ticket_id"] = rec.review_ticket_id
+        if rec.human_caller:
+            snapshot["human_caller"] = True
         return json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
 
     def _start_command(
@@ -635,6 +666,7 @@ class DelegationManager:
             seal_request_id=proposed._candidate_request_id if proposed.state == "completed"
                 and (rec.state != "completed" or rec.work_id != proposed.work_id) else None,
             review_binding=review_binding,
+            replace_round=rec.work_id != proposed.work_id,
         )
         if not saved:
             missing = await self._missing_relationship(rec, user_id)
@@ -725,10 +757,14 @@ class DelegationManager:
                 if outcome is not None and outcome.status == "success":
                     candidate = completion.request_id
                 else:
+                    error = "Child has no committed outcome; inspect the original conversation before retrying"
+                    if outcome is not None:
+                        error = outcome.message or "child session reported an error result"
+                    elif completion.reason == "steer_delivery_unknown" and completion.input_request_id != completion.request_id:
+                        error = "A return's native delivery is unconfirmed; inspect the original conversation before retrying"
                     changes = {
                         "state": "interrupted" if outcome is None or outcome.code == "service_shutdown" else "failed",
-                        "error": (outcome.message or "child session reported an error result" if outcome is not None else
-                                  "Child has no committed outcome; inspect the original conversation before retrying"),
+                        "error": error,
                         "finished_at": datetime.now(UTC).isoformat(),
                     }
             if candidate is not None:
@@ -848,6 +884,7 @@ class DelegationManager:
                 terminal_delivery_error=data.terminal_delivery_error,
                 _child_work_ids=set(data.child_work_ids), _candidate_request_id=data.candidate_request_id,
                 owned_context=decode_owned(data.knowledge_context),
+                human_caller=data.human_caller,
                 review_ticket_id=data.review_ticket_id,
             )
             changes: dict[str, Any] = {}
@@ -1022,6 +1059,7 @@ class DelegationManager:
             _publication=_RoundPublication(self._publications.create_scope(work_id)),
             parent_work_id=parent_work_id,
             owned_context=owned_context,
+            human_caller=scope is None,
             review_ticket_id=review_ticket_id,
         )
 
@@ -1390,6 +1428,7 @@ class DelegationManager:
             work_id = uuid.uuid4().hex
             rec = replace(
                 previous, work_id=work_id, parent_work_id=parent_work_id,
+                _persisted_state=None,
                 _publication=_RoundPublication(self._publications.create_scope(work_id)),
                 state="running",
                 error=None, finished_at=None, _terminal_disposition=None, terminal_delivery_error=None,
@@ -1399,7 +1438,7 @@ class DelegationManager:
                 _question_recording_closed=False,
                 _relationship_deleted=False,
                 _child_work_ids=set(), request=request, _candidate_request_id=None,
-                owned_context=owned_context, created_at=datetime.now(UTC).isoformat(),
+                owned_context=owned_context, human_caller=scope is None, created_at=datetime.now(UTC).isoformat(),
             )
             try:
                 rec._persisted_state = await self._commit_admission(previous, rec, parent, scope)
@@ -1511,9 +1550,17 @@ class DelegationManager:
                 self._watch_completion(delegation_id, rec.work_id, receipt)
         except (DelegationError, DatabaseBusy) as error:
             if admission in {"not_submitted", "refused"}:
-                await self._finish_admission_cleanup(recording, rollback_setup)
+                try:
+                    await self._finish_admission_cleanup(recording, rollback_setup)
+                except DelegationError as cleanup_error:
+                    raise DelegationError(str(cleanup_error), status_code=cleanup_error.status_code,
+                                          admission_uncertain=True) from cleanup_error
                 if isinstance(error, DatabaseBusy):
                     raise DelegationError(str(error), status_code=503) from error
+            if isinstance(error, DelegationError) and not rolled_back:
+                # The new round was committed. Only a confirmed rollback can
+                # establish rejection after this point.
+                raise DelegationError(str(error), status_code=error.status_code, admission_uncertain=True) from error
             raise
         finally:
             # Another command may stage a new round while rollback awaits
@@ -2451,7 +2498,7 @@ class DelegationManager:
                     if result.operation != "message":
                         delivery_failure = ("reply_unavailable", "The child terminal is not a message reply.")
                     elif result.outcome is None or result.missing is not None:
-                        if result.missing not in {"session_missing", "answer_reference_invalid"}:
+                        if result.missing not in {"session_missing", "answer_reference_invalid", "answer_reference_missing"}:
                             raise RuntimeError("The committed delegation terminal is missing from its retained conversation")
                         delivery_failure = (
                             "reply_unavailable",

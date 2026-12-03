@@ -9,7 +9,7 @@ from ..account_baseline import persistent_database_file
 from ..sqlite_schema import statements
 from .transaction import Transaction
 
-CURRENT_VERSION = 16
+CURRENT_VERSION = 17
 _DEFAULT_MCP_SERVERS = ["ask", "bg", "ask_agent", "research", "schedule"]
 AGENT_DELETION_COLUMN = """deletion_pending INTEGER NOT NULL DEFAULT 0 CHECK (
     deletion_pending = 0 OR
@@ -311,6 +311,7 @@ CREATE TABLE messages (
     seq INTEGER NOT NULL,
     role TEXT NOT NULL,
     type TEXT NOT NULL,
+    runtime_metadata TEXT,                 -- relation scans read it before variable-size bodies
     content TEXT,
     tool_name TEXT,
     tool_input TEXT,
@@ -326,7 +327,6 @@ CREATE TABLE messages (
     -- (session-rewind.md §4 + §5.6.3). Powers the safe-revert preflight.
     git_head TEXT,                          -- `git rev-parse HEAD`; NULL when not a git repo
     git_status_clean INTEGER,               -- reliable ordinary status is clean; no hidden index flags
-    runtime_metadata TEXT,
     terminal_request_id TEXT,
     git_ignored_baseline TEXT,              -- private complete versioned ignored-path observation; NULL unknown
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE

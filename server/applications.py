@@ -28,6 +28,7 @@ import re
 import shutil
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -45,8 +46,10 @@ from .application_resources import runtime_dir_for as runtime_dir_for
 from .config import settings
 from .crypto import is_sha256_hexdigest
 from .db.applications import ApplicationNameConflict, ApplicationVisibilityField
+from .db.base import DatabaseBusy, DatabaseLockAdmission, DatabaseLockAdmissionClosed
 from .diagnostics import exception_diagnostic
 from .fork_git import application_git_pending
+from .models import TurnOutcome
 from .sessions.runtime_types import SessionAdmissionClosed
 from .sessions.submission import RequestCompletion
 from .workspace import paths_for
@@ -332,12 +335,17 @@ class ApplicationManager:
         # One notification owner per App. It rereads after subscribers return,
         # so a slow or reentrant subscriber cannot finish on an obsolete row.
         self._publications: dict[str, asyncio.Task[None]] = {}
+        # Closing observer admission interrupts lock waits. The shutdown
+        # writer retains the original receipt until it checks build eligibility.
+        self._shutdown_builds: dict[tuple[str, str], RequestCompletion] = {}
         self._deletions: dict[str, tuple[bool, asyncio.Task[None]]] = {}
         # Allocation commits a row before releasing this lock; deletion keeps
         # the row's resource claim until all removals and row deletion finish.
         self._resource_updates = asyncio.Lock()
 
     def bind(self, session_mgr: SessionManager, db: Database) -> None:
+        if self._shutdown_builds and (self.db is not db or self.session_mgr is not session_mgr):
+            raise RuntimeError("Application shutdown still owns unconfirmed build projections")
         self.session_mgr = session_mgr
         self.db = db
         db.add_close_hook(self._join_deletions)
@@ -858,7 +866,7 @@ class ApplicationManager:
         # An entrypoint change can flip a failed app to ready (and back), so
         # re-derive rather than trusting the stored status.
         if "entrypoint" in updates:
-            await self._evaluate(app_id, broadcast=False)
+            await self._evaluate({**row, **updates})
         updated = await db.get_application(app_id)
         assert updated is not None  # written immediately above
         return updated
@@ -1068,20 +1076,20 @@ class ApplicationManager:
         return changed
 
     async def _evaluate(
-        self, app_id: str, *, error: str | None = None, broadcast: bool = True,
+        self, row: dict[str, Any], *, error: str | None = None,
         completion: RequestCompletion | None = None,
+        lock_admission: DatabaseLockAdmission | None = None,
+        backend_retired: bool = False,
     ) -> dict[str, Any] | None:
         """Derive terminal status from the filesystem: the entrypoint exists →
         `ready`, it doesn't → `failed`. `error` is the turn-level failure
         message, used only when the entrypoint is also missing (an agent can
         hit an error *after* writing a perfectly good app)."""
         db = self._require_db()
-        row = await db.get_application(app_id)
-        if row is None or row.get("deletion") is not None:
-            return None
+        app_id = row["id"]
         from .app_backends import backend_supervisor
 
-        target = backend_supervisor.capture_rebuild(app_id)
+        target = None if backend_retired else backend_supervisor.capture_rebuild(app_id)
         built = self.is_built(row)
         if built:
             fields = {
@@ -1109,9 +1117,11 @@ class ApplicationManager:
             logger.exception("icon discovery failed for application %s", app_id)
 
         fields["updated_at"] = _now()
-        updated = await db.project_application_terminal(row, fields, completion=completion)
-        if updated is None:
-            return None
+        updated = await db.project_application_terminal(
+            row, fields, completion=completion, lock_admission=lock_admission,
+        )
+        if updated is None or backend_retired:
+            return updated
 
         # A build turn rewrote the code, so a backend still running is running
         # the old one, and its dependencies may have changed
@@ -1125,59 +1135,123 @@ class ApplicationManager:
         assert self.session_mgr is not None
         self.session_mgr._own_task(asyncio.create_task(retire_backend(), name=f"application-rebuild-{app_id}"))
 
-        if broadcast:
-            await self._broadcast_application("application_updated", updated)
         return updated
 
     async def _on_broadcast(self, msg: dict[str, Any]) -> None:
         """Publish committed admission; delayed progress never writes state."""
         sid = msg.get("session_id")
-        if not sid or self.db is None:
+        if not sid or self.db is None or self.session_mgr is None:
             return
         if msg.get("type") not in {"queued", "dispatch_state"} and not (
                 msg.get("type") == "status" and msg.get("status") == "running" and msg.get("operation") == "message"):
             return
         if msg.get("type") in {"queued", "dispatch_state"}:
+            if msg.get("_dispatch_observation"):
+                return
             dispatch = msg.get("dispatch_state") or {}
             if dispatch.get("active_operation") != "message" and not any(
                     item.get("operation") == "message" for item in dispatch.get("items", [])):
                 return  # Empty dispatch changes do not announce a new build.
-        rows = await self.db.get_applications_for_session(sid)
+        try:
+            rows = await self.db.get_applications_for_session(
+                sid, lock_admission=self.session_mgr.completion_storage_admission,
+            )
+        except DatabaseLockAdmissionClosed:
+            return
         for candidate in rows:
             if candidate.get("deletion") is None and candidate["session_id"] == sid and candidate["status"] == STATUS_BUILDING:
                 await self._broadcast_application("application_updated", candidate)
+
+    @staticmethod
+    async def _await_projection_store[T, **P](
+        operation: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs,
+    ) -> T:
+        # The existing completion observer retains the work across healthy
+        # lock contention. Every attempt has its own storage deadline.
+        while True:
+            try:
+                return await operation(*args, **kwargs)
+            except DatabaseBusy:
+                await asyncio.sleep(0.05)
+
+    async def _project_completion(
+        self, app_id: str, session_id: str, completion: RequestCompletion,
+        lock_admission: DatabaseLockAdmission, *, backend_retired: bool = False,
+    ) -> dict[str, Any] | None:
+        db = self._require_db()
+        recover = completion.state == "unavailable" and completion.request_id in completion.ended_owner_inputs
+        committed = completion.recording_state == "committed" and completion.outcome is not None
+        async with self._build_updates.setdefault(app_id, asyncio.Lock()):
+            projection = await db.get_application_build_projection(
+                app_id, session_id, unconfirmed_request_id=None if committed else completion.request_id,
+                recover_original_terminal=recover, lock_admission=lock_admission,
+            )
+            if projection is None:
+                return None
+            row, terminal = projection
+            original_request_id = completion.request_id
+            if terminal is not None:
+                request_id, stored_outcome = terminal
+                completion = replace(
+                    completion, input_request_id=request_id, request_id=request_id,
+                    state="completed", recording_state="committed", outcome=TurnOutcome.model_validate(stored_outcome),
+                    ended_owner_inputs=completion.ended_owner_inputs if request_id == completion.request_id else (),
+                )
+            if completion.recording_state != "committed" or completion.outcome is None:
+                return await db.project_application_terminal(
+                    row, {"status": STATUS_FAILED,
+                          "error": completion.reason or f"The build has no confirmed result ({completion.state}).",
+                          "updated_at": _now()}, completion=completion, lock_admission=lock_admission,
+                )
+            outcome = completion.outcome
+            assert self.session_mgr is not None
+            retirement = self.session_mgr.active_request_retirement(session_id, completion.request_id)
+            if retirement is not None:
+                if completion.request_id != original_request_id and not retirement.done():
+                    # The original root still owns its upcoming projection.
+                    return None
+                await asyncio.shield(retirement)
+            return await self._evaluate(row, error=(
+                outcome.message or "The build turn ended with an error."
+            ) if outcome.status != "success" else None, completion=completion, lock_admission=lock_admission,
+                backend_retired=backend_retired)
 
     async def _on_completion(self, session_id: str, completion: RequestCompletion) -> None:
         """Also observe direct chat in the build session when publication fails."""
         if (self.db is None or self.session_mgr is None or completion.operation != "message"
                 or completion.input_request_id != completion.request_id):
             return
+        lock_admission = self.session_mgr.completion_storage_admission
         updates = []
-        rows = await self.db.get_applications_for_session(session_id)
-        for candidate in rows:
-            async with self._build_updates.setdefault(candidate["id"], asyncio.Lock()):
-                row = await self.db.get_application(candidate["id"])
-                if row is None or row.get("deletion") is not None or row["session_id"] != session_id:
-                    continue
-                if completion.recording_state != "committed" or completion.outcome is None:
-                    updated = await self.db.project_application_terminal(
-                        row, {"status": STATUS_FAILED,
-                              "error": completion.reason or f"The build has no confirmed result ({completion.state}).",
-                              "updated_at": _now()}, completion=completion,
-                    )
-                    if updated is not None:
-                        updates.append(updated)
-                else:
-                    outcome = completion.outcome
-                    updated = await self._evaluate(row["id"], error=(
-                        outcome.message or "The build turn ended with an error."
-                    ) if outcome.status != "success" else None, broadcast=False, completion=completion)
-                    if updated is not None:
-                        updates.append(updated)
+        try:
+            rows = await self._await_projection_store(
+                self.db.get_applications_for_session, session_id, lock_admission=lock_admission,
+            )
+            for candidate in rows:
+                updated = await self._await_projection_store(
+                    self._project_completion, candidate["id"], session_id, completion, lock_admission,
+                )
+                if updated is not None:
+                    updates.append(updated)
+        except DatabaseLockAdmissionClosed:
+            self._shutdown_builds[session_id, completion.input_request_id] = completion
+            return
         # A subscriber may submit more build work. It never holds the
         # projection lock while that work emits its own progress/completion.
         for updated in updates:
             await self._broadcast_application("application_updated", updated)
+
+    async def confirm_shutdown_projections(self, *, lock_timeout: float = 5.0) -> None:
+        """Finish interrupted completion observers after the original writers retire."""
+        db = self._require_db()
+        admission = DatabaseLockAdmission(wait_budget=lock_timeout)
+        for key, completion in tuple(self._shutdown_builds.items()):
+            session_id, _ = key
+            # SQLite can refuse BEGIN even after the process-local lock was
+            # acquired. Let that refusal retain this receipt for shutdown.
+            for app in await db.get_applications_for_session(session_id, lock_admission=admission):
+                await self._project_completion(app["id"], session_id, completion, admission, backend_retired=True)
+            del self._shutdown_builds[key]
 
     # ---------------------------------------------------------------- prompts
 
@@ -1329,10 +1403,12 @@ class ApplicationManager:
         app_id = row["id"]
         if app_id in self._publications:
             return  # The original publisher rereads after this subscriber.
+        db = self._require_db()
+        lock_admission = self.session_mgr.completion_storage_admission
 
         async def publish() -> None:
             try:
-                current = await self._require_db().get_application(app_id)
+                current = await self._await_projection_store(db.get_application, app_id, lock_admission=lock_admission)
                 last_row = row
                 archive_requested = kind == "application_archived"
                 while True:
@@ -1349,10 +1425,12 @@ class ApplicationManager:
                         # A subscriber may have committed another effect before failing.
                         logger.error("Application notification failed app=%s kind=%s\n%s", app_id, notice,
                                      exception_diagnostic(error, secrets=(settings.auth_token,)))
-                    latest = await self._require_db().get_application(app_id)
+                    latest = await self._await_projection_store(db.get_application, app_id, lock_admission=lock_admission)
                     if latest == current:
                         break
                     current = latest
+            except DatabaseLockAdmissionClosed:
+                pass
             finally:
                 self._publications.pop(app_id, None)
 

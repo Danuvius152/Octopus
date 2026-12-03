@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { NativeSubagentDetails } from "./NativeSubagentDetails";
 import { useSessionStore } from "../stores/sessionStore";
+import { handleWsMessage } from "../hooks/useWebSocket";
+import { applyTranscript } from "../lib/transcript";
 
 const page = (text: string, anchor = 1, seq = 2) => ({ anchor_seq: anchor,
   child: { task_id: "child", native_thread_id: "child", native_turn_id: "turn", status: "interrupted", stop_reason: "parent_done" },
@@ -11,7 +13,7 @@ const page = (text: string, anchor = 1, seq = 2) => ({ anchor_seq: anchor,
 const respond = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
 
 beforeEach(() => {
-  useSessionStore.setState({ token: "owned", accountGeneration: 1, connected: true, dispatchGeneration: "same-service", messages: {},
+  useSessionStore.setState({ token: "owned", accountGeneration: 1, connected: true, dispatchGeneration: "same-service", messages: {}, subagents: {},
     messageWindows: { s: Symbol("original window") }, lastAppliedSeq: { s: 10 } });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -58,6 +60,98 @@ test("saved details render separately from the main transcript and leave its hig
   expect(useSessionStore.getState().lastAppliedSeq.s).toBe(10);
 });
 
+test("shows truncation for the original helper live and after refreshing its saved prefix", async () => {
+  const metadata = (truncated: boolean, state = "open", attempt = "attempt") => ({
+    request_id: "request", attempt_id: attempt, record: {
+      version: 1, source: { kind: "acp", session_id: "child", root_session_id: "root" },
+      work: { card_id: "child" }, observation: { status: state === "open" ? "running" : "completed",
+        observation_status: state, coverage: "partial", truncated },
+    },
+  });
+  const saved = (truncated: boolean) => {
+    const first = page("Saved child prefix");
+    const runtime_metadata = metadata(truncated, truncated ? "closed" : "open");
+    return { ...first, child: { ...first.child, runtime_metadata },
+      messages: first.messages.map((row) => ({ ...row, runtime_metadata: metadata(false) })) };
+  };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(respond(saved(false))).mockResolvedValueOnce(respond(saved(true))));
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText("Saved child prefix")).toBeVisible();
+  const notice = /Helper history was truncated/;
+  expect(screen.queryByText(notice)).not.toBeInTheDocument();
+  const frame = { type: "subagent", session_id: "s", task_id: "child", card_id: "child", status: "running" };
+  act(() => handleWsMessage({ ...frame, runtime_metadata: metadata(true, "open", "other-attempt") }));
+  expect(screen.queryByText(notice)).not.toBeInTheDocument();
+  act(() => handleWsMessage({ ...frame, runtime_metadata: metadata(true) }));
+  expect(screen.getByText(notice)).toBeVisible();
+  expect(screen.getByText("Saved child prefix")).toBeVisible();
+  act(() => useSessionStore.setState({ subagents: {} }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh details" }));
+  expect(await screen.findByText(notice)).toBeVisible();
+  expect(screen.getByText("Saved child prefix")).toBeVisible();
+});
+
+test("shows the ACP source and closed state together after the original helper closes live", async () => {
+  const saved = page("Saved ACP child output");
+  const runtime_metadata = {
+    request_id: "request", attempt_id: "attempt", record: {
+      version: 1, source: { kind: "acp", session_id: "child", root_session_id: "root" },
+      work: { card_id: "child" },
+    },
+  };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(respond({
+    ...saved,
+    child: { ...saved.child, status: "running", stop_reason: null, runtime_metadata: { ...runtime_metadata, record: {
+      ...runtime_metadata.record,
+      observation: { status: "running", observation_status: "open", coverage: "partial", truncated: false },
+    } } },
+    messages: saved.messages.map((row) => ({ ...row, runtime_metadata })),
+  })));
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText("Saved ACP child output")).toBeVisible();
+  const coverage = /Only part of this helper’s history was collected/;
+  expect(screen.getByText("Observed helper state: running")).toBeVisible();
+  expect(screen.queryByText(coverage)).not.toBeInTheDocument();
+  const closed = {
+    ...runtime_metadata, record: { ...runtime_metadata.record, observation: {
+      status: "completed", stop_reason: "end_turn", observation_status: "closed", coverage: "partial", truncated: false,
+    } },
+  };
+  const frame = { type: "subagent", session_id: "s", task_id: "child", card_id: "child", status: "completed" };
+  act(() => handleWsMessage({ ...frame, runtime_metadata: { ...closed, attempt_id: "other-attempt" } }));
+  expect(screen.getByText("Observed helper state: running")).toBeVisible();
+  expect(screen.queryByText(coverage)).not.toBeInTheDocument();
+  act(() => handleWsMessage({ ...frame, runtime_metadata: closed }));
+  expect(screen.getByText("Observed helper state: completed (end_turn)")).toBeVisible();
+  expect(screen.queryByText("Observed helper state: running")).not.toBeInTheDocument();
+  expect(screen.getByText(coverage)).toHaveTextContent("Showing saved ACP records. Local transcript supplement is unavailable.");
+  expect(screen.getByText("Saved ACP child output")).toBeVisible();
+  expect(screen.queryByText(/history was truncated|history was not collected/)).not.toBeInTheDocument();
+});
+
+test.each(["open", "closed"])("keeps saved ACP state ahead of an older live cache (%s)", async (phase) => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1, source: { kind: "acp", session_id: "child", root_session_id: "root" },
+    work: { card_id: "child" },
+  } };
+  act(() => handleWsMessage({ type: "subagent", session_id: "s", task_id: "child", card_id: "child",
+    runtime_metadata: { ...runtime_metadata, record: { ...runtime_metadata.record, observation: {
+      status: "running", observation_status: "open", coverage: "partial", truncated: false,
+    } } } }));
+  const saved = page("");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(respond({ ...saved, availability: "not_collected", messages: [],
+    child: { ...saved.child, status: "completed", stop_reason: "end_turn", runtime_metadata: {
+      ...runtime_metadata, record: { ...runtime_metadata.record, observation: {
+        status: "completed", stop_reason: "end_turn", observation_status: phase, coverage: "partial", truncated: false,
+      } },
+    } },
+  })));
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText("Observed helper state: completed (end_turn)")).toBeVisible();
+  expect(screen.getByText(/Helper history was not collected/)).toBeVisible();
+  if (phase === "closed") expect(screen.getByText(/Local transcript supplement is unavailable/)).toBeVisible();
+});
+
 test("saved helper tool calls show arguments without raw audit data", async () => {
   const parameters = { pattern: "original input", id: "business-id", nullable: null, request_context: { request_id: "business-request" } };
   const input = { ...parameters, native_item: { type: "mcpToolCall", id: "native-audit-id", arguments: parameters } };
@@ -72,6 +166,213 @@ test("saved helper tool calls show arguments without raw audit data", async () =
   expect(screen.queryByLabelText("Raw tool input")).not.toBeInTheDocument();
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(useSessionStore.getState().messages).toEqual({});
+});
+
+test("folded child result and patch open the original saved sequences", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1, source: { kind: "acp", session_id: "child", root_session_id: "root", input_group_id: "group" },
+    work: { card_id: "child" },
+  } };
+  const first = page("", 1, 4);
+  const start = { role: "assistant", type: "tool_use", seq: 2, tool_name: "Inspect file", runtime_metadata };
+  const result = { role: "tool", type: "tool_result", seq: 3, content: "Saved result preview…", runtime_metadata };
+  const patch = { role: "tool", type: "tool_patch", seq: 4, content: { mode: "update" },
+    runtime_metadata, tool_patch_omitted: ["raw_input"] };
+  const preview = (row: { seq: number }) => ({ ...row, body_state: "preview", detail_ref: `/api/sessions/s/messages/${row.seq}` });
+  const fetch = vi.fn().mockResolvedValueOnce(respond({ ...first, child: { ...first.child, runtime_metadata }, messages: [
+    start, preview(result), preview(patch),
+  ] })).mockResolvedValueOnce(respond({ ...result, content: "Complete result for this child" }))
+    .mockResolvedValueOnce(respond({ ...patch, tool_patch_omitted: undefined,
+      content: { mode: "update", raw_input: ["Full saved patch data"] } }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText(/Inspect file/)).toBeVisible();
+  const [resultButton, patchButton] = screen.getAllByRole("button", { name: "View full message" });
+  fireEvent.click(resultButton);
+  expect(await screen.findByText("Complete result for this child")).toBeVisible();
+  fireEvent.click(patchButton);
+  expect(await screen.findByText(/Full saved patch data/, { selector: ".tool-detail" })).toBeVisible();
+  expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual([
+    "/api/sessions/s/messages/3?view=browser", "/api/sessions/s/messages/4?view=browser",
+  ]);
+});
+
+test("an open work reader shows a thinking block as soon as it is saved", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "child" },
+  } };
+  const first = page("", 1, 2);
+  const fetch = vi.fn().mockResolvedValue(respond({ ...first, child: { ...first.child, runtime_metadata },
+    messages: [], next_after_seq: null, availability: "not_collected" }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText(/Helper history was not collected/)).toBeVisible();
+  useSessionStore.getState().setActiveAttempt("s", { request_id: "request", attempt_id: "attempt" });
+  const frame = { session_id: "s", runtime_metadata, content: "Saved child thinking",
+    tool_input: { provider: "antigravity-cli", thinking_block_id: "block" } };
+  act(() => handleWsMessage({ ...frame, type: "assistant_thinking_delta" }));
+  act(() => handleWsMessage({ ...frame, type: "assistant_thinking", seq: 11 }));
+  expect(screen.getByText("Saved child thinking")).toBeVisible();
+  expect(screen.queryByText(/Helper history was not collected/)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test.each([true, false])("waits for a contiguous message body before applying live appends (unread=%s)", async (unread) => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "child" },
+  } };
+  const patch = (mode: "patch" | "append", message_id = "note") => ({ acp_session_message: {
+    message_id, mode, ...(mode === "patch" ? { replace_content: true } : {}),
+  } });
+  const first = page("", 1, 2);
+  const saved = { ...first, child: { ...first.child, runtime_metadata }, has_more: unread, messages: [
+    { role: "system", type: "text", content: "Old", seq: 2, runtime_metadata, tool_input: patch("patch") },
+  ] };
+  const fetch = vi.fn().mockResolvedValueOnce(respond(saved)).mockResolvedValueOnce(respond({ ...saved,
+    messages: [{ ...saved.messages[0], content: "New", seq: 4 }], next_after_seq: 4, has_more: false,
+  }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText("Old")).toBeVisible();
+  useSessionStore.getState().setActiveAttempt("s", { request_id: "request", attempt_id: "attempt" });
+  const frame = { type: "assistant_text", session_id: "s", runtime_metadata };
+  act(() => {
+    handleWsMessage({ ...frame, seq: 11, content: " tail", tool_input: patch("append") });
+    handleWsMessage({ ...frame, seq: 12, content: "Other message", tool_input: patch("patch", "other") });
+  });
+  expect(screen.getByText("Other message")).toBeVisible();
+  if (unread) {
+    expect(screen.queryByText("Old tail")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More saved items" }));
+    expect(await screen.findByText("New tail")).toBeVisible();
+  } else {
+    expect(screen.getByText("Old tail")).toBeVisible();
+  }
+});
+
+test("the first work page folds saved snapshot updates for its visible calls", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "child" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 2, tool_name: "Inspect",
+    tool_input: { earlier: true }, runtime_metadata };
+  const late = { role: "tool" as const, type: "tool_patch", seq: 9, runtime_metadata,
+    content: { mode: "update", raw_input: { latest: false } } };
+  const result = { role: "tool" as const, type: "tool_result", seq: 8, runtime_metadata, content: "Saved settlement" };
+  applyTranscript("s", { messages: [result, late], oldest_loaded_seq: 8, next_message_seq: 11, has_more_messages: true });
+  const first = page("", 1, 2);
+  const fetch = vi.fn().mockResolvedValueOnce(respond({ ...first, child: { ...first.child, runtime_metadata },
+    messages: [opening], has_more: true })).mockResolvedValueOnce(respond({ ...first,
+    child: { ...first.child, runtime_metadata }, messages: [result, late], next_after_seq: 9, has_more: false }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText(/"latest": false/)).toBeVisible();
+  expect(screen.getByText("Saved settlement")).toBeVisible();
+  expect(screen.queryByText(/"earlier": true/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "More saved items" }));
+  expect(fetch.mock.calls[1][0]).toContain("after_seq=2");
+  expect(await screen.findByText(/"latest": false/)).toBeVisible();
+});
+
+test("a saved child page advances its cursor without hiding a known same-sequence patch field", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "child" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 2, tool_name: "Inspect", runtime_metadata };
+  const state = page("First page", 1, 51);
+  const first = { ...state, child: { ...state.child, runtime_metadata },
+    messages: [opening, ...state.messages.map((row) => ({ ...row, runtime_metadata }))], has_more: true };
+  const next = { role: "tool" as const, type: "tool_patch", seq: 52, runtime_metadata,
+    content: { mode: "update", name: "Updated" }, body_state: "preview", tool_patch_omitted: ["raw_input"],
+    detail_ref: "/api/sessions/s/messages/52" };
+  const fetch = vi.fn().mockResolvedValueOnce(respond(first))
+    .mockResolvedValueOnce(respond({ ...first, messages: [next], next_after_seq: 52 }))
+    .mockResolvedValueOnce(respond({ ...first, messages: [], next_after_seq: null, has_more: false }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  expect(await screen.findByText("First page")).toBeVisible();
+  act(() => handleWsMessage({ ...next, session_id: "s", body_state: undefined, detail_ref: undefined, tool_patch_omitted: undefined,
+    content: { ...next.content, raw_input: { kept: false } } }));
+  expect(screen.getByText(/"kept": false/)).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "More saved items" })));
+  expect(fetch.mock.calls[1][0]).toContain("after_seq=51");
+  expect(screen.getByText(/"kept": false/)).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "More saved items" })));
+  expect(fetch.mock.calls[2][0]).toContain("after_seq=52");
+});
+
+test("child pages resolve successive deferred rows for the same call without advancing the cursor", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "child" },
+  } };
+  const opening = { role: "assistant", type: "tool_use", seq: 2, tool_name: "Read", runtime_metadata };
+  const result = { role: "tool", type: "tool_result", seq: 3, content: "Saved child result", runtime_metadata };
+  const firstPatch = { role: "tool", type: "tool_patch", seq: 52, runtime_metadata,
+    content: { mode: "update", raw_input: { path: "/new-read" } } };
+  const secondPatch = { ...firstPatch, seq: 102, content: { mode: "update", name: "Renamed child tool" } };
+  const first = page("First child page", 1, 51);
+  const state = { ...first, child: { ...first.child, runtime_metadata }, has_more: true };
+  const fetch = vi.fn().mockResolvedValueOnce(respond({ ...state,
+    messages: first.messages.map((row) => ({ ...row, runtime_metadata })) }))
+    .mockResolvedValueOnce(respond({ ...state, messages: [{ ...firstPatch, tool_context_deferred: true }], next_after_seq: 52 }))
+    .mockResolvedValueOnce(respond({ message: firstPatch, predecessors: [opening, result], references: [] }))
+    .mockResolvedValueOnce(respond({ ...state, messages: [{ ...secondPatch, tool_context_deferred: true }], next_after_seq: 102 }))
+    .mockResolvedValueOnce(respond({ message: secondPatch, predecessors: [opening, result, firstPatch], references: [] }))
+    .mockResolvedValueOnce(respond({ ...state, messages: [], next_after_seq: null, has_more: false }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  fireEvent.click(await screen.findByRole("button", { name: "More saved items" }));
+  expect(await screen.findByText("Saved child result")).toBeVisible();
+  expect(screen.getByText(/new-read/)).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "More saved items" })));
+  expect(fetch.mock.calls[4]?.[0]).toBe("/api/sessions/s/messages/102/tool-context");
+  expect(screen.getByText(/Renamed child tool/)).toBeVisible();
+  expect(screen.getByText(/new-read/)).toBeVisible();
+  expect(screen.getByText("Saved child result")).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "More saved items" })));
+  expect(fetch.mock.calls[5][0]).toContain("after_seq=102");
+  expect(useSessionStore.getState().messages).toEqual({});
+});
+
+test("a verified later child basis supplies current fields if an earlier context read fails", async () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "child", root_session_id: "root" },
+    work: { card_id: "child" },
+  } };
+  const opening = { role: "assistant", type: "tool_use", seq: 2, tool_name: "Read", tool_input: { path: "/old-read" }, runtime_metadata };
+  const result = { role: "tool", type: "tool_result", seq: 3, content: "Saved result", runtime_metadata };
+  const patch = (seq: number, fields: Record<string, unknown>) => ({ role: "tool", type: "tool_patch", seq, runtime_metadata,
+    content: { mode: "update", ...fields } });
+  const latestInput = patch(4, { raw_input: { path: "/latest-read" } });
+  const earlier = patch(52, { name: "Child read" });
+  const later = patch(102, { raw_output: "Latest saved output" });
+  const first = page("First child page", 1, 51);
+  const state = { ...first, child: { ...first.child, runtime_metadata }, has_more: true };
+  let finishEarlier!: (response: Response) => void;
+  const fetch = vi.fn().mockResolvedValueOnce(respond({ ...state,
+    messages: first.messages.map((row) => ({ ...row, runtime_metadata })) }))
+    .mockResolvedValueOnce(respond({ ...state, messages: [{ ...earlier, tool_context_deferred: true }], next_after_seq: 101 }))
+    .mockImplementationOnce(() => new Promise((resolve) => { finishEarlier = resolve; }))
+    .mockResolvedValueOnce(respond({ ...state, messages: [{ ...later, tool_context_deferred: true }], next_after_seq: 104, has_more: false }))
+    .mockResolvedValueOnce(respond({ message: later, predecessors: [opening, result, latestInput, earlier], references: [] }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
+  fireEvent.click(await screen.findByRole("button", { name: "More saved items" }));
+  await screen.findByText(/Loading earlier saved tool fields/);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "More saved items" })));
+  expect(screen.getByText("Latest saved output")).toBeVisible();
+  expect(screen.getByText(/latest-read/)).toBeVisible();
+  expect(screen.queryByText(/old-read/)).toBeNull();
+  await act(async () => finishEarlier(new Response("", { status: 503 })));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText(/latest-read/)).toBeVisible();
+  expect(screen.getByText("Latest saved output")).toBeVisible();
+  expect(fetch.mock.calls[3][0]).toContain("after_seq=101");
 });
 
 test("a collected preview expands its original full message without fetching unrelated bodies", async () => {

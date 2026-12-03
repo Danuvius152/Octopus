@@ -1,5 +1,9 @@
 """Committed results use original input/carrier and terminal-attempt evidence."""
 
+import asyncio
+import json
+from threading import Event
+
 import pytest
 
 from server.database import Database
@@ -104,3 +108,64 @@ async def test_explicit_empty_native_answer_does_not_fall_back_to_commentary(dat
         tool_input={"attempt_context": {"request_id": "empty", "attempt_id": "attempt"}})
     result = await database.read_session_result("session", "empty")
     assert result.missing is None and result.fragments == ()
+
+
+@pytest.mark.parametrize("selected", [False, True])
+async def test_legacy_reference_loads_only_selected_rows_and_preserves_terminal(database, selected):
+    metadata = {"request_id": "original", "attempt_id": "attempt", "native": {
+        "thread_id": "root", "turn_id": "turn", "root_thread_id": "root", "root_turn_id": "turn",
+        "item_id": "answer", "phase": "final_answer"}}
+    await database.append_message("session", 0, "assistant", "text", "Saved answer", runtime_metadata=metadata)
+    async with database.transaction() as tx:
+        await tx.execute(
+            "INSERT INTO messages(session_id, seq, role, type, content, runtime_metadata) VALUES(?,1,'assistant','text',?,?)",
+            ("session", json.dumps("Earlier message"),
+             '{"request_id":"original","attempt_id":"earlier","record":null,"record":null}'),
+        )
+    await database.record_terminal(
+        session_id="session", seq=2, role="system", type="result", request_id="original", created_at="time",
+        content={"kind": "outcome", "request_id": "original", "status": "success", "final_answer": {
+            "thread_id": "root", "turn_id": "turn", "message_seqs": [1 if selected else 0]}},
+        tool_input={"attempt_context": {"request_id": "original", "attempt_id": "attempt"}},
+    )
+    result = await database.read_session_result("session", "original")
+    assert result.outcome is not None and result.outcome.status == "success"
+    assert result.missing == ("answer_reference_invalid" if selected else None)
+    assert result.fragments == (() if selected else ("Saved answer",))
+
+
+@pytest.mark.parametrize("terminal_changed", [False, True])
+async def test_result_decodes_outside_transaction_and_rechecks_terminal(database, monkeypatch, terminal_changed):
+    await database.append_message("session", 0, "assistant", "text", "Saved answer",
+        tool_input={"attempt_context": {"request_id": "original", "attempt_id": "attempt"}})
+    outcome = {"kind": "outcome", "request_id": "original", "status": "success"}
+    await database.record_terminal(session_id="session", seq=1, role="system", type="result",
+        request_id="original", created_at="time", content=outcome,
+        tool_input={"attempt_context": {"request_id": "original", "attempt_id": "attempt"}})
+    resume, entered = Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    decode = database._decode_result_head
+
+    def pause_decode(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert resume.wait(4)
+        return decode(*args)
+
+    monkeypatch.setattr(database, "_decode_result_head", pause_decode)
+    pending = asyncio.create_task(database.read_session_result("session", "original"))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            if terminal_changed:
+                async with database.transaction(lock_timeout=1) as tx:
+                    await tx.execute("UPDATE messages SET content=? WHERE session_id='session' AND seq=1",
+                                     (json.dumps(outcome | {"message": "Updated after capture"}),))
+            else:
+                assert await database.get_committed_terminal("session", "original", lock_timeout=1) == outcome
+    finally:
+        resume.set()
+        result = await pending
+    if terminal_changed:
+        assert result.outcome is None and result.missing == "terminal_changed"
+    else:
+        assert result.missing is None and result.fragments == ("Saved answer",)

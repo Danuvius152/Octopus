@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from ..runtime_record_reads import FACT_COLUMNS, saved_terminal_outcome
 from ..session_operations import (
     HandoffHumanScope,
     HandoffIntent,
@@ -21,6 +22,7 @@ from ..session_operations import (
     decode_payload,
     handoff_human_scope,
     handoff_start,
+    source_submission_client_id,
     ticket_started_native_id,
 )
 from ..submission_models import (
@@ -29,10 +31,14 @@ from ..submission_models import (
     CodexNativeInputEvidence,
     InputRecoveryUnavailable,
     NativeInputEvidence,
+    bound_execution_input,
     decode_native_input,
+    native_input_allows_requeue,
+    opening_execution_binding,
 )
 from .applications import require_application_writable
 from .base import DatabaseBase
+from .delegation_evidence import record_delegation_admission
 from .schedules import (
     OneShotFire,
     ScheduleChangedError,
@@ -52,9 +58,9 @@ _COLUMNS = ("session_id", "client_id", "payload_sha256", "request_id", "receipt"
             "updated_at", "recovery_of", "dismissed", "execution_boot", "process_group", "delivery_state", "native_inputs")
 
 _SELECT = (
-    f"SELECT {','.join('i.' + column for column in _COLUMNS)},successor.client_id,m.content "
-    "FROM client_submissions i LEFT JOIN messages m ON m.session_id=i.session_id "
-    "AND m.terminal_request_id=COALESCE(i.execution_owner,i.request_id) "
+    f"SELECT {','.join('i.' + column for column in _COLUMNS)},successor.client_id,{FACT_COLUMNS},m.cost,owner.backend "
+    "FROM client_submissions i JOIN sessions owner ON owner.id=i.session_id LEFT JOIN messages m ON m.session_id=i.session_id "
+    "AND m.type='result' AND m.terminal_request_id=COALESCE(i.execution_owner,i.request_id) "
     "AND (i.execution_owner IS NULL OR i.execution_owner=i.request_id OR i.delivery_state<>'none') "
     "LEFT JOIN client_submissions successor ON successor.session_id=i.session_id AND successor.recovery_of=i.client_id "
 )
@@ -180,11 +186,18 @@ def _check_native_input_update(previous: NativeInputEvidence, evidence: NativeIn
             raise ValueError("ACP input owner_request_id changed within its attempt")
         if previous.stop_reason is not None and previous.stop_reason != evidence.stop_reason:
             raise ValueError("ACP input stop_reason changed within its attempt")
+        if previous.write_order is not None and previous.write_order != evidence.write_order:
+            raise ValueError("ACP input write order changed within its attempt")
+        if previous.response_error_code is not None and previous.response_error_code != evidence.response_error_code:
+            raise ValueError("ACP input error response changed within its attempt")
 
 
 def _submission(row) -> dict[str, Any]:
-    result = dict(zip((*_COLUMNS, "recovered_by", "terminal"), row, strict=True))
-    for key in ("payload", "receipt", "terminal", "native_inputs"):
+    boundary = len(_COLUMNS) + 1
+    result = dict(zip((*_COLUMNS, "recovered_by"), row[:boundary], strict=True))
+    terminal = row[boundary:-1]
+    result["terminal"] = saved_terminal_outcome(terminal, row[-1]) if terminal[0] is not None else None
+    for key in ("payload", "receipt", "native_inputs"):
         result[key] = json.loads(result[key]) if result[key] is not None else None
     if result["payload"] is not None:
         result["payload"] = decode_payload(result["payload"])
@@ -491,7 +504,6 @@ class ClientSubmissionsMixin(DatabaseBase):
                                                 owns_execution: bool) -> str | None:
         from ..mcp_identity import work_is_open
         from ..sessions.client_submissions import (
-            acp_execution_input,
             confirmed_execution_from_inputs,
             saved_context,
         )
@@ -509,14 +521,14 @@ class ClientSubmissionsMixin(DatabaseBase):
                 or await self.ticket_batch_state(session_id, intent.batch_id, transaction=tx) not in {"registered", "finishing"}):
             return "authorization_changed"
         human = confirmed_execution_from_inputs(session_id, snapshot, require_terminal=False)
-        if human is None or not acp_execution_input(snapshot["original"], intent.source, "start", "accepted"):
+        if human is None or not bound_execution_input(snapshot["original"], intent.source, "start", "accepted"):
             return "input_unconfirmed"
         primary = intent.input_id == request_id
         if primary:
             member = human.primary
         else:
             inline = next((item for item in snapshot["inputs"] if item["request_id"] == intent.input_id), None)
-            if inline is None or not acp_execution_input(inline, intent.source, "steer", "accepted"):
+            if inline is None or not bound_execution_input(inline, intent.source, "steer", "accepted"):
                 return "input_unconfirmed"
             member = next((item for item in human.steers if item[1].reference.request_id == intent.input_id), None)
         if member is None or member[1].context.trusted_request != intent.message:
@@ -738,11 +750,6 @@ class ClientSubmissionsMixin(DatabaseBase):
     async def record_handoff_start(self, session_id: str, user_id: str | None, handoff_id: str,
                                    request_id: str, attempt_id: str, generation: str, *,
                                    require_live: Callable[[], None]) -> dict[str, Any]:
-        from ..sessions.client_submissions import (
-            acp_execution_binding,
-            acp_execution_input,
-        )
-
         async with self.transaction(write=True, before_commit=require_live) as tx:
             require_live()
             row = await self._get_client_submission(tx, session_id, f"handoff:{handoff_id}")
@@ -757,11 +764,11 @@ class ClientSubmissionsMixin(DatabaseBase):
             if (payload["source"] != "handoff" or payload["delivery_id"] != handoff_id
                     or not native_id or native_id == payload["previous_native_id"]):
                 raise ValueError("The handoff has no distinct fresh native session")
-            binding = acp_execution_binding(row, attempt_id, native_id)
+            binding = opening_execution_binding(row, attempt_id, native_id)
             if binding is None:
                 raise ValueError("The handoff has not entered its native input path")
-            evidence = (acp_execution_input(row, binding, "start", "unknown")
-                        or acp_execution_input(row, binding, "start", "accepted"))
+            evidence = (bound_execution_input(row, binding, "start", "unknown")
+                        or bound_execution_input(row, binding, "start", "accepted"))
             if evidence is None:
                 raise ValueError("The handoff has no matching native input")
             receipt = HandoffStartReceipt(**binding.model_dump(), handoff_id=handoff_id, rpc_id=evidence["rpc_id"])
@@ -838,7 +845,7 @@ class ClientSubmissionsMixin(DatabaseBase):
         """
         evidence = decode_native_input(evidence.model_dump())
         if only_if_reserved and (not isinstance(evidence, AcpNativeInputEvidence)
-                                 or evidence.state != "rejected" or evidence.stop_reason is not None):
+                                 or evidence.state != "rejected" or evidence.has_response):
             raise ValueError("Conditional reservation cleanup requires a local ACP rejection")
         async with self.transaction(write=True) as tx:
             row = await tx.fetch_one(
@@ -867,7 +874,7 @@ class ClientSubmissionsMixin(DatabaseBase):
                     raise ValueError("ACP input does not match its captured execution owner and attempt")
                 if previous is None and evidence.state != "not_sent":
                     raise ValueError("ACP input requires its original unsent reservation")
-                recording_send = previous is None or evidence.state in {"not_sent", "unknown"}
+                recording_send = evidence.state == "not_sent" or evidence.is_send_marker
                 preparing_opening = row[1] == "pending" and evidence.kind != "steer" and row[5] is None
                 if recording_send and row[5] != evidence_owner and not preparing_opening:
                     raise ValueError("ACP input does not match the submission execution owner")
@@ -879,9 +886,16 @@ class ClientSubmissionsMixin(DatabaseBase):
             if row[1] == "pending" and (evidence.state != "not_sent" or entries and previous is None and any(
                     item.state not in {"not_sent", "rejected"} or item.kind != "steer" for item in entries)):
                 raise ValueError("A pending submission only accepts its initial unsent native input")
+            late_acp_response = isinstance(evidence, AcpNativeInputEvidence) and evidence.has_response
+            if (late_acp_response and isinstance(previous, AcpNativeInputEvidence)
+                    and evidence.state == "unknown" and previous.state in {"accepted", "rejected"}):
+                # Save a response without replacing independent delivery proof.
+                evidence = decode_native_input(evidence.model_dump() | {
+                    "state": previous.state, "acceptance_source": previous.acceptance_source,
+                })
             if row[1] not in {"pending", "running"} and (
                     previous is None or previous.state not in {"unknown", "accepted", "rejected"}
-                    or evidence.state not in {"accepted", "rejected"}):
+                    or (evidence.state not in {"accepted", "rejected"} and not late_acp_response)):
                 raise ValueError("A closed submission only accepts proof of its existing native input")
             if evidence.thread_id is not None:
                 if evidence.thread_id == payload.get("previous_native_id"):
@@ -925,26 +939,49 @@ class ClientSubmissionsMixin(DatabaseBase):
                 elif acp_inline and state == "unknown" and delivery == "none":
                     state = "withdrawn"
             await tx.execute(
-                "UPDATE client_submissions SET native_inputs=?,delivery_state=?,execution_state=?,reason_code=?,state_version=state_version+1,updated_at=? "
+                "UPDATE client_submissions SET native_inputs=?,delivery_state=?,execution_state=?,"
+                "reason_code=CASE WHEN ?='pending' THEN reason_code ELSE ? END,state_version=state_version+1,updated_at=? "
                 "WHERE session_id=? AND request_id=?",
-                (json.dumps([item.model_dump() for item in entries]), delivery, state,
+                (json.dumps([item.model_dump() for item in entries]), delivery, state, state,
                  "input_acceptance_unknown" if uncertain else None, datetime.now(UTC).isoformat(), session_id, request_id),
             )
 
-    async def requeue_unaccepted_input(self, session_id: str, request_id: str) -> bool:
-        """Return the same input only after its original writer proves rejection."""
+    async def requeue_unaccepted_input(
+        self, session_id: str, request_id: str, *, preparation_owner: str | None = None, reason_code: str | None = None,
+        waiting_steers: tuple[str, ...] = (),
+    ) -> bool:
+        """Release the original claim and convert any unwritten capacity overflow together."""
         async with self.transaction(write=True) as tx:
-            row = await tx.fetch_one("SELECT native_inputs,execution_state FROM client_submissions WHERE session_id=? AND request_id=?",
-                                     (session_id, request_id))
+            row = await tx.fetch_one(
+                "SELECT native_inputs,execution_state,execution_owner FROM client_submissions WHERE session_id=? AND request_id=?",
+                (session_id, request_id),
+            )
             if row is None:
                 raise ValueError("The original native input no longer exists")
-            if row[1] != "running" or any(
-                    item["state"] not in {"not_sent", "rejected"} for item in json.loads(row[0])):
+            inputs = (decode_native_input(item) for item in json.loads(row[0]))
+            if row[1] != "running" or not all(native_input_allows_requeue(item) for item in inputs):
                 return False
+            if preparation_owner is not None and row[2] != preparation_owner:
+                return False
+            now = datetime.now(UTC).isoformat()
+            # A released preparation remains a steer for batch scope until
+            # an independent dispatch actually claims it.
             await tx.execute(
-                "UPDATE client_submissions SET execution_state='pending',execution_owner=NULL,delivery_state='none',reason_code=NULL,"
-                "receipt=json_set(receipt,'$.disposition','accepted'),state_version=state_version+1,updated_at=? "
-                "WHERE session_id=? AND request_id=?", (datetime.now(UTC).isoformat(), session_id, request_id))
+                "UPDATE client_submissions SET execution_state='pending',execution_owner=NULL,delivery_state='none',reason_code=?,"
+                "receipt=CASE WHEN ? THEN receipt ELSE json_set(receipt,'$.disposition','accepted') END,"
+                "state_version=state_version+1,updated_at=? WHERE session_id=? AND request_id=?",
+                (reason_code, preparation_owner is not None, now, session_id, request_id),
+            )
+            if waiting_steers:
+                converted = await tx.execute(
+                    "UPDATE client_submissions SET reason_code=?,receipt=json_set(receipt,'$.disposition','accepted'),"
+                    "state_version=state_version+1,updated_at=? WHERE session_id=? "
+                    "AND request_id IN (SELECT value FROM json_each(?)) AND execution_state='pending' "
+                    "AND execution_owner IS NULL AND native_inputs='[]' AND json_extract(receipt,'$.disposition')='steered'",
+                    (reason_code, now, session_id, json.dumps(waiting_steers)),
+                )
+                if converted.rowcount != len(waiting_steers):
+                    raise ValueError("Capacity overflow no longer matches the original unwritten steer queue")
             return True
 
     async def get_source_submission(self, source: str, delivery_id: str, *, session_id: str | None = None) -> dict[str, Any] | None:
@@ -953,17 +990,80 @@ class ClientSubmissionsMixin(DatabaseBase):
             row = await tx.fetch_one(
                 _SELECT + "WHERE " + _SOURCE_INPUT
                 + (" AND i.session_id=?" if session_id is not None else ""),
-                (f"{source}:{delivery_id}", source, delivery_id, *((session_id,) if session_id is not None else ())),
+                (source_submission_client_id(source, delivery_id), source, delivery_id,
+                 *((session_id,) if session_id is not None else ())),
             )
             return _submission(row) if row else None
 
-    async def get_submission_for_request(self, session_id: str, request_id: str) -> dict[str, Any] | None:
-        async with self.transaction(write=False) as tx:
+    async def get_submission_for_request(self, session_id: str, request_id: str, *,
+                                         transaction: Transaction | None = None) -> dict[str, Any] | None:
+        async with (self.transaction(write=False) if transaction is None else nullcontext(transaction)) as tx:
             row = await tx.fetch_one(
                 _SELECT + "WHERE i.session_id=? AND i.request_id=?",
                 (session_id, request_id),
             )
             return _submission(row) if row else None
+
+    async def requeued_steer_reasons(self, session_id: str, request_ids: tuple[str, ...]) -> dict[str, str | None]:
+        """Confirm the inputs released to ordinary dispatch by the original Owner."""
+        async with self.transaction(write=False, lock_timeout=5.0) as tx:
+            rows = await tx.fetch_all(
+                "SELECT request_id,reason_code FROM client_submissions WHERE session_id=? "
+                "AND request_id IN (SELECT value FROM json_each(?)) AND execution_state='pending' "
+                "AND execution_owner IS NULL AND delivery_state='none' AND json_extract(receipt,'$.disposition')='accepted'",
+                (session_id, json.dumps(request_ids)),
+            )
+        return dict(rows)
+
+    async def unsettled_submission_ids(self, session_id: str, request_ids: tuple[str, ...]) -> set[str]:
+        """Confirm the failed Owner's queue against its original inputs."""
+        async with self.transaction(write=False, lock_timeout=5.0) as tx:
+            rows = await tx.fetch_all(
+                "SELECT request_id FROM client_submissions WHERE session_id=? "
+                "AND request_id IN (SELECT value FROM json_each(?)) AND execution_state IN ('pending','running')",
+                (session_id, json.dumps(request_ids)),
+            )
+        return {row[0] for row in rows}
+
+    async def settle_ended_queued_steers(
+        self, session_id: str, request_ids: tuple[str, ...],
+        *, preparation: tuple[str, str] | None = None,
+    ) -> dict[str, str | None]:
+        """Reconcile unwritten steers after the original preparation and writer have stopped."""
+        scope = (
+            "session_id=? AND request_id IN (SELECT value FROM json_each(?)) "
+            "AND delivery_state='none' AND native_inputs='[]' AND json_extract(receipt,'$.disposition')='steered'"
+        )
+        parameters = (session_id, json.dumps(request_ids))
+        async with self.transaction(write=True, lock_timeout=5.0) as tx:
+            # The original Owner's cancellation can commit before it removes
+            # the queue entry. Preserve that withdrawal and its reason.
+            withdrawn: dict[str, str | None] = {}
+            if request_ids:
+                await tx.execute(
+                    "UPDATE client_submissions SET execution_state='withdrawn',reason_code='session_owner_ended',"
+                    f"state_version=state_version+1,updated_at=? WHERE {scope} "
+                    "AND execution_state='pending' AND execution_owner IS NULL",
+                    (datetime.now(UTC).isoformat(), *parameters),
+                )
+                withdrawn.update(await tx.fetch_all(
+                    f"SELECT request_id,reason_code FROM client_submissions WHERE {scope} "
+                    "AND execution_state='withdrawn' AND (execution_owner IS NULL OR execution_owner=request_id)",
+                    parameters,
+                ))
+            if preparation is not None:
+                request_id, carrier = preparation
+                state = await self.complete_client_submission(
+                    session_id, request_id, owner=carrier, state="withdrawn",
+                    reason="session_owner_ended", transaction=tx,
+                )
+                if state == "withdrawn":
+                    reason = await tx.fetch_one(
+                        "SELECT reason_code FROM client_submissions WHERE session_id=? AND request_id=?",
+                        (session_id, request_id),
+                    )
+                    withdrawn[request_id] = reason[0]
+        return withdrawn
 
     async def execution_context_inputs(self, session_id: str, request_id: str, *,
                                        transaction: Transaction | None = None) -> dict[str, Any] | None:
@@ -1004,6 +1104,7 @@ class ClientSubmissionsMixin(DatabaseBase):
                                       recovery_of: str | None = None,
                                       schedule: OneShotFire | None = None, new_session: dict | None = None,
                                       superseded_handoff: tuple[str, str] | None = None,
+                                      reason_code: str | None = None,
                                       require_live: Callable[[], None] | None = None) -> tuple[bool, dict[str, Any]]:
         """Commit the complete input and its acceptance in the same operation.
 
@@ -1018,11 +1119,27 @@ class ClientSubmissionsMixin(DatabaseBase):
             if payload.get("work_id") is not None and payload.get("source") == "delegation":
                 # Share the original round's durable seal, even if admission
                 # checked its process-local lease before waiting for this writer.
-                work = await tx.fetch_one("SELECT delegation_state FROM sessions WHERE id=? AND origin='delegation'", (session_id,))
+                work = await tx.fetch_one(
+                    "SELECT delegation_state,parent_session_id,user_id FROM sessions WHERE id=? AND origin='delegation'",
+                    (session_id,),
+                )
                 if work is not None and work[0] is not None:
                     current = json.loads(work[0])
                     if current["work_id"] != payload["work_id"] or current["state"] != "running":
                         raise ValueError("Delegation work is closed")
+                    if payload.get("delivery_id") is None and receipt.get("accepted") is True:
+                        from ..knowledge import decode_owned
+
+                        # Round selection and child deletion can both remove
+                        # this binding. Keep the start with its direct caller.
+                        context = decode_owned(current.get("knowledge_context"))
+                        if context is not None:
+                            caller = context.return_binding.reference
+                            if (caller.session_id, caller.user_id) == work[1:]:
+                                if current.get("human_caller") is True:
+                                    payload["delegation_human"] = True
+                                else:
+                                    await record_delegation_admission(tx, caller, session_id, payload["work_id"])
             await require_application_writable(tx, session_id)
             if schedule is not None:
                 # The fire consumes exactly the definition it authorized. No
@@ -1072,11 +1189,11 @@ class ClientSubmissionsMixin(DatabaseBase):
                     payload = {**payload, "ticket_batch_candidate_for": batch_id}
             cursor = await tx.execute(
                 "INSERT INTO client_submissions "
-                "(session_id,client_id,payload_sha256,request_id,payload,receipt,execution_state,created_at,updated_at,recovery_of) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "(session_id,client_id,payload_sha256,request_id,payload,receipt,execution_state,created_at,updated_at,recovery_of,reason_code) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (session_id, client_id, payload_sha256, request_id,
                  json.dumps(payload, ensure_ascii=False), json.dumps(receipt, ensure_ascii=False),
-                 "pending", now, now, recovery_of),
+                 "pending", now, now, recovery_of, reason_code),
             )
             created = cursor.rowcount == 1
             if created and decode_payload(payload)["operation"]["kind"] == "message":
@@ -1143,6 +1260,27 @@ class ClientSubmissionsMixin(DatabaseBase):
                 (group, session_id, owner),
             )
 
+    async def withdraw_unsent_steer(self, session_id: str, request_id: str, owner: str, *,
+                                    transaction: Transaction | None = None) -> str:
+        """Settle the carrier's original input when its writer proves it never sent."""
+        async with (self.transaction(write=True) if transaction is None else nullcontext(transaction)) as tx:
+            row = await tx.fetch_one(
+                "UPDATE client_submissions SET execution_state='withdrawn',delivery_state='none',"
+                "reason_code='steer_not_sent',state_version=state_version+1,updated_at=? "
+                "WHERE session_id=? AND request_id=? AND execution_owner=? AND execution_state='running' "
+                "AND delivery_state IN ('none','unknown') AND json_array_length(native_inputs)=0 RETURNING execution_state",
+                (datetime.now(UTC).isoformat(), session_id, request_id, owner),
+            )
+            if row is None:
+                row = await tx.fetch_one(
+                    "SELECT execution_state FROM client_submissions WHERE session_id=? AND request_id=? AND execution_owner=? "
+                    "AND execution_state='withdrawn' AND delivery_state='none' AND reason_code='steer_not_sent'",
+                    (session_id, request_id, owner),
+                )
+            if row is None:
+                raise ValueError("The original unsent steer no longer owns its delivery record")
+            return row[0]
+
     async def uncertain_submission_writers(self, session_id: str) -> list[dict[str, Any]]:
         async with self.transaction(write=False) as tx:
             cursor = await tx.execute(
@@ -1152,8 +1290,9 @@ class ClientSubmissionsMixin(DatabaseBase):
             return [_submission(row) for row in await cursor.fetchall()]
 
     async def complete_client_submission(self, session_id: str, request_id: str, *, owner: str,
-                                         state: str, reason: str | None = None) -> str | None:
-        async with self.transaction(write=True) as tx:
+                                         state: str, reason: str | None = None,
+                                         transaction: Transaction | None = None) -> str | None:
+        async with (self.transaction(write=True) if transaction is None else nullcontext(transaction)) as tx:
             row = await tx.fetch_one(
                 "UPDATE client_submissions AS i SET execution_state=CASE "
                 "WHEN delivery_state='unknown' THEN 'unknown' "

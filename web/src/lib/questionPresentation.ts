@@ -10,7 +10,7 @@ export function matchesPendingQuestion(message: Message, question: PendingQuesti
 
 const knownClosureReasons = new Set(["cancelled", "communication_failure", "interrupted", "service_shutdown", "hard_cap",
   "idle_timeout", "native_resolved", "native_interrupted", "execution_completed", "execution_failed", "attempt_ended",
-  "response_overflow", "deleted", "archived", "reset", "needs_input"]);
+  "response_overflow", "deleted", "archived", "reset", "needs_input", "declined", "user_cancelled", "expired", "parent_stopped"]);
 
 /** Unknown historical causes stay readable without inventing a reason or an answer. */
 export function questionClosure(message: Message): { primary: string; detail?: string } {
