@@ -68,6 +68,7 @@ from mcp.server.fastmcp import Context, FastMCP
 
 from ..delegations import DELEGATION_ADMISSION_HEADER
 from ..knowledge import capture
+from ..mcp_identity import note_call_effect
 from ..sessions.handoff import (
     HandoffPointers,
     adopt_ticket_batch_update,
@@ -220,6 +221,53 @@ def _headers() -> dict[str, str] | None:
     return {"Authorization": f"Bearer {tok}"}
 
 
+def _unconfirmed_delegation(delegation_id: str | None, detail: str) -> str:
+    note_call_effect("unknown")
+    if delegation_id is None:
+        return (
+            "New delegation admission is unconfirmed. No round identity was returned. "
+            "Check the original parent session and call record for a confirmed association. "
+            "A match by name or request text, or absence from the recent list, leaves admission unknown. "
+            f"Reconcile the original call before retrying.\nObserved response: {detail}"
+        )
+    return (
+        f"Continuation of `{delegation_id}` is unconfirmed. "
+        "Check the original round and whether a new round was registered for this call before retrying. "
+        f"The latest list entry alone cannot confirm admission.\nObserved response: {detail}"
+    )
+
+
+def _delegation_receipt(data: dict[str, Any], *, delegation_id: str | None, name: str | None) -> str:
+    did = data.get("delegation_id", delegation_id or "?")
+    target = data.get("target_agent_name") or name or "the other agent"
+    work_id = data.get("work_id", "unknown")
+    state = data.get("state", "unknown")
+    action = "Started" if delegation_id is None else "Continued"
+    direction = "to" if delegation_id is None else "with"
+    # Preserve the prefix consumed by the harness receipt parser.
+    receipt = f"{action} delegation `{did}` {direction} {target}. work_id={work_id}. Work state: `{state}`."
+
+    if state == "running":
+        reply = f"The reply will arrive as a follow-up turn prefixed `[agent-reply:{target} delegation={did}]`."
+        if delegation_id is None:
+            return (
+                f"{receipt} They are working in the background. Tell the user briefly what you asked, then end your turn. "
+                f"{reply} An error arrives as `[agent-error:…]`."
+            )
+        return (
+            f"{receipt} In the same session — they have the previous round in their transcript. "
+            f"Tell the user briefly what you asked, then end your turn. {reply}"
+        )
+
+    if error := data.get("error"):
+        receipt += f" Reason: {error}"
+    if disposition := data.get("terminal_disposition"):
+        receipt += f" Return delivery: `{disposition}`."
+    if delivery_error := data.get("terminal_delivery_error"):
+        receipt += f" Delivery issue: {delivery_error}"
+    return receipt
+
+
 @mcp.tool(name="ask")
 async def ask_agent(
     request: str,
@@ -321,86 +369,39 @@ async def ask_agent(
         except ValueError as error:
             return _host.rejected(f"Cannot delegate: {error}")
 
-    if delegation_id is not None:
-        # Continuation mode — same child session, model resumes with
-        # prior transcript in view.
-        url = (
-            f"{api}/api/sessions/{sid}/delegations/"
-            f"{delegation_id}/follow-up"
-        )
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as http:
-                with _host.observe_write() as observe:
-                    r = observe(await http.post(url, json=body, headers=hdrs))
-        except httpx.HTTPError as e:
-            return (
-                f"Error: failed to reach Octopus to continue "
-                f"delegation {delegation_id}: {e}"
-            )
-        if r.status_code in (404, 409) and r.headers.get(DELEGATION_ADMISSION_HEADER) != "rejected":
-            return (
-                f"Continuation of `{delegation_id}` is unconfirmed. Check the existing delegation before "
-                f"starting another round. {r.text[:300]}"
-            )
-        if r.status_code == 404:
-            return _host.rejected(
-                f"No delegation `{delegation_id}` for this session — "
-                f"maybe it's from a different parent. Pass `name` "
-                f"instead to start fresh."
-            )
-        if r.status_code == 409:
-            return _host.rejected(
-                f"Cannot continue `{delegation_id}` right now: "
-                f"{r.text[:300]}. Pass `name` instead to start a "
-                f"fresh delegation."
-            )
-        if r.status_code not in (200, 201):
-            return (
-                f"Error continuing delegation `{delegation_id}` "
-                f"({r.status_code}): {r.text[:300]}"
-            )
-        data = r.json()
-        did = data.get("delegation_id", delegation_id)
-        target = data.get("target_agent_name") or "the other agent"
-        return (
-            f"Continued delegation `{did}` with {target}. work_id={data.get('work_id', 'unknown')}. In the same "
-            f"session — they have the previous round in their "
-            f"transcript. Tell the user briefly what you asked, then "
-            f"end your turn. The reply will arrive as a follow-up "
-            f"turn prefixed `[agent-reply:{target} delegation={did}]`."
-        )
-
-    # Fresh-delegation mode.
     url = f"{api}/api/sessions/{sid}/delegations"
-    assert name is not None
-    body["agent_name"] = name
-    if files:
-        body["files"] = files
+    if delegation_id is None:
+        body["agent_name"] = name
+        if files:
+            body["files"] = files
+        failure_prefix = "Cannot delegate"
+    else:
+        url += f"/{delegation_id}/follow-up"
+        failure_prefix = f"Cannot continue `{delegation_id}`"
     try:
-        async with httpx.AsyncClient(timeout=10.0) as http:
-            with _host.observe_write() as observe:
-                r = observe(await http.post(url, json=body, headers=hdrs))
-    except httpx.HTTPError as e:
-        return f"Error: failed to reach Octopus to start the delegation: {e}"
-    if r.status_code == 404:
-        return _host.rejected(f"No agent named {name!r}, and no parent session match.")
-    if r.status_code == 409:
-        return _host.rejected(f"Cannot delegate: {r.text[:300]}")
-    if r.status_code != 201:
-        return (
-            f"Error: Octopus rejected the delegation "
-            f"({r.status_code}): {r.text[:300]}"
-        )
-    data = r.json()
-    did = data.get("delegation_id", "?")
-    target = data.get("target_agent_name") or name
-    return (
-        f"Started delegation `{did}` to {target}. work_id={data.get('work_id', 'unknown')}. They are working "
-        f"on it in the background. Tell the user briefly what you "
-        f"asked, then end your turn — don't wait. A follow-up turn "
-        f"prefixed `[agent-reply:{target} delegation={did}]` (or "
-        f"`[agent-error:…]`) will arrive when they're done."
+        with _host.observe_write() as observe:
+            async with httpx.AsyncClient(timeout=10.0) as http:
+                response = observe(await http.post(url, json=body, headers=hdrs))
+    except httpx.HTTPError as error:
+        return _unconfirmed_delegation(delegation_id, f"Loopback HTTP error: {type(error).__name__}.")
+
+    status = response.status_code
+    if status == 201 or (delegation_id is not None and status == 200):
+        return _delegation_receipt(response.json(), delegation_id=delegation_id, name=name)
+
+    follow_up_admission_unknown = (
+        delegation_id is not None
+        and status in (404, 409)
+        and response.headers.get(DELEGATION_ADMISSION_HEADER) != "rejected"
     )
+    if _host.write_response_is_unknown(status) or follow_up_admission_unknown:
+        # An unconfirmed reply body can still advise opening another delegation.
+        return _unconfirmed_delegation(delegation_id, f"HTTP {status}.")
+
+    detail = f"HTTP {status}: {response.text[:300]}"
+    if status in (404, 409):
+        return _host.rejected(f"{failure_prefix}: {detail}")
+    return f"{failure_prefix}: {detail}"
 
 
 @mcp.tool(name="cancel")
@@ -533,7 +534,7 @@ def answer_agent_question(
 
 @mcp.tool(name="list")
 def list_agent_tasks() -> str:
-    """List recent delegations from this session, most-recent first.
+    """List recent delegation work rounds from this session, most-recent first.
 
     Use this when a follow-up turn references a delegation id the
     chat history is too long to scroll for, or when the user asks
@@ -559,10 +560,10 @@ def list_agent_tasks() -> str:
     items = r.json()
     if not items:
         return "No delegations from this session yet."
-    lines = [f"{len(items)} delegation(s) — most recent first:"]
+    lines = [f"{len(items)} delegation work round(s) — most recent first:"]
     for item in items[:25]:
         line = (
-            f"  • {item['delegation_id']}  → "
+            f"  • {item['delegation_id']}  work_id={item['work_id']}  → "
             f"{item.get('target_agent_name', '?')}  "
             f"[{item.get('state', '?')}]"
         )

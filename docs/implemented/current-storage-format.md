@@ -822,10 +822,18 @@ keeps business closed. Reentry inspects actual committed facts under the same
 candidate and frozen inputs; it must not overwrite newer files/databases or
 replay model/tool effects. Runtime callbacks cannot be restored from JSON.
 
+The publication recovery point covers the durable resources changed by the
+conversion. A main-only conversion needs a detached main database snapshot
+with committed WAL contents, the compatible prior release, and the existing
+configuration and master-key bindings. Wiki, application, workspace and native
+provider data keep their existing bindings. Writers of those resources enter
+the conversion's stop scope when the conversion touches their data. Complete
+installation recovery follows the separate
+[backup and restore guide](../backup-and-migrate.md#complete-backup-and-restore).
+
 The [main-format 16 to 17 converter](../../scripts/upgrade-main-16-to-17.py)
-runs under offline installation ownership after writer retirement. The release
-handoff verifies the complete cold backup before conversion. The converter
-checks that its detached main database matches the pinned format-16 declaration
+runs under offline installation ownership after writer retirement. It checks
+that its detached main database matches the pinned format-16 declaration
 and retained facts, then syncs a baseline bound to the original database,
 backup database, source, candidate, converter and configuration. It rebuilds
 `messages` with the current physical column order and advances `user_version`
@@ -839,8 +847,7 @@ writable storage, including when a prior start already made the confirmation
 visible. Reentry after confirmation checks current storage and preserves
 committed startup writes. The publisher records business admission after the
 bound candidate reports ready on the original database, then removes the startup
-receipt. Before removing the previous checkout, publication verifies the paired
-recovery archive and compatible release again.
+receipt.
 
 Only verified current storage permits candidate start and credential writes.
 Do not rotate or clean credentials by opening an uncertain store. A running

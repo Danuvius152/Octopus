@@ -6,7 +6,7 @@ installation and referenced files; a source checkout or a guessed
 
 | Operation | Retained scope | Supported workflow |
 | --- | --- | --- |
-| In-place upgrade/read | Existing sessions, messages, input evidence, native references and saved details | The finite publication handoff and current-format verifier; no implicit execution |
+| In-place format upgrade | Recovery snapshot of the changed storage, paired with the compatible prior release | [Publication handoff](local-wsl.md#发布中的存储迁移) and current-format verifier |
 | Session transcript export | Original message rows, metadata, terminal and answer references | The transcript HTTP export; no submission table, provider store, credentials or new session-import capability |
 | Account export/import | One account's durable configuration, files, Wiki and applications; new conversations on the target | The same Octopus build, an archive, and empty target data locations under the selected home layout |
 | Complete backup/restore | All required installation data, including chats, schedules, native transcripts and referenced work trees | A consistent backup plus explicit verification of configuration, keys, machine bindings and restored execution state |
@@ -355,28 +355,12 @@ resume depends on the target host's existing matching native history. If the
 host cannot open the saved session ID, Octopus reports the resume error before
 sending business input.
 
-Before a main format cutover, retain the verified cold inventory with the
-original compatible release. Keep the source revision, locked dependencies and
-served assets needed to reconstruct that release after the old checkout is
-retired. Supply the detached original main database from that inventory to the
-finite converter. Resolve the actual Antigravity `.gemini` path and preserve its
-binding when saved Antigravity sessions depend on it. A publication plan for
-external writers records the affected roots, retired process identities and
-the launch controls that keep those writers stopped through backup, conversion
-and candidate admission. Bind managed writers to the units that actually
-control their processes. Sources with independent writers require a verified
-read-only filesystem during those phases. Use the original service's
-retirement for its private account workspaces and inventory shared copies
-against their actual external writers. Derive an application's durable data
-and access links from its saved code address.
-
-Verify archived Wiki ledgers with their saved WAL and registration. Use the
-[publication boundary](implemented/current-storage-format.md#publication-boundary)
-for conversion, startup and resuming an interrupted publication. Recheck the
-paired archive and compatible release immediately before retiring the original
-checkout. On an isolated restore with the reconstructed release, check history,
-message detail, provider artifacts and account configuration before relying on
-the backup for rollback.
+Retain the compatible release or the source revision, locked dependencies and
+served assets needed to reconstruct it. Resolve the effective Antigravity
+`.gemini` path when saved sessions depend on it. Verify archived Wiki ledgers
+with their saved WAL and registration. An isolated restore with the compatible
+release verifies history, message detail, provider artifacts and account
+configuration.
 
 ### Resolve target bindings and restore
 

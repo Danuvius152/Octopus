@@ -1342,9 +1342,7 @@ export interface paths {
          *     (agent-collaboration.md §5.x).
          *
          *     Status codes:
-         *     - 201 Created on a successful new round (state flips to
-         *       "running" again; reply arrives as a fresh `[agent-reply:…]`
-         *       injection when the child finishes)
+         *     - 200 OK with the registered round, which may already be terminal
          *     - 404 if the parent session is no longer live (archived /
          *       deleted between rounds; the model must be invoked from a
          *       live session for the reply to land somewhere visible) or if

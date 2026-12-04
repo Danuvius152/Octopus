@@ -30,10 +30,13 @@ def rejected(message: str) -> str:
     return message
 
 
+def write_response_is_unknown(status: int) -> bool:
+    """Whether a status leaves the domain owner's write decision unknown."""
+    return status == 408 or 300 <= status < 400 or 500 <= status < 600
+
+
 def _write_response(response: httpx.Response) -> httpx.Response:
-    """Record loss of a definitive response from the local domain owner."""
-    status = response.status_code
-    if status == 408 or 300 <= status < 400 or 500 <= status < 600:
+    if write_response_is_unknown(response.status_code):
         note_call_effect("unknown")
     return response
 

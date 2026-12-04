@@ -5,9 +5,12 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 from mcp.server.fastmcp import Context
 
 from server.delegations import DELEGATION_ADMISSION_HEADER
+from server.harness.tool_identity import decode_receipt
+from server.mcp_identity import observe_call_effect
 from server.mcp_servers.ask_agent import ask_agent
 
 
@@ -86,6 +89,7 @@ async def test_ask_agent_success(monkeypatch):
                 "delegation_id": "abcd1234",
                 "sub_session_id": "abcd1234",
                 "target_agent_name": "Vera",
+                "work_id": "first-work",
                 "state": "running",
             }
 
@@ -117,6 +121,8 @@ async def test_ask_agent_success(monkeypatch):
     assert "abcd1234" in out
     assert "Vera" in out
     assert "agent-reply:Vera" in out
+    receipt = decode_receipt("mcp__ask_agent__ask", out, False)
+    assert receipt and receipt.delegation_id == "abcd1234" and receipt.work_id == "first-work"
 
 
 async def test_ask_agent_omits_files_when_none(monkeypatch):
@@ -130,7 +136,7 @@ async def test_ask_agent_omits_files_when_none(monkeypatch):
         text = ""
 
         def json(self):
-            return {"delegation_id": "id", "target_agent_name": "Vera"}
+            return {"delegation_id": "id", "target_agent_name": "Vera", "work_id": "work-01", "state": "running"}
 
     async def fake_post(self, url, *, json, headers):  # noqa: ARG001
         posted["body"] = json
@@ -180,14 +186,69 @@ async def test_ask_agent_409_surfaced_with_reason(monkeypatch):
     assert "cycle" in out.lower()
 
 
-async def test_ask_agent_http_error(monkeypatch):
+@pytest.mark.parametrize("mode", [{"name": "Vera"}, {"delegation_id": "original-delegation"}])
+@pytest.mark.parametrize("status", [None, 302, 408, 500, 503])
+async def test_ask_agent_unknown_write_outcome(monkeypatch, mode, status):
     monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
     monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
 
-    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=httpx.ConnectError("nope")))
-    out = await ask_agent(ctx=Context(), name="Vera", request="r")
-    assert "failed to reach Octopus" in out
+    retry_advice = "start a fresh delegation"
+    if status is None:
+        post = AsyncMock(side_effect=httpx.ReadTimeout(retry_advice))
+    else:
+        post = AsyncMock(return_value=httpx.Response(status, json={"detail": retry_advice}))
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+    with observe_call_effect() as effect:
+        out = await ask_agent(ctx=Context(), request="r", **mode)
+
+    assert effect.outcome == "unknown"
+    assert "unconfirmed" in out
+    assert "rejected" not in out and retry_advice not in out
+    assert ("ReadTimeout" if status is None else f"HTTP {status}") in out
+    assert decode_receipt("mcp__ask_agent__ask", out, False) is None
+    post.assert_awaited_once()
+    if "delegation_id" in mode:
+        assert "`original-delegation`" in out
+        assert "new round" in out
+    else:
+        assert "No round identity was returned" in out
+        assert "original parent session and call record" in out
+        assert "absence from the recent list" in out
+
+
+@pytest.mark.parametrize(("mode", "status"), [({"name": "Vera"}, 201), ({"delegation_id": "d1"}, 200)])
+@pytest.mark.parametrize(("state", "reason"), [
+    ("completed", None),
+    ("failed", "Worker stopped on an error"),
+    ("cancelled", "Child request suppressed"),
+    ("interrupted", "Server restarted"),
+])
+async def test_ask_agent_preserves_terminal_work_receipt(monkeypatch, mode, status, state, reason):
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    response = httpx.Response(status, json={
+        "delegation_id": "d1", "target_agent_name": "Vera", "work_id": "work-02",
+        "state": state, "error": reason, "terminal_disposition": "stopped",
+        "terminal_delivery_error": "Parent work closed before delivery",
+    })
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=response))
+
+    with observe_call_effect() as effect:
+        out = await ask_agent(ctx=Context(), request="r", **mode)
+
+    assert effect.outcome is None
+    assert f"Work state: `{state}`" in out
+    if reason:
+        assert reason in out
+    assert "delivery: `stopped`" in out
+    assert "Parent work closed before delivery" in out
+    assert "running" not in out and "will arrive" not in out
+    assert "review passed" not in out.lower()
+    receipt = decode_receipt("mcp__ask_agent__ask", out, False)
+    assert receipt and receipt.delegation_id == "d1" and receipt.work_id == "work-02"
 
 
 # ---------------------------------------------------------------------------
@@ -273,12 +334,13 @@ async def test_ask_agent_continue_routes_to_follow_up_endpoint(monkeypatch):
     posted: dict = {}
 
     class R:
-        status_code = 201
+        status_code = 200
 
         def json(self):
             return {
                 "delegation_id": "d1",
                 "target_agent_name": "Vera",
+                "work_id": "second-work",
                 "state": "running",
             }
 
@@ -305,20 +367,22 @@ async def test_ask_agent_continue_routes_to_follow_up_endpoint(monkeypatch):
     assert "Vera" in out
     assert "previous round" in out
     assert "agent-reply:Vera" in out
+    receipt = decode_receipt("mcp__ask_agent__ask", out, False)
+    assert receipt and receipt.delegation_id == "d1" and receipt.work_id == "second-work"
 
 
-async def test_ask_agent_continue_404_nudges_to_fresh(monkeypatch):
+async def test_ask_agent_continue_404_preserves_confirmed_rejection(monkeypatch):
     monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
     monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
 
-    response = httpx.Response(404, headers={DELEGATION_ADMISSION_HEADER: "rejected"})
+    reason = "Original requesting session is no longer live"
+    response = httpx.Response(404, headers={DELEGATION_ADMISSION_HEADER: "rejected"}, json={"detail": reason})
     monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=response))
     out = await ask_agent(ctx=Context(), delegation_id="ghost", request="r")
-    assert "No delegation" in out
-    # Nudges the model to retry with `name` instead.
-    assert "`name`" in out
-    assert "start fresh" in out.lower()
+    assert reason in out
+    assert "different parent" not in out
+    assert "start fresh" not in out.lower()
 
 
 async def test_ask_agent_continue_409_still_running(monkeypatch):
@@ -326,12 +390,59 @@ async def test_ask_agent_continue_409_still_running(monkeypatch):
     monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
 
-    response = httpx.Response(409, headers={DELEGATION_ADMISSION_HEADER: "rejected"},
-                              text="Delegation 'd1' is still running; wait for its reply")
+    response = httpx.Response(
+        409, headers={DELEGATION_ADMISSION_HEADER: "rejected"},
+        text="Delegation 'd1' is still running; wait for its reply",
+    )
     monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=response))
     out = await ask_agent(ctx=Context(), delegation_id="d1", request="round 2")
     assert "Cannot continue" in out
     assert "still running" in out
+    assert "fresh delegation" not in out
+
+
+@pytest.mark.parametrize("reason", [
+    "Child session 'd1' is gone and can't be reused; start a fresh delegation",
+    "A delegation's purpose cannot change; start a fresh delegation",
+])
+async def test_ask_agent_preserves_authoritative_replacement_reason(monkeypatch, reason):
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    response = httpx.Response(409, headers={DELEGATION_ADMISSION_HEADER: "rejected"}, json={"detail": reason})
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=response))
+
+    with observe_call_effect() as effect:
+        out = await ask_agent(ctx=Context(), delegation_id="d1", request="r")
+
+    assert effect.outcome == "rejected"
+    assert reason in out
+    assert "`d1`" in out
+    assert out.count("start a fresh delegation") == 1
+
+
+@pytest.mark.parametrize("status", [404, 409])
+async def test_ask_agent_continue_without_rejection_header_is_unconfirmed(monkeypatch, status):
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    reason = "Child session 'd1' is gone and can't be reused; start a fresh delegation"
+    response = httpx.Response(status, json={"detail": reason})
+    post = AsyncMock(return_value=response)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+    with observe_call_effect() as effect:
+        out = await ask_agent(ctx=Context(), delegation_id="d1", request="r")
+
+    assert effect.outcome == "unknown"
+    assert "unconfirmed" in out
+    assert "`d1`" in out
+    assert f"HTTP {status}" in out
+    assert "new round" in out
+    assert "latest" in out
+    assert "start a fresh delegation" not in out
+    assert decode_receipt("mcp__ask_agent__ask", out, False) is None
+    post.assert_awaited_once()
 
 
 async def test_ask_agent_continue_misconfigured(monkeypatch):
@@ -446,19 +557,24 @@ def test_list_agent_tasks_summary(monkeypatch):
                 {
                     "delegation_id": "d1",
                     "target_agent_name": "Vera",
-                    "state": "running",
-                    "error": None,
+                    "work_id": "work-02",
+                    "state": "failed",
+                    "error": "current error",
+                    "terminal_disposition": "stopped",
+                    "terminal_delivery_error": "original parent closed",
                 },
                 {
-                    "delegation_id": "d2",
-                    "target_agent_name": "Pete",
+                    "delegation_id": "d1",
+                    "target_agent_name": "Vera",
+                    "work_id": "work-01",
                     "state": "failed",
-                    "error": "boom",
+                    "error": None,
                 },
             ]
 
     monkeypatch.setattr(httpx, "get", lambda *a, **k: R())
     out = _call("list_agent_tasks")
-    assert "d1" in out and "Vera" in out and "running" in out
-    assert "d2" in out and "Pete" in out and "failed" in out
-    assert "boom" in out
+    current, previous = out.splitlines()[1:]
+    assert all("d1" in line and "Vera" in line and "failed" in line for line in (current, previous))
+    assert "work_id=work-02" in current and "work_id=work-01" in previous
+    assert "current error" in current and "return=stopped" in current and "original parent closed" in current

@@ -107,23 +107,15 @@ one ticket at a time. Octo owns the tracker, integration and final delivery.
    agreed seams. Pin the baseline, execution checkout and recoverable
    candidate, including new files and extra check inputs, as described in
    [Fixed candidates and parallel acceptance](../testing.md#fixed-candidates-and-parallel-acceptance).
-3. **Review.** Open a [named delegation](../implemented/agent-collaboration.md#invocation-and-identity)
-   with `name="Vera"` and `purpose="ticket_review"` for each ticket, starting
-   at design time when a decision needs early review. For final review, provide
-   the ticket, baseline, fixed candidate and diff, available evidence, planned
-   checks and open questions. Run the
-   [applicable focused checks](../testing.md#fixed-candidates-and-parallel-acceptance)
-   while Vera assesses the candidate against the acceptance criteria and
-   repository standards. Record both outcomes against the candidate. If a
-   verified review finding requires a change, follow
-   [Retiring a candidate's checks](../testing.md#retiring-a-candidates-checks)
-   and return the fixed replacement to the same `delegation_id` for verification.
-   Follow-up inherits the purpose and returns a new `work_id` for the review round.
+3. **Review.** Follow [Ticket review](#ticket-review) and the order in
+   [Fixed candidates and parallel acceptance](../testing.md#fixed-candidates-and-parallel-acceptance).
+   Record the checks and Vera's verdict against the same fixed candidate.
 4. **Accept.** Keep the ticket `claimed` until its criteria are met, its checks
    pass and Vera's independent review is complete for the accepted version.
    In one ticket update, set `Status: resolved` and record the integrated
-   revision or snapshot, applicable passing checks, and Vera's delegation ID,
-   `work_id` and explicit conclusion on that candidate under `## Answer`.
+   revision or snapshot, acceptance basis, applicable passing checks, and Vera's
+   `delegation_id`, `work_id` and explicit conclusion on that candidate under
+   `## Answer`.
    Read the verdict before accepting the ticket. A completed delegation round
    can also contain a request for corrections. If the user authorized further work, include the next
    eligible ticket within that scope or the agreed final acceptance and a
@@ -176,6 +168,117 @@ one ticket at a time. Octo owns the tracker, integration and final delivery.
    acting on it. Record the final checks and the outcome of authorized
    delivery, call `mcp__ask_agent__finish_ticket_batch`, then report the
    outcome after confirming the close receipt.
+
+### Ticket review
+
+Vera independently judges the candidate against the acceptance criteria and
+current repository standards. Formal review uses a
+[named delegation](../implemented/agent-collaboration.md#invocation-and-identity)
+with `name="Vera"` and `purpose="ticket_review"` for the authorized, confirmed
+active ticket. Bind each round to its ticket/spec and the version or fixed
+reference for the applicable rules. Reassess obligations when requirements,
+rules, consumers or recovery paths change. Apply the agreed ticket and rules
+in force. Drafts, retrospectives and personal preferences can inform discussion.
+
+#### Review stages
+
+1. **Early design review.** Vera reviews directly. When external behavior could
+   change the design, inspect source and existing evidence first. If needed,
+   isolate one variable in a minimal probe and report the assumption and
+   highest-risk cross-entry counterexample. Before a ticket is authorized and
+   confirmed active, use an ordinary consultation. Its purpose remains
+   consultation when the formal review opens.
+2. **First formal review.** After the prerequisite checks pass, Octo provides
+   the baseline, fixed candidate, diff, evidence, outstanding checks and open
+   questions. The coverage table maps each key behavior to its deciding owner,
+   write point, entry points, consumers and public contract, with the applicable
+   normal, failure, cancellation and recovery paths. Vera checks the candidate
+   and diff, traces omitted consumers, records coverage against the table, and
+   groups the blockers found along the same behavior path in one verdict.
+   A simple ticket can record the coverage and verdict in a few lines.
+3. **Follow-up review.** Octo verifies findings and examines shared decisions
+   and neighboring consumers before fixing them. Preserve evidence and
+   [retire the old checks](../testing.md#retiring-a-candidates-checks) before
+   replacing the candidate. Wait for the prior round's terminal state, then
+   use its `delegation_id` and record the new `work_id`. Provide the candidate
+   and incremental diff, how the old counterexamples were closed, and which
+   evidence still applies. Vera directly reviews those changes and affected
+   behavior paths. Expand coverage for changed shared decisions, authorization,
+   persistence, ownership, or a discovered coverage gap. A redesign or substantial
+   rewrite returns to first-review coverage and repeats both review axes.
+   Rebuild missing context from the ticket's candidates, verdicts and coverage.
+4. **Optional fresh review before acceptance.** For high risk in persistence,
+   concurrency or lifecycle, permissions or security, or state shared by
+   multiple consumers, Vera can request one fresh independent check of a
+   specific blind spot beyond first-review coverage. Scope this check to
+   reachable P0/P1 defects. Vera applies the normal verdict criteria to the
+   main review and handles any verified blocker discovered later.
+
+Use the same formal `delegation_id` from early design through first review and
+follow-ups where it remains reusable. Open a replacement only after the
+authoritative record confirms the original cannot be reused, such as a deleted
+child or a binding to another ticket. Open it under the current authorized,
+confirmed ticket and reference the original delegation, candidate and verdict.
+If admission is unknown, reconcile the original identity first.
+
+Vera may use the external `code-review` skill for a first formal review or a
+review reset after a redesign or substantial rewrite. Give its independent
+Standards and Spec reviewers the checked candidate, diff and relevant rule
+references so they can use the same source without pinning it again. Include
+the repository's verdict criteria and coverage requirements. For a large
+ticket, the repository's requirement to return every Spec coverage row
+overrides the skill's 400-word limit for that axis. State this in the brief.
+Vera verifies that every required row has a result and owns the overall
+verdict. Keep the external skill as published. Early and routine follow-up
+reviews use Vera's direct review.
+
+If one axis cannot complete, retain any successful axis. Vera verifies the
+missing axis directly, or retries only the failed axis once if needed. The
+verdict identifies the failed axis and how it was covered. If Vera still lacks
+required evidence, record the gap and withhold acceptance.
+
+#### Verdict and evidence
+
+| Finding | Required basis | Effect on acceptance |
+| --- | --- | --- |
+| Demonstrated defect or regression against a current standard | Trigger, reachable path, direct impact, applicable obligation or standard, and the smallest evidence that would close it. A reliable source trace can establish the defect. | Blocks when it violates a current obligation, including an applicable P2. |
+| Missing required evidence | What must be shown, why, and the smallest check that would show it. | Acceptance waits for the evidence. |
+| Optional improvement or concern without a supported path | Record it as an observation or unresolved question. | The observation alone does not block acceptance. |
+
+Identify the candidate, `delegation_id` and `work_id` in the verdict. Record
+which mapped behaviors passed, which are blocked and which remain unverified
+with the reason. If Octo and Vera repeat a disagreement without new evidence,
+state one question about fact, contract or trade-off. Use a source trace or a
+minimal probe to resolve factual disputes. Seek a targeted independent view
+when it would resolve the question. Escalate a new product or authorization
+decision to the user. Keep applying the verdict criteria to late findings.
+
+| Changed behavior or review signal | Where to start |
+| --- | --- |
+| Several entries decide the same fact, or use a delivered receipt as completion | Find the owner and trace the separate business result, notification and retirement through real consumers. See [original-request completion](../implemented/input-reliability.md#原请求完成与失败交接) and [execution observation](../implemented/input-reliability.md#原执行的观察). |
+| Retry, default, or replacement identity | Distinguish confirmed authority decisions from dependency failures, broken local invariants and unknown admission. Reconcile unknowns under the original identity. Keep presentation defaults presentation-only. For a fallback, identify its trigger, owner and preserved behavior, and a verifiable removal condition for a temporary branch. See [receipts](../implemented/input-reliability.md#receipts-and-results) and [delegation identity](../implemented/agent-collaboration.md#invocation-and-identity). |
+| Retired branch or historical data | Trace retained writers, stored data, imports, migrations, recovery and supported rollback. Retain rejection tests that prove current authorization, format admission or recovery behavior. See [format evolution](../implemented/current-storage-format.md#格式演进与资料保全) and [account export and import](../backup-and-migrate.md#account-export-and-import). |
+| One-time local data or resource operation | Identify the actual targets, concurrent writers, stop or drain condition, consistent backup and recoverable effects of interruption. Review the operation against those effects and its real consumers. See [installation lifecycle](../implemented/installation-lifecycle.md) and [consistent backups](../backup-and-migrate.md#take-a-consistent-copy). |
+
+#### Verify rule consumption
+
+When adopting revised review rules, verify what the participating Octo and Vera
+sessions actually read. Record the backend, installed CLI version, working
+directory and start or resume mode for the paths used. Use context inspection,
+load evidence or an explicit read of the changed sections, including in
+already-running sessions. Identify the version read and check its use in the
+ticket's review and acceptance record.
+
+For a workflow trial, use real ticket and check records. Observe a routine
+follow-up and a ticket that changes a shared decision or recovery boundary.
+Compare first candidate pin to acceptance and first formal dispatch to the
+final effective verdict. Keep raw elapsed time and mark pauses, outside wait
+and tool interruptions. Count dispatches, admitted rounds, effective verdicts,
+unknown or exited rounds without a verdict, and early design or inquiry
+separately. Track causes of rework, escaped defects and new recording or
+repeated-check costs. If follow-up scope missed an acceptance obligation,
+restore coverage of that behavior path. Simplify steps that add recording or
+repeat checks without helping the verdict.
 
 ## Lifecycle
 

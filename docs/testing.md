@@ -93,7 +93,7 @@ regression for their shared behavior.
 
 ### Fixed candidates and parallel acceptance
 
-Before starting final review and focused checks, pin a recoverable candidate
+Before starting formal review and focused checks, pin a recoverable candidate
 in a dedicated execution checkout. It contains the actual source, including
 new files, and any additional check inputs that Git does not capture. Record
 the revision or snapshot, the checkout and command working directories, and
@@ -101,11 +101,29 @@ the identity and location of the extra inputs. Keep those inputs fixed
 throughout execution. Before/after input hashes supplement the candidate
 record and help detect drift.
 
-Give Vera and the focused checks the same candidate. Run the applicable
-regressions, type checks and generated-contract checks while Vera reviews.
-Record each check's command, scope, result and evidence location. Both tracks
-must pass on the integrated candidate before the [full commit gate](#full-checks-before-code-commits)
-and applicable [release checks](#release-and-documentation-checks) start.
+Give Vera and the focused checks the same candidate. Choose the applicable
+existing gates and record the checks that must pass before formal review and
+those that can run in parallel. Prioritize checks that determine whether the
+review material is usable, then consider run time.
+
+- Run affected Ruff, ESLint, documentation indexes and `test-imports` before
+  formal review by default. Reuse applicable passing evidence. `test-imports`
+  checks dependencies on test case modules. Pytest collection is a separate
+  check. For documentation-only changes, use the
+  [documentation checks](#release-and-documentation-checks) and inspect actual
+  consumers.
+- Resolve known mechanical failures before formal review, including type
+  errors, import or collection failures and generated-contract mismatches
+  that affect the behavior under review.
+- Longer type checks, generated-contract checks and behavior regressions can
+  run alongside Vera when no known failure undermines review. Record the reason
+  and the executor in the task's acceptance record. Complete those checks
+  before accepting the candidate.
+
+Record each check's command, scope, result and evidence location. Review and
+applicable checks must pass on the integrated candidate before the
+[full commit gate](#full-checks-before-code-commits) and applicable
+[release checks](#release-and-documentation-checks) start.
 
 ### Selecting checks and reusing evidence
 
@@ -114,8 +132,11 @@ for each case. Content reads that supply authorization evidence remain real
 reads. Use the named `short_process_shutdown` fixture only where the default
 process-exit grace period is outside the tested contract; signals and joins stay real.
 
-Before starting a check, inspect existing results and running checks. Use one
-executor per check. Reuse a passing check from a completed run after
+Before starting a check, inspect existing results and running checks. Assign one
+executor for a routine check on the same candidate, configuration and selection,
+and share its original evidence. Vera can run a targeted check for a concrete
+new counterexample, conflicting evidence or a coverage gap. Record the question
+that check answers. Reuse a passing check from a completed run after
 verifying that its summaries or build artifacts are readable and its command,
 selection, relevant code, configuration, dependencies and environment still
 apply. Link the original evidence in the task's acceptance record.
@@ -228,7 +249,7 @@ control directory still owns the reservation until `cleanup` succeeds.
 Unconfirmed retirement leaves the reservation in place without publishing
 a retirement record. A caught signal with unconfirmed retirement exits 1.
 
-If a focused check fails before review completes, preserve the fixed candidate
+If a parallel check fails while review is underway, preserve the fixed candidate
 and its failure evidence. Wait for Vera's verdict on that candidate and assess
 the results together before changing it. When a verified review finding
 requires changes, request a soft stop on the remaining checks. Repeat
@@ -239,8 +260,8 @@ the isolated checkout and its resource references until it can be established.
 If Playwright resource cleanup remains pending after confirmed retirement,
 retry `.venv/bin/python -m scripts.targeted_check cleanup "$control"`.
 After retirement, bring the persisted failures and review findings together.
-Pin the replacement, rerun known failing cases and affected paths first, and
-send it back through the existing Vera delegation.
+Pin the replacement, rerun known failing cases and affected paths first, then
+follow the [ticket review rules for reusing or replacing the delegation](agents/issue-tracker.md#review-stages).
 
 ### Test evidence and remaining coverage
 

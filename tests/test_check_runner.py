@@ -667,19 +667,57 @@ def test_changed_inputs_make_otherwise_passing_evidence_unusable(tmp_path, monke
 def test_cancellation_stops_descendants_and_does_not_start_remaining_gate(tmp_path, parent_exits):
     root = Path(__file__).resolve().parents[1]
     output, ready, later = (tmp_path / name for name in ("evidence", "ready", "later"))
+    retiring = tmp_path / "retiring"
     descendant = (
-        "import os,signal,time; from pathlib import Path; "
-        "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
-        f"Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(60)")
-    child = (f"import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',{descendant!r}]); "
-             + ("" if parent_exits else "time.sleep(60)"))
-    program = (
-        "from pathlib import Path; import sys; from scripts import check_runner as r; "
-        "r.capture_inputs=lambda *_: {}; "
-        f"g=[r.Gate('waiting','waiting',(sys.executable,'-c',{child!r}),Path({str(tmp_path)!r}),'test'),"
-        f"r.Gate('later','later',(sys.executable,'-c',\"open({str(later)!r}, 'w').close()\"),Path({str(tmp_path)!r}),'test')]; "
-        f"sys.exit(r.run_checks(Path({str(tmp_path)!r}),g,Path({str(output)!r})))"
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"ready = Path({str(ready)!r})\n"
+        "ready.with_suffix('.tmp').write_text(str(os.getpid()))\n"
+        "ready.with_suffix('.tmp').replace(ready)\n"
+        "time.sleep(60)\n"
     )
+    # The runner retires adopted descendants as soon as the gate parent exits.
+    # Let the descendant install its TERM handler before allowing that exit.
+    child = (
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"subprocess.Popen([sys.executable, '-c', {descendant!r}])\n"
+        f"while not Path({str(ready)!r}).exists():\n"
+        "    time.sleep(0.01)\n"
+        + ("" if parent_exits else "time.sleep(60)\n")
+    )
+    write_later = f"open({str(later)!r}, 'w').close()"
+    program = f"""
+import sys
+import time
+from pathlib import Path
+from scripts import check_runner as r
+
+r.capture_inputs = lambda *_: {{}}
+if {parent_exits!r}:
+    retiring = Path({str(retiring)!r})
+    fully_reaped = r.GateChildren.fully_reaped
+
+    def wait_for_cancellation(owner):
+        # retire has deferred signal handling here. Hold its first reaping
+        # check until the real handler records the observer's SIGTERM.
+        if not retiring.exists():
+            retiring.touch()
+            deadline = time.monotonic() + 10
+            while owner.pending is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+        return fully_reaped(owner)
+
+    r.GateChildren.fully_reaped = wait_for_cancellation
+
+root = Path({str(tmp_path)!r})
+gates = [
+    r.Gate('waiting', 'waiting', (sys.executable, '-c', {child!r}), root, 'test'),
+    r.Gate('later', 'later', (sys.executable, '-c', {write_later!r}), root, 'test'),
+]
+sys.exit(r.run_checks(root, gates, Path({str(output)!r})))
+"""
     process = subprocess.Popen([sys.executable, "-c", program], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         deadline = time.monotonic() + 10
@@ -687,6 +725,13 @@ def test_cancellation_stops_descendants_and_does_not_start_remaining_gate(tmp_pa
             time.sleep(0.02)
         assert ready.exists()
         child_pid = int(ready.read_text())
+        if parent_exits:
+            while not retiring.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert retiring.exists(), "runner has not started retiring the exited gate"
+            status = Path(f"/proc/{child_pid}/status")
+            expected_parent = f"\nPPid:\t{process.pid}\n"
+            assert expected_parent in status.read_text(), "runner has not adopted the gate descendant"
         process.send_signal(signal.SIGTERM)
         process.communicate(timeout=10)
         assert process.returncode == 128 + signal.SIGTERM

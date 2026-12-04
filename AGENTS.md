@@ -1,52 +1,27 @@
 # Octopus Development Rules
 
-## Do It Right The First Time (no MVPs, no future-polish)
-
-**If we choose to do something, we do it perfectly — right now, in**
-**this session.** No "minimal fix", no "MVP for now", no "we'll polish
-this later". No deferral of cleanup to a "follow-up" item.
-
-This rule is non-negotiable. Specifically that means:
-
-- Never ship a half-done implementation and document the rest as
-  "future work". If the full thing isn't worth doing right now, then
-  don't start it at all.
-- Never park the cleaner version in a "deferred work" note
-  *instead* of doing it. Genuine deferrals (work that needs a real
-  second use case, an external dep, or a user decision) belong in
-  the owning plan's deferred-scope section; nothing else is a
-  legitimate place to stash "felt too long".
-- Never add a comment like `# TODO: handle X properly later` or
-  `#HACK: works for now`. If `X` matters, handle it in this change.
-  If it doesn't matter, delete the comment.
-- When the user asks "fix this", interpret it as "fix it the way a
-  careful engineer with infinite time would" — not "ship the
-  smallest patch that no longer crashes".
-- "MVP" is not a status the user has to accept. There is no future
-  in which a later session will go back and polish; in the AI era
-  we have the bandwidth to do it right *now*, here, in one go.
-
-This rule exists because past sessions repeatedly took the shortcut
-and then had to be told to go back and do the real thing. Skip the
-shortcut. Do the real thing the first time.
-
 ## Scope and completion
 
-Completeness means the behavior the user authorized, its real consumers,
-failure paths and removal of the replaced path. The quality standard above
-does not expand the task to adjacent products or speculative requirements.
+Complete the behavior the user authorized, including its real consumers and
+relevant failure, cancellation and recovery paths. Finish required behavior and
+cleanup in the same delivery. Remove replaced paths only when they no longer
+serve a supported compatibility, authorization or recovery obligation.
 
-For changes to ownership, concurrency, lifecycle, authorization, persistence
-or an external protocol, briefly state the affected facts, writers, commit
-points, consumers and failure scope before implementation. Revise that model
-when evidence invalidates it, before adding another state, retry or fallback.
-Routine local edits need no new plan. Stop when the agreed acceptance
-conditions and applicable checks are satisfied.
+For material changes to ownership, concurrency, lifecycle, authorization,
+persistence or external protocols, briefly identify the affected facts,
+writers, commit points, consumers and failure boundaries before implementation.
+Revise that model when evidence contradicts it, before adding another state,
+retry or fallback. Routine local edits need no new plan.
+
+Completion requires the agreed acceptance criteria, applicable checks and any
+required independent review to be satisfied for the delivered candidate. Stop
+when those conditions are met. Additional polish or speculative future needs
+stay outside the authorized scope.
 
 Preserve concurrent work, current user data and saved agent configuration.
-A design choice or feasibility report does not authorize implementation,
-production data cleanup or a transport migration. Record genuine dependencies
-and deferred scope in the owning plan; report unresolved work accurately.
+Design and review requests do not authorize implementation or production
+changes. Record genuine external prerequisites or undecided scope in their
+owning plan, and report unresolved obligations accurately.
 
 ## Project Structure
 
