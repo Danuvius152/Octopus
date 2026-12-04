@@ -1,6 +1,6 @@
 import type { Page, Request as BrowserRequest } from "@playwright/test";
 import { deferred } from "../src/test-support/deferred";
-import { accountToken, enterAccountCredentials } from "./current-account";
+import { accountToken, openAsCurrentAccount } from "./current-account";
 import { test, expect } from "./test";
 
 const agentsUrl = "http://localhost:8765/api/agents";
@@ -30,8 +30,7 @@ test("a saved Agent remains saved while its delayed receipt leaves the reopened 
     await route.fulfill({ response });
   });
   try {
-    await page.goto("/");
-    await enterAccountCredentials(page);
+    await openAsCurrentAccount(page);
     const row = page.locator(".agent-item", { hasText: agent.name });
     await row.dblclick();
     await page.getByLabel("One-line role").fill("Saved original edit");
@@ -110,8 +109,7 @@ test("reopening an Agent cancels its first read and lets a delayed Connector wri
     await route.fulfill({ status: 204 });
   });
   try {
-    await page.goto("/");
-    await enterAccountCredentials(page);
+    await openAsCurrentAccount(page);
     const row = page.locator(".agent-item", { hasText: agent.name });
     await row.dblclick();
     const first = page.getByRole("checkbox", { name: /first account/ });
@@ -215,8 +213,7 @@ for (const delayedStage of ["admission", "delivery"] as const) {
       await route.fulfill({ status: 204 });
     });
     try {
-      await page.goto("/");
-      await enterAccountCredentials(page);
+      await openAsCurrentAccount(page);
       const row = page.locator(".agent-item", { hasText: agent.name });
       const checkbox = page.getByRole("checkbox", { name: /source account/ });
       await row.dblclick();

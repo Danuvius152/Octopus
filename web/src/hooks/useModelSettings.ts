@@ -75,6 +75,10 @@ export function modelOption(catalog: ModelSettings | null, model?: string | null
   return catalog.models?.find((item) => item.id === id) ?? catalog.saved_model_options?.find((item) => item.id === id);
 }
 
+export function codexDefaultReasoningEffort(catalog: ModelSettings | null, selectedModel?: ReturnType<typeof modelOption>) {
+  return catalog?.default_reasoning_effort || selectedModel?.default_reasoning_effort;
+}
+
 export function effortSupport(catalog: ModelSettings | null, model?: string | null) {
   return modelOption(catalog, model)?.reasoning_effort_support ?? catalog?.reasoning_effort_support;
 }

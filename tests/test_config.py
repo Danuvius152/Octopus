@@ -2,6 +2,9 @@ import os
 
 import pytest
 
+from tests.installation_settings import installation_settings
+from tests.installation_settings import provider_homes as provider_homes
+
 
 def test_settings_defaults():
     """The declared defaults are what we think they are.
@@ -53,6 +56,27 @@ def test_settings_from_env(monkeypatch):
     assert s.port == 9000
     assert s.default_backend == "codex"
     assert s.turn_idle_max_retries == 0
+
+
+@pytest.mark.parametrize("configured", [None, "~/local tools/bwrap"], ids=["unconfigured", "explicit-path"])
+def test_antigravity_wrapper_round_trips_through_service_environment(tmp_path, monkeypatch, configured):
+    from server.config import Settings
+    from server.service_installation import configure_service, environment_path
+
+    for name in tuple(os.environ):
+        if name.upper().startswith("OCTOPUS_"):
+            monkeypatch.delenv(name)
+    config, _ = installation_settings(tmp_path)
+    config.antigravity_mcp_bwrap_binary = configured
+
+    configure_service(config, unit="octopus-managed-test.service", manager="user")
+    environment = environment_path(config)
+    original = environment.read_bytes()
+    reloaded = Settings(_env_file=environment)
+
+    assert reloaded.antigravity_mcp_bwrap_binary == configured
+    configure_service(reloaded, unit="octopus-managed-test.service", manager="user")
+    assert environment.read_bytes() == original
 
 
 @pytest.mark.parametrize(("global_limit", "backend_limit", "backend", "expected"), [

@@ -198,8 +198,12 @@ The optional `saved_model` entries look up IDs within the same authorized
 runtime home. The browser supplies the saved session and Agent model IDs. These
 capabilities constrain the controls without adding models to the dropdown.
 Existing model IDs remain supported by the API. Chat's
-`/model` command opens the same settings dialog as the header. Claude Code
-advertises low, medium, high, xhigh and max for its aliases and free-form models.
+`/model` command opens the same settings dialog as the header. The Codex Agent
+form and session model picker show explicit reasoning effort first, followed
+by any applicable Agent value, the configured engine default and the selected
+model's catalog default.
+
+Claude Code advertises low, medium, high, xhigh and max for its aliases and free-form models.
 These are CLI request levels, not a guarantee of distinct model capabilities.
 Claude defaults remain unspecified so clearing both overrides follows the CLI.
 

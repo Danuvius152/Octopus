@@ -4,7 +4,8 @@
 
 The implemented scope is observation and presentation, including Claude
 held-process late events and ordinary Codex App Server capture through bounded
-retirement. A card does not prove that the parent consumed a child result or
+retirement, as well as saved invocation observations from ordinary Antigravity
+CLI sessions. A card does not prove that the parent consumed a child result or
 that a delegation receives a later parent report. Codex root success may coexist
 with an unfinished helper retired as interrupted. Arbitrary post-final recursive
 continuation remains a separate, unfulfilled capability goal in
@@ -13,14 +14,13 @@ the [paused execution scope](../plans/runtime-execution-scope.md).
 <a id="1-observation-sources"></a>
 ## Observation sources
 
-The Claude parser normalizes `system/task_*` events; Codex exec normalizes
-`collab_tool_call` items. The App Server driver observes original native
-thread/turn/item events and collaboration tools. Progress, completion and naming have different native
-shapes, so the common event carries observations without imposing one provider's
-lifetime on another. The initial protocol probes used Claude 2.1.274 and Codex
-0.132.0; their timings and advertised feature names are historical evidence,
-not a current CLI inventory. Supported parsing is defined in the profiles and
-parser regression cases below.
+The Claude Code parser normalizes `system/task_*` events. Codex exec normalizes
+`collab_tool_call` items, and the App Server driver observes native thread,
+turn and item events and collaboration tools. Ordinary Antigravity CLI observes
+sub-agent invocations from ACP tool calls. The common event carries progress,
+completion and names as reported by each runtime. The initial protocol probes
+used Claude 2.1.274 and Codex 0.132.0. The profiles and regression cases below
+define current parsing support.
 
 <a id="2-a-sub-agent-is-not-a-delegation"></a>
 ## A sub-agent is not a delegation
@@ -38,7 +38,8 @@ original request/attempt, child thread, actual work turn, creation parent and
 triggering tool provenance where available.
 
 <a id="3-one-shape-for-both-harnesses"></a>
-## One shape for both harnesses
+<a id="one-shape-for-both-harnesses"></a>
+## Shared observation schema
 
 [`SubagentUpdate`](../../server/harness/events.py) is the current schema carried
 by `HarnessEvent(type="subagent")`. It retains native task/tool identity,
@@ -122,15 +123,14 @@ evidence such as the parent tool or the native run ID.
 <a id="4-progress-is-broadcast-state-is-remembered"></a>
 ## Progress is broadcast, state is remembered
 
-Legacy progress events are **not persisted**, for the same reason token deltas
-aren't: they're a live view of something whose durable record already exists
-(the `Task` tool call and its result). Persisting them would double every
-sub-agent in the transcript.
+Legacy progress without a saved `card_id` is broadcast over WebSocket and merged
+into the in-memory snapshot when a tool-call identity is available. Its tool
+call and result have their own transcript rows.
 
 The session keeps the last observation per card identity in memory, bounded to
 64 cards with oldest-first eviction, and the session snapshot
-(`GET /api/sessions/{id}`) carries them. Legacy cards use canonical
-`tool_call_id`; App Server cards use `card_id` and typed native provenance.
+(`GET /api/sessions/{id}`) carries them. The cache uses `card_id` when supplied
+and falls back to the canonical `tool_call_id`.
 A server restart loses this live cache. A missing card or server restart does not
 prove native success; request completion and resource retirement have their own
 [contract](input-reliability.md#原请求完成与失败交接).
@@ -142,6 +142,14 @@ carries request/attempt plus native thread/turn/item, root association, known
 parent and phase; turn observations have no invented item ID. A tool's optional
 `tool_call_id` remains independent provenance: plain native text does not acquire
 one. Tool consumers still require valid tool provenance.
+
+In ordinary Antigravity CLI sessions, an ACP sub-agent invocation without a
+bound child has a saved `native_subagent` observation. The card uses the
+canonical tool-call ID. Its `runtime_metadata` stores the original request and
+execution attempt, and the browser projection checks the matching ACP tool
+call in that scope. A completed tool call can leave the child outcome unknown.
+The call observation alone supplies no child identity or saved child detail.
+[ACP driver](../../server/harness/antigravity_acp.py) · [Saved invocation lookup](../../server/runtime_record_reads.py)
 
 Backend coalescing, tool indexing, WS and browser partials use the same scoped
 item identity. A complete item clears only its own partial. Snapshot reconciliation
@@ -404,7 +412,7 @@ reconnect. The browser case opens saved details after completion and reload,
 with an execution audit proving that viewing makes no model request.
 
 
-Parser snapshots for both harnesses (every event, including the anonymous
+Claude Code and Codex parser snapshots (including the anonymous
 `task_updated`), the session-manager path (broadcast-only, snapshot-carried,
 bounded), the out-of-turn path (post-turn events persisted and broadcast,
 runs closed out when the process goes, an event for a deleted session

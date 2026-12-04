@@ -4,6 +4,7 @@ import { ChatView } from "./ChatView";
 import { mockChatViewport, mockChatItemLayout } from "./chatViewport.test-support";
 import { useSessionStore, type SessionInfo } from "../stores/sessionStore";
 import { applyTranscript } from "../lib/transcript";
+import { handleWsMessage } from "../hooks/useWebSocket";
 
 const session = { id: "motion", name: "Motion", agent_id: "agent", status: "idle", backend: "codex",
   created_at: "2026-11-13", working_dir: "/tmp", archived: false } as SessionInfo;
@@ -415,25 +416,26 @@ it("pauses output for the whole touch contact and resumes only after its qualifi
   expect(motion.pending()).toBe(0);
 });
 
+function contactPointer(viewport: HTMLElement, type: string, pointerType: "pen" | "touch", clientY: number) {
+  const event = new MouseEvent(type, { bubbles: true, clientY });
+  Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: pointerType }, isPrimary: { value: true } });
+  fireEvent(viewport, event);
+}
+
 it.each(["touch", "pen"] as const)("preserves following after %s direction without main-list displacement", (source) => {
   const motion = motionViewport();
   const { viewport } = motion;
   const touch = (clientY: number) => ({ identifier: 7, clientY });
-  const pen = (type: string, clientY: number) => {
-    const event = new MouseEvent(type, { bubbles: true, clientY });
-    Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: "pen" }, isPrimary: { value: true } });
-    fireEvent(viewport, event);
-  };
   if (source === "touch") {
     fireEvent.touchStart(viewport, { touches: [touch(400)] });
     fireEvent.touchMove(viewport, { touches: [touch(405)] });
     motion.grow(80);
     fireEvent.touchEnd(viewport, { touches: [], changedTouches: [touch(405)] });
   } else {
-    pen("pointerdown", 400);
-    pen("pointermove", 405);
+    contactPointer(viewport, "pointerdown", "pen", 400);
+    contactPointer(viewport, "pointermove", "pen", 405);
     motion.grow(80);
-    pen("pointercancel", 405);
+    contactPointer(viewport, "pointercancel", "pen", 405);
   }
   expect(motion.writes).toHaveLength(0);
   for (let frame = 0; frame < 30; frame++) motion.tick(16);
@@ -455,23 +457,32 @@ it("keeps reading after a downward touch direction at the bottom with no main-li
   expect(motion.writes).toHaveLength(0);
 });
 
-it("does not credit a touch with displacement made before contact but reported after it", () => {
-  const motion = motionViewport();
-  const { viewport } = motion;
-  fireEvent.keyDown(viewport, { key: "PageUp" });
-  viewport.scrollTop = 500;
-  fireEvent.scroll(viewport);
-  viewport.scrollTop = 600;
-  const touch = (clientY: number) => ({ identifier: 7, clientY });
-  fireEvent.touchStart(viewport, { touches: [touch(400)] });
-  fireEvent.touchMove(viewport, { touches: [touch(395)] });
-  fireEvent.scroll(viewport);
-  fireEvent.touchEnd(viewport, { touches: [], changedTouches: [touch(395)] });
-  motion.grow(100);
-  for (let frame = 0; frame < 30; frame++) motion.tick(16);
-  expect(viewport.scrollTop).toBe(600);
-  expect(motion.writes).toHaveLength(0);
-});
+it.each([["touch", "during"], ["touch", "after"], ["pen", "after"]] as const)(
+  "ignores pre-contact displacement reported by %s %s contact", (source, report) => {
+    const motion = motionViewport();
+    const { viewport } = motion;
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    viewport.scrollTop = 500;
+    fireEvent.scroll(viewport);
+    viewport.scrollTop = 600;
+    const touch = (clientY: number) => ({ identifier: 7, clientY });
+    if (source === "touch") {
+      fireEvent.touchStart(viewport, { touches: [touch(400)] });
+      fireEvent.touchMove(viewport, { touches: [touch(395)] });
+    } else {
+      contactPointer(viewport, "pointerdown", "pen", 400);
+      contactPointer(viewport, "pointermove", "pen", 395);
+    }
+    if (report === "during") fireEvent.scroll(viewport);
+    if (source === "touch") fireEvent.touchEnd(viewport, { touches: [], changedTouches: [touch(395)] });
+    else contactPointer(viewport, "pointerup", "pen", 395);
+    if (report === "after") fireEvent.scroll(viewport);
+    motion.grow(100);
+    for (let frame = 0; frame < 30; frame++) motion.tick(16);
+    expect(viewport.scrollTop).toBe(600);
+    expect(motion.writes).toHaveLength(0);
+  },
+);
 
 it.each(["following", "reading"] as const)("ignores a scroll reported before touch direction while %s", (intent) => {
   const motion = motionViewport();
@@ -610,29 +621,61 @@ it("commits an upward touch displacement reported only after the direction rever
   expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
 });
 
-it("commits touch movement made before a same-line Footer update and reported after it", () => {
-  const motion = motionViewport();
-  const { viewport } = motion;
-  act(() => useSessionStore.setState({ sessions: [{ ...session, status: "running" }],
-    streamingText: { [session.id]: { content: "Short line" } } }));
-  expect(screen.getByText("Short line")).toBeVisible();
-  const touch = (clientY: number) => ({ identifier: 7, clientY });
-  fireEvent.touchStart(viewport, { touches: [touch(400)] });
-  fireEvent.touchMove(viewport, { touches: [touch(450)] });
-  const range = viewport.scrollHeight - viewport.clientHeight;
-  viewport.scrollTop = 540;
-  act(() => useSessionStore.getState().appendStreamingText(session.id, "!"));
-  expect(screen.getByText("Short line!")).toBeVisible();
-  expect(viewport.scrollHeight - viewport.clientHeight).toBe(range);
-  expect(viewport.scrollTop).toBe(540);
-  fireEvent.scroll(viewport);
-  fireEvent.touchEnd(viewport, { touches: [], changedTouches: [touch(450)] });
-  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
-  motion.grow(200);
-  for (let frame = 0; frame < 30; frame++) motion.tick(16);
-  // Virtuoso can compensate for rows whose estimated heights change.
-  expect(viewport.scrollTop).toBeLessThan(700);
-});
+it.each(["same-line Footer text", "running status", "subagent description"] as const)(
+  "commits touch movement made before a %s update and reported after it", (publication) => {
+    const subagent = { type: "subagent", session_id: session.id, task_id: "helper", tool_call_id: "legacy-tool",
+      name: "Helper", status: "running" };
+    if (publication === "subagent description") {
+      const messages = [...useSessionStore.getState().messages[session.id]];
+      messages[13] = { role: "assistant", type: "tool_use", seq: 14, tool_name: "Task", tool_input: { description: "Inspect" },
+        runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "legacy-tool" } };
+      useSessionStore.getState().setMessages(session.id, messages);
+      handleWsMessage({ ...subagent, description: "Working" });
+    }
+    const motion = motionViewport();
+    const { viewport } = motion;
+    if (publication === "same-line Footer text") {
+      act(() => useSessionStore.setState({ sessions: [{ ...session, status: "running" }],
+        streamingText: { [session.id]: { content: "Short line" } } }));
+      expect(screen.getByText("Short line")).toBeVisible();
+    } else if (publication === "subagent description") {
+      act(() => handleWsMessage({ type: "status", session_id: session.id, status: "running" }));
+      expect(screen.getByText("Working")).toBeVisible();
+    } else expect(viewport.querySelector(".msg-loading")).toBeNull();
+    const touch = (clientY: number) => ({ identifier: 7, clientY });
+    fireEvent.touchStart(viewport, { touches: [touch(400)] });
+    fireEvent.touchMove(viewport, { touches: [touch(450)] });
+    const range = viewport.scrollHeight - viewport.clientHeight;
+    viewport.scrollTop = 540;
+    if (publication === "same-line Footer text") {
+      act(() => useSessionStore.getState().appendStreamingText(session.id, "!"));
+      expect(screen.getByText("Short line!")).toBeVisible();
+    } else if (publication === "subagent description") {
+      act(() => handleWsMessage({ ...subagent, description: "Working!" }));
+      expect(screen.getByText("Working!")).toBeVisible();
+    } else {
+      act(() => handleWsMessage({ type: "status", session_id: session.id, status: "running" }));
+      expect(viewport.querySelector(".msg-loading")).toBeVisible();
+      // The store subscriber still reads the old range during publication.
+      motion.grow(40, false);
+    }
+    expect(viewport.scrollHeight - viewport.clientHeight).toBe(range + (publication === "running status" ? 40 : 0));
+    expect(viewport.scrollTop).toBe(540);
+    fireEvent.scroll(viewport);
+    fireEvent.touchEnd(viewport, { touches: [], changedTouches: [touch(450)] });
+    const jump = screen.getByRole("button", { name: "Jump to latest" });
+    expect(jump).toBeVisible();
+    for (let frame = 0; frame < 12; frame++) motion.tick(16);
+    const parked = viewport.scrollTop;
+    act(() => handleWsMessage({ type: "assistant_delta", session_id: session.id, content: "\n\nOutput after publication" }));
+    expect(screen.getByTestId("streaming-text")).toHaveTextContent("Output after publication");
+    motion.grow(240);
+    for (let frame = 0; frame < 30; frame++) motion.tick(16);
+    expect(jump).toBeVisible();
+    expect(Math.abs(viewport.scrollTop - parked)).toBeLessThanOrEqual(2);
+    expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeGreaterThan(200);
+  },
+);
 
 it("accepts a released touch's physical half-pixel progress past the rounded range", () => {
   const motion = motionViewport(-0.5, 0, false, 0.5);
@@ -669,12 +712,14 @@ it("offers Jump when successive native reports of the same touch move beyond bot
 it("preserves following when the Touch owner is cancelled after moving the main list", () => {
   const motion = motionViewport();
   const { viewport } = motion;
-  const touch = (clientY: number) => ({ identifier: 7, clientY });
+  const touch = (clientY: number) => ({ identifier: 71, clientY });
+  contactPointer(viewport, "pointerdown", "touch", 400);
   fireEvent.touchStart(viewport, { touches: [touch(400)] });
   fireEvent.touchMove(viewport, { touches: [touch(425)] });
   viewport.scrollTop = 580;
   fireEvent.scroll(viewport);
   motion.grow(100);
+  contactPointer(viewport, "pointercancel", "touch", 425);
   motion.tick(16);
   expect(motion.writes).toHaveLength(0);
   fireEvent.touchCancel(viewport, { touches: [], changedTouches: [touch(425)] });
@@ -682,6 +727,31 @@ it("preserves following when the Touch owner is cancelled after moving the main 
   expect(viewport.scrollTop).toBe(700);
   expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
 });
+
+it.each(["pointer only", "touch owner"] as const)(
+  "ignores a late scroll to the tail after cancelling a %s contact", (owner) => {
+    const motion = motionViewport();
+    const { viewport } = motion;
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    viewport.scrollTop = 500;
+    fireEvent.scroll(viewport);
+    const touch = (clientY: number) => ({ identifier: 71, clientY });
+    if (owner === "pointer only") fireEvent.wheel(viewport, { deltaY: 100 });
+    contactPointer(viewport, "pointerdown", "touch", 400);
+    if (owner === "touch owner") {
+      fireEvent.touchStart(viewport, { touches: [touch(400)] });
+      fireEvent.touchMove(viewport, { touches: [touch(300)] });
+    }
+    contactPointer(viewport, "pointercancel", "touch", 400);
+    if (owner === "touch owner") fireEvent.touchCancel(viewport, { touches: [], changedTouches: [touch(300)] });
+    viewport.scrollTop = 600;
+    fireEvent.scroll(viewport);
+    motion.grow(200);
+    for (let frame = 0; frame < 30; frame++) motion.tick(16);
+    expect(viewport.scrollTop).toBe(600);
+    expect(motion.writes).toHaveLength(0);
+  },
+);
 
 it("recognizes a held touch's later upward scroll after the output changes the range", () => {
   const motion = motionViewport();

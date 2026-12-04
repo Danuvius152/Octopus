@@ -6,6 +6,10 @@ import type { Message } from "../src/stores/sessionStore";
 import { capturePaint, type PaintFrame } from "./paint-capture";
 import { writeFile } from "node:fs/promises";
 
+const performanceRun = process.env.OCTOPUS_E2E_CHAT_PERFORMANCE === "1";
+// First-reveal failures can disappear on replay when the layout settles on a different frame.
+if (!performanceRun) test.use({ trace: "retain-on-failure" });
+
 test("cold presentation keeps the paused transcript tail still from first reveal", async ({ page, request }) => {
   const api = "http://localhost:8765/api";
   const headers = { Authorization: `Bearer ${accountToken()}` };
@@ -81,7 +85,6 @@ test("cold presentation keeps the paused transcript tail still from first reveal
   await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
 });
 
-const performanceRun = process.env.OCTOPUS_E2E_CHAT_PERFORMANCE === "1";
 const warmRounds = performanceRun ? 10 : 1;
 
 for (const target of ["Other parent", "Vera child"]) {

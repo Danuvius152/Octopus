@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QuestionPrompt } from "./QuestionPrompt";
 import { useSessionStore, type PendingQuestion } from "../stores/sessionStore";
 import { confirmQuestionReceipt } from "../lib/questionDrafts";
+import type { SubmissionReply } from "../lib/submission";
+import { deferred } from "../test-support/deferred";
 
 const form: PendingQuestion = { question_id: "optional", request_id: "request", attempt_id: "attempt",
   questions: [{ question: "Your decision?" }], interaction_policy: "human", wait_mode: "optional", snoozed: false,
@@ -89,6 +91,88 @@ it("requires active interaction to request one owner snooze and keeps the deadli
     clientCommandId: expect.any(String), requestId: "request", attemptId: "attempt",
   }));
   expect(screen.queryByText("Automatic expiry paused · waiting for your answer")).not.toBeInTheDocument();
+});
+
+it("clears an earlier snooze error as soon as an answer starts sending", async () => {
+  const answer = deferred<SubmissionReply>();
+  const onSubmit = vi.fn(() => answer.promise);
+  const onSnooze = vi.fn(async () => ({ accepted: false }));
+  render(<QuestionPrompt sessionId="session" question={form} onSubmit={onSubmit} onSnooze={onSnooze} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "Next week" } });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Pausing automatic expiry was not confirmed.");
+
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(screen.getByRole("button", { name: "Confirming…" })).toBeDisabled();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  await act(async () => answer.resolve({ accepted: false, message: "Choose a specific date." }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Choose a specific date.");
+  expect(input).toHaveValue("Next week");
+});
+
+it("keeps the current answer rejection visible when an earlier snooze fails late", async () => {
+  const snooze = deferred<SubmissionReply>();
+  const onSnooze = vi.fn(() => snooze.promise);
+  const onSubmit = vi.fn(async () => ({ accepted: false, message: "Choose a specific date." }));
+  render(<QuestionPrompt sessionId="session" question={form} onSubmit={onSubmit} onSnooze={onSnooze} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "Next week" } });
+  expect(onSnooze).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose a specific date.");
+
+  await act(async () => snooze.resolve({ accepted: false }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Choose a specific date.");
+  expect(input).toHaveValue("Next week");
+  expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled();
+});
+
+it("keeps a same-ID question's diagnosis separate when the attempt changes", async () => {
+  const oldSnooze = deferred<SubmissionReply>();
+  const onSnooze = vi.fn().mockReturnValueOnce(oldSnooze.promise).mockResolvedValueOnce({ accepted: true });
+  const onSubmit = vi.fn(async () => ({ accepted: false, message: "Choose a date for the new attempt." }));
+  const props = { sessionId: "session", onSubmit, onSnooze };
+  const view = render(<QuestionPrompt {...props} question={form} />);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Previous draft" } });
+
+  const nextQuestion = { ...form, attempt_id: "new-attempt" };
+  act(() => useSessionStore.getState().addPendingQuestion("session", nextQuestion));
+  view.rerender(<QuestionPrompt {...props} question={nextQuestion} />);
+  const input = screen.getByRole("textbox");
+  expect(input).toHaveValue("");
+  fireEvent.change(input, { target: { value: "Current draft" } });
+  expect(onSnooze).toHaveBeenLastCalledWith(form.question_id, expect.objectContaining({ attemptId: "new-attempt" }));
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose a date for the new attempt.");
+
+  await act(async () => oldSnooze.reject(new Error("Old snooze failed")));
+  expect(screen.getByRole("alert")).toHaveTextContent("Choose a date for the new attempt.");
+  expect(input).toHaveValue("Current draft");
+});
+
+it("keeps the rejection and draft when the same question remounts during snooze", async () => {
+  const snooze = deferred<SubmissionReply>();
+  const onSnooze = vi.fn(() => snooze.promise);
+  const onSubmit = vi.fn(async () => ({ accepted: false, message: "Choose a specific date." }));
+  const props = { sessionId: "session", question: form, onSubmit, onSnooze };
+  const view = render(<QuestionPrompt {...props} />);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Next week" } });
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose a specific date.");
+
+  view.unmount();
+  const restoredQuestion = { ...form };
+  useSessionStore.getState().setPendingQuestions("session", [restoredQuestion]);
+  render(<QuestionPrompt {...props} question={restoredQuestion} />);
+  const input = screen.getByRole("textbox");
+  expect(input).toHaveValue("Next week");
+  fireEvent.change(input, { target: { value: "Next Monday" } });
+  await act(async () => snooze.resolve({ accepted: false }));
+
+  expect(onSnooze).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("alert")).toHaveTextContent("Choose a specific date.");
+  expect(input).toHaveValue("Next Monday");
 });
 
 it("retains an ACP form draft across a remount and submits the original typed values", async () => {

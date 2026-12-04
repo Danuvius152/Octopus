@@ -6,6 +6,8 @@ import json
 import pytest
 
 from server.config import settings
+from server.harness import get_harness
+from server.harness.codex_app_server import _provider_error_code
 from server.runtime_records import CodexAnswerSource
 from tests.native_app_server import ROOT, inject, item, start_output, terminal, until
 from tests.native_app_server import native_runtime as native_runtime
@@ -82,33 +84,40 @@ async def test_transient_root_failure_continues_only_after_the_original_writer_r
     "connection error", "connection reset", "connection refused", "stream error", "stream disconnected",
     "request timed out", "timed out", "temporarily limiting requests", "not your usage limit",
 ])
-async def test_every_legacy_provider_failure_category_can_resume(native_runtime, tmp_path, monkeypatch, message):
-    manager, database, session, mode, starts, _ = native_runtime
-    monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
-    receipt = await start_output(native_runtime)
-    mode[0] = "normal"
-    failure = terminal("failed")
-    failure["params"]["turn"]["error"] = {"message": message, "codexErrorInfo": "other"}
-    inject(tmp_path, failure)
-    await wait_dispatch_idle(manager, session.id)
-    result = await database.read_session_result(session.id, receipt["request_id"])
-    assert result.outcome.status == "success" and result.outcome.recovery["transient"] == 1
-    assert len(starts) == 2
+def test_legacy_provider_failure_text_is_transient(message):
+    code = _provider_error_code({"message": message, "codexErrorInfo": "other"})
+    assert code == "native_turn_failed"
+    assert get_harness("codex").is_transient_error(message, code=code)
 
 
 @pytest.mark.parametrize("info", ["internalServerError", {"httpConnectionFailed": {"httpStatusCode": 503}},
     {"responseStreamConnectionFailed": {"httpStatusCode": None}}, {"responseStreamDisconnected": {"httpStatusCode": None}},
     {"responseTooManyFailedAttempts": {"httpStatusCode": 504}}])
-async def test_structured_provider_failures_can_resume_without_matching_text(native_runtime, tmp_path, monkeypatch, info):
+def test_structured_provider_failure_is_transient_without_matching_text(info):
+    message = "Provider failure"
+    harness = get_harness("codex")
+    code = _provider_error_code({"message": message, "codexErrorInfo": info})
+    assert code == "native_provider_transient"
+    assert not harness.is_transient_error(message)
+    assert harness.is_transient_error(message, code=code)
+
+
+@pytest.mark.parametrize("error", [
+    pytest.param({"message": "bad gateway", "codexErrorInfo": "other"}, id="legacy-text"),
+    pytest.param({"message": "Provider failure", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}}},
+                 id="structured-code"),
+])
+async def test_classified_provider_failure_resumes(native_runtime, tmp_path, monkeypatch, error):
     manager, database, session, mode, starts, _ = native_runtime
     monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
     receipt = await start_output(native_runtime)
     mode[0] = "normal"
     failure = terminal("failed")
-    failure["params"]["turn"]["error"] = {"message": "Provider failure", "codexErrorInfo": info}
+    failure["params"]["turn"]["error"] = error
     inject(tmp_path, failure)
     await wait_dispatch_idle(manager, session.id)
-    assert (await database.read_session_result(session.id, receipt["request_id"])).outcome.status == "success"
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.outcome.status == "success" and result.outcome.recovery["transient"] == 1
     assert len(starts) == 2
 
 

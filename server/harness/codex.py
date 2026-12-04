@@ -1005,10 +1005,8 @@ CODEX_WEB_LEAF = RuntimeProfile(
     activity_observer=CodexActivityObserver,
     oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
     display_name="Codex",
-    # Codex has no usable native memory in exec, so it reads/writes the shared
-    # per-agent markdown dir with file tools, driven by the injected blurb
-    # (docs/implemented/memory.md §3). Memory is decoupled from CODEX_HOME; the
-    # canonical dir is ensured by session_manager.
+    # Research exec uses constrained instructions. The ordinary App Server
+    # profile enables explicit Agent memory wiring (docs/implemented/memory.md).
     injects_memory_prompt=False,
     login=_DeviceLoginDriver(),
     transcript_codec=None,  # Codex has no handoff/pull transcript format

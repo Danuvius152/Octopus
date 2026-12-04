@@ -101,6 +101,7 @@ export default defineConfig({
     baseURL: "http://localhost:5174",
     headless: true,
     serviceWorkers: offline ? "block" : "allow",
+    ...(offline ? { trace: "off", screenshot: "only-on-failure" } : {}),
   },
   projects: [
     {

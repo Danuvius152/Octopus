@@ -70,7 +70,10 @@ mock.module("node:fs", () => ({
   },
 }));
 `);
-    const child = spawnSync("bun", [...(cleanupError ? ["--preload", preload] : []), path.resolve("e2e/run.ts"), "offline"], {
+    const trace = cleanupError ? ["--trace=on"] : [];
+    const child = spawnSync("bun", [
+      ...(cleanupError ? ["--preload", preload] : []), path.resolve("e2e/run.ts"), "offline", ...trace,
+    ], {
       cwd: root, env: { ...process.env, OCTOPUS_E2E_EVIDENCE_DIR: destination }, encoding: "utf8",
     });
     expect(child.status, child.stderr || child.stdout).toBe(1);
@@ -88,7 +91,7 @@ mock.module("node:fs", () => ({
         passed: native.stats.expected, failed: native.stats.unexpected, flaky: native.stats.flaky,
         skipped: native.stats.skipped, errors: native.errors.length,
       });
-      expect(phase.argv).toContain("--trace=retain-on-failure");
+      expect((phase.argv as string[]).filter((arg) => arg.startsWith("--trace="))).toEqual(trace);
       expect(phase.argv).toContain("--forbid-only");
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -194,7 +197,7 @@ it("prepares account services only when the actual file/grep selection includes 
       expect(new Set(collected.flatMap(spec => spec.tests.map(test => test.projectName)))).toEqual(new Set([partition.project]));
       expect(collected.every(({ file }) => /accounts\.spec\.ts$/.test(file) === (partition.scope === "accounts"))).toBe(true);
     }
-    expect(collectExecutionPlan(["app.spec.ts", "accounts.spec.ts", "--grep=shows connection status"], env)
+    expect(collectExecutionPlan(["app.spec.ts", "accounts.spec.ts", "--grep=rejects empty credentials"], env)
       .map(({ scope }) => scope)).toEqual(["main"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 20_000);

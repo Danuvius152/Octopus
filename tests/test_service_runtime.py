@@ -535,21 +535,25 @@ def test_cleared_optional_configuration_is_owned_by_the_active_file(tmp_path):
 
     config, _ = installation_settings(tmp_path)
     config.public_base_url = "https://original.example"
+    config.antigravity_mcp_bwrap_binary = "/opt/original/bwrap"
     configure_service(config, unit="octopus-managed-test.service", manager="user")
     config.public_base_url = None
+    config.antigravity_mcp_bwrap_binary = None
     # Stop after the active file is published, before any replacement unit is
     # installed. EnvironmentFile must override an older inherited value too.
     configure_service(config, unit="octopus-managed-test.service", manager="user")
-    inherited = dict(os.environ, OCTOPUS_PUBLIC_BASE_URL="https://inherited.example")
+    inherited = dict(os.environ, OCTOPUS_PUBLIC_BASE_URL="https://inherited.example",
+                     OCTOPUS_ANTIGRAVITY_MCP_BWRAP_BINARY="/opt/inherited/bwrap")
     inherited.update({key: value for key, value in dotenv_values(environment_path(config), interpolate=False).items()
                       if value is not None})
     inherited["OCTOPUS_ENV_FILE"] = str(environment_path(config))
     result = subprocess.run(
-        [sys.executable, "-c", "import json; from server.config import settings; print(json.dumps(settings.public_base_url))"],
+        [sys.executable, "-c", "import json; from server.config import settings; "
+         "print(json.dumps([settings.public_base_url, settings.antigravity_mcp_bwrap_binary]))"],
         env=inherited, capture_output=True, text=True, timeout=5,
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) is None
+    assert json.loads(result.stdout) == [None, None]
 
 
 def test_a_different_installation_cannot_register_the_same_managed_vault(tmp_path, monkeypatch):

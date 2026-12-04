@@ -11,26 +11,22 @@ const addOctoSession = (page: Page) =>
     .locator(".btn-session-add")
     .click();
 
-test.describe("Login", () => {
-  test("shows login screen when no token", async ({ page }) => {
+test("rejects empty credentials and opens the connected app after login", async ({ page }) => {
+  await test.step("Show login and reject an empty submission", async () => {
     await page.goto("/");
     await expect(page.locator("h1")).toHaveText("Octopus");
     await expect(page.locator('input[type="password"]')).toBeVisible();
-  });
-
-  test("rejects empty account credentials", async ({ page }) => {
-    await page.goto("/");
-    const btn = page.locator("button.btn-login");
-    await btn.click();
-    // Should still be on login screen
+    await page.locator("button.btn-login").click();
     await expect(page.locator("h1")).toHaveText("Octopus");
+    await expect(page.locator('input[type="password"]')).toBeVisible();
   });
-
-  test("logs in with valid account credentials", async ({ page }) => {
-    await page.goto("/");
+  await test.step("Open the connected empty canvas with valid credentials", async () => {
     await enterAccountCredentials(page);
-    // Should see the main app layout
     await expect(page.locator(".agent-list-header h2")).toHaveText("Agents");
+    await expect(page.locator(".chat-empty .text-logo")).toBeVisible();
+    await expect(page.locator(".chat-empty")).toContainText("Pick a session from the sidebar");
+    await expect(page.locator(".conn-status.on")).toBeVisible({ timeout: 5_000 });
+    await expect(page.locator(".conn-status")).toContainText("Connected");
   });
 });
 
@@ -57,15 +53,6 @@ test.describe("Session Management", () => {
     // Chat header should show session name
     await expect(page.locator(".chat-header .crumb-current")).toHaveText(
       "E2E Test Session"
-    );
-  });
-
-  test("shows empty chat view when no session selected", async ({ page }) => {
-    // The empty canvas is the mark plus one line of guidance — no wordmark.
-    // The mark, not the icon inside the phone-only "Browse sessions" button.
-    await expect(page.locator(".chat-empty .text-logo")).toBeVisible();
-    await expect(page.locator(".chat-empty")).toContainText(
-      "Pick a session from the sidebar"
     );
   });
 
@@ -129,10 +116,6 @@ test.describe("Chat", () => {
     await expect(page.locator(".chat-header .crumb-current")).toHaveText("Chat Test");
   });
 
-  test("shows connection status", async ({ page }) => {
-    await expect(page.locator(".conn-status")).toBeVisible();
-  });
-
   test("sends a message and receives response @llm", async ({ page }) => {
     // Type and send a simple message
     const input = page.locator(".chat-input-bar textarea");
@@ -186,18 +169,6 @@ test.describe("Chat", () => {
 
     // After completion, input should be enabled again
     await expect(input).toBeEnabled();
-  });
-});
-
-test.describe("WebSocket Connection", () => {
-  test("shows connected status after login", async ({ page }) => {
-    await page.goto("/");
-    await enterAccountCredentials(page);
-
-    await expect(page.locator(".conn-status.on")).toBeVisible({
-      timeout: 5_000,
-    });
-    await expect(page.locator(".conn-status")).toContainText("Connected");
   });
 });
 

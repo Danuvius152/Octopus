@@ -144,7 +144,7 @@ class Settings(BaseSettings):
 
     @field_validator("gmail_oauth_client_id", "gmail_oauth_client_secret",
                      "github_oauth_client_id", "github_oauth_client_secret",
-                     "turn_idle_timeout_seconds", mode="before")
+                     "turn_idle_timeout_seconds", "antigravity_mcp_bwrap_binary", mode="before")
     @classmethod
     def empty_optional_configuration(cls, value: object) -> object:
         return None if value == "" else value

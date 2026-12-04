@@ -48,9 +48,8 @@ class McpServerEntry:
       per-session bearer the server resolves an identity from — with stdio it
       travelled in `env`, which an HTTP server has no equivalent of.
 
-    `key` is the namespace either way, and it is load-bearing: both CLIs derive
-    the tool name from it (`mcp__<key>__<tool>`), so a key change renames every
-    tool and invalidates every prompt that documents them.
+    `key` determines the tool namespace for either transport. Octopus uses
+    `mcp__<key>__<tool>` as its canonical tool name.
     """
 
     key: str
@@ -98,14 +97,13 @@ class TurnContext:
     prompt: str
     working_dir: str                  # absolute
     resume_id: str | None
-    system_prompt: str                # composed: persona + tools blurb + connectors
+    system_prompt: str                # persona and assembled runtime instructions
     model: str | None
     tool_allow: list[str] | None
     tool_deny: list[str] | None
     mcp_servers: list[McpServerEntry]  # selected built-ins + connectors
     credential: HarnessCredential | None
-    # Per-agent native memory (docs/implemented/memory.md): the canonical markdown
-    # dir both harnesses point at. None when there's no owning agent.
+    # Canonical per-Agent Markdown directory, when the session has an Agent.
     memory_dir: str | None = None
     # Native-deep-research web leaf (native-deep-research.md §4): when True, the
     # profile renders a scoped turn with web tools and no Octopus MCP. Claude
@@ -269,8 +267,8 @@ class ToolPolicySupport:
 class RuntimeProfile:
     """Everything that differs between harness kinds, as one record."""
 
-    backend: str                 # "claude-code" | "codex" (matches the persisted field)
-    binary: str                  # "claude" | "codex"
+    backend: str                 # persisted backend kind
+    binary: str                  # default CLI executable name
     tools_prompt: str            # in-app-tools blurb (per-framework wording)
     credential_style: CredentialStyle
     # Internal Claude-CLI bug workaround flag (not a product capability):
@@ -349,19 +347,16 @@ class RuntimeProfile:
     # pre-submission evidence permits fresh history preparation; losing
     # native history after possible execution never permits prompt replay.
     stale_session_patterns: tuple[str, ...] = ()
-    # Whether the composed system prompt should carry the agent-memory blurb
-    # (docs/implemented/memory.md §3). Codex: True (no native memory — it reads/
-    # writes the canonical dir with file tools by instruction). Claude: False
-    # (native memory, pointed at the canonical dir via an env override).
+    # Assembly includes the Agent memory path and instructions for ordinary
+    # Codex and Antigravity CLI. Claude Code uses its native directory override.
     injects_memory_prompt: bool = False
-    # Whether this backend can be forked (session-rewind.md §3). A
-    # backend accepts the retained product history in the first user input,
-    # then resumes its own native session. Both supported backends set True.
+    # Whether this backend supports a fork (see session-fork.md for the
+    # backend's copy or replay behavior).
     # Surfaced via `SessionInfo.can_fork` for the "Fork from here" affordance.
     can_fork: bool = False
     # Model names this harness's CLI is known to accept, offered by `/model`.
     # A *shortlist*, not a whitelist: the route stores whatever string it is
-    # given, because both CLIs take names this list cannot know about and a
+    # given, because the runtime can accept names this list cannot know about and a
     # model released next week must not need an Octopus release. Empty is
     # fine — `/model <name>` still works, and the picker also offers whatever
     # models the user's own agents and sessions already use.

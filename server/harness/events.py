@@ -109,16 +109,13 @@ class HarnessCredential:
 class SubagentUpdate:
     """One observation of a sub-agent the model spawned inside a turn.
 
-    Both harnesses have this feature natively and describe it differently —
-    Claude Code streams `system/task_*` events around a `Task` tool call,
-    Codex streams `collab_tool_call` items carrying child thread ids. They
-    normalize onto this one shape so the UI never learns which CLI it is
-    talking to (native-subagents.md §3).
+    Claude Code reports `system/task_*` events. Codex reports native
+    collaboration items and App Server child events. Antigravity CLI can report
+    a saved invocation against an ACP tool call while the child outcome remains
+    unknown. Capture and provenance rules are in native-subagents.md.
 
-    A sub-agent is not a runnable Octopus session. Legacy observations attach
-    to one tool call; App Server observations retain original child/work identity
-    across collected items. Delegations have their own real sessions and owners
-    (agent-collaboration.md).
+    Observations describe work owned by the native runtime. Delegations use
+    separate Octopus sessions (agent-collaboration.md).
     """
 
     task_id: str                     # the harness's own id for the run

@@ -17,6 +17,7 @@ const API = window.location.origin;
 /** Fields `GET /api/sessions/{id}` adds on top of SessionInfo. */
 const DETAIL_ONLY_FIELDS = [
   "messages",
+  "thinking_previews",
   "active_attempt",
   "dispatch_state",
   "context_state",

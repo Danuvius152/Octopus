@@ -647,38 +647,45 @@ test("PDF controls support Tab and Shift+Tab through the dialog", async ({ page,
   }, { bytes: pdfWithPages("First PDF page", "Second PDF page") });
 });
 
-for (const action of ["Next page", "Zoom in"] as const) {
-  test(`using ${action} in a PDF blocks an earlier opening from taking focus`, async ({ page, request }) => {
-    await withPdf(page, request, async () => {
-      const reader = page.getByRole("dialog");
-      await reader.getByRole("button", { name: "Open file: Read the PDF" }).click();
-      const pdf = await expectPdf(reader, "First PDF page");
-      const pdfTab = reader.getByRole("tab", { name: filename });
-      const isLater = (url: URL) => url.pathname.endsWith("/files") && url.searchParams.get("path") === "later.md";
-      let release!: () => void;
-      const paused = new Promise<void>((resolve) => { release = resolve; });
-      const pending = page.waitForRequest((read) => isLater(new URL(read.url())));
-      await page.route(isLater, async (route) => {
-        await paused;
-        await route.continue();
-      }, { times: 1 });
-      try {
-        await reader.getByRole("tab", { name: "guide.md" }).click();
-        await reader.getByRole("button", { name: "Open file: Read later" }).click();
-        await pending;
-        await reader.getByRole("button", { name: "Close guide.md" }).click();
+test("PDF pagination and zoom each block an earlier opening from taking focus", async ({ page, request }) => {
+  await withPdf(page, request, async (pdfPath) => {
+    const directory = path.dirname(pdfPath);
+    writeFileSync(path.join(directory, "later.md"), "# Later text\n\n[Read last](last.md)");
+    writeFileSync(path.join(directory, "last.md"), "# Last text");
+    const reader = page.getByRole("dialog");
+    await reader.getByRole("button", { name: "Open file: Read the PDF" }).click();
+    const pdf = await expectPdf(reader, "First PDF page");
+    const pdfTab = reader.getByRole("tab", { name: filename });
+    for (const [origin, target, link, action, result] of [
+      ["guide.md", "later.md", "Read later", "Next page", "Second PDF page"],
+      ["later.md", "last.md", "Read last", "Zoom in", "125%"],
+    ]) {
+      await test.step(action, async () => {
+        const isOpening = (url: URL) => url.pathname.endsWith("/files") && url.searchParams.get("path") === target;
+        let release!: () => void;
+        const paused = new Promise<void>((resolve) => { release = resolve; });
+        const pending = page.waitForRequest((read) => isOpening(new URL(read.url())));
+        await page.route(isOpening, async (route) => {
+          await paused;
+          await route.continue();
+        }, { times: 1 });
+        try {
+          await reader.getByRole("tab", { name: origin }).click();
+          await reader.getByRole("button", { name: `Open file: ${link}` }).click();
+          await pending;
+          await reader.getByRole("button", { name: `Close ${origin}` }).click();
+          await expect(pdfTab).toHaveAttribute("aria-selected", "true");
+          await pdf.getByRole("button", { name: action }).click();
+          await expect(pdf.getByText(result, { exact: true })).toBeVisible();
+        } finally {
+          release();
+        }
+        await expect(reader.getByRole("tab", { name: target })).toHaveAttribute("aria-selected", "false");
         await expect(pdfTab).toHaveAttribute("aria-selected", "true");
-        await pdf.getByRole("button", { name: action }).click();
-        const result = action === "Next page" ? "Second PDF page" : "125%";
-        await expect(pdf.getByText(result, { exact: true })).toBeVisible();
-      } finally {
-        release();
-      }
-      await expect(reader.getByRole("tab", { name: "later.md" })).toHaveAttribute("aria-selected", "false");
-      await expect(pdfTab).toHaveAttribute("aria-selected", "true");
-    }, { fromMarkdown: true, bytes: pdfWithPages("First PDF page", "Second PDF page") });
-  });
-}
+      });
+    }
+  }, { fromMarkdown: true, bytes: pdfWithPages("First PDF page", "Second PDF page") });
+});
 
 test("retrying stalled PDF metadata keeps reading available until the new preview is drawn", async ({ page, request }) => {
   await withPdf(page, request, async () => {

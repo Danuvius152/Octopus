@@ -7,7 +7,7 @@ import { withAgentRequest } from "../lib/refreshAgents";
 import { ArchiveDeadline } from "../lib/sessionArchive";
 import { sessions as sessionList, type SessionObservation } from "../lib/sessionList";
 import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
-import { effortSupport, modelOption, useModelSettings, type RuntimeModelDefault } from "../hooks/useModelSettings";
+import { codexDefaultReasoningEffort, effortSupport, modelOption, useModelSettings, type RuntimeModelDefault } from "../hooks/useModelSettings";
 import { useSessionStore, type Agent, type BackendKind, type SessionInfo } from "../stores/sessionStore";
 import { BackendCatalogStatus } from "./BackendCatalogStatus";
 import { ModelSelect } from "./ModelSelect";
@@ -119,7 +119,9 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpen
   const runtimeDefaultName = readCatalog?.default_model ? modelOption(readCatalog)?.name ?? readCatalog.default_model : null;
   const selectedModel = modelOption(catalog, model);
   const effortLabels = selectedModel?.reasoning_effort_labels;
-  const defaultEffort = selectedModel?.default_reasoning_effort ?? (model ? null : readCatalog?.default_reasoning_effort);
+  const defaultEffort = backend === "codex" ? codexDefaultReasoningEffort(readCatalog, selectedModel)
+    : antigravity ? selectedModel?.default_reasoning_effort ?? (model ? null : readCatalog?.default_reasoning_effort)
+    : selectedModel?.default_reasoning_effort || readCatalog?.default_reasoning_effort;
   const effortPending = effortSupport(catalog, model) === "unknown";
   const savedCredential = session.credential_id || (session.defaults_source !== "backend" ? agent?.credential_id : null);
   const reportModelDefault = useEffectEvent((observed: RuntimeModelDefault) => onModelDefault?.(observed));
@@ -168,8 +170,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpen
   const inheritedModel = antigravity && (resolved && !draft.model ? resolved.model.source === "host" : !defaults?.model) && defaultModelName
     ? `Engine default (${defaultModelName})` : inherited(defaultModelName);
   const inheritedEffortValue = antigravity && resolved && !draft.reasoning_effort ? resolved.reasoning_effort.value
-    : defaults?.reasoning_effort || (antigravity ? defaultEffort
-    : selectedModel?.default_reasoning_effort || readCatalog?.default_reasoning_effort);
+    : defaults?.reasoning_effort || defaultEffort;
   const inheritedEffortLabel = inheritedEffortValue && (effortLabels?.[inheritedEffortValue] ?? inheritedEffortValue);
   const inheritedEffort = antigravity && (resolved && !draft.reasoning_effort ? resolved.reasoning_effort.source === "host"
     : !defaults?.reasoning_effort) && inheritedEffortLabel

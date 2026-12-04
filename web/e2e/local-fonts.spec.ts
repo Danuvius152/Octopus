@@ -1,4 +1,4 @@
-import { expect, test } from "./test";
+import { expect, browserTest as test } from "./test";
 
 test("English and Chinese fonts load locally without Google Fonts", async ({ page }) => {
   const remoteFonts: string[] = [];

@@ -275,6 +275,15 @@ export interface PendingQuestion {
   snoozed?: boolean | null;
 }
 
+export function questionDraftKey(account: number, sessionId: string, question: PendingQuestion): string {
+  return JSON.stringify([account, sessionId, question.request_id ?? null, question.attempt_id ?? null, question.question_id]);
+}
+
+type QuestionSnooze =
+  | { state: "requested"; commandId: string; error?: string }
+  | { state: "superseded"; commandId: string; error?: never }
+  | { state: "not_sent"; error?: string };
+
 /** Return `map` without `key`, or `map` itself when the key isn't there.
  * Returning the same object on a miss keeps zustand from waking subscribers
  * for a no-op clear. */
@@ -527,6 +536,7 @@ interface SessionStore {
   // Active AskUserQuestion prompts waiting for the user's answer.
   pendingQuestions: Record<string, PendingQuestion[]>;
   questionDrafts: Record<string, QuestionDraft>;
+  questionSnoozes: Record<string, Record<string, QuestionSnooze>>;
   closedQuestionIds: Record<string, Record<string, true>>;
   setPendingQuestions: (sessionId: string, qs: PendingQuestion[]) => void;
   addPendingQuestion: (sessionId: string, q: PendingQuestion) => void;
@@ -721,7 +731,7 @@ function dispatchUpdate(s: SessionStore, sessionId: string, snapshot: DispatchSt
   return {
     dispatchGeneration: snapshot.generation,
     ...(s.dispatchGeneration !== snapshot.generation ? { bgTaskReadFailures: {}, researchReadFailures: {} } : {}),
-    ...(changed ? { activeAttempts: {}, executionObservations: {}, closedQuestionIds: {}, pendingQuestions: {},
+    ...(changed ? { activeAttempts: {}, executionObservations: {}, closedQuestionIds: {}, pendingQuestions: {}, questionSnoozes: {},
       sessionMembership: {}, sessionAuxiliaryErrors: {}, streamingText: {}, streamingItems: {}, contextStates: {} } : {}),
     retiredDispatchGenerations: changed ? [...s.retiredDispatchGenerations, s.dispatchGeneration!] : s.retiredDispatchGenerations,
     // Equal revision confirms content and invalidates earlier read failures.
@@ -729,6 +739,21 @@ function dispatchUpdate(s: SessionStore, sessionId: string, snapshot: DispatchSt
       [sessionId]: previous?.revision === snapshot.revision ? { ...previous } : snapshot },
     dispatchUnavailable: errors,
   };
+}
+
+function projectPendingQuestions(state: SessionStore, sessionId: string, pending: PendingQuestion[]): Partial<SessionStore> {
+  const pendingQuestions = pending.length
+    ? { ...state.pendingQuestions, [sessionId]: pending }
+    : dropKey(state.pendingQuestions, sessionId);
+  const previous = state.questionSnoozes[sessionId];
+  if (!previous) return { pendingQuestions };
+  const activeKeys = new Set(pending.map((question) => questionDraftKey(state.accountGeneration, sessionId, question)));
+  const snoozes = Object.entries(previous);
+  const retained = snoozes.filter(([key]) => activeKeys.has(key));
+  if (retained.length === snoozes.length) return { pendingQuestions };
+  return { pendingQuestions, questionSnoozes: retained.length
+    ? { ...state.questionSnoozes, [sessionId]: Object.fromEntries(retained) }
+    : dropKey(state.questionSnoozes, sessionId) };
 }
 
 function settledQuestions(state: SessionStore, sessionId: string, messages: MessageInput[]): Partial<SessionStore> {
@@ -739,8 +764,8 @@ function settledQuestions(state: SessionStore, sessionId: string, messages: Mess
   const closed = { ...state.closedQuestionIds[sessionId], ...Object.fromEntries(ids.map((id) => [id, true as const])) };
   const pending = (state.pendingQuestions[sessionId] || []).filter((question) => !closed[question.question_id]);
   return {
+    ...projectPendingQuestions(state, sessionId, pending),
     closedQuestionIds: { ...state.closedQuestionIds, [sessionId]: closed },
-    pendingQuestions: pending.length ? { ...state.pendingQuestions, [sessionId]: pending } : dropKey(state.pendingQuestions, sessionId),
   };
 }
 
@@ -1171,7 +1196,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   forgetSession: (id) => set((s) => ({
     activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
     viewer: s.viewer?.sessionId === id || s.viewer?.foregroundSessionId === id ? null : s.viewer,
-    messages: dropKey(s.messages, id), pendingQuestions: dropKey(s.pendingQuestions, id),
+    messages: dropKey(s.messages, id), pendingQuestions: dropKey(s.pendingQuestions, id), questionSnoozes: dropKey(s.questionSnoozes, id),
     closedQuestionIds: dropKey(s.closedQuestionIds, id), pendingForks: dropKey(s.pendingForks, id),
     questionDrafts: Object.fromEntries(Object.entries(s.questionDrafts).filter(([, draft]) => draft.sessionId !== id)),
     streamingText: dropKey(s.streamingText, id),
@@ -1575,36 +1600,22 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   pendingQuestions: {},
   questionDrafts: {},
+  questionSnoozes: {},
   closedQuestionIds: {},
   setPendingQuestions: (sessionId, qs) =>
-    set((s) => {
-      const pending = qs.filter((q) => !s.closedQuestionIds[sessionId]?.[q.question_id]);
-      const next = { ...s.pendingQuestions };
-      if (pending.length === 0) delete next[sessionId];
-      else next[sessionId] = pending;
-      return { pendingQuestions: next };
-    }),
+    set((s) => projectPendingQuestions(s, sessionId, qs.filter((q) => !s.closedQuestionIds[sessionId]?.[q.question_id]))),
   addPendingQuestion: (sessionId, q) =>
     set((s) => {
       if (s.closedQuestionIds[sessionId]?.[q.question_id]) return s;
-      return {
-        pendingQuestions: {
-          ...s.pendingQuestions,
-          [sessionId]: [...(s.pendingQuestions[sessionId] || []).filter((current) =>
-            current.question_id !== q.question_id
-          ), q],
-        },
-      };
+      const pending = (s.pendingQuestions[sessionId] || []).filter((current) => current.question_id !== q.question_id);
+      return projectPendingQuestions(s, sessionId, [...pending, q]);
     }),
   removePendingQuestion: (sessionId, questionId) =>
     set((s) => {
       const cur = s.pendingQuestions[sessionId] || [];
       const filtered = cur.filter((q) => q.question_id !== questionId);
-      const next = { ...s.pendingQuestions };
-      if (filtered.length === 0) delete next[sessionId];
-      else next[sessionId] = filtered;
       return {
-        pendingQuestions: next,
+        ...projectPendingQuestions(s, sessionId, filtered),
         closedQuestionIds: {
           ...s.closedQuestionIds,
           [sessionId]: { ...s.closedQuestionIds[sessionId], [questionId]: true },

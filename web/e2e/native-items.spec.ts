@@ -1,5 +1,6 @@
+import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
-import { expect, test, type WebSocketRoute } from "./test";
+import { expect, type WebSocketRoute } from "./test";
 import { enterAccountCredentials } from "./current-account";
 import type { Message } from "../src/stores/sessionStore";
 
@@ -11,12 +12,13 @@ test("native failures, hook provenance and original image paths survive WS and h
   let socket: WebSocketRoute;
   let missing = false;
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await page.route("**/api/**", async (route) => {
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const pathname = new URL(route.request().url()).pathname;
-    if (!pathname.startsWith("/api/")) { await route.continue(); return; }
-    let data: unknown = [];
-    if (pathname === "/api/auth/state") data = { accounts_exist: true };
-    else if (pathname === "/api/auth/login") data = { token: "browser-token" };
+    const method = route.request().method();
+    let data: unknown;
+    if (method === "POST" && pathname === "/api/auth/login") data = { token: "browser-token" };
+    else if (method !== "GET") return route.fallback();
+    else if (pathname === "/api/auth/state") data = { accounts_exist: true };
     else if (pathname === "/api/auth/identity") data = { user_id: "browser-user", label: "Operator", is_admin: false };
     else if (pathname === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
     else if (pathname === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -35,16 +37,17 @@ test("native failures, hook provenance and original image paths survive WS and h
       next_message_seq: messages.length + 1, oldest_loaded_seq: messages[0]?.seq ?? null, has_more_messages: false,
       pending_questions: [], subagents: [], dispatch_state: {
         generation: "native-items-service", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [] } };
-    await route.fulfill({ json: data });
+    else if (isEmptyChatCollection(pathname, [session.id])) data = [];
+    return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await page.routeWebSocket("**/ws?*", (ws) => { socket = ws; });
+  await mockChatSocket(page, "browser-token", (ws) => { socket = ws; });
   const open = async () => {
     await page.locator(".agent-item", { hasText: "Octo" }).click();
     await page.locator(".session-item", { hasText: session.name }).click();
     await expect(page.locator(".conn-status.on")).toBeVisible();
   };
   await page.goto("/");
-  await enterAccountCredentials(page);
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
   await open();
   const outputs = [
     { type: "mcpToolCall", status: "failed", content: "Business failure body", is_error: true },

@@ -70,9 +70,8 @@ unrelated agent settings.
 
 ## Why native files
 
-One canonical Markdown directory is shared by the agent's supported
-harnesses. Normal file editing keeps ownership visible across backend changes;
-the two native backends may use somewhat different Markdown formats.
+The Agent's Markdown files remain directly readable and editable across backend
+changes. `MEMORY.md` and its linked topic notes provide the shared layout.
 
 Temporary task placement and cleanup follow
 [local task conventions](../agents/issue-tracker.md). Active handoff links remain
@@ -83,7 +82,7 @@ with their task; they are not durable memory entry points.
 
 ```
 <users_root>/<user_id>/agents/
-   <agent_id>/memory/      # canonical private memory, shared by both harnesses
+   <agent_id>/memory/      # canonical private memory for the Agent across backends
       MEMORY.md           # task-routed index: "- [Title](file.md) — when to read"
       <topic>.md          # frontmatter notes
    shared-memory/         # existing account convention, independent of agent deletion
@@ -93,9 +92,9 @@ with their task; they are not durable memory entry points.
 
 Account paths come from `workspace.paths_for(user_id)`; `agents_dir` is the
 install-era path returned only when no account is supplied. The canonical private
-`memory/` directory is the same for both harnesses. Memory is decoupled from
-each harness's config/auth directories; its provisioning does not relocate
-`CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+`memory/` directory is shared by the Agent's Claude Code, Codex and Antigravity
+CLI sessions. Configuration, authentication and native history stay in the
+runtime's selected home.
 
 <a id="3-per-harness-wiring"></a>
 ## Per-harness wiring
@@ -111,14 +110,14 @@ each harness's config/auth directories; its provisioning does not relocate
 - No system-prompt text: Claude's native memory auto-activates and
   auto-injects `MEMORY.md` from the override dir.
 
-**Ordinary Codex (`codex_app_server.py`):**
-- `CODEX_HOME` is unchanged (per-credential auth dir).
-- A memory blurb is assembled with the controller's developer instructions, naming the absolute
-  canonical `memory/` path and the read-at-start / write-durable-facts /
-  maintain-`MEMORY.md` protocol, in Claude's format. Codex uses its normal
-  file tools under the ordinary runtime's configured filesystem authority.
-- Octopus does not enable the native automatic-memory pipeline. Explicitly
-  naming the canonical directory keeps one content owner across supported backends.
+**Ordinary Codex and Antigravity CLI.** Shared assembly inserts the absolute
+canonical `memory/` path and instructions to read its `MEMORY.md`, write durable
+facts and maintain the index. Codex sends these instructions in its App Server
+controller messages. Antigravity CLI sends them in the ACP system prompt append
+on `session/new` and `session/resume`. Both use their own file tools under the
+runtime's configured filesystem authority. Codex keeps its selected runtime
+home for configuration and native history. Native automatic memory follows
+Codex's own configuration.
 
 The constrained Research exec leaf has `injects_memory_prompt=False`; it is
 not the ordinary conversation path. The tool-free text worker does not gain
@@ -134,9 +133,9 @@ the ordinary file/tool loop through memory wiring. See the
   provisions the directory outside the Owner. (Working dirs are frozen to
   absolute at session creation — `resolve_working_dir` — so a session's
   storage never shifts with the server's runtime cwd.)
-- The memory blurb is composed in `assembly.py` (single-point, like the
-  connectors blurb), gated by `RuntimeProfile.injects_memory_prompt` so only
-  Codex receives it; Claude relies on native injection.
+- `assembly.py` includes the memory instructions when `memory_dir` is set and
+  `RuntimeProfile.injects_memory_prompt` is enabled. Ordinary Codex and
+  Antigravity CLI enable the flag. Claude Code uses its native directory override.
 - `agent_manager.create_agent` provisions `<agent>/memory/`. The
   [hard-delete operation](agent-refactor.md#creation-names-and-lifecycle) removes
   the verified private tree after the deletion claim commits. It holds directory
@@ -148,8 +147,11 @@ the ordinary file/tool loop through memory wiring. See the
 
 ## Verification
 
-Code: [memory paths](../../server/agent_memory.py),
-[assembly](../../server/harness/assembly.py) and the two native profiles.
+Code owners are [memory paths](../../server/agent_memory.py),
+[assembly](../../server/harness/assembly.py),
+[Claude Code](../../server/harness/claude_code.py),
+[Codex App Server](../../server/harness/codex_app_server.py) and
+[Antigravity's ACP driver](../../server/harness/antigravity_acp.py).
 `tests/test_agent_memory.py` and `tests/test_harness_memory.py` cover path ownership,
 provisioning, archive/delete and injection. `tests/test_agent_memory_real.py`
 is the separately selected native-runtime seam. Current live provider scope is

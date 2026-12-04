@@ -234,6 +234,7 @@ it("ignores a late Antigravity effort preview when the user clears the same fiel
   render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />);
   const effort = await screen.findByLabelText("Reasoning effort");
   await waitFor(() => expect(effort).toBeEnabled());
+  expect(effort).toHaveDisplayValue("Agent default (low)");
   expect(screen.queryByLabelText("Speed")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Use host sign-in" })).not.toBeInTheDocument();
   fireEvent.change(effort, { target: { value: "high" } });
@@ -579,6 +580,26 @@ it("uses the conversation engine and shows inherited values on the individual fi
   expect(screen.queryByRole("button", { name: "Agent settings" })).toBeNull();
 });
 
+it.each([
+  { backend: "codex", source: "backend", agentEffort: "low", configured: "max", modelEffort: "high", label: "Engine default (max)" },
+  { backend: "codex", source: "agent", agentEffort: null, configured: "max", modelEffort: "high", label: "Agent default (max)" },
+  { backend: "codex", source: "agent", agentEffort: "low", configured: "max", modelEffort: "high", label: "Agent default (low)" },
+  { backend: "codex", source: "agent", agentEffort: null, configured: null, modelEffort: "high", label: "Agent default (high)" },
+  { backend: "claude-code", source: "backend", agentEffort: null, configured: null, modelEffort: null, label: "Engine default" },
+] as const)("shows $label for $backend effort (Agent: $agentEffort, engine: $configured)", async ({
+  backend, source, agentEffort, configured, modelEffort, label,
+}) => {
+  const selected = { ...session, backend, defaults_source: source };
+  useSessionStore.setState({ agents: [{ ...useSessionStore.getState().agents[0], backend, reasoning_effort: agentEffort }] });
+  fetchMock.mockResolvedValue(json({ ...catalog, default_reasoning_effort: configured,
+    models: [{ ...catalog.models[0], default_reasoning_effort: modelEffort }, catalog.models[1]],
+  }));
+  render(<ModelPickerDialog session={selected} open onOpenChange={vi.fn()} />);
+  const effort = await screen.findByLabelText("Reasoning effort");
+  await waitFor(() => expect(effort).toBeEnabled());
+  expect(effort).toHaveDisplayValue(label);
+});
+
 it("does not describe a selected credential with missing details as the host login", async () => {
   const selected = { ...session, credential_id: "not-loaded" };
   render(<ModelPickerDialog session={selected} open onOpenChange={vi.fn()} />);
@@ -881,6 +902,7 @@ it.each(["codex", "claude-code"] as const)("%s changes effort alone and preserve
   expect(selector).toHaveTextContent("Agent default (max)");
   act(() => useSessionStore.setState({ sessions: [selected, { ...selected, id: "added-elsewhere" }] }));
   fireEvent.change(selector, { target: { value: "high" } });
+  expect(selector).toHaveValue("high");
   fireEvent.click(screen.getByRole("button", { name: "Apply" }));
   await waitFor(() => expect(close).toHaveBeenCalledWith(false));
   const request = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH");

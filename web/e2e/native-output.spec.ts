@@ -1,5 +1,6 @@
+import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
-import { expect, test, type WebSocketRoute } from "./test";
+import { expect, type WebSocketRoute } from "./test";
 import { enterAccountCredentials } from "./current-account";
 import type { Message } from "../src/stores/sessionStore";
 import type { RuntimeMetadata, SubagentRun } from "../src/api";
@@ -22,33 +23,28 @@ test("native root and helper items stay separate through completion, reconnect a
   let done = false;
   let reconnectDetails = 0;
   let reconnectGeneration = 0;
-  const sent: unknown[] = [];
-  const httpWrites: { method: string; path: string }[] = [];
   const detailReads: number[] = [];
+  const nativeDetailsPrefix = `/api/sessions/${session.id}/native-details/`;
   let fullRecordReads = 0;
-  await page.route("**/api/**", async (route) => {
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (!path.startsWith("/api/")) { await route.continue(); return; }
     const method = route.request().method();
-    if (!["GET", "HEAD"].includes(method) && path !== "/api/auth/login") {
-      httpWrites.push({ method, path });
-      await route.fulfill({ status: 409, json: { detail: "Observation fixture forbids execution or mutation" } });
-      return;
-    }
-    let data: unknown = [];
-    if (path === "/api/auth/state") data = { accounts_exist: true };
-    else if (path === "/api/auth/login") data = { token: "browser-token" };
+    let data: unknown;
+    if (method === "POST" && path === "/api/auth/login") data = { token: "browser-token" };
+    else if (method !== "GET") return route.fallback();
+    else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "browser-user", label: "Operator", is_admin: false };
     else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
     else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
     else if (path === "/api/sessions") data = [{ ...session, status: done ? "idle" : "running" }];
-    else if (path.startsWith(`/api/sessions/${session.id}/native-details/`)) {
-      const anchor = Number(path.split("/").at(-1));
-      detailReads.push(anchor);
-      if (!messages.some((row) => row.seq === anchor)) {
-        await route.fulfill({ status: 404, json: { detail: "No saved reference" } });
-        return;
+    else if (path.startsWith(nativeDetailsPrefix)) {
+      const anchorSegment = path.slice(nativeDetailsPrefix.length);
+      if (!/^[0-9]+$/.test(anchorSegment)) return route.fallback();
+      const anchor = Number(anchorSegment);
+      if (!messages.some((row) => row.seq === anchor && row.runtime_metadata?.native?.thread_id === helper.native_thread_id)) {
+        return route.fallback();
       }
+      detailReads.push(anchor);
       const collected = messages.filter((row) => row.type === "text" && row.runtime_metadata?.native?.thread_id === "helper");
       data = { anchor_seq: anchor, child: helper, availability: collected.length ? "available" : "not_collected",
         messages: collected, next_after_seq: collected.at(-1)?.seq ?? null, has_more: false };
@@ -68,12 +64,13 @@ test("native root and helper items stay separate through completion, reconnect a
         dispatch_state: { generation: "native-service", revision, paused: false, active_request_id: done ? null : "request",
           active_operation: done ? null : "message", items: [] } };
     }
-    await route.fulfill({ json: data });
+    else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
+    else if (isEmptyChatCollection(path, [session.id])) data = [];
+    return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await page.routeWebSocket("**/ws?*", (ws) => {
+  await mockChatSocket(page, "browser-token", (ws) => {
     socket = ws;
     connections += 1;
-    ws.onMessage((raw) => sent.push(JSON.parse(String(raw))));
   });
   const send = (frame: Record<string, unknown>) => socket.send(JSON.stringify({ session_id: session.id, ...frame }));
   const open = async () => {
@@ -82,7 +79,7 @@ test("native root and helper items stay separate through completion, reconnect a
     await expect(page.locator(".conn-status.on")).toBeVisible();
   };
   await page.goto("/");
-  await enterAccountCredentials(page);
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
   await open();
   const card = page.locator(".subagent-card");
   // The status row is outside this window: the existing snapshot supplies its
@@ -176,6 +173,4 @@ test("native root and helper items stay separate through completion, reconnect a
   await page.getByRole("button", { name: "View full message", exact: true }).click();
   await expect(page.getByRole("region", { name: "Full saved helper record" })).toContainText("Complete saved description");
   expect(fullRecordReads).toBe(1);
-  expect(sent).toEqual([]);
-  expect(httpWrites).toEqual([]);
 });

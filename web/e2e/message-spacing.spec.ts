@@ -1,17 +1,19 @@
+import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
-import { expect, test } from "./test";
+import { expect } from "./test";
 import { enterAccountCredentials } from "./current-account";
 
 test("hidden reasoning leaves no virtual-list spacing after history reload", async ({ page }) => {
   const session = { id: "spacing-session", agent_id: "spacing-agent", name: "Message spacing",
     backend: "codex", status: "idle", archived: false, working_dir: "/tmp", created_at: "2026-11-02T00:00:00Z" };
   let hiddenCount = 0;
-  await page.route("**/api/**", async (route) => {
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (!path.startsWith("/api/")) { await route.continue(); return; }
-    let data: unknown = [];
-    if (path === "/api/auth/state") data = { accounts_exist: true };
-    else if (path === "/api/auth/login") data = { token: "spacing-token" };
+    const method = route.request().method();
+    let data: unknown;
+    if (method === "POST" && path === "/api/auth/login") data = { token: "spacing-token" };
+    else if (method !== "GET") return route.fallback();
+    else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "spacing-user", label: "Reader", is_admin: false };
     else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
     else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -26,9 +28,11 @@ test("hidden reasoning leaves no virtual-list spacing after history reload", asy
       pending_questions: [], subagents: [], active_attempt: null,
       dispatch_state: { generation: "spacing-service", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [] },
     };
-    await route.fulfill({ json: data });
+    else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
+    else if (isEmptyChatCollection(path, [session.id])) data = [];
+    return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await page.routeWebSocket("**/ws?*", () => {});
+  await mockChatSocket(page, "spacing-token", () => {});
   const open = async () => {
     await page.locator(".agent-item", { hasText: "Octo" }).click();
     await page.locator(".session-item", { hasText: session.name }).click();
@@ -40,7 +44,7 @@ test("hidden reasoning leaves no virtual-list spacing after history reload", asy
     return after!.y - before!.y - before!.height;
   };
   await page.goto("/");
-  await enterAccountCredentials(page);
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
   await open();
   const baseline = await gap();
   hiddenCount = 7;

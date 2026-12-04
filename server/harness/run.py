@@ -1,11 +1,8 @@
-"""`HarnessRun` — the single subprocess + JSONL streaming engine.
+"""Shared subprocess lifecycle for Claude Code, Codex and Antigravity CLI.
 
-One concrete class for both harnesses (no per-framework subclasses). It
-owns the subprocess lifecycle, stdout/stderr readers, the normalized
-event queue, and graceful shutdown — exactly the machinery that used to
-live in `SubprocessJsonlBackend`. The two things that differ per harness
-come from the `RuntimeProfile` it's constructed with, including the driver
-that builds argv, interprets stdout frames and controls protocol input.
+`HarnessRun` owns process I/O, the bounded normalized event queue and resource
+retirement. Each `RuntimeProfile` selects a driver that builds argv, prepares
+the protocol, encodes input and interprets native frames.
 """
 
 from __future__ import annotations

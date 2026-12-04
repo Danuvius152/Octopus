@@ -1,11 +1,23 @@
 import { Socket } from "../test-support/socket";
-import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CommandNotices } from "../components/CommandNotices";
-import { useSessionStore } from "../stores/sessionStore";
+import { QuestionPrompt } from "../components/QuestionPrompt";
+import { useSessionStore, type PendingQuestion } from "../stores/sessionStore";
 import { useWebSocket } from "./useWebSocket";
 import { observeSession } from "../lib/hydrateSession";
 
+const optionalQuestion: PendingQuestion = { question_id: "q", request_id: "r", attempt_id: "a",
+  interaction_policy: "human", wait_mode: "optional", questions: [{ question: "Which date?" }] };
+
+function QuestionControls({ question }: { question: PendingQuestion | null }) {
+  const { answerQuestion, snoozeQuestion } = useWebSocket();
+  return <><CommandNotices sessionId="s" />
+    {question && <QuestionPrompt sessionId="s" question={question}
+      onSubmit={(id, answers, target) => answerQuestion("s", id, answers, target)}
+      onSnooze={(id, target) => snoozeQuestion("s", id, target)} />}
+  </>;
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -115,12 +127,59 @@ it("consumes the original snooze receipt without inventing a paused question pro
   const socket = Socket.instances[0];
   const pending = result.current.snoozeQuestion("s", "q", { clientCommandId: "pause-original",
     accountGeneration: useSessionStore.getState().accountGeneration, generation: "g", requestId: "r", attemptId: "a" });
-  expect(useSessionStore.getState().controlCommands["pause-original"].state).toBe("pending");
+  expect(useSessionStore.getState().controlCommands["pause-original"]).toBeUndefined();
   act(() => socket.onmessage?.({ data: JSON.stringify({ type: "command_receipt", operation: "snooze_question", session_id: "s",
     client_command_id: "pause-original", accepted: true }) }));
   expect(useSessionStore.getState().controlCommands["pause-original"]).toBeUndefined();
   expect((await pending).accepted).toBe(true);
   expect(useSessionStore.getState().pendingQuestions.s).toBeUndefined();
+});
+
+it.each(["not sent", "unknown"] as const)("only retries snooze on interaction after reconnect when the prior delivery was %s", async (delivery) => {
+  useSessionStore.getState().setPendingQuestions("s", [optionalQuestion]);
+  const view = render(<QuestionControls question={optionalQuestion} />);
+  const socket = Socket.instances[0];
+  if (delivery === "not sent") socket.readyState = Socket.CLOSED;
+  await act(async () => fireEvent.change(screen.getByRole("textbox"), { target: { value: "Monday" } }));
+  expect(socket.send).toHaveBeenCalledTimes(delivery === "not sent" ? 0 : 1);
+  await act(async () => {
+    socket.readyState = Socket.CLOSED;
+    socket.onclose?.({ code: 1006 });
+    vi.advanceTimersByTime(3000);
+  });
+  expect(screen.getByText(/Pausing automatic expiry was not confirmed/)).toBeVisible();
+
+  view.rerender(<QuestionControls question={null} />);
+  const restored = { ...optionalQuestion };
+  act(() => useSessionStore.getState().setPendingQuestions("s", [restored]));
+  view.rerender(<QuestionControls question={restored} />);
+  const next = Socket.instances[1];
+  expect(next.send).not.toHaveBeenCalled();
+  expect(screen.getByRole("textbox")).toHaveValue("Monday");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Tuesday" } });
+  expect(next.send).toHaveBeenCalledTimes(delivery === "not sent" ? 1 : 0);
+});
+
+it.each(["an answer starts", "the attempt changes"] as const)("keeps a stale wire snooze receipt out of both displays after %s", async (event) => {
+  useSessionStore.getState().setPendingQuestions("s", [optionalQuestion]);
+  const view = render(<QuestionControls question={optionalQuestion} />);
+  const socket = Socket.instances[0];
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Monday" } });
+  const command = JSON.parse(socket.send.mock.calls[0][0]);
+  expect(command).toMatchObject({ type: "snooze_question", attempt_id: "a" });
+  if (event === "an answer starts") {
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(screen.getByRole("button", { name: "Confirming…" })).toBeDisabled();
+  } else {
+    const replacement = { ...optionalQuestion, attempt_id: "new-attempt" };
+    act(() => useSessionStore.getState().addPendingQuestion("s", replacement));
+    view.rerender(<QuestionControls question={replacement} />);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  }
+
+  await act(async () => socket.onmessage?.({ data: JSON.stringify({ type: "command_receipt", operation: "snooze_question",
+    session_id: "s", client_command_id: command.client_command_id, accepted: false, message: "The old pause was rejected." }) }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
 it("sends the answer owner's captured identity and rejects it after an identity change", async () => {

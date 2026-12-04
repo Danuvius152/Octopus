@@ -49,24 +49,47 @@ export function isEmptyChatCollection(path: string, sessionIds: readonly string[
 
 export interface MockSubmission { content: string; client_request_id: string }
 
-export async function mockChatSocket(
+type MockSubmissionSession = { id: string; backend: string };
+
+export function isMockSubmission(
+  message: Record<string, unknown>, session: MockSubmissionSession,
+): message is Record<string, unknown> & MockSubmission {
+  const requestId = message.client_request_id;
+  return message.type === "send_message" && message.session_id === session.id &&
+    message.expected_backend === session.backend && typeof message.content === "string" &&
+    typeof requestId === "string" && requestId.length > 0 && requestId.length <= 128;
+}
+
+export function routeMockChatSocket(
   page: Page, token: string, connected: (socket: WebSocketRoute) => void,
-  submit?: (message: MockSubmission) => void,
+  receive?: (message: Record<string, unknown>, socket: WebSocketRoute) => boolean,
 ) {
   const origin = socketOrigin(mockOrigin());
-  await page.routeWebSocket((url) => url.origin === origin && url.pathname === "/ws" &&
+  return page.routeWebSocket((url) => url.origin === origin && url.pathname === "/ws" &&
     url.search === `?token=${encodeURIComponent(token)}`, (socket) => {
-    connected(socket);
     socket.onMessage(async (payload) => {
-      let message: Record<string, unknown> | null = null;
-      try { message = JSON.parse(String(payload)); } catch { /* Invalid payloads fail below. */ }
-      if (submit && message?.type === "send_message" &&
-          typeof message.content === "string" && typeof message.client_request_id === "string") {
-        submit({ content: message.content, client_request_id: message.client_request_id });
-      } else {
-        expect.soft(false, `Unexpected mock WebSocket message: ${String(message?.type ?? "<invalid>")}`).toBe(true);
-        await socket.close({ code: 1008 });
-      }
+      let parsed: unknown;
+      try {
+        if (typeof payload === "string") parsed = JSON.parse(payload);
+      } catch { /* Invalid payloads fail below. */ }
+      const message = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown> : null;
+      if (message && receive?.(message, socket)) return;
+      const operation = typeof message?.type === "string" ? message.type : "<invalid>";
+      expect.soft(false, `Unexpected mock WebSocket message: ${operation}`).toBe(true);
+      await socket.close({ code: 1008 });
     });
+    connected(socket);
+  });
+}
+
+export function mockChatSocket(
+  page: Page, token: string, connected: (socket: WebSocketRoute) => void,
+  submit?: { session: MockSubmissionSession; receive: (message: MockSubmission) => void },
+) {
+  return routeMockChatSocket(page, token, connected, (message) => {
+    if (!submit || !isMockSubmission(message, submit.session)) return false;
+    submit.receive({ content: message.content, client_request_id: message.client_request_id });
+    return true;
   });
 }

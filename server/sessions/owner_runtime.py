@@ -3606,7 +3606,9 @@ class OwnerRuntime:
             reason = "Native compaction effects could not be confirmed; this operation will not run again automatically."
         raw = attempt.result.content if attempt.result else attempt.error_text
         if failed and raw:
-            reason = f"{reason}\n{raw}" if reason else raw
+            # Preparation decisions can already carry this attempt's diagnostic.
+            if detail.get("code") != "preparation_failed" or reason != safe_diagnostic(raw):
+                reason = f"{reason}\n{raw}" if reason else raw
         if failed and not reason:
             if attempt.result is None:
                 reason = "Backend ended without a terminal result; process diagnostics are available in the server log"

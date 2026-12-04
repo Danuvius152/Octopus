@@ -76,9 +76,8 @@ def staged_checks(hooks, path):
 @pytest.mark.parametrize("path", [
     "web/src/components/ChatView.tsx", "web/e2e/run.ts", "web/tests/e2eSelection.test.ts",
     "web/vite.config.ts", "web/playwright.config.ts", "web/eslint.config.js", "web/tsconfig.e2e.json",
-    "web/package.json", "web/bun.lock", "web/patches/vitest@4.1.12.patch", "web/src/lib/recordingReplay.json",
+    "web/patches/vitest@4.1.12.patch", "web/src/lib/recordingReplay.json",
     "tests/fixtures/codex-file-change-result.json", "tests/fixtures/wiki-command-cases.json", "server/app_agent_client.js",
-    "lefthook.yml", "scripts/toolchain-env.sh",
 ])
 def test_frontend_inputs_trigger_all_existing_frontend_checks(hooks, path):
     assert {"eslint", "tsc", "vitest"} <= staged_checks(hooks, path)

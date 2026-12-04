@@ -1,5 +1,6 @@
+import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
-import { expect, test, type WebSocketRoute } from "./test";
+import { expect, type WebSocketRoute } from "./test";
 import type { Route } from "@playwright/test";
 import { enterAccountCredentials } from "./current-account";
 import type { Message } from "../src/stores/sessionStore";
@@ -45,13 +46,14 @@ test("native cards retain content, order and saved references across a long hist
   const pages: Route[] = [];
   const detailReads: number[] = [];
   const prefix = `/api/sessions/${session.id}`;
-  await page.route("**/api/**", async (route) => {
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
-    if (!path.startsWith("/api/")) { await route.continue(); return; }
-    let data: unknown = [];
-    if (path === "/api/auth/state") data = { accounts_exist: true };
-    else if (path === "/api/auth/login") data = { token: "history-token" };
+    const method = route.request().method();
+    let data: unknown;
+    if (method === "POST" && path === "/api/auth/login") data = { token: "history-token" };
+    else if (method !== "GET") return route.fallback();
+    else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "history-user", label: "Reader", is_admin: false };
     else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
     else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -68,11 +70,13 @@ test("native cards retain content, order and saved references across a long hist
       has_more_messages: true, pending_questions: [], subagents: [detached],
       dispatch_state: { generation: "native-history-service", revision: 1, paused: false,
         active_request_id: null, active_operation: null, items: [] } };
-    await route.fulfill({ json: data });
+    else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
+    else if (isEmptyChatCollection(path, [session.id])) data = [];
+    return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await page.routeWebSocket("**/ws?*", () => {});
+  await mockChatSocket(page, "history-token", () => {});
   await page.goto("/");
-  await enterAccountCredentials(page);
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
   await page.locator(".agent-item", { hasText: "Octo" }).click();
   await page.locator(".session-item", { hasText: session.name }).click();
   const scroller = page.locator(".chat-messages");
@@ -124,13 +128,14 @@ test(scenario === "interrupted" ? "navigation after history merge retires queued
     runtime_metadata: identity("helper"), status: "running", name: "Helper", description: "Reading", prompt: "", summary: "", steps: [] };
   const pages: Route[] = [];
   let socket!: WebSocketRoute;
-  await page.route("**/api/**", async (route) => {
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
-    if (!path.startsWith("/api/")) { await route.continue(); return; }
-    let data: unknown = [];
-    if (path === "/api/auth/state") data = { accounts_exist: true };
-    else if (path === "/api/auth/login") data = { token: "history-token" };
+    const method = route.request().method();
+    let data: unknown;
+    if (method === "POST" && path === "/api/auth/login") data = { token: "history-token" };
+    else if (method !== "GET") return route.fallback();
+    else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "history-user", label: "Reader", is_admin: false };
     else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
     else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -143,12 +148,14 @@ test(scenario === "interrupted" ? "navigation after history merge retires queued
       messages, next_message_seq: 261, oldest_loaded_seq: 200, has_more_messages: true, pending_questions: [], subagents: [helper],
       dispatch_state: { generation: "history-service", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [] },
     };
-    await route.fulfill({ json: data });
+    else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
+    else if (isEmptyChatCollection(path, [session.id])) data = [];
+    return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await page.routeWebSocket("**/ws?*", (ws) => { socket = ws; });
+  await mockChatSocket(page, "history-token", (ws) => { socket = ws; });
   if (scenario === "jump-latest") await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
-  await enterAccountCredentials(page);
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
   await page.locator(".agent-item", { hasText: "Octo" }).click();
   await page.locator(".session-item", { hasText: session.name }).click();
   const scroller = page.locator(".chat-messages");

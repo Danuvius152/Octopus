@@ -672,18 +672,20 @@ export function useWebSocket() {
   const sendCommand = useCallback((data: Record<string, unknown>): Promise<SubmissionReply> => {
     const sessionId = String(data.session_id);
     const operation = String(data.type);
+    // The question form owns snooze feedback and its ordering against answers.
+    const showNotice = operation !== "snooze_question";
     let id: string;
     try {
       id = typeof data.client_command_id === "string" ? data.client_command_id : newSubmissionId();
     } catch (error) {
       const message = error instanceof Error ? error.message : "Secure randomness is unavailable.";
       // A local failed notice has no wire identity and cannot be replayed.
-      getState().setControlCommand({ id: `unsent:${sessionId}:${operation}`, sessionId, operation, state: "failed", message });
+      if (showNotice) getState().setControlCommand({ id: `unsent:${sessionId}:${operation}`, sessionId, operation, state: "failed", message });
       return Promise.resolve({ accepted: false, code: "secure_randomness_unavailable", message });
     }
     const generation = getState().accountGeneration;
     const update = (state: "pending" | "accepted" | "failed" | "unknown", message?: string) => {
-      if (getState().accountGeneration !== generation) return;
+      if (!showNotice || getState().accountGeneration !== generation) return;
       if (state === "accepted") {
         getState().dismissControlCommand(id);
       } else {
@@ -705,11 +707,11 @@ export function useWebSocket() {
       try {
         if (!send({ ...data, client_command_id: id })) {
           controls.current.delete(id);
-          finish({ accepted: false, message: "Disconnected. The command was not sent." });
+          finish({ accepted: false, code: "not_sent", message: "Disconnected. The command was not sent." });
         }
       } catch {
         controls.current.delete(id);
-        finish({ accepted: false, message: "The command could not be sent." });
+        finish({ accepted: false, code: "not_sent", message: "The command could not be sent." });
       }
     });
   }, [send]);

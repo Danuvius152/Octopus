@@ -4,7 +4,7 @@ import { captureStreamingRead, observeAcceptedText, useSessionStore, type BgTask
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { applySessionSnapshot, hydrateSession, loadBgTaskSnapshot, loadResearchSnapshot, loadSessionSnapshots, loadSessionSnapshot, observeSession, observeSessionAuxiliary } from "./hydrateSession";
 import { selectSession } from "./selectSession";
-import { nativeItemKey } from "./nativeOutput";
+import { nativeItemKey, nativeRootPreviews } from "./nativeOutput";
 import { sessions } from "./sessionList";
 import { watchDelegation } from "./delegationReads";
 
@@ -351,6 +351,31 @@ it("keeps the sidebar order when selecting sessions and receiving their details"
     expect(useSessionStore.getState().sessions.map((row) => row.id)).toEqual(["first", "middle", "last"]);
     expect(useSessionStore.getState().sessions.find((row) => row.id === id)?.message_count).toBe(3);
   }
+});
+
+it("restores the active attempt's thinking preview in chat without retaining it in the sidebar", async () => {
+  const session = { id: "s", name: "Saved name", status: "running", archived: false } as SessionInfo;
+  useSessionStore.setState({ sessions: [session] });
+  const attempt = { request_id: "r", attempt_id: "a" };
+  const preview = {
+    content: "Checking the current request",
+    tool_input: { provider: "antigravity-cli", thinking_block_id: "block" },
+    runtime_metadata: { ...attempt, record: { version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root" } } },
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => json({
+    ...session, name: "Current name", messages: [], next_message_seq: 0,
+    dispatch_state: { ...dispatch("service"), active_request_id: "r", active_operation: "message" },
+    active_attempt: attempt, thinking_previews: [preview],
+  })));
+
+  await loadSessionSnapshot("s");
+
+  const state = useSessionStore.getState();
+  expect(Object.values(nativeRootPreviews(state.streamingItems.s))).toMatchObject([
+    { content: "Checking the current request", kind: "thinking", runtime_metadata: attempt },
+  ]);
+  expect(state.sessions[0]).toMatchObject({ id: "s", name: "Current name" });
+  expect(state.sessions[0]).not.toHaveProperty("thinking_previews");
 });
 
 it("captures detail state before fetch and keeps newer WS rows, questions and subagents", async () => {

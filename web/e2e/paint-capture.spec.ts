@@ -1,4 +1,4 @@
-import { expect, test } from "./test";
+import { expect, browserTest as test } from "./test";
 import { capturePaint } from "./paint-capture";
 
 test("a failed warm-up releases capture and preserves the original failure", async ({ page }, info) => {

@@ -8,9 +8,10 @@ Feature code expresses intent through `Harness`: streaming turns, one-shot text,
 login, transcript operations and capability queries. `RuntimeProfile` supplies
 backend-specific drivers, login and transcript collaborators. Each run gets its
 own driver for argv rendering, preparation, input encoding and event parsing.
-The registry contains `claude-code`, `codex`, and `antigravity-cli`. Unknown kinds
-fail explicitly. Availability reports whether the native executable resolves.
-Authentication and model capabilities are verified separately.
+The registry contains Claude Code (`claude-code`), Codex (`codex`), and
+Antigravity CLI (`antigravity-cli`). Unknown kinds fail explicitly. Availability
+reports whether the native executable resolves. Authentication and model
+capabilities are verified separately.
 
 One public boundary keeps schedules, research and sessions from each choosing
 binaries, constructing credentials or interpreting native protocol events.
@@ -48,6 +49,7 @@ MCP configuration is specific to each execution mode:
 | --- | --- |
 | Claude ordinary interaction | Selected invocation config with `--strict-mcp-config`; native extra MCP entries are not inherited. |
 | Codex ordinary App Server | Per-invocation field overrides; native home/project entries can remain visible. Detected selected-namespace conflicts fail preparation before business input. |
+| Antigravity CLI ordinary ACP | Selected entries in `session/new` or `session/resume` `mcpServers`. A materialized [native ask bridge](#antigravity-的长-ask) supplies its entry through run-private settings and removes it from `mcpServers`. |
 | Codex Research exec leaf | No Octopus MCP injection or ordinary resume/fork; `mcp_servers={}` does not prove native entries were removed. |
 | Text worker | API request uses `tools=[]` and `tool_choice="none"`; it does not launch an ordinary CLI host. |
 
@@ -71,11 +73,14 @@ Stop, execution termination and the whole-turn cap still close the original
 attempt. See [question ownership](input-reliability.md#原工作交互策略与等待)
 and [watchdogs](turn-safety.md#per-turn-watchdog-idle--overall).
 
-Claude renders the composed instructions into its native invocation and can
-conditionally retain a compatible host; ordinary Codex applies controller
-instructions at thread start/resume and updates a resumed thread without changing
-saved Agent settings. The constrained exec leaf and tool-free worker keep their
-own narrower assembly.
+Claude Code renders the composed instructions into its native invocation and
+can retain a compatible host. Ordinary Codex applies controller instructions at
+thread start/resume and may update a resumed thread. Antigravity CLI appends the
+instructions in ACP session creation or resume. Their Agent memory inputs are
+defined in [memory wiring](memory.md#per-harness-wiring). The Codex Research exec
+leaf uses `assemble_turn` with constrained inputs, including an empty Octopus
+MCP selection and no Agent memory instructions. The tool-free text worker
+assembles a separate one-shot request.
 
 ### Execution and resources
 
@@ -123,10 +128,11 @@ exit or cleanup proof retains the blocker and causes shutdown to report failure.
 Installation quiesce closes admission synchronously; shutdown joins the original
 retirement futures. Reopening cannot discard unresolved resources.
 
-`RunDriver` owns protocol state. The profile selects a Driver for each recipe.
-Codex exec and Claude construct their stream parsers in their Drivers. Codex
-App Server, online history management and Antigravity each receive RPC frames
-through their own Drivers. `DriverHost` exposes scoped input, control and
+`RunDriver` owns protocol state. The profile selects a driver for each recipe.
+Claude Code's driver parses stream-JSON and encodes native input. The ordinary
+Codex App Server and Antigravity CLI drivers handle their own RPC requests,
+responses and notifications. The Codex exec and history drivers serve their
+respective auxiliary paths. `DriverHost` exposes scoped input, control and
 recording operations. The shared run checks authority immediately before spawn
 and business writes, and owns readers, backpressure, process groups and
 retirement. The session Owner decides and commits the product outcome.
@@ -635,9 +641,10 @@ call，留下原 attempt 内有界的精确清理凭证并确认 consumed；shut
 
 ### Antigravity 的长 ask
 
-`OCTOPUS_ANTIGRAVITY_MCP_BWRAP_BINARY` 由安装选择。默认使用标准 ACP MCP
-描述。启用原生 ask 配方需要支持 `--tmp-overlay` 的 bubblewrap、可用的
-Linux 挂载命名空间，以及已完成原生配置迁移的服务账号。`~/.gemini/config`
+`OCTOPUS_ANTIGRAVITY_MCP_BWRAP_BINARY` 由安装选择。生效值为空时使用标准 ACP MCP
+描述。环境文件写入的显式空值可清除优先级更低的继承值。启用原生 ask 配方需要支持
+`--tmp-overlay` 的 bubblewrap、可用的 Linux 挂载命名空间，以及已完成原生配置迁移
+的服务账号。`~/.gemini/config`
 须有原生 AGY 创建的 `.migrated` 标记，`mcp_config.json` 可以缺失。若尚未迁移，
 先以服务账号用 AGY 默认入口完成原配置迁移，再启用私有配方。准备阶段读取并
 核验原 MCP 设置，检查进程由原 Harness 跟踪。
@@ -735,9 +742,9 @@ into another manager would not reduce a caller's responsibility.
 
 | Operation | Current support |
 | --- | --- |
-| Product complete message export / raw transcript audit export | Both backends, using saved product records |
-| CLI `handoff` import | Claude transcript codec |
-| CLI `pull` reconstructs native transcript | Claude; Codex has no `transcript_codec` and is refused before output creation |
+| Product complete message export / raw transcript audit export | Claude Code, Codex and Antigravity CLI, using saved Octopus records |
+| CLI `handoff` import | Claude Code transcript codec |
+| CLI `pull` reconstructs native transcript | Claude Code. Codex and Antigravity CLI have no transcript codec. |
 
 Product export does not establish native pull capability. The selectors live in
 [`server/cli.py`](../../server/cli.py) and the backend profiles.

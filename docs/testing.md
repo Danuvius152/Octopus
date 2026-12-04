@@ -341,7 +341,9 @@ decision and validation evidence, not a permanent default-suite cost.
 
 Use the [real-account fixture](../web/e2e/test.ts) for offline integration specs
 and the [mock chat fixture](../web/e2e/mock-chat.ts) for isolated transcript
-rendering with explicit API and WebSocket responses. Requests stay on loopback
+rendering with explicit API and WebSocket responses. Browser checks of local
+assets and layout that need no API traffic use the same offline browser guard
+through `browserTest`. Requests stay on loopback
 or explicit mocks. Bundle assets locally and mark model-dependent cases
 `@llm`. The [selection check](../web/tests/e2eSelection.test.ts) collects the
 actual specs without servers. Ordinary typecheck covers `tsconfig.e2e.json`.
@@ -467,9 +469,15 @@ The release report lists all selected stages from startup, with pending work
 marked `not-run`. A test failure leaves the run nonzero and allows the remaining
 independent stages to run. The offline browser runner records each selected
 partition's command, effective worker count when Playwright reports it, native
-JSON and offline audit, with Playwright traces retained on failure. Playwright
-rejects focused `.only` tests during collection and partition execution. Stage
-totals require valid counts from every partition. Selected live Codex gates
+JSON, events and offline audit. Offline Playwright runs save screenshots on
+failure and leave trace recording off by default. The five ordinary
+[chat presentation cases](../web/e2e/chat-presentation.spec.ts) retain traces
+on failure because a first-reveal timing failure can disappear on replay.
+The dedicated chat performance run uses its compositor captures. To diagnose
+an untraced failure, select its spec or case and pass `--trace=on` to the
+runner with a fresh evidence directory. Playwright rejects focused `.only`
+tests during collection and partition execution. Stage totals require valid
+counts from every partition. Selected live Codex gates
 run independently and retain their own native reports, raw logs and network
 audits. While their output is redirected, they print elapsed time every 15
 seconds. Use separate output

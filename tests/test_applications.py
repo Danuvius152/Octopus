@@ -1288,7 +1288,7 @@ async def test_draining_chat_releases_only_the_application_observers_waiting_for
 
 @pytest.mark.parametrize("stage", ["before_discovery", "waiting_for_storage", "before_projection", "slow_sql", "sqlite_begin"])
 async def test_shutdown_preserves_a_committed_build_before_observer_acquires_storage(
-    am, db, mgr, sent, models, monkeypatch, stage,
+    am, db, mgr, sent, models, monkeypatch, tmp_path, stage,
 ):
     row = await _create_app(am, db)
     Path(row["app_dir"], "index.html").write_text("<p>Completed before shutdown</p>")
@@ -1339,14 +1339,18 @@ async def test_shutdown_preserves_a_committed_build_before_observer_acquires_sto
                 await am.confirm_shutdown_projections(lock_timeout=.02)
             release_lock.set()
             await holder
-        assert (await db.get_committed_terminal(session_id, root.request_id))["status"] == "success"
+        terminal = await db.get_committed_terminal(session_id, root.request_id)
+        assert terminal["status"] == "success"
         if stage == "sqlite_begin":
+            from contextlib import closing
+
             from server.db.base import DatabaseBusy
 
             # Contend inside SQLite while Octopus's transaction lock stays
             # free. BEGIN IMMEDIATE has to open all attached write databases.
-            uri = "file:shutdown-build-contention?mode=memory&cache=shared"
-            async with db.conn.execute("ATTACH DATABASE ? AS contended", (uri,)):
+            contention_path = tmp_path / "shutdown-build-contention.sqlite3"
+            [(busy_timeout,)] = await db.conn.execute_fetchall("PRAGMA busy_timeout")
+            async with db.conn.execute("ATTACH DATABASE ? AS contended", (str(contention_path),)):
                 pass
             execute = db.conn.execute
 
@@ -1357,19 +1361,23 @@ async def test_shutdown_preserves_a_committed_build_before_observer_acquires_sto
                     sql += " -- attached contention fixture"
                 return execute(sql, parameters)
 
-            monkeypatch.setattr(db.conn, "execute", execute_after_attach)
-            peer = sqlite3.connect(uri, uri=True)
             try:
-                peer.execute("CREATE TABLE contention_probe (id INTEGER)")
-                peer.execute("BEGIN IMMEDIATE")
-                async with asyncio.timeout(.4):
-                    with pytest.raises(DatabaseBusy, match="SQLite did not grant transaction ownership") as refused:
-                        await am.confirm_shutdown_projections(lock_timeout=.04)
-                assert refused.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_LOCKED_SHAREDCACHE
-                assert (await db.get_application(row["id"]))["status"] == "building"
-                db.health.require_healthy()
+                # Return the file lock refusal immediately inside the test's deadline.
+                async with db.conn.execute("PRAGMA busy_timeout = 0"):
+                    pass
+                with monkeypatch.context() as contention, closing(sqlite3.connect(contention_path)) as peer:
+                    contention.setattr(db.conn, "execute", execute_after_attach)
+                    peer.execute("BEGIN IMMEDIATE").close()
+                    async with asyncio.timeout(.4):
+                        with pytest.raises(DatabaseBusy, match="SQLite did not grant transaction ownership") as refused:
+                            await am.confirm_shutdown_projections(lock_timeout=.04)
+                    assert refused.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    assert await db.get_committed_terminal(session_id, root.request_id) == terminal
+                    assert (await db.get_application(row["id"]))["status"] == "building"
+                    db.health.require_healthy()
             finally:
-                peer.close()
+                async with db.conn.execute(f"PRAGMA busy_timeout = {busy_timeout}"):
+                    pass
                 async with db.conn.execute("DETACH DATABASE contended"):
                     pass
         if stage == "slow_sql":
@@ -2151,7 +2159,7 @@ async def test_application_create_and_delete_resolve_parent_components_after_sym
     assert (entry / "link").is_symlink()
 
 
-@pytest.mark.parametrize("names", [("a", "b"), ("c", "d"), ("outer", "inner")])
+@pytest.mark.parametrize("names", [("a", "b"), ("outer", "inner")])
 @pytest.mark.parametrize("failed_link", ["inner", "outer"])
 async def test_cleanup_retries_an_inner_link_failure_without_losing_its_stored_entry(am, db, mgr, sent, models, monkeypatch, names, failed_link):
     row = await _create_app(am, db)

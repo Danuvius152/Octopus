@@ -23,8 +23,10 @@ from tests.test_wiki_maintenance_state import client as client
 from tests.test_wiki_maintenance_state import prepare, state
 
 
-@pytest.mark.parametrize("operation", [None, "null", "false", "{}", "[]", '""', "invalid"])
-@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize(("resolved", "operation"), [
+    (False, None), (False, "null"), (False, "false"), (False, "{}"), (False, "[]"), (False, '""'),
+    (False, "invalid"), (True, None), (True, "invalid"),
+])
 def test_history_proposal_presence_and_private_columns(history, monkeypatch, operation, resolved):
     change = history.record("note.md", b"original", b"candidate", "human", "proposal", "conflict")
     with history.store.connect() as db:

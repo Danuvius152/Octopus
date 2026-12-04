@@ -1,5 +1,6 @@
+import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
-import { expect, test, type WebSocketRoute } from "./test";
+import { expect, type WebSocketRoute } from "./test";
 import { enterAccountCredentials } from "./current-account";
 import { contextState } from "../src/lib/sessionContext.fixture";
 import type { ContextState } from "../src/lib/sessionContext";
@@ -19,17 +20,14 @@ for (const [width, colorScheme] of [[1280, "light"], [390, "dark"]] as const) {
       state.sample!.used_tokens = 700;
       let socket: WebSocketRoute;
       const writes: string[] = [];
-      await page.route("**/api/**", async (route) => {
+      await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
         const path = new URL(route.request().url()).pathname;
-        if (!path.startsWith("/api/")) { await route.continue(); return; }
-        if (!["GET", "HEAD"].includes(route.request().method()) && path !== "/api/auth/login") {
-          writes.push(path);
-          await route.fulfill({ status: 409, json: { detail: "Read-only context observation" } });
-          return;
-        }
-        let data: unknown = [];
-        if (path === "/api/auth/state") data = { accounts_exist: true };
-        else if (path === "/api/auth/login") data = { token: "browser-token" };
+        const method = route.request().method();
+        if (method !== "GET" && path !== "/api/auth/login") writes.push(path);
+        let data: unknown;
+        if (method === "POST" && path === "/api/auth/login") data = { token: "browser-token" };
+        else if (method !== "GET") return route.fallback();
+        else if (path === "/api/auth/state") data = { accounts_exist: true };
         else if (path === "/api/auth/identity") data = { user_id: "context-user", label: "Operator", is_admin: false };
         else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
         else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -38,9 +36,11 @@ for (const [width, colorScheme] of [[1280, "light"], [390, "dark"]] as const) {
           active_attempt: null, pending_questions: [], subagents: [], next_message_seq: 0,
           oldest_loaded_seq: null, has_more_messages: false, dispatch_state: dispatch,
           context_generation: dispatch.generation, context_state: state };
-        await route.fulfill({ json: data });
+        else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
+        else if (isEmptyChatCollection(path, [session.id])) data = [];
+        return data === undefined ? route.fallback() : route.fulfill({ json: data });
       });
-      await page.routeWebSocket("**/ws?*", (ws) => { socket = ws; });
+      await mockChatSocket(page, "browser-token", (ws) => { socket = ws; });
       const open = async () => {
         if (width < 768) await page.getByRole("button", { name: "Toggle sidebar", exact: true }).click();
         await page.locator(".agent-item", { hasText: "Octo" }).click();
@@ -48,7 +48,7 @@ for (const [width, colorScheme] of [[1280, "light"], [390, "dark"]] as const) {
       };
       await page.goto("/");
       await expect(page.locator("#username")).toBeVisible({ timeout: 5_000 });
-      await enterAccountCredentials(page);
+      await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
       await open();
       const meter = page.getByRole("button", { name: "Context remaining: 30%", exact: true });
       await expect(meter).toBeVisible();

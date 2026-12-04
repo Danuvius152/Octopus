@@ -9,7 +9,7 @@ import { pinnedInOrder } from "../lib/sidebarPins";
 import { knownAgentScope, refreshAgents, withAgentRequest } from "../lib/refreshAgents";
 import { agentRequestIsCurrent } from "../lib/agentUpdates";
 import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
-import { effortSupport, modelOption, useModelSettings } from "../hooks/useModelSettings";
+import { codexDefaultReasoningEffort, effortSupport, modelOption, useModelSettings } from "../hooks/useModelSettings";
 import {
   useSessionStore,
   type Agent,
@@ -497,7 +497,8 @@ function AgentFormInstance({
   const engineDefaultModel = modelOption(readCatalog, defaultModel)?.name ?? defaultModel;
   const modelEfforts = selectedModel?.reasoning_efforts ?? catalog?.reasoning_efforts;
   const effortPending = effortSupport(catalog, model) === "unknown";
-  const defaultEffort = antigravity ? selectedModel?.default_reasoning_effort : readCatalog?.default_reasoning_effort;
+  const defaultEffort = backend === "codex" ? codexDefaultReasoningEffort(readCatalog, selectedModel)
+    : antigravity ? selectedModel?.default_reasoning_effort : readCatalog?.default_reasoning_effort;
   const defaultEffortLabel = defaultEffort && (selectedModel?.reasoning_effort_labels?.[defaultEffort] ?? defaultEffort);
   const modelTiers = selectedModel?.service_tiers ?? catalog?.service_tiers;
 

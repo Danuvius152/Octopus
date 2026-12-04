@@ -260,7 +260,10 @@ Codex使用最近原生total/window，Claude使用最近根请求input/cache及�
 
 关闭浏览器不会主动停止服务上的任务。只要服务和 WSL 仍在运行，任务会继续；
 重新打开页面可接着查看。定时任务也依赖这台机器上的服务持续运行。
-当前 Codex 后端不支持 README 中面向 Claude 会话的 `handoff` / `pull` 工作流。
+
+Claude Code、Codex 和 Antigravity CLI 都可导出 Octopus 保存的消息和审计转录。
+CLI `handoff` 和 `pull` 当前适用于 Claude Code 的原生转录。
+[转录导出与本地恢复](implemented/harness-layer.md#complete-typed-transcript-export-and-local-pull)
 
 ## 6. 手机远程访问：Cloudflare Tunnel
 

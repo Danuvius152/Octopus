@@ -92,7 +92,7 @@ const plan = (() => {
 function partitionCommand(project: string, args: string[], directory?: string): string[] {
   const options = [`--project=${project}`];
   if (directory) {
-    options.push("--reporter=line,json", "--trace=retain-on-failure", `--output=${path.join(directory, "artifacts")}`);
+    options.push("--reporter=line,json", `--output=${path.join(directory, "artifacts")}`);
   }
   return ["./node_modules/.bin/playwright", "test", ...playwrightArgs(args, options)];
 }

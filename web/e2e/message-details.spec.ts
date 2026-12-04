@@ -1,6 +1,7 @@
+import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test, routeMockChatSocket } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
 import { enterAccountCredentials } from "./current-account";
-import { expect, test, type Page, type WebSocketRoute } from "./test";
+import { expect, type Page, type WebSocketRoute } from "./test";
 
 async function openReadabilityMessages(page: Page, mobile: boolean) {
   const session = { id: "readability", agent_id: "reader", name: "Readable message", backend: "codex",
@@ -9,12 +10,13 @@ async function openReadabilityMessages(page: Page, mobile: boolean) {
     { role: "assistant", type: "text", seq: 1, content: "Long first line of saved message text. ".repeat(10),
       body_state: "preview", detail_ref: "/api/sessions/readability/messages/1", created_at: session.created_at },
   ];
-  await page.route("**/api/**", async (route) => {
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (!path.startsWith("/api/")) { await route.continue(); return; }
-    let data: unknown = [];
-    if (path === "/api/auth/state") data = { accounts_exist: true };
-    else if (path === "/api/auth/login") data = { token: "reader-token" };
+    const method = route.request().method();
+    let data: unknown;
+    if (method === "POST" && path === "/api/auth/login") data = { token: "reader-token" };
+    else if (method !== "GET") return route.fallback();
+    else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "reader-user", label: "Reader", is_admin: false };
     else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
     else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -24,11 +26,12 @@ async function openReadabilityMessages(page: Page, mobile: boolean) {
       oldest_loaded_seq: 1, has_more_messages: false, pending_questions: [], subagents: [],
       dispatch_state: { generation: "readability-service", revision: 1, paused: false,
         active_request_id: null, active_operation: null, items: [] } };
-    await route.fulfill({ json: data });
+    else if (isEmptyChatCollection(path, [session.id])) data = [];
+    return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await page.routeWebSocket("**/ws?*", () => {});
+  await mockChatSocket(page, "reader-token", () => {});
   await page.goto("/");
-  await enterAccountCredentials(page);
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
   if (mobile) await page.getByRole("button", { name: "Toggle sidebar" }).click();
   await page.locator(".agent-item", { hasText: "Octo" }).click();
   await page.locator(".session-item", { hasText: session.name }).click();
@@ -88,18 +91,20 @@ test("saved previews retry full reads and keep an outside-window question answer
     thread_id: "root", turn_id: "turn", root_thread_id: "root", root_turn_id: "turn", item_id } });
   const sockets: WebSocketRoute[] = [];
   const sent: Record<string, unknown>[] = [];
+  const generation = "bounded-service";
   let bodyReads = 0;
   let toolReads = 0;
   let bashReads = 0;
   let mcpReads = 0;
   let snapshots = 0;
-  await page.route("**/api/**", async (route) => {
+  await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
-    if (!path.startsWith("/api/")) { await route.continue(); return; }
-    let data: unknown = [];
-    if (path === "/api/auth/state") data = { accounts_exist: true };
-    else if (path === "/api/auth/login") data = { token: "bounded-token" };
+    const method = route.request().method();
+    let data: unknown;
+    if (method === "POST" && path === "/api/auth/login") data = { token: "bounded-token" };
+    else if (method !== "GET") return route.fallback();
+    else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "bounded-user", label: "Reader", is_admin: false };
     else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
     else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -131,25 +136,35 @@ test("saved previews retry full reads and keep an outside-window question answer
       data = { ...session, messages: [mcp, bash, tool, preview, ...(question.snoozed ? [pause] : [])], next_message_seq: question.snoozed ? 102 : 101,
         oldest_loaded_seq: 97, has_more_messages: false,
         active_attempt: { request_id: "request", attempt_id: "attempt" }, pending_questions: [question], subagents: [],
-        dispatch_state: { generation: "bounded-service", revision: 1, paused: false, active_request_id: "request", active_operation: "message", items: [] } };
+        dispatch_state: { generation, revision: 1, paused: false, active_request_id: "request", active_operation: "message", items: [] } };
     }
-    await route.fulfill({ json: data });
+    else if (isEmptyChatCollection(path, [session.id])) data = [];
+    return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await page.routeWebSocket("**/ws?*", (socket) => {
-    sockets.push(socket);
-    socket.onMessage((raw) => {
-      const command = JSON.parse(String(raw)); sent.push(command);
-      socket.send(JSON.stringify({ type: "command_receipt", session_id: session.id, operation: command.type,
-        client_command_id: command.client_command_id, accepted: true }));
-      if (command.type === "snooze_question") {
-        question.snoozed = true; question.deadline = null;
-        socket.send(JSON.stringify({ type: "question_snoozed", session_id: session.id, seq: 101,
-          question_id: question.question_id, request_id: "request", attempt_id: "attempt", deadline: null, snoozed: true }));
-      }
-    });
+  await routeMockChatSocket(page, "bounded-token", (socket) => { sockets.push(socket); }, (command, socket) => {
+    const { type, answers, client_command_id: commandId } = command;
+    const answer = Array.isArray(answers) && answers.length === 1 ? answers[0] : undefined;
+    const selected = answer?.selected;
+    const validOperation = (type === "snooze_question" && !question.snoozed && answers === undefined) ||
+      (type === "answer_question" && question.snoozed && sockets.length > 1 && sent.length === 1 &&
+        Array.isArray(selected) && selected.length === 1 && selected[0] === "Original option" && answer.text === undefined);
+    if (!validOperation || command.session_id !== session.id || command.question_id !== question.question_id ||
+        command.request_id !== question.request_id || command.attempt_id !== question.attempt_id ||
+        command.generation !== generation || typeof commandId !== "string" || !commandId || commandId.length > 128 ||
+        sent.some((previous) => previous.client_command_id === commandId)) return false;
+    sent.push(command);
+    socket.send(JSON.stringify({ type: "command_receipt", session_id: session.id, operation: type,
+      client_command_id: commandId, accepted: true }));
+    if (type === "snooze_question") {
+      question.snoozed = true; question.deadline = null;
+      socket.send(JSON.stringify({ type: "question_snoozed", session_id: session.id, seq: 101,
+        question_id: question.question_id, request_id: question.request_id, attempt_id: question.attempt_id,
+        deadline: null, snoozed: true }));
+    }
+    return true;
   });
   await page.goto("/");
-  await enterAccountCredentials(page);
+  await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
   await page.locator(".agent-item", { hasText: "Octo" }).click();
   await page.locator(".session-item", { hasText: session.name }).click();
   await expect(page.getByText(preview.content, { exact: true })).toBeVisible();

@@ -1,12 +1,9 @@
 """Shared per-turn context assembly.
 
-Both harnesses need the same three things computed before rendering argv:
-the callback env our in-app MCP servers use to reach the host, the
-selected set of MCP servers (built-ins per the agent's choice + connector
-installations), and the composed system prompt (persona + the harness's
-in-app-tools blurb + connector and memory instructions). This module owns
-these inputs; profiles render the neutral result through `build_turn_argv`.
-Memory uses native files, independently of the selected MCP tools.
+Claude Code, Codex and Antigravity CLI share the callback environment, MCP
+server selection and instruction assembly. The selected profile and its driver
+render those inputs into startup settings and protocol requests. Agent memory
+uses files independently of the selected MCP tools.
 """
 
 from __future__ import annotations
@@ -194,13 +191,9 @@ def _http_entries(
 ) -> list[McpServerEntry]:
     """The same namespaces, served over HTTP by this process.
 
-    Two things stay exactly as they were, deliberately. The **key** is
-    unchanged, because both CLIs build the tool name from it — a different key
-    would rename every `mcp__<key>__<tool>` and invalidate every prompt that
-    documents them. And connector keys stay per-installation even though all
-    installations of a kind share one URL: the key and the URL are independent,
-    so the name can stay stable while the mount is shared, and which
-    installation a call belongs to comes from its bearer instead.
+    The key determines the tool namespace. Renaming it changes the documented
+    tool names. Connector keys are per installation even when those installations
+    share a mount URL. The bearer identifies the installation for each call.
     """
     from ..config import settings as _settings
     from ..mcp_http import mount_path
@@ -270,11 +263,7 @@ def _connector_namespace(connector: Any) -> str:
 
 
 def render_memory_blurb(memory_dir: str) -> str:
-    """Codex controller instructions for the canonical per-agent memory dir.
-
-    Claude loads MEMORY.md natively. Both use frontmatter notes and an index;
-    content ownership follows docs/implemented/memory.md.
-    """
+    """Memory instructions for ordinary Codex and Antigravity CLI."""
     return f"""\
 == Long-term memory ==
 
@@ -325,12 +314,11 @@ def compose_system_prompt(
     wiki_capability: bool = False,
     wiki_task_id: str | None = None,
 ) -> str:
-    """persona (if any) ahead of the harness's in-app-tools blurb, then the
-    connectors blurb (if any), then the memory blurb (when the harness has no
-    native memory and an agent memory dir exists), then the fork first-turn
-    note (session-rewind.md §5.6.4 — framing the model needs to read the
-    forked world correctly). The runtime delivers request-specific instructions
-    separately; unchanged Codex controller checkpoints are reused on resume."""
+    """Compose persona, tool and connector instructions, plus applicable context.
+
+    Memory instructions require both the profile flag and an Agent memory path.
+    A supplied fork note and the request's Wiki guidance follow them.
+    """
     from ..connectors.base import render_connectors_blurb
 
     out = tools_prompt

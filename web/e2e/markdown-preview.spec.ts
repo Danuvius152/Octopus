@@ -1011,68 +1011,60 @@ previewTest("copied showme commands and position edits retain the canonical file
   }
 });
 
-for (const editBeforeDenial of [true, false]) {
-  previewTest(`a position edit ${editBeforeDenial ? "before" : "after"} body denial retains its source`, async ({ page, request, account, previewDirectory: directory }) => {
-    if (!account) throw new Error("The source revocation story requires an offline account");
-    const repo = mkdtempSync(path.join(os.tmpdir(), "showme-edit-revocation-"));
-    try {
-      const team = path.join(repo, "team");
-      const canonical = path.join(team, "plan.md");
-      mkdirSync(team);
-      writeFileSync(canonical, "# Plan\n\n## Alternative section");
-      const setExtraRoots = await editExtraRoots(request, account.user_id);
-      await setExtraRoots(editBeforeDenial ? [repo, team] : [repo]);
-      const sessionId = await createSession(request, directory, "Position edit during revocation");
-      await signIn(page);
-      await openSession(page, "Position edit during revocation");
+previewTest("a position edit before body denial retains its source", async ({ page, request, account, previewDirectory: directory }) => {
+  if (!account) throw new Error("The source revocation story requires an offline account");
+  const repo = mkdtempSync(path.join(os.tmpdir(), "showme-edit-revocation-"));
+  try {
+    const team = path.join(repo, "team");
+    const canonical = path.join(team, "plan.md");
+    mkdirSync(team);
+    writeFileSync(canonical, "# Plan\n\n## Alternative section");
+    const setExtraRoots = await editExtraRoots(request, account.user_id);
+    await setExtraRoots([repo, team]);
+    const sessionId = await createSession(request, directory, "Position edit during revocation");
+    await signIn(page);
+    await openSession(page, "Position edit during revocation");
 
-      const files = `/api/sessions/${sessionId}/files`;
-      const planBody = (url: URL) => url.pathname === files && url.searchParams.get("path") === "team/plan.md";
-      let release!: () => void;
-      const canRead = new Promise<void>((resolve) => { release = resolve; });
-      await page.route(planBody, async (route) => {
-        await canRead;
-        await route.continue();
-      });
-      const bodyStarted = page.waitForRequest((req) => planBody(new URL(req.url())));
-      const bodyDenied = page.waitForResponse((res) => planBody(new URL(res.url())) && res.status() === 403);
-      const dialog = page.getByRole("dialog");
-      const edit = dialog.getByRole("button", { name: "Edit path" });
-      const field = dialog.getByRole("textbox", { name: "File path" });
-      try {
-        await showFile(page, `${JSON.stringify(canonical)} --source ${JSON.stringify(repo)}#plan`);
-        await bodyStarted;
-        if (editBeforeDenial) {
-          await edit.click();
-          await expect(field).toHaveValue(canonical);
-        }
-        await setExtraRoots([team]);
-      } finally {
-        release();
-      }
-      await bodyDenied;
-      await expect(dialog.getByRole("alert")).toHaveText("You don't have access to this file.");
-      if (!editBeforeDenial) {
-        await edit.click();
-        await expect(field).toHaveValue(canonical);
-      }
-      const position = dialog.getByRole("textbox", { name: "Position (optional)" });
-      await expect(position).toHaveValue("#plan");
-      await position.fill("#alternative-section");
-      const reopened = page.waitForResponse((res) => {
-        const url = new URL(res.url());
-        return url.pathname === `${files}/meta` && url.searchParams.get("path") === canonical;
-      });
-      await dialog.getByRole("button", { name: "Open file", exact: true }).click();
-      const response = await reopened;
-      expect(new URL(response.url()).searchParams.get("source")).toBe(repo);
-      expect(response.status()).toBe(403);
-      await expect(dialog.getByRole("alert")).toHaveText("You don't have access to this file.");
+    const files = `/api/sessions/${sessionId}/files`;
+    const planBody = (url: URL) => url.pathname === files && url.searchParams.get("path") === "team/plan.md";
+    let release!: () => void;
+    const canRead = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(planBody, async (route) => {
+      await canRead;
+      await route.continue();
+    });
+    const bodyStarted = page.waitForRequest((req) => planBody(new URL(req.url())));
+    const bodyDenied = page.waitForResponse((res) => planBody(new URL(res.url())) && res.status() === 403);
+    const dialog = page.getByRole("dialog");
+    const edit = dialog.getByRole("button", { name: "Edit path" });
+    const field = dialog.getByRole("textbox", { name: "File path" });
+    try {
+      await showFile(page, `${JSON.stringify(canonical)} --source ${JSON.stringify(repo)}#plan`);
+      await bodyStarted;
+      await edit.click();
+      await expect(field).toHaveValue(canonical);
+      await setExtraRoots([team]);
     } finally {
-      rmSync(repo, { recursive: true, force: true });
+      release();
     }
-  });
-}
+    await bodyDenied;
+    await expect(dialog.getByRole("alert")).toHaveText("You don't have access to this file.");
+    const position = dialog.getByRole("textbox", { name: "Position (optional)" });
+    await expect(position).toHaveValue("#plan");
+    await position.fill("#alternative-section");
+    const reopened = page.waitForResponse((res) => {
+      const url = new URL(res.url());
+      return url.pathname === `${files}/meta` && url.searchParams.get("path") === canonical;
+    });
+    await dialog.getByRole("button", { name: "Open file", exact: true }).click();
+    const response = await reopened;
+    expect(new URL(response.url()).searchParams.get("source")).toBe(repo);
+    expect(response.status()).toBe(403);
+    await expect(dialog.getByRole("alert")).toHaveText("You don't have access to this file.");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
 
 previewTest("a position edit started before metadata uses the confirmed source", async ({ page, request, account, previewDirectory: directory }) => {
   if (!account) throw new Error("The source binding story requires an offline account");

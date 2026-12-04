@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "./test";
+import { expect, browserTest as test } from "./test";
 
 test("the development server rejects files outside the web roots, including the shared Vitest fixture", async ({ request, baseURL }) => {
   for (const path of ["../../tests/fixtures/wiki-command-cases.json", "../../pyproject.toml"]) {

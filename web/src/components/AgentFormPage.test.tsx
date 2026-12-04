@@ -88,7 +88,10 @@ describe("AgentFormPage", () => {
       const url = new URL(String(input), window.location.origin);
       if (url.pathname.endsWith("/models")) {
         const verified = url.searchParams.get("model") !== "model-b";
-        return json({ models: [{ id: "model-a", name: "Model A" }, { id: "model-b", name: "Model B" }],
+        return json({ models: [{
+          id: "model-a", name: "Model A", reasoning_efforts: ["high"], default_reasoning_effort: "high",
+          reasoning_effort_labels: { high: "Deep" },
+        }, { id: "model-b", name: "Model B" }],
           models_verified: true, selected_model_verified: verified,
           catalog_error: verified ? null : "Antigravity could not verify the selected model." });
       }
@@ -99,6 +102,7 @@ describe("AgentFormPage", () => {
     fireEvent.click(screen.getByText("Model defaults", { exact: true }));
     const model = await screen.findByRole("combobox", { name: "Model" });
     await waitFor(() => expect(model).toBeEnabled());
+    expect(screen.getByLabelText("Reasoning effort")).toHaveDisplayValue("Engine default (Deep)");
     fireEvent.change(model, { target: { value: "model-b" } });
     await screen.findByText("Antigravity could not verify the selected model.");
     fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
@@ -907,11 +911,31 @@ describe("AgentFormPage", () => {
     expect(screen.queryByRole("checkbox", { name: /GitHub account/ })).toBeNull();
   });
 
+  it("shows the Codex model default effort when the engine has no configured effort", async () => {
+    fetchMock.mockImplementation(async (url: unknown) => String(url).includes("/backends/codex/models")
+      ? json({
+        default_model: "model-a", default_reasoning_effort: null,
+        models: [
+          { id: "model-a", name: "Model A", reasoning_efforts: ["high"], default_reasoning_effort: "high" },
+          { id: "model-b", name: "Model B", reasoning_efforts: ["low"], default_reasoning_effort: "low" },
+        ],
+      })
+      : emptyRead(url));
+    mount(null, [], "form", "codex");
+    fireEvent.click(screen.getByText("Model defaults", { exact: true }));
+    const effort = await screen.findByLabelText("Reasoning effort");
+    await waitFor(() => expect(effort).toBeEnabled());
+    expect(effort).toHaveDisplayValue("Engine default (high)");
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "model-b" } });
+    expect(effort).toHaveDisplayValue("Engine default (low)");
+  });
+
   it.each(["codex", "claude-code"] as const)("saves %s model and reasoning defaults", async (backend) => {
     fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
       if (String(url).includes(`/backends/${backend}/models`)) return json({
-        default_model: "model-a", default_reasoning_effort: "max",
-        models: [{ id: "model-a", name: "Model A", reasoning_efforts: ["low", "high", "max"] }],
+        default_model: "model-a", default_reasoning_effort: backend === "codex" ? "max" : null,
+        models: [{ id: "model-a", name: "Model A", reasoning_efforts: ["low", "high", "max"],
+          default_reasoning_effort: backend === "codex" ? "high" : null }],
         reasoning_efforts: ["low", "high", "max"],
         service_tiers: backend === "codex" ? ["default", "fast"] : [],
         default_service_tier: backend === "codex" ? "default" : null,
@@ -921,9 +945,12 @@ describe("AgentFormPage", () => {
     mount(null, [], "form", backend);
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Reasoner" } });
     fireEvent.click(screen.getByText("Model defaults", { exact: true }));
-    await waitFor(() => expect(screen.getByLabelText("Reasoning effort")).toBeEnabled());
+    const effort = await screen.findByLabelText("Reasoning effort");
+    await waitFor(() => expect(effort).toBeEnabled());
+    expect(effort).toHaveDisplayValue(backend === "codex" ? "Engine default (max)" : "Engine default");
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "model-a" } });
-    fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "high" } });
+    fireEvent.change(effort, { target: { value: "high" } });
+    expect(effort).toHaveValue("high");
     if (backend === "codex") {
       expect(screen.getByLabelText("Speed")).toHaveDisplayValue("Normal (default)");
       fireEvent.change(screen.getByLabelText("Speed"), { target: { value: "fast" } });

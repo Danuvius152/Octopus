@@ -98,7 +98,7 @@ NATIVE_SESSION = "00000000-0000-4000-8000-000000000001"
 
 
 @pytest.fixture
-async def acp_installation(tmp_path, monkeypatch, request):
+def acp_peer(tmp_path, monkeypatch):
     fixture = Path(__file__).with_name("_fixtures") / "fake_agy.py"
     binary = tmp_path / "agy"
     binary.write_text(f"#!{sys.executable}\n" + fixture.read_text())
@@ -106,10 +106,16 @@ async def acp_installation(tmp_path, monkeypatch, request):
     monkeypatch.setattr(settings, "antigravity_cli_binary", str(binary))
     work = tmp_path / "work"
     work.mkdir()
+    return work
+
+
+@pytest.fixture
+async def acp_installation(acp_peer, tmp_path, monkeypatch, request):
+    work = acp_peer
     if getattr(request, "param", None) == "portable":
         config, _ = installation_settings(tmp_path)
         config.db_path = str(tmp_path / "product.sqlite")
-        config.antigravity_cli_binary = str(binary)
+        config.antigravity_cli_binary = settings.antigravity_cli_binary
         for key, value in config.model_dump().items():
             monkeypatch.setattr(settings, key, value)
     db = Database(str(tmp_path / "product.sqlite"))
@@ -632,24 +638,8 @@ async def test_antigravity_copied_ticket_result_survives_source_deletion(acp_ins
                 verify_main(reader)
 
 
-@pytest.mark.parametrize(("copy_result", "assignment", "carrier"), [
-    pytest.param(False, "content=json_set(content,'$.request_id','different-id')", False, id="original-request"),
-    pytest.param(False, "tool_input=json_set(tool_input,'$.attempt_context.attempt_id','different-id')", False, id="original-attempt"),
-    pytest.param(False, "content=json_remove(content,'$.kind')", False, id="original-kind"),
-    pytest.param(False, "content=json_set(content,'$.operation','compact')", False, id="original-operation"),
-    pytest.param(False, "type='text'", False, id="original-type"),
-    pytest.param(False, "tool_input=json_set(tool_input,'$.ticket_supplement_receipt',"
-                        "printf('%s',tool_input -> '$.ticket_supplement_receipt'))", False, id="original-stringified-receipt"),
-    pytest.param(True, "tool_input=json_set(tool_input,'$.attempt_context.attempt_id','different-id')", False, id="fork-attempt"),
-    pytest.param(True, "tool_input=json_set(tool_input,'$.ticket_supplement_receipt',"
-                       "printf('%s',tool_input -> '$.ticket_supplement_receipt'))", False, id="fork-stringified-receipt"),
-    pytest.param(True, "tool_input=json_remove(tool_input,'$.copied_input.native_inputs[0].transport')", True, id="fork-transport"),
-    pytest.param(True, "tool_input=json_remove(tool_input,'$.copied_input.native_inputs[0].kind')", True, id="fork-kind"),
-    pytest.param(True, "terminal_request_id=NULL", False, id="fork-terminal-key"),
-    pytest.param(True, "type='text'", False, id="fork-type"),
-    pytest.param(True, "content=json_remove(content,'$.kind')", False, id="fork-outcome-kind"),
-])
-async def test_antigravity_ticket_result_verifies_the_stored_identity(acp_installation, copy_result, assignment, carrier):
+@pytest.mark.parametrize("copy_result", [False, True], ids=["original", "fork-without-source"])
+async def test_antigravity_ticket_result_verifies_the_stored_identity(acp_installation, copy_result):
     boot, db, work, agent_id = acp_installation
     async with boot() as (client, address), connect(address) as socket:
         source = await _conversation(client, work, agent_id)
@@ -665,15 +655,48 @@ async def test_antigravity_ticket_result_verifies_the_stored_identity(acp_instal
             sid = copy.json()["id"]
             assert (await client.delete(f"/api/sessions/{source}")).status_code == 204
             assert await db.get_session_binding(source) is None
+        receipt = ("tool_input=json_set(tool_input,'$.ticket_supplement_receipt',"
+                   "printf('%s',tool_input -> '$.ticket_supplement_receipt'))")
+        terminal_corruptions = {
+            "attempt": "tool_input=json_set(tool_input,'$.attempt_context.attempt_id','different-id')",
+            "stringified-receipt": receipt,
+            "type": "type='text'",
+            "outcome-kind": "content=json_remove(content,'$.kind')",
+        }
+        carrier_corruptions = {}
+        if copy_result:
+            terminal_corruptions["terminal-key"] = "terminal_request_id=NULL"
+            carrier_corruptions = {
+                "transport": "tool_input=json_remove(tool_input,'$.copied_input.native_inputs[0].transport')",
+                "kind": "tool_input=json_remove(tool_input,'$.copied_input.native_inputs[0].kind')",
+            }
+        else:
+            terminal_corruptions["request"] = "content=json_set(content,'$.request_id','different-id')"
+            terminal_corruptions["operation"] = "content=json_set(content,'$.operation','compact')"
+
         with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
-            verify_main(reader)
-            target = "json_extract(tool_input, '$.copied_input.request_id')" if carrier else "terminal_request_id"
-            updated = reader.execute(
-                f"UPDATE messages SET {assignment} WHERE session_id=? AND {target}=?", (sid, terminal["request_id"]),
-            )
-            assert updated.rowcount == 1
-            with pytest.raises(RuntimeError, match="invalid ACP ticket collaboration evidence"):
-                verify_main(reader)
+            assert verify_main(reader) == CURRENT_VERSION
+            for target, corruptions in (
+                ("terminal_request_id", terminal_corruptions),
+                ("json_extract(tool_input, '$.copied_input.request_id')", carrier_corruptions),
+            ):
+                for name, assignment in corruptions.items():
+                    reader.execute("SAVEPOINT corrupt_ticket")
+                    try:
+                        updated = reader.execute(
+                            f"UPDATE messages SET {assignment} WHERE session_id=? AND {target}=?",
+                            (sid, terminal["request_id"]),
+                        )
+                        assert updated.rowcount == 1
+                        with pytest.raises(RuntimeError, match="invalid ACP ticket collaboration evidence"):
+                            verify_main(reader)
+                    except (AssertionError, pytest.fail.Exception) as error:
+                        error.add_note(name)
+                        raise
+                    finally:
+                        reader.execute("ROLLBACK TO corrupt_ticket")
+                        reader.execute("RELEASE corrupt_ticket")
+            assert verify_main(reader) == CURRENT_VERSION
 
 
 async def test_antigravity_final_acceptance_can_close_before_native_ack(acp_installation):
@@ -6608,8 +6631,8 @@ async def test_prompt_can_outlive_control_rpc_timeout(acp_installation, monkeypa
         assert frames[-1]["content"]["status"] == "success", frames[-1]
 
 
-async def test_acp_config_updates_reach_managed_observations_before_prompt(acp_installation):
-    _, _, work, _ = acp_installation
+async def test_acp_config_updates_reach_managed_observations_before_prompt(acp_peer):
+    work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture-next", reasoning_effort="high", mcp_servers=[]))
 
     async def record(_):
@@ -6631,8 +6654,8 @@ async def test_acp_config_updates_reach_managed_observations_before_prompt(acp_i
     assert methods[2:5] == ["session/set_config_option", "session/set_config_option", "session/prompt"]
 
 
-async def test_paused_acp_stream_preserves_sealed_thinking_and_terminal(acp_installation):
-    _, _, work, _ = acp_installation
+async def test_paused_acp_stream_preserves_sealed_thinking_and_terminal(acp_peer):
+    work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
 
     async def record(_):
@@ -6883,8 +6906,8 @@ async def test_acp_complete_success_cannot_keep_its_exit_after_losing_the_openin
 
 
 @pytest.mark.parametrize("closure", ["stop", "revocation", "deadline"])
-async def test_acp_config_waiting_for_write_lock_cannot_outlive_authority(acp_installation, closure):
-    _, _, work, _ = acp_installation
+async def test_acp_config_waiting_for_write_lock_cannot_outlive_authority(acp_peer, closure):
+    work = acp_peer
     bound, release = asyncio.Event(), asyncio.Event()
     authorized = True
     evidence = []
@@ -7065,19 +7088,29 @@ async def test_provider_auth_refusal_uses_host_sign_in_guidance(acp_installation
         terminal = frames[-1]["content"]
         assert terminal["code"] == terminal["provider_code"] == "auth_error", frames
         assert "running agy as the account that runs the Octopus service" in terminal["message"]
+        assert "Authentication required" in terminal["message"]
         assert not [frame for frame in _wire(work) if frame.get("method") == "session/prompt"]
         assert (await db.get_client_submission(sid, "login"))["native_inputs"][0]["state"] == "not_sent"
 
 
 async def test_generic_rpc_error_preserves_code_without_exposing_structured_credential(acp_installation):
-    boot, db, work, agent_id = acp_installation
+    boot, _, work, agent_id = acp_installation
     (work / "unavailable").touch()
     async with boot() as (client, address):
         sid = await _conversation(client, work, agent_id)
-        frames = await _turn(address, sid, "unavailable", "Hello")
-        terminal = frames[-1]["content"]
-        assert terminal["code"] == "preparation_failed" and terminal["provider_code"] == "-32000"
-        visible = json.dumps([frames, await db.load_messages(sid)])
+        first = await _turn(address, sid, "unavailable", "Hello", match_request=True)
+        second = await _turn(address, sid, "still-unavailable", "Try again", match_request=True)
+        outcomes = [frames[-1]["content"] for frames in (first, second)]
+        for outcome in outcomes:
+            assert outcome["code"] == "preparation_failed" and outcome["provider_code"] == "-32000"
+            assert outcome["message"].count("Workspace unavailable") == 1
+        assert outcomes[0]["request_id"] != outcomes[1]["request_id"]
+        assert outcomes[0]["message"] == outcomes[1]["message"]
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        messages = exported.json()["messages"]
+        assert [row["content"] for row in messages if row["type"] == "result"] == outcomes
+        visible = json.dumps([first, second, messages])
         assert "Workspace unavailable" in visible and "Retry from a workspace" in visible
         assert "fixture-opaque-provider-value-391a" not in visible
         assert not any(event.get("method") == "session/prompt" for event in _wire(work))
@@ -8699,11 +8732,28 @@ async def test_acp_preparation_cannot_send_with_superseded_settings(acp_installa
 
             monkeypatch.setattr(db, "require_run_authority", change_before_write)
 
-        terminal = (await _turn(address, sid, "drift", "Must stay unsent"))[-1]["content"]
+        event = (await _turn(address, sid, "drift", "Must stay unsent", match_request=True))[-1]
+        terminal = event["content"]
         assert terminal["status"] == "failed" and "changed" in terminal["message"], terminal
         assert not [frame for frame in _wire(work) if "prompt" in frame]
-        proof, = (await db.get_client_submission(sid, "drift"))["native_inputs"]
+        submission = await db.get_client_submission(sid, "drift")
+        proof, = submission["native_inputs"]
         assert proof["state"] == "rejected" and proof["acceptance_source"] is None
+        assert terminal["code"] == "preparation_failed"
+        assert terminal["provider_code"] == "configuration_changed"
+        if changed == "host_login":
+            message = ("Antigravity host login, executable or project settings changed before sending the prompt. "
+                       "Retry with the current settings.")
+            assert terminal["message"] == message
+            request_id = submission["request_id"]
+            saved = await db.read_session_result(sid, request_id)
+            assert saved.outcome is not None and saved.outcome.message == message
+            for suffix in ("?view=browser", "/message-export"):
+                response = await client.get(f"/api/sessions/{sid}{suffix}")
+                assert response.status_code == 200, response.text
+                result, = [row["content"] for row in response.json()["messages"]
+                           if row["type"] == "result" and row["content"]["request_id"] == request_id]
+                assert result["message"] == message
 
 
 @pytest.mark.parametrize("phase", ["before", "commit"])
@@ -11807,9 +11857,9 @@ async def test_acp_repeated_child_announcement_does_not_refresh_activity(acp_ins
 
 
 @pytest.mark.parametrize("mode", ["repeated", "changing", "many"])
-async def test_acp_child_announcements_preserve_root_queue_capacity(acp_installation, monkeypatch, mode):
+async def test_acp_child_announcements_preserve_root_queue_capacity(acp_peer, monkeypatch, mode):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
-    _, _, work, _ = acp_installation
+    work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
     run.bind_tool_context("request", "attempt")
 
@@ -11857,7 +11907,7 @@ async def test_acp_child_announcements_preserve_root_queue_capacity(acp_installa
         await run.stop()
 
 
-async def test_acp_coverage_gap_keeps_full_root_queue_and_original_permission(acp_installation, monkeypatch):
+async def test_acp_coverage_gap_keeps_full_root_queue_and_original_permission(acp_peer, monkeypatch):
     from server.harness.events import (
         EVENT_BUFFER_COUNT,
         WORK_OBSERVATION_LIMIT,
@@ -11865,7 +11915,7 @@ async def test_acp_coverage_gap_keeps_full_root_queue_and_original_permission(ac
     )
 
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
-    _, _, work, _ = acp_installation
+    work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
     run.bind_tool_context("request", "attempt")
 
@@ -13493,9 +13543,9 @@ async def test_acp_owner_failure_reports_original_resource_retirement(acp_instal
 
 @pytest.mark.parametrize("proof_finishes", [True, False])
 async def test_acp_failed_retirement_joins_matched_input_proof_without_waiting_for_eof(
-    acp_installation, monkeypatch, proof_finishes,
+    acp_peer, monkeypatch, proof_finishes,
 ):
-    _, _, work, _ = acp_installation
+    work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
     run.bind_tool_context("request", "attempt")
     run.bind_completion_owner()
@@ -13539,10 +13589,10 @@ async def test_acp_failed_retirement_joins_matched_input_proof_without_waiting_f
 
 @pytest.mark.parametrize("batch_pending,collection_timeout", [(False, False), (True, False), (True, True)])
 async def test_acp_failed_retirement_freezes_cards_while_the_pipe_is_still_open(
-    acp_installation, monkeypatch, batch_pending, collection_timeout,
+    acp_peer, monkeypatch, batch_pending, collection_timeout,
 ):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
-    _, _, work, _ = acp_installation
+    work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
     original_stop = run._stop_process
     parsed, release_batch = asyncio.Event(), asyncio.Event()
@@ -13615,9 +13665,9 @@ async def test_acp_failed_retirement_freezes_cards_while_the_pipe_is_still_open(
 
 
 @pytest.mark.parametrize("cutoff", [False, True])
-async def test_acp_oversized_retirement_body_preserves_only_the_accepted_prefix(acp_installation, monkeypatch, cutoff):
+async def test_acp_oversized_retirement_body_preserves_only_the_accepted_prefix(acp_peer, monkeypatch, cutoff):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
-    _, _, work, _ = acp_installation
+    work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
     run.bind_tool_context("request", "attempt")
     last_preview, release = asyncio.Event(), asyncio.Event()

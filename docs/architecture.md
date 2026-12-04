@@ -50,8 +50,8 @@ and publication handoff belong to [storage](implemented/current-storage-format.m
         └───────────────┼────────────────────┘
                         │ checked process I/O and retirement
             ┌───────────┴────────────┐
-            │ Claude Code stream-JSON│   Codex App Server RPC   Antigravity ACP
-            │ + scoped MCP tools     │   + scoped MCP tools    + scoped MCP tools
+            │ Claude Code stream-JSON│   Codex App Server RPC   Antigravity CLI ACP
+            │ + scoped MCP tools     │   + scoped MCP tools     + scoped MCP tools
             └────────────────────────┘
 ```
 
@@ -127,14 +127,16 @@ Source: `session_manager.py`, `sessions/owner_runtime.py`, `sessions/turns.py`.
 <a id="harness-layer-serverharness"></a>
 ### Harness and native protocols
 
-`Harness` is the model-runtime boundary. `RuntimeProfile` declares capabilities
-and supplies a per-run driver; drivers interpret wire facts while `HarnessRun`
-owns processes, leases, readers, backpressure and retirement. Claude stream-JSON
-can retain a compatible host. Ordinary Codex has one App Server host/root per
-attempt. Antigravity runs a managed ACP process for each attempt and records
-native input delivery through the shared lifecycle. The constrained Research
-exec leaf and tool-free text worker retain
-their narrower entry points. Contract: [Harness](implemented/harness-layer.md).
+`Harness` is the model-runtime boundary for Claude Code, Codex and Antigravity
+CLI. `RuntimeProfile` declares capabilities and selects a per-run driver for
+protocol preparation, input encoding and event parsing. The shared `HarnessRun`
+owns processes, leases, readers, backpressure and retirement. Claude Code's
+stream-JSON driver can retain a compatible host. Ordinary Codex has one App
+Server RPC host and root thread per attempt. The managed Antigravity CLI
+conversation process reports native input delivery through the shared lifecycle.
+Cold resume can open a separate ACP probe to resolve model defaults. The
+constrained Research exec leaf and tool-free text worker have their own entry
+points. [Harness contract](implemented/harness-layer.md)
 Source: `harness/harness.py`, `harness/run.py`, `harness/profile.py`.
 
 ### SQLite and managed files
@@ -411,10 +413,11 @@ have separate native-history, file and interruption semantics.
 Saved persona owns role and collaboration behavior; project documents own
 engineering/operating contracts; current tools own invocation authority. Canonical
 per-Agent Markdown memory holds stable preferences and short project pointers.
-Claude points its native memory to that directory; ordinary Codex injects the
-explicit directory/read-write protocol through controller instructions. Neither
-moves auth/native history from its selected runtime home. Account shared memory
-holds genuinely shared agreements outside one Agent's deletion lifetime.
+Claude Code points its native memory to that directory. Ordinary Codex and
+Antigravity CLI receive its path and read/write instructions through shared
+turn assembly. Authentication and native history stay in each runtime's
+selected home. Account shared memory holds genuinely shared agreements outside
+one Agent's deletion lifetime.
 [Memory](implemented/memory.md) and [Harness assembly](implemented/harness-layer.md#instruction-assembly)
 own the details. Persona changes take effect through
 [saved Agent settings](user-guide.md#保存-one-line-role-和-system-prompt),

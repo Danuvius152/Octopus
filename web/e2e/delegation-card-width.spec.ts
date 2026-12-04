@@ -1,5 +1,6 @@
+import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
-import { expect, test } from "./test";
+import { expect } from "./test";
 import { enterAccountCredentials } from "./current-account";
 import type { Message } from "../src/stores/sessionStore";
 
@@ -24,12 +25,13 @@ for (const width of [390, 1280]) {
     const rounds = ["asked", "continued"].map((work_id) => ({ delegation_id: "child", work_id,
       parent_session_id: session.id, target_agent_name: "Vera", target_agent_id: "vera", request,
       state: "running", created_at: session.created_at, finished_at: null, error: null }));
-    await page.route("**/api/**", async (route) => {
+    await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
       const pathname = new URL(route.request().url()).pathname;
-      if (!pathname.startsWith("/api/")) { await route.continue(); return; }
-      let data: unknown = [];
-      if (pathname === "/api/auth/state") data = { accounts_exist: true };
-      else if (pathname === "/api/auth/login") data = { token: "card-token" };
+      const method = route.request().method();
+      let data: unknown;
+      if (method === "POST" && pathname === "/api/auth/login") data = { token: "card-token" };
+      else if (method !== "GET") return route.fallback();
+      else if (pathname === "/api/auth/state") data = { accounts_exist: true };
       else if (pathname === "/api/auth/identity") data = { user_id: "card-user", label: "Reader", is_admin: false };
       else if (pathname === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
       else if (pathname === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
@@ -40,11 +42,13 @@ for (const width of [390, 1280]) {
         pending_questions: [], subagents: [], active_attempt: null,
         dispatch_state: { generation: "card-service", revision: 1, paused: false,
           active_request_id: null, active_operation: null, items: [] } };
-      await route.fulfill({ json: data });
+      else if (pathname === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
+      else if (isEmptyChatCollection(pathname, [session.id])) data = [];
+      return data === undefined ? route.fallback() : route.fulfill({ json: data });
     });
-    await page.routeWebSocket("**/ws?*", () => {});
+    await mockChatSocket(page, "card-token", () => {});
     await page.goto("/");
-    await enterAccountCredentials(page);
+    await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
     if (width < 768) await page.getByRole("button", { name: "Toggle sidebar", exact: true }).click();
     await page.locator(".agent-item", { hasText: "Octo" }).click();
     await page.locator(".session-item", { hasText: session.name }).click();

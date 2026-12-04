@@ -98,6 +98,9 @@ async def test_engine_streams_events_and_ends(tmp_path):
     assert run.input_may_have_run is True
     events = await asyncio.wait_for(_drain(run), timeout=3.0)
     await run.stop()
+    await run.stop()
+    assert run.retirement_state == "proven"
+    assert await asyncio.wait_for(_drain(run), timeout=3.0) == []
     assert [e.type for e in events] == ["hello", "result"]
 
 
@@ -205,15 +208,6 @@ async def test_engine_missing_binary_raises(tmp_path):
     run = Harness(profile).create_run()
     with pytest.raises(FileNotFoundError, match="not found on PATH"):
         await run.start("p", str(tmp_path))
-
-
-@pytest.mark.asyncio
-async def test_engine_stop_idempotent(tmp_path):
-    run = Harness(_stream_profile('{"type":"result"}')).create_run()
-    await run.start("p", str(tmp_path))
-    await asyncio.wait_for(_drain(run), timeout=3.0)
-    await run.stop()
-    await run.stop()  # second stop is a no-op, not an error
 
 
 @pytest.mark.asyncio

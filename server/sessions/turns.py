@@ -1071,10 +1071,8 @@ class TurnsMixin(SessionManagerBase):
             await self._remember_resume_id(session, event.session_id)
             return frames
 
-        # A sub-agent's progress: remembered on the session so a reload can
-        # still paint the card, broadcast so the open UI paints it now, and
-        # never persisted — the Task tool call and its result are the durable
-        # record (native-subagents.md §4).
+        # Sub-agent observations update the live snapshot and WebSocket view.
+        # Observations with a card_id also get a saved native_subagent row.
         if event.type == "subagent" and event.subagent is not None:
             self._record_subagent(session, event.subagent)
 
@@ -1554,13 +1552,9 @@ class TurnsMixin(SessionManagerBase):
         # wins. Both unset means the backend picks, which is the default.
         effective, sources = settings_with_sources(session, agent)
 
-        # Per-agent native memory (docs/implemented/memory.md): derive the agent's
-        # canonical memory dir. Managed preparation provisions it outside the
-        # owner before constructing this configuration. No agent means that
-        # → memory wiring is inert. Both harnesses point at this one dir —
-        # Claude via CLAUDE_COWORK_MEMORY_PATH_OVERRIDE, Codex via its blurb —
-        # so memory never touches CLAUDE_CONFIG_DIR / CODEX_HOME (auth + resume
-        # stay put).
+        # Managed preparation provisions the Agent's canonical memory directory
+        # outside the Owner. The profile controls how that path reaches the
+        # runtime (docs/implemented/memory.md).
         memory_dir: str | None = None
         if session.agent_id:
             from .. import agent_memory

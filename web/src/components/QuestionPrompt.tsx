@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { IconHelpCircle } from "@tabler/icons-react";
 import type { PendingQuestion } from "../stores/sessionStore";
 import { newSubmissionId, type QuestionCommandTarget, type SubmissionReply } from "../lib/submission";
-import { useSessionStore } from "../stores/sessionStore";
-import { beginQuestionTransmission, finishQuestionTransmission, questionDraftKey, saveQuestionDraft, type AnswerPayload, type QuestionAnswerPayload } from "../lib/questionDrafts";
+import { questionDraftKey, useSessionStore } from "../stores/sessionStore";
+import { beginQuestionSnooze, beginQuestionTransmission, finishQuestionTransmission, recordQuestionSnoozeFailure,
+  saveQuestionDraft, type AnswerPayload, type QuestionAnswerPayload } from "../lib/questionDrafts";
 import { formContent, initialFormDraft, isAcpForm, type AcpFormDraft } from "../lib/acpForms";
 import { AcpFormFields } from "./AcpFormFields";
 import { Button } from "./ui/button";
@@ -21,7 +22,7 @@ interface Props {
 }
 
 export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentLabel = "Agent" }: Props) {
-  const [error, setError] = useState("");
+  const [localError, setLocalError] = useState<{ key: string; message: string } | null>(null);
   const detail = useMessageDetail(sessionId, question.detail_ref, question.message_seq ?? undefined);
   const saved = detail.body;
   const savedItems = saved?.tool_input?.questions;
@@ -40,7 +41,7 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
   // submit serializer is uniform.
   const accountGeneration = useSessionStore((state) => state.accountGeneration);
   const key = questionDraftKey(accountGeneration, sessionId, question);
-  const requestedSnooze = useRef<string | null>(null);
+  const snoozeError = useSessionStore((state) => state.questionSnoozes[sessionId]?.[key]?.error);
   const tabPressed = useRef(false);
   const [now, setNow] = useState(Date.now);
   const optional = question.interaction_policy === "human" && question.wait_mode === "optional";
@@ -51,17 +52,25 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
     return () => clearInterval(timer);
   }, [optional, deadline, question.snoozed]);
   const requestSnooze = useCallback(() => {
-    if (!optional || question.snoozed || !onSnooze || requestedSnooze.current === key) return;
-    requestedSnooze.current = key;
-    const state = useSessionStore.getState();
+    if (!optional || question.snoozed || !onSnooze) return;
+    let commandId: string | undefined;
     try {
-      const target = { clientCommandId: newSubmissionId(), accountGeneration, generation: state.dispatchGeneration,
+      commandId = beginQuestionSnooze(sessionId, key);
+    } catch (failure) {
+      setLocalError({ key, message: String(failure) });
+      return;
+    }
+    if (!commandId) return;
+    const reportFailure = (message: string, notSent = false) => recordQuestionSnoozeFailure(sessionId, key, commandId, message, notSent);
+    try {
+      const target = { clientCommandId: commandId, accountGeneration, generation: useSessionStore.getState().dispatchGeneration,
         requestId: question.request_id ?? null, attemptId: question.attempt_id ?? null };
       void Promise.resolve(onSnooze(question.question_id, target)).then((reply) => {
-        if (!reply?.accepted) setError("Pausing automatic expiry was not confirmed. The displayed deadline still comes from the server.");
-      }).catch(() => setError("Pausing automatic expiry was not confirmed."));
-    } catch (failure) { setError(String(failure)); }
-  }, [accountGeneration, key, onSnooze, optional, question]);
+        if (!reply?.accepted) reportFailure("Pausing automatic expiry was not confirmed. The displayed deadline still comes from the server.",
+          reply?.state !== "unknown" && reply?.code === "not_sent");
+      }).catch(() => reportFailure("Pausing automatic expiry was not confirmed."));
+    } catch (failure) { reportFailure(String(failure)); }
+  }, [accountGeneration, key, onSnooze, optional, question, sessionId]);
   useEffect(() => {
     const down = (event: KeyboardEvent) => { tabPressed.current = event.key === "Tab"; };
     const up = () => { tabPressed.current = false; };
@@ -116,15 +125,16 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
     if (action === "accept" ? !canSubmit : !form || needsFull) return;
     const pending = useSessionStore.getState().pendingQuestions[sessionId]?.find((current) =>
       current.question_id === question.question_id && current.request_id === question.request_id && current.attempt_id === question.attempt_id);
-    if (!pending) { setError("This question is no longer pending."); return; }
+    if (!pending) { setLocalError({ key, message: "This question is no longer pending." }); return; }
     let id: string;
     try { id = newSubmissionId(); }
-    catch (failure) { setError(String(failure)); return; }
+    catch (failure) { setLocalError({ key, message: String(failure) }); return; }
     const submitted: QuestionAnswerPayload = !form ? answers : action === "accept"
       ? { version: 1, kind: "acp_form", action, content: content! }
       : { version: 1, kind: "acp_form", action };
     if (formValues && !draft) setFormValues(formValues);
     if (!beginQuestionTransmission(key, { kind: "answer", id, answers, formValues, state: "pending" })) return;
+    setLocalError(null);
     const state = useSessionStore.getState();
     try {
       finishQuestionTransmission(key, id, await onSubmit(question.question_id, submitted, {
@@ -138,6 +148,8 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
 
   const submitting = draft?.transmission?.state === "pending";
   const uncertain = draft?.transmission?.state === "unknown";
+  const answerError = draft?.transmission?.state === "rejected" ? draft.transmission.message : undefined;
+  const error = (localError?.key === key ? localError.message : undefined) || answerError || (!question.snoozed && snoozeError);
 
   return (
     <div className="msg msg-question rounded-lg border-[0.7px] border-primary/30 bg-card overflow-hidden"
@@ -233,8 +245,7 @@ export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentL
         })}
       </div>
       <div className="question-actions flex justify-end gap-2 px-3 py-2 border-t border-border">
-        {(error || draft?.transmission?.state === "rejected" && draft.transmission.message) &&
-          <p role="alert">{error || draft?.transmission?.message}</p>}
+        {error && <p role="alert">{error}</p>}
         {form && <>
           <Button variant="ghost" onClick={() => void handleSubmit("cancel")} disabled={needsFull || submitting || uncertain}>Cancel</Button>
           <Button variant="outline" onClick={() => void handleSubmit("decline")} disabled={needsFull || submitting || uncertain}>Decline</Button>

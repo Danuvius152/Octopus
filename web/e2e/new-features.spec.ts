@@ -1,4 +1,4 @@
-import { accountToken, enterAccountCredentials } from "./current-account";
+import { accountToken, openAsCurrentAccount } from "./current-account";
 import * as http from "node:http";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -16,9 +16,8 @@ const addOctoSession = (page: Page) =>
     .locator(".btn-session-add")
     .click();
 
-async function login(page: Page) {
-  await page.goto("/");
-  await enterAccountCredentials(page);
+async function openApp(page: Page) {
+  await openAsCurrentAccount(page);
   await expect(page.locator(".agent-list-header")).toBeVisible();
   // Messages are sent over the WebSocket, and the client drops a send when
   // the socket isn't OPEN yet. Under load the connect can lag the first
@@ -77,7 +76,7 @@ test.describe("Scheduled Tasks UI", () => {
   test("the Schedules section opens the all-agents overview", async ({
     page,
   }) => {
-    await login(page);
+    await openApp(page);
     // The MANAGE group carries the summary row; clicking it opens the page.
     await expect(page.locator(".manage-section")).toBeVisible();
     await expect(page.locator(".btn-manage-schedules")).toContainText("Schedules");
@@ -94,7 +93,7 @@ test.describe("Scheduled Tasks UI", () => {
     request,
   }) => {
     await createSessionApi(request, "Schedule Cmd Test");
-    await login(page);
+    await openApp(page);
 
     // Activate the session so the chat input is available.
     await page
@@ -157,7 +156,7 @@ test.describe("Scheduled Tasks UI", () => {
     // asks for something recurring in chat, and the agent arranges it —
     // no /schedule command, no visit to the Schedules page.
     await createSessionApi(request, "Agent Schedule Test");
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Agent Schedule Test" })
       .click();
@@ -242,7 +241,7 @@ test.describe("Windowed transcript", () => {
           content: `${tallTail && i === TOTAL - 1 ? "A paragraph in a long final response.\n\n".repeat(40) : ""}msg-${i}`,
         }))
       );
-      await login(page);
+      await openApp(page);
       await page
         .locator(`.session-item[data-session-id="${session.id}"]`)
         .click();
@@ -256,8 +255,13 @@ test.describe("Windowed transcript", () => {
       ).toBeInViewport();
       expect(olderRequests).toHaveLength(0);
 
-      // Reaching the top is what asks for more, so go there.
-      const scroller = page.locator(".chat-messages");
+      const scroller = page.locator(".chat-messages[data-virtuoso-scroller]");
+      await expect(scroller).toBeVisible();
+      const rendered = await scroller.locator(".msg").count();
+      expect(rendered).toBeGreaterThan(0);
+      expect(rendered).toBeLessThan(WINDOW);
+
+      // Reaching the top is what asks for more.
       await scroller.press("Home");
       await expect(page.getByText(BOUNDARY, { exact: true })).toBeInViewport();
       // Hold the HTTP response until the reader's anchor is visible, then
@@ -321,7 +325,7 @@ test.describe("Streaming assistant text @llm", () => {
       })
     );
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Streaming Test" })
       .click();
@@ -366,7 +370,7 @@ test.describe("Inline steering @llm", () => {
     request,
   }) => {
     await createSessionApi(request, "Steer Test");
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Steer Test" })
       .click();
@@ -433,7 +437,7 @@ test.describe("Message Queue & Interrupt @llm", () => {
   }) => {
     const { id: sessionId } = await createSessionApi(request, "Queue Test");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Queue Test" })
       .click();
@@ -532,7 +536,7 @@ test.describe("Message Queue & Interrupt @llm", () => {
   test("Esc key interrupts the current turn", async ({ page, request }) => {
     await createSessionApi(request, "Interrupt Test");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Interrupt Test" })
       .click();
@@ -571,50 +575,6 @@ test.describe("Message Queue & Interrupt @llm", () => {
   });
 });
 
-test.describe("Virtualized Chat", () => {
-  test("renders long conversation through the Virtuoso scroller and pins to bottom", async ({
-    page,
-    request,
-  }) => {
-    const PAIRS = 60; // 120 messages total
-    const messages: { role: string; type: string; content: string }[] = [];
-    for (let i = 0; i < PAIRS; i++) {
-      messages.push({ role: "user", type: "text", content: `user-${i}` });
-      messages.push({
-        role: "assistant",
-        type: "text",
-        content: `assistant-${i}`,
-      });
-    }
-
-    await importSessionApi(request, "Virtuoso Long Session", messages);
-
-    await login(page);
-    await page
-      .locator(".session-item .session-name", {
-        hasText: "Virtuoso Long Session",
-      })
-      .click();
-    await expect(page.locator(".chat-header .crumb-current")).toHaveText(
-      "Virtuoso Long Session"
-    );
-
-    // Virtuoso decorates its scroller container with this attribute
-    await expect(page.locator("[data-virtuoso-scroller]")).toBeVisible();
-
-    // The bottom item should be rendered and visible (followOutput on mount)
-    await expect(
-      page.locator(".msg-assistant .msg-content").last()
-    ).toContainText(`assistant-${PAIRS - 1}`);
-
-    // Virtualization: rendered .msg count should be far less than 2*PAIRS.
-    // (Virtuoso only mounts visible items + a viewport buffer.)
-    const rendered = await page.locator(".chat-messages .msg").count();
-    expect(rendered).toBeGreaterThan(0);
-    expect(rendered).toBeLessThan(2 * PAIRS);
-  });
-});
-
 // ---------------------------------------------------------------------------
 // AskUserQuestion rendering
 // ---------------------------------------------------------------------------
@@ -647,7 +607,7 @@ test.describe("Credentials Panel", () => {
     });
     expect(res.ok()).toBeTruthy();
 
-    await login(page);
+    await openApp(page);
 
     await page.locator(".btn-manage-harness").click();
     await expect(page.locator(".harness-page .page-header")).toContainText(
@@ -694,7 +654,7 @@ test.describe("Credentials Panel", () => {
       route.fulfill({ status: 200, json: { status: "cancelled" } });
     });
 
-    await login(page);
+    await openApp(page);
     // Click the "+" button in the Harness section header, then pick Claude
     // Code in the backend chooser.
     await page.locator(".btn-manage-harness").click();
@@ -776,7 +736,7 @@ test.describe("Credentials Panel", () => {
       });
     });
 
-    await login(page);
+    await openApp(page);
     await page.locator(".btn-manage-harness").click();
     await page.locator(".btn-credential-add").first().click();
 
@@ -825,7 +785,7 @@ test.describe("Credentials Panel", () => {
     });
     expect(res.ok()).toBeTruthy();
 
-    await login(page);
+    await openApp(page);
 
     // Open the inline create row via the default agent's "+" button, then
     // unfold the overrides — a session inherits the agent's engine and
@@ -869,7 +829,7 @@ test.describe("Session credential picker", () => {
     expect(made.ok()).toBeTruthy();
     const sessionId = (await made.json()).id as string;
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Credential Swap" })
       .click();
@@ -944,7 +904,7 @@ test.describe("AskUserQuestion rendering", () => {
       },
     ]);
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Asked Question" })
       .click();
@@ -982,7 +942,7 @@ test.describe("Real CLI end-to-end @llm", () => {
   }) => {
     await createSessionApi(request, "Real Q Session");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Real Q Session" })
       .click();
@@ -1070,7 +1030,7 @@ test.describe("Real CLI end-to-end @llm", () => {
     });
     expect(sessRes.ok()).toBeTruthy();
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Bad Cred Session" })
       .click();
@@ -1104,7 +1064,7 @@ test.describe("Real CLI end-to-end @llm", () => {
 
   test("Resume: turn 2 has context from turn 1", async ({ page, request }) => {
     await createSessionApi(request, "Resume Session");
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Resume Session" })
       .click();
@@ -1188,7 +1148,7 @@ test.describe("AskUserQuestion edge cases (real CLI) @llm", () => {
     await createSessionApi(request, "Q Re-render A");
     await createSessionApi(request, "Q Re-render B");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Q Re-render A" })
       .click();
@@ -1242,7 +1202,7 @@ test.describe("AskUserQuestion edge cases (real CLI) @llm", () => {
   }) => {
     await createSessionApi(request, "Q Interrupt Recovery");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", {
         hasText: "Q Interrupt Recovery",
@@ -1298,7 +1258,7 @@ test.describe("AskUserQuestion edge cases (real CLI) @llm", () => {
   }) => {
     await createSessionApi(request, "Q Auto Answer");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Q Auto Answer" })
       .click();
@@ -1350,7 +1310,7 @@ test.describe("/reset slash command", () => {
   }) => {
     const { id } = await createSessionApi(request, "Reset Slash Cmd");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Reset Slash Cmd" })
       .click();
@@ -1381,38 +1341,6 @@ test.describe("/reset slash command", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Assistant messages are labeled with the owning agent's name (not "Claude")
-// ---------------------------------------------------------------------------
-
-test.describe("agent-name message labels", () => {
-  test("assistant turns are attributed to the owning agent", async ({
-    page,
-    request,
-  }) => {
-    // Imported sessions fall back to the system agent (default "Octo"),
-    // so the assistant label should read "Octo", never the old "Claude".
-    await importSessionApi(request, "Agent Label Probe", [
-      { role: "user", type: "text", content: "hi there" },
-      { role: "assistant", type: "text", content: "hello back" },
-    ]);
-
-    await login(page);
-    await page
-      .locator(".session-item .session-name", { hasText: "Agent Label Probe" })
-      .click();
-
-    await expect(page.locator(".msg-assistant .msg-content")).toContainText(
-      "hello back"
-    );
-    // Attribution moved from a label row onto the turn's identity tile, so
-    // the agent's name rides on the tile rather than above the prose.
-    const tile = page.locator('.msg-assistant [aria-label="Octo"]').first();
-    await expect(tile).toBeVisible();
-    await expect(page.locator(".msg-assistant")).not.toContainText("Claude");
-  });
-});
-
-// ---------------------------------------------------------------------------
 // Slash-command autocomplete in the composer
 // ---------------------------------------------------------------------------
 
@@ -1423,7 +1351,7 @@ test.describe("slash-command autocomplete", () => {
   }) => {
     await createSessionApi(request, "Slash Menu Probe");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Slash Menu Probe" })
       .click();
@@ -1492,7 +1420,7 @@ test.describe("Settings dialog", () => {
   test("opens via account menu, renders General / Account / Notifications tabs", async ({
     page,
   }) => {
-    await login(page);
+    await openApp(page);
 
     // Settings now live in the account dropdown (no sidebar gear).
     await page.locator(".btn-account").click();
@@ -1545,7 +1473,7 @@ test.describe("/archive command", () => {
       { role: "assistant", type: "text", content: "old assistant reply" },
     ]);
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Archive Probe" })
       .click();
@@ -1642,7 +1570,7 @@ test.describe("/archive command", () => {
       await route.fulfill({ response });
     });
 
-    await login(page);
+    await openApp(page);
 
     // Open the manage page from the account menu (no sidebar expander).
     const openArchived = async () => {
@@ -1718,7 +1646,7 @@ test.describe("Notifier framework", () => {
     page,
     request,
   }) => {
-    await login(page);
+    await openApp(page);
     await page.locator(".btn-account").click();
     await page.locator(".menu-settings").click();
     await page.locator('[role="tab"]', { hasText: "Notifications" }).click();
@@ -1817,7 +1745,7 @@ test.describe("Notifier framework", () => {
       // 3. Create the session via API, THEN log in (login fetches the
       //    session list on mount, so order matters).
       const sess = await createSessionApi(request, "Webhook Fire Probe");
-      await login(page);
+      await openApp(page);
       await page
         .locator(".session-item .session-name", {
           hasText: "Webhook Fire Probe",
@@ -1864,7 +1792,7 @@ test.describe("File attachments", () => {
   }) => {
     await createSessionApi(request, "Attachment Picker Test");
 
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", {
         hasText: "Attachment Picker Test",
@@ -1935,7 +1863,7 @@ test.describe("File attachments", () => {
     };
 
     // The offline program replaces execution only, not WS or persistence.
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", {
         hasText: "Attachment History Test",
@@ -2052,7 +1980,7 @@ test.describe("Native sub-agents @llm", () => {
       });
       expect(sessRes.ok()).toBeTruthy();
 
-      await login(page);
+      await openApp(page);
       await page
         .locator(".session-item .session-name", { hasText: "Subagent E2E" })
         .click();
@@ -2126,7 +2054,7 @@ test.describe("Cross-turn bg tasks @llm", () => {
       });
       expect(sessRes.ok()).toBeTruthy();
 
-      await login(page);
+      await openApp(page);
       await page
         .locator(".session-item .session-name", { hasText: "Bg Run E2E" })
         .click();
@@ -2200,7 +2128,7 @@ test.describe("Cross-turn bg tasks @llm", () => {
       });
       expect(sessRes.ok()).toBeTruthy();
 
-      await login(page);
+      await openApp(page);
       await page
         .locator(".session-item .session-name", {
           hasText: "Bg Idle Watchdog",
@@ -2301,7 +2229,7 @@ test.describe("Bg-task pipeline hardening @llm", () => {
       });
       expect(sessRes.ok()).toBeTruthy();
 
-      await login(page);
+      await openApp(page);
       await page
         .locator(".session-item .session-name", { hasText: "Bg Spill Pipeline" })
         .click();
@@ -2438,13 +2366,15 @@ test.describe("Message timestamps", () => {
       },
       { role: "user", type: "tool_result", tool_use_id: "t1", content: "file body" },
     ]);
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Timed Session" })
       .click();
 
     const user = page.locator(".msg-row", { hasText: "when did this happen" });
     const agent = page.locator(".msg-row", { hasText: "the agent's answer here" });
+    await expect(agent.locator('[aria-label="Octo"]')).toBeVisible();
+    await expect(agent).not.toContainText("Claude");
 
     // Hidden until hovered, and a real ISO value behind the clock text.
     const userTime = user.locator("time.message-time");
@@ -2504,7 +2434,7 @@ test.describe("Message timestamps on a live turn @llm", () => {
     request,
   }) => {
     await createSessionApi(request, "Live Timed");
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Live Timed" })
       .click();
@@ -2539,7 +2469,7 @@ test.describe("Composer history", () => {
       // Never typed by the user: injected turns must not be recallable.
       { role: "user", type: "text", content: "[bg-task-result] output here" },
     ]);
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "History Session" })
       .click();
@@ -2585,7 +2515,7 @@ test.describe("/model", () => {
       await route.fulfill({ response, json: { ...catalog, available: ["codex", "claude-code"] } });
     });
     await page.route("**/api/backends/codex/models*", (route) => route.fulfill({ json: { models: [] } }));
-    await login(page);
+    await openApp(page);
     const open = () => page.getByRole("button", { name: /^Conversation settings:/ }).click();
     const dialog = page.getByRole("dialog", { name: "Conversation settings" });
     const switchToCodex = () => dialog.getByText("Codex", { exact: true }).click();
@@ -2635,7 +2565,7 @@ test.describe("/model", () => {
       headers, data: { ...settings, expected_backend: "codex", expected_configuration_version: old.configuration_version },
     });
     expect(updated.ok()).toBeTruthy();
-    await login(page);
+    await openApp(page);
     await page.locator(".session-item .session-name", { hasText: "Archive Settings Probe" }).click();
     await expect(page.locator(".msg", { hasText: "Old archive history" })).toBeVisible();
     try {
@@ -2689,7 +2619,7 @@ test.describe("/model", () => {
     const { id, defaults_source } = await imported.json();
     // The offline system Agent uses Claude Code, so the Codex import uses engine defaults.
     expect(defaults_source).toBe("backend");
-    await login(page);
+    await openApp(page);
     await page.locator(".session-item .session-name", { hasText: "Speed Session" }).click();
     await page.locator(".btn-model-settings").click();
     const dialog = page.locator(".model-picker-dialog");
@@ -2742,7 +2672,7 @@ test.describe("/model", () => {
     });
     expect(imported.ok()).toBeTruthy();
     const { id } = await imported.json();
-    await login(page);
+    await openApp(page);
     await page.locator(".session-item .session-name", { hasText: "Reasoning Session" }).click();
     await page.getByRole("button", { name: /^Conversation settings:/ }).click();
     const dialog = page.locator(".model-picker-dialog");
@@ -2774,7 +2704,7 @@ test.describe("/model", () => {
     } });
     expect(imported.ok()).toBeTruthy();
     const { id } = await imported.json();
-    await login(page);
+    await openApp(page);
     await page
       .locator(".session-item .session-name", { hasText: "Model Session" })
       .click();

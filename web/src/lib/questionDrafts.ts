@@ -1,6 +1,6 @@
-import { useSessionStore, type PendingQuestion } from "../stores/sessionStore";
+import { questionDraftKey, useSessionStore, type PendingQuestion } from "../stores/sessionStore";
 import { accountFetch } from "./accountFetch";
-import { classifySubmission, readSubmission, type SubmissionReply } from "./submission";
+import { classifySubmission, newSubmissionId, readSubmission, type SubmissionReply } from "./submission";
 import type { PendingAttachment } from "../hooks/useDraftAttachments";
 import { formContent, type AcpFormAnswer, type AcpFormDraft } from "./acpForms";
 
@@ -35,8 +35,31 @@ export type RetainContinuationInput = (requestId: string, input: {
   sessionId: string; text: string; attachments: PendingAttachment[];
 }) => void;
 
-export function questionDraftKey(account: number, sessionId: string, question: PendingQuestion): string {
-  return JSON.stringify([account, sessionId, question.request_id ?? null, question.attempt_id ?? null, question.question_id]);
+export function beginQuestionSnooze(sessionId: string, key: string): string | undefined {
+  let commandId: string | undefined;
+  useSessionStore.setState((state) => {
+    const snoozes = state.questionSnoozes[sessionId];
+    const previous = snoozes?.[key];
+    if (previous && previous.state !== "not_sent") return state;
+    if (!state.pendingQuestions[sessionId]?.some((question) =>
+      !question.snoozed && questionDraftKey(state.accountGeneration, sessionId, question) === key)) return state;
+    commandId = newSubmissionId();
+    return { questionSnoozes: { ...state.questionSnoozes, [sessionId]: { ...snoozes, [key]: { state: "requested", commandId } } } };
+  });
+  return commandId;
+}
+
+export function recordQuestionSnoozeFailure(sessionId: string, key: string, commandId: string, error: string, notSent: boolean): void {
+  useSessionStore.setState((state) => {
+    const snoozes = state.questionSnoozes[sessionId];
+    const snooze = snoozes?.[key];
+    if (!snooze || snooze.state === "not_sent" || snooze.commandId !== commandId) return state;
+    if (snooze.state === "superseded" && !notSent) return state;
+    const failure = notSent
+      ? { state: "not_sent" as const, error: snooze.state === "requested" ? error : undefined }
+      : { state: "requested" as const, commandId, error };
+    return { questionSnoozes: { ...state.questionSnoozes, [sessionId]: { ...snoozes, [key]: failure } } };
+  });
 }
 
 export function saveQuestionDraft(draft: QuestionDraft): void {
@@ -55,7 +78,18 @@ export function beginQuestionTransmission(key: string, transmission: NonNullable
     const draft = state.questionDrafts[key];
     if (!draft || draft.transmission && draft.transmission.state !== "rejected") return state;
     started = true;
-    return { questionDrafts: { ...state.questionDrafts, [key]: { ...draft, transmission } } };
+    const questionDrafts = { ...state.questionDrafts, [key]: { ...draft, transmission } };
+    const snoozes = state.questionSnoozes[draft.sessionId];
+    const snooze = snoozes?.[key];
+    if (transmission.kind !== "answer" || !snooze || snooze.state === "superseded") return { questionDrafts };
+    // A late local send failure can restore eligibility without reviving the diagnostic.
+    const clearedSnooze = snooze.state === "not_sent"
+      ? { state: "not_sent" as const }
+      : { state: "superseded" as const, commandId: snooze.commandId };
+    return {
+      questionDrafts,
+      questionSnoozes: { ...state.questionSnoozes, [draft.sessionId]: { ...snoozes, [key]: clearedSnooze } },
+    };
   });
   return started;
 }

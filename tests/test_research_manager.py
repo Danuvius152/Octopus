@@ -2210,12 +2210,13 @@ async def test_research_shutdown_timeout_keeps_pending_cleanup_for_later_join(
     mgr.on_broadcast("slow-interruption", slow_interruption)
     session = await _session(mgr, db)
     job = await rm.start(session.id, "slow cleanup")
-    await _cli_pid(pid_file)
     retry = None
     try:
+        await _cli_pid(pid_file)
+        rm.begin_shutdown()
+        await asyncio.wait_for(cleaning.wait(), timeout=3)
         with pytest.raises(TimeoutError, match=job["id"]):
-            await rm.shutdown(timeout=0.01)
-        assert cleaning.is_set()
+            await rm.shutdown(timeout=0)
         retry = asyncio.create_task(rm.shutdown())
         await asyncio.sleep(0)
         assert not retry.done()

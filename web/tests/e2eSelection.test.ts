@@ -38,10 +38,10 @@ it("collects UI regressions offline and native-provider checks only in the live 
     });
     const [offline, real] = buckets;
     for (const title of [
-      "shows connection status",
+      "rejects empty credentials and opens the connected app after login",
       "the Schedules section opens the all-agents overview",
       "imported question_request renders the asked-question summary",
-      "assistant turns are attributed to the owning agent",
+      "both roles reveal their time, inside their own row and over nothing",
       "clears history client-side, keeps the same sidebar name",
       "the account-menu manage page views and unarchives a session",
       "add / list / delete a webhook via the Settings dialog",

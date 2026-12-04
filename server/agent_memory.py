@@ -1,19 +1,9 @@
-"""Per-agent native-memory provisioning (docs/implemented/memory.md).
+"""Provision canonical per-Agent Markdown memory (docs/implemented/memory.md).
 
-Memory is each harness's NATIVE, agent-written markdown memory, persisted and
-scoped per agent under ``<agents_dir>/<agent_id>/memory/`` — one canonical
-directory both harnesses point at:
-
-- **Claude** sets ``CLAUDE_COWORK_MEMORY_PATH_OVERRIDE`` to this dir, which
-  relocates only its auto-memory dir. ``CLAUDE_CONFIG_DIR`` is left at the host
-  default, so Claude's session transcripts (``--resume`` data) and auth are
-  untouched.
-- **Codex** gets the dir's absolute path in its ``developer_instructions`` and
-  reads/writes it with file tools. ``CODEX_HOME`` is unchanged.
-
-Memory is thus fully decoupled from both harnesses' config/auth dirs. Pure path
-helpers + idempotent provisioning; no global state. ``~`` is expanded at call
-time so tests that monkeypatch ``$HOME`` see the override.
+Each Agent's directory is ``<agents_dir>/<agent_id>/memory/``. The ordinary
+Claude Code, Codex and Antigravity CLI runtimes share that path across backend
+changes. Runtime profiles control how they receive it. Path helpers expand
+``~`` at call time.
 """
 
 from __future__ import annotations
@@ -53,8 +43,7 @@ def agent_state_dir(agent_id: str, user_id: str | None = None) -> Path:
 
 
 def agent_memory_dir(agent_id: str, user_id: str | None = None) -> Path:
-    """The canonical per-agent memory dir (native markdown, shared by both
-    harnesses)."""
+    """Return the Agent's canonical Markdown memory directory."""
     return agent_state_dir(agent_id, user_id) / "memory"
 
 

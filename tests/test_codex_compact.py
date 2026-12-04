@@ -474,26 +474,7 @@ async def test_storage_verifier_rejects_malformed_compact_command_evidence(nativ
             verify_main(reader)
 
 
-@pytest.mark.parametrize("assignment", [
-    "content=json_set(content,'$.operation','message')",
-    "content=json_set(content,'$.request_id','unrelated')",
-    "terminal_request_id=NULL",
-    "content=json_set(content,'$.compact.effect','unknown')",
-    "content=json_set(content,'$.compact.effect','not_applied')",
-    "tool_input=json_set(tool_input,'$.attempt_context.request_id','other-request')",
-    "tool_input=json_set(tool_input,'$.attempt_context.attempt_id','other-attempt')",
-    pytest.param("tool_input=json_set(tool_input,'$.attempt_context',printf('%s',tool_input -> '$.attempt_context'))",
-                 id="stringified-attempt-context"),
-    "content=json_set(content,'$.compact.connection_generation','other-connection')",
-    "content=json_set(content,'$.compact.thread_id','other-thread')",
-    "content=json_remove(content,'$.compact.thread_id')",
-    "content=json_set(content,'$.compact.turn_id','other-turn')",
-    "content=json_set(content,'$.compact.item_ids',json('[]'))",
-    "content=json_set(content,'$.compact.item_ids',json('[\"\"]'))",
-    "content=json_set(content,'$.compact.effect','unknown','$.compact.command_completed',json('true'))",
-    "content=json_set(content,'$.compact.command_completed',json('true'),'$.compact.command_source','invented')",
-])
-async def test_storage_verifier_checks_compact_outcome_ownership(native_runtime, tmp_path, assignment):
+async def test_storage_verifier_checks_compact_outcome_ownership(native_runtime, tmp_path):
     manager, _, session, mode, _, _ = native_runtime
     await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)
@@ -504,9 +485,43 @@ async def test_storage_verifier_checks_compact_outcome_ownership(native_runtime,
 
     with closing(sqlite3.connect(tmp_path / "product.db")) as reader:
         assert verify_main(reader) == CURRENT_VERSION
-        reader.execute(f"UPDATE messages SET {assignment} WHERE terminal_request_id=?", (receipt.request_id,))
-        with pytest.raises(RuntimeError, match="invalid current compact result"):
-            verify_main(reader)
+        for name, assignment in (
+            ("operation", "content=json_set(content,'$.operation','message')"),
+            ("request-id", "content=json_set(content,'$.request_id','unrelated')"),
+            ("terminal-key", "terminal_request_id=NULL"),
+            ("unknown-effect", "content=json_set(content,'$.compact.effect','unknown')"),
+            ("not-applied", "content=json_set(content,'$.compact.effect','not_applied')"),
+            ("attempt-request", "tool_input=json_set(tool_input,'$.attempt_context.request_id','other-request')"),
+            ("attempt-id", "tool_input=json_set(tool_input,'$.attempt_context.attempt_id','other-attempt')"),
+            ("stringified-attempt-context",
+             "tool_input=json_set(tool_input,'$.attempt_context',printf('%s',tool_input -> '$.attempt_context'))"),
+            ("connection", "content=json_set(content,'$.compact.connection_generation','other-connection')"),
+            ("thread", "content=json_set(content,'$.compact.thread_id','other-thread')"),
+            ("missing-thread", "content=json_remove(content,'$.compact.thread_id')"),
+            ("turn", "content=json_set(content,'$.compact.turn_id','other-turn')"),
+            ("no-items", "content=json_set(content,'$.compact.item_ids',json('[]'))"),
+            ("empty-item-id", "content=json_set(content,'$.compact.item_ids',json('[\"\"]'))"),
+            ("unknown-completed-effect",
+             "content=json_set(content,'$.compact.effect','unknown','$.compact.command_completed',json('true'))"),
+            ("command-source",
+             "content=json_set(content,'$.compact.command_completed',json('true'),'$.compact.command_source','invented')"),
+        ):
+            reader.execute("SAVEPOINT corrupt_compact")
+            try:
+                updated = reader.execute(
+                    f"UPDATE messages SET {assignment} WHERE session_id=? AND terminal_request_id=?",
+                    (session.id, receipt.request_id),
+                )
+                assert updated.rowcount == 1
+                with pytest.raises(RuntimeError, match="invalid current compact result"):
+                    verify_main(reader)
+            except (AssertionError, pytest.fail.Exception) as error:
+                error.add_note(name)
+                raise
+            finally:
+                reader.execute("ROLLBACK TO corrupt_compact")
+                reader.execute("RELEASE corrupt_compact")
+        assert verify_main(reader) == CURRENT_VERSION
 
 
 @pytest.mark.parametrize("depth", [1, 2])

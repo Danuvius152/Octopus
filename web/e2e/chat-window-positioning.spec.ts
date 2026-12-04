@@ -1,4 +1,4 @@
-import { expect, test } from "./test";
+import { expect, browserTest as test } from "./test";
 import { capturePaint } from "./paint-capture";
 import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";

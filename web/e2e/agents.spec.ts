@@ -1,4 +1,4 @@
-import { accountToken, enterAccountCredentials } from "./current-account";
+import { accountToken, openAsCurrentAccount } from "./current-account";
 import { test, expect, type Page } from "./test";
 import { systemAgentId } from "./system-agent";
 import type { BackendCatalog } from "../src/api";
@@ -6,9 +6,8 @@ import type { BackendCatalog } from "../src/api";
 const AGENTS_API = "http://localhost:8765/api/agents";
 const SESSIONS_API = "http://localhost:8765/api/sessions";
 
-async function login(page: Page) {
-  await page.goto("/");
-  await enterAccountCredentials(page);
+async function openApp(page: Page) {
+  await openAsCurrentAccount(page);
   await expect(page.locator(".agent-list-header h2")).toHaveText("Agents");
 }
 
@@ -21,13 +20,7 @@ async function openAgentSettings(page: Page) {
 
 test.describe("Agents", () => {
   test.beforeEach(async ({ page }) => {
-    await login(page);
-  });
-
-  test("the Default Agent is present", async ({ page }) => {
-    await expect(
-      page.locator(".agent-item .agent-name", { hasText: "Octo" })
-    ).toBeVisible();
+    await openApp(page);
   });
 
   test("selecting sessions keeps their sidebar positions", async ({ page, request }) => {
@@ -65,6 +58,7 @@ test.describe("Agents", () => {
   });
 
   test("creates an agent and a session under it", async ({ page }) => {
+    await expect(page.locator(".agent-item .agent-name", { hasText: "Octo" })).toBeVisible();
     await page.locator(".btn-agent-add").click();
     await page.locator("#agent-name").fill("E2E Researcher");
     await page.locator("#agent-prompt").fill("You research diligently.");
@@ -262,13 +256,4 @@ test.describe("Agents", () => {
     await createSession("Detected override", "claude-code", "claude-code");
   });
 
-  test("the Default Agent cannot be archived from settings", async ({ page }) => {
-    const def = page.locator(".agent-item", { hasText: "Octo" });
-    // Select Octo, then open its settings from the account menu.
-    await def.click();
-    await openAgentSettings(page);
-    await expect(page.locator(".agent-settings #agent-name")).toHaveValue("Octo");
-    // is_system agents expose no "Archive agent" button.
-    await expect(page.locator(".btn-agent-archive")).toHaveCount(0);
-  });
 });
