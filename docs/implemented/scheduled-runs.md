@@ -20,19 +20,59 @@ helper partials do not replace the root outcome. Failed notification leaves the
 committed outcome intact. Stop pauses dispatch and keeps the conversation visible
 under the archive policy.
 
-### Time fields and contract discrepancy
+### Fire snapshots
 
-| Mode | Current write boundary | Stored value |
-| --- | --- | --- |
-| Origin session | `start_message` returns an accepted receipt, without waiting for completion | `last_run_at=now`, captured at fire entry; `last_run_session_id` is the origin |
-| Temporary session | Save the session ID before submission; update time only after `_completion_recorded` confirms committed completion and execution retirement | The same fire-entry `now`, not the later completion time |
+The active snapshot contains the accepted fire, original request, destination
+conversation and trigger time. The last completed snapshot contains its own
+fire, trigger time, completion time, conversation and outcome. A new fire
+leaves the previous completion visible while it waits in the queue or runs.
 
-The completion-time and single-outstanding-fire requirements are not jointly
-implemented by these branches. The meaning of `last_run_at` and
-the scope of overlap prevention require a product decision. The behavior above
-is an implementation observation, not approval of a weaker guarantee. Consumers
-should use the original request completion and execution evidence to determine
-completion, rather than inferring it from this timestamp.
+The Runner records completion after it can verify the original request's
+committed result and driver retirement. The completed time comes from that
+request's saved terminal. One SQLite write clears the matching
+`(schedule_id, active_fire_id, active_request_id)` and publishes the pair. A
+later request in the same conversation can continue independently. A healthy
+writer refusal retries settlement under the same identity.
+
+The v17 periodic writer could leave a trigger time and a conversation link
+from different fires. Their legacy records display the saved time and an
+unverified conversation link separately with the outcome unknown. Later
+triggers use the ordinary admission path and replace the legacy history on a
+proven completion. Earlier inputs remain available under their own identities.
+
+### Reconciliation and conversation deletion
+
+After a lost admission acknowledgment, the Runner looks up the original
+delivery, waits for any Owner command that can still admit it, and checks the
+delivery again. An empty read during that window leaves the original command
+responsible for its admission. Admission writes the slot, input and any new
+temporary target atomically. An offer that never committed leaves all three
+absent. Storage failure stops admission and reconciliation through the shared
+[service health boundary](current-storage-format.md#事务与失信边界).
+
+At startup the Runner checks saved active fires even on paused definitions.
+A reconstructed receipt can read a committed result. Driver retirement comes
+from the original observation, the lifecycle operation that joined the current
+writer, or the verified startup boundary covering the input's earlier
+generation. The Runner revisits unresolved slots under the same identity.
+Pending and running inputs keep the slot. A retired, settled `unknown` input
+releases the slot and publishes an unconfirmed fire alongside the last proven
+completion. A later proven completion replaces that display. The original
+input retains its unknown result and has no automatic replay.
+
+An original `withdrawn` input with proof that it was never sent publishes a
+withdrawal, including when preparation recorded a terminal. The completion
+snapshot keeps the original withdrawal reason and the `withdrawn_at` evidence
+written with that input's withdrawal. It can release the schedule's slot as
+soon as withdrawal and unsent input are proven. Preparation or process cleanup
+still belongs to the original session. Hiding the input can change `updated_at`.
+When there is no withdrawal timestamp, the completion time is unknown. Ordinary archive,
+automatic archive and Agent archive hand off settlement before releasing the
+original session's observations. Hard deletion settles every matching schedule
+after closing the original session's writes. Each committed handoff registers
+its own account-scoped refresh. The shared SQLite deletion checks for remaining
+active references before cascading to the inputs and messages. A deletion with
+an unresolved reference leaves the original records available for a later retry.
 
 ### Definition controls and shutdown
 
@@ -103,47 +143,40 @@ trigger parameters. Each date arm has a distinct APScheduler job ID. Periodic
 registrations share the job ID across edits to preserve the executor's instance
 limit. A callback checks the current registration, enabled definition and
 trigger parameters before capturing the target, prompt and knowledge contract.
-After a periodic fire is captured, it can finish with those values across later
-edits, pauses and deletion. A pause removes future triggers and retains the
-definition. Deletion removes both.
-
-Reading the snapshot is not durable input admission. In particular, a one-shot's
-target/input admission transaction still compares its captured definition with
-the current row before consuming it. An edit, pause or deletion before that
-transaction can refuse admission. Once accepted, its original input, completion
-and resource retirement have their own identities. The
-[one-shot recovery boundary](#overlap-checks-and-one-shot-admission) remains
-in force; periodic history is not backfilled by calendar corrections.
+The Owner checks the captured definition and destination in the admission
+transaction. Its commit guard checks that the registration and destination
+still admit the original fire. After admission, the original input keeps its
+captured prompt and knowledge permissions through definition changes, pause
+and deletion. Pause keeps the definition and suspends future triggers.
+Deletion removes the definition and future triggers.
 
 <a id="2-a-schedule-never-has-two-runs-outstanding"></a>
 ## Overlap checks and one-shot admission
 
-For periodic schedules, [Runner](../../server/scheduler.py) checks each mode
-separately. Temporary mode checks the previous session's status, pending queue,
-request and execution. Origin mode checks only the pending queue: an active
-fire with an empty queue does not block the next fire. A pending human input
-also makes that check true; it does not identify which input is a prior fire.
-These checks cannot establish a universal single-outstanding-fire guarantee.
-A skipped periodic tick retains the ordinary cadence.
+Each schedule has one active slot across both destination modes and recurrence
+types. A scheduled input can queue behind unrelated work. A skipped periodic
+tick retains its ordinary cadence. The active slot, original input and any
+new temporary conversation commit together before dispatch. The durable
+delivery identifies duplicate admissions across conversation destinations.
+The Owner that creates a temporary target observes its original execution
+and owns automatic archive.
 
-One-time schedules queue behind a human backlog. SQLite obtains write ownership
-and compares the enabled date definition, original `run_at`, target Agent,
-origin, name, recurrence label, prompt and knowledge context with the values used
-to prepare the input. It checks the original time against aware UTC. Stored
-timestamps without an offset use UTC. Any temporary session, the complete input
-and the deletion of the schedule commit together. The transaction checks the
-original Runner registration before committing. A committed definition write
-revokes the old date registration before trigger reconciliation starts. The
-Runner keeps the old job ID until removal is confirmed. Schedule reads omit the
-next run time while that revoked job awaits reconciliation. A pause followed by
-re-enabling cannot restore the old registration's admission authority. The
-command that creates the temporary target observes its original
-execution and owns automatic archive, even if the callback loses the response.
+For a one-shot, admission compares the original `run_at` with aware UTC.
+Stored timestamps without an offset use UTC. The input and temporary
+conversation, when needed, commit with consumption of the definition.
+A committed control write revokes the old registration before reconciliation.
+Schedule reads omit the next run time while revocation awaits reconciliation.
+When an existing periodic fire still holds the slot after an edit to once,
+the date callback rearms with the same `run_at` and delivery. It can consume
+the definition after the original slot clears.
 
 The durable source is `schedule:{id}:{run_at}`, using the original stored string.
 Its receipt can be observed even when the target or Agent configuration has
-changed. A new submission validates the selected Agent before admission. An
-overdue unadmitted date is registered on startup.
+changed, including after restart. A reconstructed receipt reports the saved
+result and whether the original writer's retirement was confirmed separately.
+A consumed definition stays deleted and its temporary session's archive belongs
+to the original Owner. A new submission validates the selected Agent before
+admission. An overdue unadmitted date is registered on startup.
 
 A healthy transient failure, invalid Agent configuration or an early wake after
 clock rollback leaves the definition enabled. After an unconfirmed response the
@@ -187,20 +220,36 @@ ordinary trigger. A model's successful final response is not proof of the
 requested external effect.
 
 <a id="4-last-run-opens-the-run"></a>
-## "Last run" opens the run
+## Run snapshots and conversation links
 
-`last_run_session_id` links the schedule row to its latest session. Temporary
-runs remain readable through that link after automatic archival; origin runs
-link to the continuing origin session. Permanently deleting an archived run
-leaves Last run pointing to the same ID until a later run updates it. The
-deleted session's detail request returns `404`. The schedule definition keeps
-its enabled or paused setting.
+The Schedules page shows active, completed and unconfirmed runs separately.
+Each snapshot opens its own conversation when the API confirms it is available.
+Temporary conversations remain readable after automatic archive. Scoped
+list-change notifications refresh open pages after admission, settlement or
+deletion of a linked conversation. A deleted conversation remains identified
+in its snapshot with the link marked unavailable.
+
+The owning account can cancel the displayed active fire from this page. The
+public endpoint `POST /api/schedules/{schedule_id}/active-fire/cancel` takes
+`fire_id` and `request_id` from that snapshot and requires an active account
+credential. Runtime MCP credentials retain their existing schedule access.
+The original SessionOwner rechecks the slot before withdrawing queued input or
+stopping the matching current execution. A queued withdrawal leaves the
+conversation's current work running and displays **Cancelled before starting**.
+This also applies when preparation started and the original input is proven
+unsent. Archiving or deleting the session preserves that lifecycle reason. A
+fire that reached the native writer uses its original outcome and driver
+retirement evidence. An outdated click returns HTTP 409 and the page reloads
+the schedule list. Cancelling a fire preserves future triggers.
 
 <a id="5-what-this-defers"></a>
 ## Current limits
 
-* **Per-fire history.** The schedule stores only its latest session pointer;
-  there is no dedicated per-fire history view.
+* **Per-fire history.** The management page retains one active fire, the last
+  proven completion and any later unconfirmed fire.
+* **Unconfirmed retirement.** An active fire with a missing retirement proof
+  continues to block later fires, including after a standalone restart that
+  cannot verify its old generation.
 * **Catch-up for recurring fires.** Recurring schedules wait for the next
   tick instead of replaying every tick missed during downtime. A backlog
   policy for recurring work remains a separate product choice; unaccepted

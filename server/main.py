@@ -73,6 +73,10 @@ from .service_health import ServiceHealth
 from .service_installation import InstallationOwner, read_service_profile
 from .session_manager import session_manager
 from .sessions.owner import SessionOwnerUnavailable
+from .storage_verification import (
+    verify_publication_recovery,
+    verify_publication_storage,
+)
 from .submission_models import InputAdmissionNotReady
 from .transport_logging import protect_request_logs
 from .tunnel import CloudflareTunnel
@@ -110,7 +114,9 @@ async def lifespan(app: FastAPI):
         from .wiki.registry import registry as wiki_registry
         wiki_registry.bind_health(service_health)
         try:
-            installation.confirm_publication_start()
+            publication = installation.confirm_publication_start()
+            if publication is not None:
+                await asyncio.to_thread(verify_publication_recovery, settings, publication)
             await db.inspect()
             await asyncio.to_thread(require_account_installation, settings)
             master_key()
@@ -220,6 +226,11 @@ async def lifespan(app: FastAPI):
                 logger.info("Cloudflare Tunnel active: %s", url)
 
         # Finish startup waits before checking cwd bindings and opening admission.
+        if publication is not None:
+            try:
+                await asyncio.to_thread(verify_publication_storage, settings)
+            except Exception as error:
+                service_health.fail(error)
         session_manager.admit_recovered_copies()
         service_health.open_admission()
         schedule_runner.start()

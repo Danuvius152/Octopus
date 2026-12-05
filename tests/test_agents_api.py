@@ -749,7 +749,7 @@ async def test_delete_joins_admitted_import_and_reopens_input_creation_and_sched
         assert await session_manager.source_receipt("schedule", schedule_delivery_id("date", run_at)) is not None
         assert await db.get_schedule_definition("date") is None
         await asyncio.wait_for(dispatch_schedule(runner, "periodic"), 3)
-        assert (await db.get_schedule_definition("periodic"))["last_run_at"] is not None
+        assert (await db.get_schedule_definition("periodic"))["last_completed_at"] is not None
         assert len(runs) == 3
     finally:
         release.set()

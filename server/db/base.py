@@ -23,6 +23,7 @@ from ..runtime_record_reads import (
     runtime_acp_command_delta,
     runtime_relation_keys,
     runtime_scope_overlap,
+    runtime_tool_update_valid,
 )
 from ..service_health import ServiceHealth
 from .projection import RecordProjection
@@ -289,6 +290,8 @@ class DatabaseBase:
 
     async def initialize(self, *, timeout: float = 15.0) -> None:
         """Own startup SQL under one deadline, before any public operation."""
+        from .sessions import prepare_message_insert
+
         self.health.require_healthy()
         if self._conn is not None or self._closed:
             raise RuntimeError("A Database can only be initialized once")
@@ -318,8 +321,11 @@ class DatabaseBase:
                     await tx._wait(self.conn.create_function("octopus_acp_command_delta", 8, runtime_acp_command_delta, deterministic=True))
                     await tx._wait(self.conn.create_function("octopus_runtime_scope_overlap", 2,
                                                             runtime_scope_overlap, deterministic=True))
+                    await tx._wait(self.conn.create_function("octopus_runtime_tool_update_valid", 2,
+                                                            runtime_tool_update_valid, deterministic=True))
                     await tx.execute("BEGIN IMMEDIATE")
                     await initialize_main_storage(tx)
+                    await prepare_message_insert(tx)
                     await tx.finish()
                     await tx._wait(self.conn.commit())
                     if tx.cancelled is not None:

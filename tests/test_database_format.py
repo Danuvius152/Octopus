@@ -13,6 +13,7 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
+from server.account_baseline import RetainedLegacyInstallation, require_account_database
 from server.config import settings
 from server.database import Database
 from server.db.schema import CURRENT_VERSION
@@ -112,6 +113,22 @@ async def test_current_format_is_prepared_once_and_reopen_preserves_owned_facts(
             assert reader.execute("SELECT * FROM sessions").fetchall() == original_rows
             assert reader.execute("SELECT * FROM messages").fetchall() == original_messages
             assert reader.execute("SELECT * FROM agents").fetchall() == original_agents
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE message_relation_integrity SET dirty=1",
+    "ALTER TABLE message_relation_integrity ADD COLUMN retained BLOB",
+])
+async def test_ownerless_database_refuses_changed_projection_metadata(tmp_path, change):
+    path = tmp_path / "main.db"
+    database = Database(str(path))
+    await database.initialize()
+    await database.close()
+    require_account_database(str(path))
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute(change)
+    with pytest.raises(RetainedLegacyInstallation):
+        require_account_database(str(path))
 
 
 async def test_message_history_keeps_unique_sequences_and_both_range_directions(tmp_path):

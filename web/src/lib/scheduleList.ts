@@ -144,14 +144,14 @@ export class ScheduleList {
     }
     return (response.status === 204 ? undefined : await response.json()) as T;
   }
-  private async write<T>(path: string, method: string, body?: unknown): Promise<T> {
+  private async write<T>(path: string, method: string, body?: unknown, { mergeCreated = false } = {}): Promise<T> {
     const scope = this.scope();
     if (!scope.token || this.closed) throw new ListWriteError("Sign in to change schedules", "refused");
     this.engaged = true; this.change++; this.state({ stale: true });
     const change = this.change;
     try {
       const value = await this.request<T>(path, scope.token, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      if (this.current(scope) && change === this.change && method === "POST") {
+      if (this.current(scope) && change === this.change && mergeCreated) {
         const row = value as Schedule;
         useSessionStore.setState((state) => ({ schedules: [...state.schedules.filter((item) => item.id !== row.id), row] }));
         this.change++;
@@ -166,7 +166,12 @@ export class ScheduleList {
   }
   createFromText(input: ScheduleFromTextInput): Promise<Schedule> {
     const { agent_id, ...body } = input;
-    return this.write(`/api/agents/${encodeURIComponent(agent_id)}/schedules/from_text`, "POST", body);
+    return this.write(`/api/agents/${encodeURIComponent(agent_id)}/schedules/from_text`, "POST", body, { mergeCreated: true });
+  }
+  async cancelActiveFire(id: string, fireId: string, requestId: string): Promise<void> {
+    await this.write<void>(`/api/schedules/${encodeURIComponent(id)}/active-fire/cancel`, "POST", {
+      fire_id: fireId, request_id: requestId,
+    });
   }
   async setEnabled(id: string, enabled: boolean): Promise<void> { await this.write(`/api/schedules/${encodeURIComponent(id)}`, "PATCH", { enabled }); }
   async setWikiMode(id: string, wiki_mode: string): Promise<void> { await this.write(`/api/schedules/${encodeURIComponent(id)}`, "PATCH", { wiki_mode }); }

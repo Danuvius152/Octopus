@@ -451,6 +451,25 @@ async def account_package(tmp_path, monkeypatch):
         stored.execute("""INSERT INTO backend_credentials
             (user_id,id,backend,label,auth_type,created_at,token_expires_at)
             VALUES(?,'source-oauth','codex','OAuth','oauth','time','later')""", (owner["id"],))
+        stored.execute(
+            "INSERT INTO sessions(id,name,working_dir,created_at,user_id,agent_id) VALUES(?,?,?,?,?,?)",
+            ("source-history", "Retained history", str(home), "time", owner["id"], agent["id"]),
+        )
+        stored.execute("""
+            INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata)
+            VALUES('source-history',1,'assistant','text','"Original reply"',
+                   '{"request_id":"source-request","attempt_id":"source-attempt"}')
+        """)
+        assert stored.execute("SELECT 1 FROM message_runtime_relations LIMIT 1").fetchone()
+        stored.execute("UPDATE sessions SET backend='antigravity-cli' WHERE id='source-history'")
+        command = {"request_id": "source-request", "attempt_id": "source-attempt", "tool_call_id": "call",
+                   "record": {"version": 1, "source": {"kind": "acp", "session_id": "native", "root_session_id": "native",
+                                                     "input_group_id": "group", "connection_generation": "connection"}}}
+        stored.execute("""
+            INSERT INTO messages(session_id,seq,role,type,tool_name,runtime_metadata)
+            VALUES('source-history',2,'assistant','tool_use','run_command',?)
+        """, (json.dumps(command),))
+        assert stored.execute("SELECT 1 FROM message_relation_command_events LIMIT 1").fetchone()
     archive = tmp_path / "account.zip"
     export_account(config, owner["id"], archive, home=home)
     return archive, Path(config.db_path).relative_to(home), owner["id"], agent["id"]
@@ -463,6 +482,8 @@ def test_account_import_publishes_new_context_and_reconnect_state(tmp_path, acco
         assert database.execute("SELECT id, context_settings_revision FROM agents").fetchall() == [(agent, 0)]
         assert database.execute("""SELECT status, needs_reconnect, token_expires_at, last_refresh_error_code
             FROM backend_credentials WHERE id='source-oauth'""").fetchall() == [("needs_reconnect", 1, None, None)]
+        assert database.execute("SELECT 1 FROM message_runtime_relations LIMIT 1").fetchone() is None
+        assert database.execute("SELECT 1 FROM message_relation_command_events LIMIT 1").fetchone() is None
 
 
 @pytest.mark.parametrize(("damage", "diagnostic"), [

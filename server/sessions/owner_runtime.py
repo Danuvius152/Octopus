@@ -30,7 +30,12 @@ from ..config import settings
 from ..context_models import ContextBinding, context_binding, context_target
 from ..credential_bindings import CredentialBindingError
 from ..db.base import DatabaseBusy
-from ..db.schedules import OneShotFire
+from ..db.schedules import (
+    ScheduleAdmission,
+    ScheduleAdmissionInterrupted,
+    ScheduleCancellationBusy,
+    ScheduleFire,
+)
 from ..db.sessions import TicketHandoffActivationClosed
 from ..db.transaction import Transaction
 from ..diagnostics import diagnostic_text, exception_diagnostic, safe_diagnostic
@@ -153,7 +158,7 @@ class Submit:
     client_id: str | None = None
     attachments: tuple[dict[str, Any], ...] = ()
     recovery_of: str | None = None
-    schedule: OneShotFire | None = None
+    schedule: ScheduleAdmission | None = None
     handoff: tuple[McpScope, HandoffPointers] | None = None
     return_parent: AdmittedRequest | None = None
     expected_backend: str | None = None
@@ -206,6 +211,7 @@ class CancelRequest:
     request_id: str
     cause: Literal["user", "shutdown"] = "user"
     pending_only: bool = False
+    schedule_fire: ScheduleFire | None = None
 
 
 @dataclass(frozen=True)
@@ -490,6 +496,7 @@ class Execution:
     input_history: asyncio.Task[tuple[str | None, bool, str | None]] | None = None
     input_history_dirty: bool = False
     completion_reason: Literal["expired", "handoff_authorization_changed"] | None = None
+    schedule_stop_reason: str | None = None
 
     def note_inline_dispatch(self, request_id: str, state: Literal["pending", "accepted", "rejected", "unknown"]) -> None:
         previous = self.inline_dispatch_states.get(request_id)
@@ -604,7 +611,7 @@ class OwnerRuntime:
         """Capture the validated target and revoke its authority at admission."""
         session, execution = self.owner.session, self.current
         if not (isinstance(command, Interrupt)
-                or isinstance(command, CancelRequest) and not command.pending_only
+                or isinstance(command, CancelRequest) and not command.pending_only and command.schedule_fire is None
                 and execution is not None and command.request_id == execution.request.request_id
                 or isinstance(command, CorrelatedControl)
                 and current_interrupt(self.owner.manager, session, command.data, command.user_id)):
@@ -786,6 +793,8 @@ class OwnerRuntime:
                     await self.complete(queued_input, reason="expired")
             return interrupted
         if isinstance(command, CancelRequest):
+            if command.schedule_fire is not None:
+                return await self._cancel_schedule_fire(command.schedule_fire)
             removed = [item for item in (*session._pending_queue, *session._steer_queue)
                        if item.request_id == command.request_id and (not command.pending_only or item.operation == "compact")]
             if command.pending_only and not removed:
@@ -858,7 +867,7 @@ class OwnerRuntime:
                 await self.complete(request, reason=reason)
             if reason != "archived":
                 session._dispatch_paused = isinstance(command, CloseExecution)
-            await self._interrupt("shutdown" if reason == "shutdown" else "user")
+            await self._interrupt("shutdown" if reason == "shutdown" else "user", withdrawal_reason=reason)
             await self.owner.questions.handle(CloseSessionQuestions(reason, tuple(session._questions.values())))
             if isinstance(command, Reset):
                 await manager._reset_context_owned(session)
@@ -1179,6 +1188,10 @@ class OwnerRuntime:
         )
         existing = await database.get_client_submission(session.id, client_id)
         if existing is not None:
+            if command.schedule is not None and not command.schedule.matches_input(existing):
+                from ..submission_models import SubmissionConflict
+
+                raise SubmissionConflict("This submission identity belongs to another input")
             if request.source == "handoff" and (existing["payload"] or {}).get("source") != "handoff":
                 raise ValueError("This identifier belongs to a different input")
             return self._existing_input(existing, digest, pointers)
@@ -1475,6 +1488,8 @@ class OwnerRuntime:
                 reason_code=reason_code,
                 require_live=require_live,
             )
+        except ScheduleAdmissionInterrupted as error:
+            raise asyncio.CancelledError from error
         except asyncio.CancelledError:
             # A durable COMMIT can finish before cancellation returns to us.
             # Failure takeover verifies this exact input before projecting it.
@@ -1525,17 +1540,26 @@ class OwnerRuntime:
                     completion = await receipt.wait()
                     assert receipt.execution is not None
                     await receipt.execution.wait_driver()
-                    if completion.state != "completed" or completion.recording_state != "committed":
+                    if (not receipt.execution.schedule_withdrawal_confirmed
+                            and (completion.state != "completed" or completion.recording_state != "committed")):
                         logger.error("Schedule completion is %s, recording is %s (session=%s request=%s)",
                                      completion.state, completion.recording_state, session.id, completion.request_id)
                 finally:
                     try:
-                        await manager.auto_archive_scheduled_session(session.id, expected_session=session)
+                        while True:
+                            revision = session._dispatch_revision
+                            if await manager.auto_archive_scheduled_session(session.id, expected_session=session):
+                                break
+                            # Idle delivery may have deferred to this task
+                            # while the archive decision was in flight.
+                            if (session._dispatch_revision == revision or self.current is not None
+                                    or session._dispatch_paused or session._pending_queue):
+                                break
                     finally:
-                        session._one_shot_owns_retirement = False
+                        session._schedule_owns_retirement = False
 
-            retirement = asyncio.create_task(retire_target(), name=f"one-shot-retirement-{session.id}")
-            session._one_shot_owns_retirement = True
+            retirement = asyncio.create_task(retire_target(), name=f"schedule-retirement-{session.id}")
+            session._schedule_owns_retirement = True
             manager._own_task(retirement)
             return TemporaryScheduleReceipt(disposition=receipt.disposition, request_id=receipt.request_id,
                                             _completion=receipt._completion, execution=receipt.execution,
@@ -1726,11 +1750,10 @@ class OwnerRuntime:
                     current=settlement.native_responses.get(settlement.attempt_id or "", []))
                 stored.tool_input = {**(stored.tool_input or {}), "native_response_evidence": evidence.model_dump()}
                 settlement.event["tool_input"] = stored.tool_input
-            settlement.seq = session._next_message_seq
-            session._next_message_seq += 1
-            self.owner.manager._tag_persisted(settlement.event, settlement.seq, stored)
         database = self.owner.manager.db
         assert database is not None
+        settlement.seq = session._next_message_seq
+        session._next_message_seq += 1
         try:
             commit = await database.record_terminal(
                 request_id=settlement.request_id, session_id=session.id,
@@ -1739,11 +1762,22 @@ class OwnerRuntime:
                 session_id_ref=stored.session_id, cost=stored.cost,
                 created_at=stored.created_at,
                 restore_unsent_handoff=execution.request.source == "handoff",
+                schedule_stop_reason=execution.schedule_stop_reason,
                 attempt_id=settlement.attempt_id, execution_generation=self.owner.manager._dispatch_generation,
                 answer_promotions=settlement.answer_promotions or None,
                 **({"runtime_metadata": stored.runtime_metadata.model_dump()} if stored.runtime_metadata is not None else {}),
                 **({"tool_input": stored.tool_input} if stored.tool_input is not None else {}),
             )
+        except DatabaseBusy:
+            if execution.schedule_stop_reason is None:
+                raise
+            # No SQL ran. Release the reservation before processing subsequent
+            # commands, and reserve the current sequence when retrying.
+            session._next_message_seq = settlement.seq
+            # Stop already sealed the original writer. Retry its selected record after contention.
+            database.health.require_healthy()
+            self.owner.wake()
+            return settlement.event
         except ValueError as error:
             if str(error) != "terminal record conflict":
                 raise
@@ -1757,6 +1791,7 @@ class OwnerRuntime:
             return event
         # Original commit acknowledgement precedes projection and publication.
         settlement.recording_state = "committed"
+        self.owner.manager._tag_persisted(settlement.event, settlement.seq, stored)
         if commit.restored_history is not None:
             self._restore_handoff_history(execution, commit.restored_history)
         if commit.ticket_batch_id is not None:
@@ -1767,6 +1802,8 @@ class OwnerRuntime:
             settlement.event["answer_promotions"] = list(commit.answer_promotions)
         if settlement.outcome is not None and isinstance(commit.content, dict) and "ticket_supplement" in commit.content:
             settlement.outcome.ticket_supplement = commit.content["ticket_supplement"]
+        if commit.schedule_withdrawn:
+            self._confirm_schedule_withdrawal(execution.request.request_id)
         session.restore_message_state(*await database.message_sequence_state(session.id))
         self._queue_publication(execution, deepcopy(settlement.event))
         self.owner.wake()
@@ -1779,12 +1816,80 @@ class OwnerRuntime:
             self.context_changed()
         execution.input_changed.set()
 
+    async def _cancel_schedule_fire(self, fire: ScheduleFire) -> tuple[bool, asyncio.Future[None] | None]:
+        session, manager = self.owner.session, self.owner.manager
+        database = manager.input_database()
+        original = None
+        try:
+            row = await database.get_schedule_definition(fire.schedule_id, user_id=session.user_id)
+            if row is None or row["active_session_id"] != session.id or ScheduleFire.from_active(row) != fire:
+                return False, None
+            identity = (fire.request_id, "schedule", fire.delivery_id)
+            for pending in session._pending_queue:
+                if (pending.request_id, pending.source, pending.delivery_id) == identity:
+                    await self.complete(pending, reason="cancelled_before_start")
+                    return True, None
+            original = self.current
+            if (original is None or original.interrupted or original.settlement.outcome is not None
+                    or (original.request.request_id, original.request.source, original.request.delivery_id) != identity):
+                return False, None
+            # The Owner has verified this slot before sealing its writer.
+            observation = session._request_observations.get(fire.request_id)
+            await self._interrupt("user", withdrawal_reason="cancelled_before_start", retry_withdrawal=False)
+        except DatabaseBusy as error:
+            if original is not None and original.interrupted:
+                raise
+            database.health.require_healthy()
+            raise ScheduleCancellationBusy("Storage is busy. Try cancelling the fire again.") from error
+
+        withdrawn = observation is not None and observation.schedule_withdrawal_confirmed
+        return True, None if withdrawn else original.retired
+
+    async def _withdraw_schedule_execution(self, execution: Execution, reason: str) -> bool:
+        session, manager, request = self.owner.session, self.owner.manager, execution.request
+        attempt = execution.attempt
+        if attempt is not None and attempt.backend.profile.native_input_transport is None:
+            return False
+        withdrawn = await manager.input_database().withdraw_unsent_schedule_input(
+            session.id, request.request_id, reason=reason, before_first_attempt=attempt is None,
+        )
+        if withdrawn:
+            # The committed guard rules out both an existing and a later send reservation.
+            request.started = False
+            self._confirm_schedule_withdrawal(request.request_id)
+            self._finish_observation(request.request_id, execution)
+            manager._finish_receipt(session, self.completion(request, reason=reason, execution=execution))
+        return withdrawn
+
     async def _interrupt(
         self, cause: Literal["user", "shutdown"], *, retain_unstarted: bool = False,
         code: str | None = None, message: str | None = None,
         batch_request_id: str | None = None, restored_handoff_history: str | None = None,
+        withdrawal_reason: str | None = None, retry_withdrawal: bool = True,
     ) -> bool:
         session, execution = self.owner.session, self.current
+        was_interrupted = execution is not None and execution.interrupted
+        schedule_withdrawn = False
+        if execution is not None and execution.request.source == "schedule" and not was_interrupted:
+            reason = withdrawal_reason or code or ("shutdown" if cause == "shutdown" else "withdrawn")
+            if execution.settlement.outcome is None and not retain_unstarted:
+                # Commit before changing execution state. Preparation still belongs to this Owner.
+                while True:
+                    try:
+                        schedule_withdrawn = await self._withdraw_schedule_execution(execution, reason)
+                        break
+                    except DatabaseBusy:
+                        if not retry_withdrawal:
+                            raise
+                        self.owner.manager.input_database().health.require_healthy()
+                        # The stop has been accepted. Seal the captured writer
+                        # while waiting to commit its original withdrawal decision.
+                        if execution.attempt is not None:
+                            self._seal_stop_host(execution.attempt.backend, cause)
+                        await asyncio.sleep(0.05)
+            if not schedule_withdrawn:
+                execution.schedule_stop_reason = reason
+
         session._steer_open = False
         if self.steer is not None:
             if self.steer.write is not None:
@@ -1793,7 +1898,6 @@ class OwnerRuntime:
             session._pending_queue.extend(session._steer_queue)
             session._pending_queue.sort(key=lambda request: request.order)
             session._steer_queue.clear()
-        was_interrupted = execution is not None and execution.interrupted
         if execution is not None and not was_interrupted:
             execution.interrupted = True
             self._set_idle_warning(None)
@@ -1839,8 +1943,10 @@ class OwnerRuntime:
                 defer_recording=bool(execution.attempt is not None
                                      and execution.attempt.backend.captures_retirement_output),
             )
-        else:
-            await self.complete(execution.request, reason="shutdown" if cause == "shutdown" else "withdrawn", execution=execution)
+        elif not schedule_withdrawn:
+            await self.complete(execution.request,
+                                reason="shutdown" if cause == "shutdown" else "withdrawn",
+                                execution=execution)
         if (execution.phase in {"start", "stream", "retry"}
                 and execution.operation is not None and not execution.operation.done()):
             execution.operation.cancel()
@@ -2252,6 +2358,10 @@ class OwnerRuntime:
             # Withdrawing an unstarted input has no driver/resource to join.
             observation._driver.set_result(None)
 
+    def _confirm_schedule_withdrawal(self, request_id: str) -> None:
+        if observation := self.owner.session._request_observations.get(request_id):
+            observation.confirm_schedule_withdrawal()
+
     async def complete(
         self, request: SessionRequest | PendingInput, *, settlement: _Settlement | None = None,
         reason: str | None = None, actual_request_id: str | None = None,
@@ -2285,6 +2395,8 @@ class OwnerRuntime:
                 storage_owner = steer.execution.request.request_id
             state = await self._persist_completion(completion, storage_owner, reason=reason or completion.state,
                                                    unsent_steer=unsent_steer)
+            if state == "withdrawn" and request.source == "schedule":
+                self._confirm_schedule_withdrawal(request.request_id)
             if (execution is not None and state in {"done", "withdrawn"}
                     and execution.inline_dispatch_states.get(request.request_id) in {"pending", "unknown"}):
                 execution.note_inline_dispatch(request.request_id, "accepted" if state == "done" else "rejected")
@@ -3749,8 +3861,10 @@ class OwnerRuntime:
         if not self._confirm_retired(execution):
             return
         if execution.request.started and execution.settlement.event is not None:
-            if execution.settlement.seq is None:
+            if execution.settlement.recording_state == "selected":
                 await self._record_terminal(execution)
+                if execution.settlement.recording_state == "selected":
+                    return
             execution.phase = "terminal"
             if execution.pending_publications:
                 return

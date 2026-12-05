@@ -153,7 +153,7 @@ async def test_definition_edit_does_not_change_a_fire_already_captured_by_its_ow
         changed = await api.patch(f"/api/schedules/{schedule_id}", headers=api.headers,
                                  json={"prompt": "Second definition", "wiki_mode": "auto"})
         assert changed.status_code == 200, changed.text
-        first_sid = (await manager.db.load_schedules())[0]["last_run_session_id"]
+        first_sid = (await manager.db.load_schedules())[0]["active_session_id"]
         (tmp_path / "release").touch()
         await first
         await dispatch_schedule(runner, schedule_id)
@@ -410,15 +410,14 @@ async def test_fire_reads_the_confirmed_definition_after_update_interruption(pla
     work_id = uuid.uuid4().hex
     receipt, headers = await live_caller(manager, parent, starts, work_id=work_id)
     scheduled = []
-    start_message = manager.start_message
+    start_fire = manager.start_schedule_fire
 
     async def capture_fire(*args, **kwargs):
-        accepted = await start_message(*args, **kwargs)
-        if kwargs.get("source") == "schedule":
-            scheduled.append(accepted)
-        return accepted
+        result = await start_fire(*args, **kwargs)
+        scheduled.append(result[1])
+        return result
 
-    monkeypatch.setattr(manager, "start_message", capture_fire)
+    monkeypatch.setattr(manager, "start_schedule_fire", capture_fire)
     written, release, snapshot = asyncio.Event(), asyncio.Event(), asyncio.Event()
     execute = manager.db.conn._execute
     capture_definition = runner._capture_fire
@@ -459,8 +458,12 @@ async def test_fire_reads_the_confirmed_definition_after_update_interruption(pla
                 await patch
         await receipt.wait()
         await asyncio.wait_for(fire, 5)
-        # In-session fire returns on admission. Shutdown can cancel that input
-        # before recording; wait for its original completion instead.
+        if abort == "cancel":
+            # The confirmed edit revoked the callback that waited on its
+            # write. The current registration owns the replacement input.
+            assert scheduled == []
+            await runner.reconcile(schedule_id)
+            await asyncio.wait_for(dispatch_schedule(runner, schedule_id), 5)
         assert len(scheduled) == 1 and scheduled[0].accepted
         completion = await asyncio.wait_for(scheduled[0].wait(), 5)
         assert completion.recording_state == "committed" and completion.outcome.status == "success"

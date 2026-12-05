@@ -8,12 +8,23 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .message_relations import retained_relation_metadata_probe
+
 if TYPE_CHECKING:
     from .config import Settings
 
 
 class RetainedLegacyInstallation(RuntimeError):
     """Preserve the retained installation for diagnosis by its original version."""
+
+
+def retained_account_data_probe(table: str) -> tuple[str, tuple[str, ...]]:
+    """Use the same ownerless-data rule at startup and first-account setup."""
+    relation_probe = retained_relation_metadata_probe(table)
+    if relation_probe is not None:
+        return relation_probe
+    quoted = table.replace('"', '""')
+    return f'SELECT 1 FROM "{quoted}" LIMIT 1', ()
 
 
 def persistent_database_file(db_path: str) -> Path | None:
@@ -63,8 +74,7 @@ def _require_account_database(db_path: str) -> bool:
             if "users" in tables and reader.execute("SELECT 1 FROM users LIMIT 1").fetchone():
                 return True
             for name in tables:
-                quoted = name.replace('"', '""')
-                if reader.execute(f'SELECT 1 FROM "{quoted}" LIMIT 1').fetchone():
+                if reader.execute(*retained_account_data_probe(name)).fetchone():
                     raise RetainedLegacyInstallation()
             return False
     except (OSError, sqlite3.DatabaseError) as error:

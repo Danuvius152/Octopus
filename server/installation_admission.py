@@ -26,11 +26,13 @@ class InstallationAdmission:
         state.installation_admission = self
         health = getattr(state, "service_health", None)
         control = scope.get("path") in {"/health", "/ready", "/api/installation/quiesce"}
-        if health is not None and health.state in {"stopping", "fatal"} and not control:
+        phase = health.state if health is not None else None
+        if phase in {"starting", "stopping", "fatal"} and not control:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1013})
             else:
-                await JSONResponse({"detail": "Installation is stopping"}, status_code=503)(scope, receive, send)
+                detail = "Installation is starting" if phase == "starting" else "Installation is stopping"
+                await JSONResponse({"detail": detail}, status_code=503)(scope, receive, send)
             return
         if scope["type"] == "http":
             passive = scope.get("method") == "GET" and scope.get("path", "").startswith("/mcp/")
@@ -48,7 +50,7 @@ class InstallationAdmission:
                 self.websocket -= 1
                 busy = False
             message = await receive()
-            if health is not None and health.state in {"stopping", "fatal"}:
+            if health is not None and health.state != "ready":
                 return {"type": "websocket.disconnect", "code": 1013}
             if message["type"] in {"websocket.connect", "websocket.receive"}:
                 busy = True

@@ -27,7 +27,7 @@
 
 模型编辑总是继承调用方的具体来源要求，不以 payload 是否含正文区分。fire 也在同一写入屏障内取得已提交的定义快照，随即释放屏障；已回滚的修改不会成为一次执行的依据，后续合法编辑也不回溯影响已接纳的 fire。
 
-旧结果没有合同或版本未知时，保留仍有当前职责的输出、报告和可见交付状态；不据正文补造 read/auto 请求。现有计划定义缺少合同会保留并停用，`invalid_reason=knowledge_contract_missing`；经认证的人类可在计划页面查看原消息，明确选择 Wiki 维护控制（API 的 `wiki_mode`：auto/read/maintain）重新授权，再另行恢复运行。模型不能靠改正文或省略字段恢复权限。周期 fire 保留已捕获的 prompt 与知识合同，计划后续编辑、暂停或删除不会撤销该次在途执行。一次性 fire 仍须在持久输入接纳事务中比较原定义；读取快照不等于输入已接纳，边界归[计划触发](scheduled-runs.md#captured-fire-definitions)。
+旧结果没有合同或版本未知时，保留仍有当前职责的输出、报告和可见交付状态；不据正文补造 read/auto 请求。现有计划定义缺少合同会保留并停用，`invalid_reason=knowledge_contract_missing`；经认证的人类可在计划页面查看原消息，明确选择 Wiki 维护控制（API 的 `wiki_mode`：auto/read/maintain）重新授权，再另行恢复运行。模型不能靠改正文或省略字段恢复权限。周期和一次性 fire 均在持久输入接纳事务中比较原定义。已接纳的原输入在计划编辑、暂停或删除后继续沿原提示与知识合同处理。见[计划触发](scheduled-runs.md#captured-fire-definitions)。
 
 新的 API、MCP 与界面控制只接受 `auto`、`read`、`maintain`；携带 `wiki_mode=off` 的新 POST 返回 422，在接管对话、任务或执行前拒绝。缺少或无法验证的计划合同保留并停用，不从正文或旧控制重建权限。
 

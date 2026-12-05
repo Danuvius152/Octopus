@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -31,6 +32,7 @@ from ..submission_models import (
     CodexNativeInputEvidence,
     InputRecoveryUnavailable,
     NativeInputEvidence,
+    SubmissionConflict,
     bound_execution_input,
     decode_native_input,
     native_input_allows_requeue,
@@ -40,10 +42,12 @@ from .applications import require_application_writable
 from .base import DatabaseBase
 from .delegation_evidence import record_delegation_admission
 from .schedules import (
-    OneShotFire,
+    SCHEDULE_DEFINITION_FIELDS,
+    ScheduleAdmission,
+    ScheduleAdmissionInterrupted,
     ScheduleChangedError,
+    ScheduleFireOutstanding,
     ScheduleOriginChanged,
-    schedule_delivery_id,
     stored_run_at,
 )
 from .transaction import Transaction
@@ -55,10 +59,11 @@ if TYPE_CHECKING:
 
 _COLUMNS = ("session_id", "client_id", "payload_sha256", "request_id", "receipt", "payload", "execution_state",
             "execution_owner", "execution_generation", "reason_code", "state_version", "created_at",
-            "updated_at", "recovery_of", "dismissed", "execution_boot", "process_group", "delivery_state", "native_inputs")
+            "updated_at", "recovery_of", "dismissed", "execution_boot", "process_group", "delivery_state", "native_inputs",
+            "withdrawn_at")
 
 _SELECT = (
-    f"SELECT {','.join('i.' + column for column in _COLUMNS)},successor.client_id,{FACT_COLUMNS},m.cost,owner.backend "
+    f"SELECT {','.join('i.' + column for column in _COLUMNS)},successor.client_id,{FACT_COLUMNS},m.cost,owner.backend,m.created_at "
     "FROM client_submissions i JOIN sessions owner ON owner.id=i.session_id LEFT JOIN messages m ON m.session_id=i.session_id "
     "AND m.type='result' AND m.terminal_request_id=COALESCE(i.execution_owner,i.request_id) "
     "AND (i.execution_owner IS NULL OR i.execution_owner=i.request_id OR i.delivery_state<>'none') "
@@ -67,10 +72,6 @@ _SELECT = (
 
 _SOURCE_INPUT = ("i.client_id=? AND json_extract(i.payload,'$.source')=? "
                  "AND json_extract(i.payload,'$.delivery_id')=?")
-_ONE_SHOT_FIELDS = ("agent_id", "name", "prompt", "recurrence_label",
-                    "run_at", "knowledge_context", "enabled")
-
-
 @dataclass(frozen=True)
 class TicketInstructionSettlement:
     supplement: TicketSupplementReceipt | None
@@ -195,8 +196,9 @@ def _check_native_input_update(previous: NativeInputEvidence, evidence: NativeIn
 def _submission(row) -> dict[str, Any]:
     boundary = len(_COLUMNS) + 1
     result = dict(zip((*_COLUMNS, "recovered_by"), row[:boundary], strict=True))
-    terminal = row[boundary:-1]
-    result["terminal"] = saved_terminal_outcome(terminal, row[-1]) if terminal[0] is not None else None
+    terminal = row[boundary:-2]
+    result["terminal"] = saved_terminal_outcome(terminal, row[-2]) if terminal[0] is not None else None
+    result["terminal_created_at"] = row[-1] if result["terminal"] is not None else None
     for key in ("payload", "receipt", "native_inputs"):
         result[key] = json.loads(result[key]) if result[key] is not None else None
     if result["payload"] is not None:
@@ -940,9 +942,10 @@ class ClientSubmissionsMixin(DatabaseBase):
                     state = "withdrawn"
             await tx.execute(
                 "UPDATE client_submissions SET native_inputs=?,delivery_state=?,execution_state=?,"
-                "reason_code=CASE WHEN ?='pending' THEN reason_code ELSE ? END,state_version=state_version+1,updated_at=? "
+                "reason_code=CASE WHEN ?='pending' OR (?='withdrawn' AND withdrawn_at IS NOT NULL) "
+                "THEN reason_code ELSE ? END,state_version=state_version+1,updated_at=? "
                 "WHERE session_id=? AND request_id=?",
-                (json.dumps([item.model_dump() for item in entries]), delivery, state, state,
+                (json.dumps([item.model_dump() for item in entries]), delivery, state, state, state,
                  "input_acceptance_unknown" if uncertain else None, datetime.now(UTC).isoformat(), session_id, request_id),
             )
 
@@ -1102,7 +1105,7 @@ class ClientSubmissionsMixin(DatabaseBase):
     async def admit_client_submission(self, session_id: str, client_id: str, payload_sha256: str,
                                       request_id: str, *, payload: dict, receipt: dict,
                                       recovery_of: str | None = None,
-                                      schedule: OneShotFire | None = None, new_session: dict | None = None,
+                                      schedule: ScheduleAdmission | None = None, new_session: dict | None = None,
                                       superseded_handoff: tuple[str, str] | None = None,
                                       reason_code: str | None = None,
                                       require_live: Callable[[], None] | None = None) -> tuple[bool, dict[str, Any]]:
@@ -1111,10 +1114,23 @@ class ClientSubmissionsMixin(DatabaseBase):
         The SessionOwner checks live admission before entering this transaction.
         No dispatch or source acknowledgment precedes its commit.
         """
-        async with self.transaction(write=True, before_commit=require_live) as tx:
+        owner_task = asyncio.current_task() if schedule is not None else None
+
+        def validate_commit() -> None:
+            if require_live is not None:
+                require_live()
+            if schedule is not None:
+                if owner_task is not None and owner_task.cancelling():
+                    raise ScheduleAdmissionInterrupted("Schedule admission was interrupted before commit")
+                schedule.validate_admission()
+
+        guard = validate_commit if schedule is not None or require_live is not None else None
+        async with self.transaction(write=True, before_commit=guard) as tx:
             now = datetime.now(UTC).isoformat()
             existing = await self._get_client_submission(tx, session_id, client_id)
             if existing is not None:
+                if schedule is not None and not schedule.matches_input(existing):
+                    raise SubmissionConflict("This submission identity belongs to another input")
                 return False, existing
             if payload.get("work_id") is not None and payload.get("source") == "delegation":
                 # Share the original round's durable seal, even if admission
@@ -1142,31 +1158,9 @@ class ClientSubmissionsMixin(DatabaseBase):
                                     await record_delegation_admission(tx, caller, session_id, payload["work_id"])
             await require_application_writable(tx, session_id)
             if schedule is not None:
-                # The fire consumes exactly the definition it authorized. No
-                # session or input can survive a missing or concurrently edited
-                # one-shot. Compare after acquiring SQLite write ownership.
-                definition = schedule.definition
-                run_at = definition.get("run_at")
-                if not definition["enabled"] or not run_at:
-                    raise ValueError("Only an enabled one-shot can be consumed at admission")
-                current = await tx.fetch_one(
-                    f"SELECT origin_session_id,{','.join(_ONE_SHOT_FIELDS)} FROM schedules WHERE id=?", (definition["id"],),
-                )
-                if current is None:
-                    raise ScheduleChangedError("Schedule disappeared before its fire was admitted")
-                current_origin, *current_definition = current
-                if tuple(current_definition) != tuple(definition.get(field) for field in _ONE_SHOT_FIELDS):
-                    raise ScheduleChangedError("Schedule changed before its fire was admitted")
-                if stored_run_at(run_at) > datetime.now(UTC):
-                    raise ScheduleChangedError("The original one-shot time is not due")
-                if current_origin != definition.get("origin_session_id"):
-                    raise ScheduleOriginChanged("The one-shot was rebound before its fire was admitted")
-                delivery_id = schedule_delivery_id(definition["id"], run_at)
-                if await tx.fetch_one(
-                    "SELECT 1 FROM client_submissions i WHERE " + _SOURCE_INPUT,
-                    (f"schedule:{delivery_id}", "schedule", delivery_id),
-                ) is not None:
-                    raise ScheduleChangedError("The original one-shot was already admitted")
+                if not schedule.matches_input({"request_id": request_id, "payload": payload}):
+                    raise SubmissionConflict("This input does not match the original schedule fire")
+                await self._prepare_schedule_admission(tx, session_id, client_id, schedule, new_session)
             if new_session is not None:
                 from .sessions import insert_session
 
@@ -1209,12 +1203,63 @@ class ClientSubmissionsMixin(DatabaseBase):
             if restored_handoff_history is not None:
                 row["restored_handoff_history"] = restored_handoff_history
             if schedule is not None:
-                await tx.execute("DELETE FROM schedules WHERE id=?", (schedule.definition["id"],))
-                # Use the last synchronous boundary before COMMIT so a newer
-                # registration or relationship phase can still refuse this fire.
-                await tx.finish()
-                schedule.validate_admission()
+                fire = schedule.fire
+                if schedule.definition["run_at"] is not None:
+                    await tx.execute("DELETE FROM schedules WHERE id=?", (fire.schedule_id,))
+                else:
+                    await tx.execute(
+                        "UPDATE schedules SET active_fire_id=?, active_request_id=?, active_session_id=?, active_fired_at=? "
+                        "WHERE id=?",
+                        (fire.fire_id, fire.request_id, session_id, fire.fired_at, fire.schedule_id),
+                    )
             return created, row
+
+    async def _prepare_schedule_admission(
+        self, tx: Transaction, session_id: str, client_id: str,
+        admission: ScheduleAdmission, new_session: dict | None,
+    ) -> None:
+        """Check the durable identities while holding the input's SQLite writer."""
+        definition, fire = admission.definition, admission.fire
+        if await tx.fetch_one(
+            "SELECT 1 FROM client_submissions i WHERE " + _SOURCE_INPUT,
+            (client_id, "schedule", fire.delivery_id),
+        ) is not None:
+            raise ScheduleChangedError("The original schedule fire was already admitted")
+        current = await tx.fetch_one(
+            f"SELECT {','.join(SCHEDULE_DEFINITION_FIELDS)},active_fire_id FROM schedules WHERE id=?",
+            (fire.schedule_id,),
+        )
+        if current is None:
+            raise ScheduleChangedError("Schedule disappeared before its fire was admitted")
+        snapshot = dict(zip((*SCHEDULE_DEFINITION_FIELDS, "active_fire_id"), current, strict=True))
+        origin_id = snapshot["origin_session_id"]
+        if origin_id != definition["origin_session_id"]:
+            raise ScheduleOriginChanged("The schedule was rebound before its fire was admitted")
+        if not snapshot["enabled"] or any(snapshot[field] != definition[field] for field in SCHEDULE_DEFINITION_FIELDS):
+            raise ScheduleChangedError("Schedule changed before its fire was admitted")
+        if snapshot["active_fire_id"] is not None:
+            raise ScheduleFireOutstanding("The previous schedule fire is still outstanding")
+        run_at = snapshot["run_at"]
+        if run_at is not None and stored_run_at(run_at) > datetime.now(UTC):
+            raise ScheduleChangedError("The original one-shot time is not due")
+
+        agent_id = snapshot["agent_id"]
+        agent = await tx.fetch_one("SELECT user_id,archived,deletion_pending,backend FROM agents WHERE id=?", (agent_id,))
+        if agent is None:
+            raise ScheduleChangedError("The schedule's Agent admission closed")
+        user_id, archived, deletion_pending, backend = agent
+        if archived or deletion_pending or not await owner_is_available(tx, user_id):
+            raise ScheduleChangedError("The schedule's Agent or account admission closed")
+        origin = await tx.fetch_one("SELECT agent_id,user_id,archived FROM sessions WHERE id=?", (origin_id,))
+        if origin is not None and origin[:2] != (agent_id, user_id):
+            raise ScheduleOriginChanged("The schedule origin changed ownership")
+        live_origin = origin is not None and not origin[2]
+        existing_target = new_session is None and live_origin and session_id == origin_id
+        temporary_target = (new_session is not None and not live_origin
+                            and (new_session["agent_id"], new_session["user_id"], new_session["backend"])
+                            == (agent_id, user_id, backend))
+        if not (existing_target or temporary_target):
+            raise ScheduleChangedError("The schedule's prepared destination is unavailable")
 
     async def claim_client_submission(self, session_id: str, request_id: str, owner: str, generation: str) -> bool:
         """Reserve the original input identity; this is not a runtime ACK."""
@@ -1300,6 +1345,8 @@ class ClientSubmissionsMixin(DatabaseBase):
                 "WHEN :state='done' THEN 'done' ELSE 'unknown' END ELSE :state END,"
                 "execution_owner=:owner,reason_code=CASE WHEN delivery_state='unknown' THEN reason_code "
                 f"WHEN {ACP_INLINE_STEER} AND delivery_state='none' THEN NULL ELSE :reason END,"
+                "withdrawn_at=CASE WHEN :state='withdrawn' AND delivery_state='none' "
+                "AND json_extract(payload,'$.source')='schedule' THEN :now ELSE withdrawn_at END,"
                 "payload=CASE WHEN json_extract(payload,'$.handoff_intent.state') IN ('pending_validation','validated') "
                 "THEN json_set(payload,'$.handoff_intent.state','withdrawn','$.handoff_intent.reason',:reason) ELSE payload END,"
                 "state_version=state_version+1,updated_at=:now WHERE session_id=:session AND request_id=:request "
@@ -1316,20 +1363,41 @@ class ClientSubmissionsMixin(DatabaseBase):
                 )
             return row[0] if row is not None else None
 
+    async def withdraw_unsent_schedule_input(
+        self, session_id: str, request_id: str, *, reason: str, before_first_attempt: bool,
+    ) -> bool:
+        """Close the original input before a native send reservation can win."""
+        async with self.transaction(write=True) as tx:
+            now = datetime.now(UTC).isoformat()
+            cursor = await tx.execute(
+                "UPDATE client_submissions SET execution_state='withdrawn',execution_owner=request_id,"
+                "reason_code=?,withdrawn_at=?,updated_at=?,state_version=state_version+1 "
+                "WHERE session_id=? AND request_id=? AND json_extract(payload,'$.source')='schedule' "
+                "AND execution_state IN ('pending','running') AND delivery_state='none' "
+                "AND (execution_owner IS NULL OR execution_owner=request_id) "
+                "AND (? OR json_array_length(native_inputs)>0) AND NOT EXISTS ("
+                "SELECT 1 FROM json_each(native_inputs) WHERE json_extract(value,'$.state') IS NOT 'not_sent')",
+                (reason, now, now, session_id, request_id, before_first_attempt),
+            )
+            return cursor.rowcount == 1
+
     async def withdraw_unsent_handoff(self, session_id: str, request_id: str, reason: str) -> str | None:
         async with self.transaction(write=True) as tx:
             return await _withdraw_unsent_handoff(tx, session_id, request_id, reason)
 
     async def recover_client_submissions(self) -> frozenset[str]:
-        """Classify inputs and return the pre-existing uncertain generations.
+        """Classify inputs and identify earlier generations needed for recovery.
 
         This snapshot is not retirement evidence. The startup caller needs
         verified installation ownership before treating its writers as gone.
         """
         async with self.transaction(write=True) as tx:
             generations = await tx.fetch_all(
-                "SELECT DISTINCT execution_generation FROM client_submissions WHERE payload IS NOT NULL "
-                "AND execution_state IN ('running','unknown') AND execution_generation IS NOT NULL",
+                "SELECT DISTINCT i.execution_generation FROM client_submissions i WHERE i.payload IS NOT NULL "
+                "AND i.execution_generation IS NOT NULL AND (i.execution_state IN ('running','unknown') OR ("
+                "i.client_id GLOB 'schedule:schedule:*' AND i.execution_owner=i.request_id "
+                "AND json_extract(i.payload,'$.source')='schedule' AND json_extract(i.receipt,'$.accepted')=1 "
+                "AND i.client_id='schedule:' || json_extract(i.payload,'$.delivery_id')))",
             )
             for session_id, request_id in await tx.fetch_all(
                 "SELECT session_id, request_id FROM client_submissions WHERE execution_state='running' "

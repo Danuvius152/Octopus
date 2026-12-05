@@ -1,7 +1,6 @@
 """Current startup preserves account keys, credentials and recovery relationships."""
 
 import sqlite3
-from contextlib import closing
 
 import aiosqlite
 import pytest
@@ -16,6 +15,7 @@ from server.routers import auth, credentials, sessions
 from server.sessions import SessionManager
 from server.users import UserManager
 from tests.accounts import create_account
+from tests.installation_settings import main_table_rows
 
 
 async def seed(path):
@@ -32,6 +32,7 @@ async def seed(path):
             await database.save_session(identity, "Original session " + identity, str(path.parent), "original-time",
                                         agent_id=agent["id"], user_id=owner["id"], backend="codex")
         await database.append_message("original", 7, "user", "text", "Original historical body 原文")
+        await database.append_message("original", 8, "assistant", "tool_use", tool_name="Read")
         for identity, predecessor in (("source", None), ("child", "source"), ("grandchild", "child"), ("unknown", None)):
             await database.admit_client_submission(
                 "original", identity, "original-digest-" + identity, "original-request-" + identity,
@@ -48,24 +49,15 @@ async def seed(path):
     return owner, bearer, key, ciphertext
 
 
-def facts(path):
-    """Include original rowids and every stored column from every user table."""
-    with closing(sqlite3.connect(path)) as reader:
-        result = {}
-        tables = reader.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'").fetchall()
-        for (table,) in tables:
-            result[table] = reader.execute(f'SELECT rowid,* FROM "{table}" ORDER BY rowid').fetchall()  # noqa: S608
-        return result
-
-
 async def test_current_startup_preserve_dek_rows_and_derived_http_relationships(tmp_path, monkeypatch):
     path = tmp_path / "owned.db"
     owner, bearer, key, ciphertext = await seed(path)
-    original = facts(path)
+    original = main_table_rows(path)
+    assert original["message_runtime_relations"]
     database = Database(str(path))
     await database.initialize()
     try:
-        assert facts(path) == original
+        assert main_table_rows(path) == original
         users = UserManager(database)
         assert await users.data_key_for(owner["id"]) == key
         stored = await database.get_credential("saved", owner["id"])
@@ -118,7 +110,7 @@ async def test_current_startup_preserve_dek_rows_and_derived_http_relationships(
                                  "VALUES('original','second-child','digest','second-request','source')")
     finally:
         await database.close()
-    original = facts(path)
+    original = main_table_rows(path)
     statements = []
     connect = aiosqlite.Connection._connect
 
@@ -132,7 +124,7 @@ async def test_current_startup_preserve_dek_rows_and_derived_http_relationships(
         reopened = Database(str(path))
         await reopened.initialize()
         await reopened.close()
-        assert facts(path) == original
+        assert main_table_rows(path) == original
     assert not [sql for sql in statements if sql.lstrip().upper().startswith(
         ("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE", "PRAGMA USER_VERSION="),
     )]

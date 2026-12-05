@@ -3,6 +3,8 @@
 import asyncio
 import copy
 import json
+import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -717,3 +719,166 @@ async def test_native_browser_pages_keep_work_matching_and_the_actual_forward_cu
     full = (await client.get(first["messages"][0]["detail_ref"])).json()
     assert full["content"] == body and full["runtime_metadata"]["native"]["thread_id"] == "child"
     assert (await client.get(base, params={"after_seq": 0, "view": "browser"})).status_code == 409
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be",
+                                      "utf-32", "utf-32-le", "utf-32-be"])
+async def test_versioned_native_details_keep_body_and_cursor_for_blob_metadata(export_runtime, encoding):
+    db, _, session, client, _, _ = export_runtime
+    await db.update_session_field(session.id, backend="antigravity-cli")
+    metadata = {"request_id": "请求🔎", "attempt_id": "attempt", "record": {
+        "version": 1, "source": {"kind": "acp", "session_id": "child", "root_session_id": "root"},
+        "work": {"card_id": "子任务🪶"},
+    }}
+    await db.append_message(session.id, 1, "system", "native_subagent", None, runtime_metadata=metadata)
+    await db.append_message(session.id, 2, "assistant", "text", "First", runtime_metadata=metadata)
+    await db.append_message(session.id, 3, "assistant", "text", "Later", runtime_metadata=metadata)
+    base = f"/api/sessions/{session.id}/native-details"
+    requests = ((1, {"limit": 1}), (1, {"after_seq": 2}), (2, {}))
+    expected = [await client.get(f"{base}/{seq}", params=params) for seq, params in requests]
+    assert all(response.status_code == 200 for response in expected)
+    assert [entry["content"] for entry in expected[0].json()["messages"]] == ["First"]
+    async with db.transaction(write=True) as tx:
+        await tx.execute("UPDATE messages SET runtime_metadata=? WHERE session_id=? AND seq=2",
+                         (json.dumps(metadata, ensure_ascii=False).encode(encoding), session.id))
+        assert await tx.fetch_all("SELECT relation,value FROM message_runtime_relations "
+                                  "WHERE session_id=? AND seq=2 AND relation IN ('card','unindexable')", (session.id,)) == [
+            ("card", "子任务🪶")]
+    for (seq, params), before in zip(requests, expected, strict=True):
+        after = await client.get(f"{base}/{seq}", params=params)
+        assert after.status_code == 200, after.text
+        assert after.json() == before.json()
+
+
+@pytest.mark.parametrize("encoding", [None, "utf-16-le"])
+async def test_browser_page_and_detail_work_is_independent_of_unrelated_history(
+    export_runtime, monkeypatch, record_testsuite_property, encoding,
+):
+    from server import runtime_record_reads
+    from server.db import native_details
+    from server.db.transaction import Transaction
+
+    db, _, session, client, _, _ = export_runtime
+    await db.update_session_field(session.id, backend="antigravity-cli")
+    scope = {"request_id": "request", "attempt_id": "attempt"}
+    root = {"kind": "acp", "session_id": "root", "root_session_id": "root"}
+    tool = {**scope, "tool_call_id": "focus", "record": {"version": 1, "source": root}}
+    await db.append_message(session.id, 1, "assistant", "tool_use", None, tool_name="ACP tool", runtime_metadata=tool)
+    await db.append_message(session.id, 2, "tool", "tool_patch", {"mode": "update", "name": "invoke_subagent"},
+                            runtime_metadata=tool)
+    await db.append_message(session.id, 3, "system", "native_subagent", None, runtime_metadata=scope,
+                            tool_input={"task_id": "focus", "card_id": "focus", "tool_call_id": "focus"})
+    child = {**scope, "record": {"version": 1, "source": {**root, "session_id": "child"},
+                                "work": {"card_id": "child-card"}}}
+    await db.append_message(session.id, 4, "system", "native_subagent", None, runtime_metadata=child)
+    await db.append_message(session.id, 5, "assistant", "text", "Selected child output", runtime_metadata=child)
+    legacy_source = {"root_thread_id": "root", "root_turn_id": "root-turn", "thread_id": "legacy-child", "turn_id": "child-turn"}
+    legacy = {**scope, "native": legacy_source}
+    await db.append_message(session.id, 6, "system", "native_subagent", None, runtime_metadata=legacy,
+                            tool_input={"task_id": "legacy-child", "card_id": "legacy-card", "status": "completed",
+                                        "native_thread_id": "legacy-child", "native_turn_id": "child-turn"})
+    await db.append_message(session.id, 7, "assistant", "text", "Selected legacy output", runtime_metadata=legacy)
+
+    metrics: dict[str, int | float] = {}
+    claims, strict_json, fetch_all = (runtime_record_reads.runtime_relation_keys,
+                                     runtime_record_reads._runtime_json, Transaction.fetch_all)
+    legacy_claims = native_details._legacy_claims
+
+    def counted_claims(*args):
+        metrics["metadata_parses"] += 1
+        return claims(*args)
+
+    def counted_strict(raw):
+        if raw is not None:
+            metrics["strict_json"] += 1
+        return strict_json(raw)
+
+    def counted_legacy(raw):
+        metrics["metadata_parses"] += 1
+        return legacy_claims(raw)
+
+    async def timed_fetch_all(tx, *args, **kwargs):
+        start = time.perf_counter()
+        rows = await fetch_all(tx, *args, **kwargs)
+        metrics["sql_ms"] += (time.perf_counter() - start) * 1_000
+        metrics["rows"] += len(rows)
+        return rows
+
+    def count_steps():
+        metrics["sqlite_steps"] += 100
+        return 0
+
+    await db.conn.create_function("octopus_runtime_relation_keys", 5, counted_claims, deterministic=True)
+    monkeypatch.setattr(runtime_record_reads, "_runtime_json", counted_strict)
+    monkeypatch.setattr(native_details, "_legacy_claims", counted_legacy)
+    monkeypatch.setattr(Transaction, "fetch_all", timed_fetch_all)
+    base = f"/api/sessions/{session.id}"
+    operations = {
+        "paging": f"{base}/messages?before_seq=4&limit=1&view=browser",
+        "message detail": f"{base}/messages/2?view=browser",
+        "native detail": f"{base}/native-details/4?view=browser&limit=1",
+        "legacy body detail": f"{base}/native-details/7?view=browser&limit=1",
+        "legacy card detail": f"{base}/native-details/6?view=browser&limit=1",
+    }
+    baseline = {}
+    previous = 0
+    for total in (0, 1_000, 10_000):
+        write_ms = 0.0
+        if total:
+            async with db.transaction(timeout=60) as tx:
+                start = time.perf_counter()
+                def extra_tool(seq):
+                    raw = json.dumps({**tool, "tool_call_id": f"unrelated-{seq}"})
+                    return session.id, seq + 10, raw.encode(encoding) if encoding else raw
+
+                await tx.execute_many(
+                    "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+                    "VALUES(?,?,'tool','tool_patch','{\"mode\":\"snapshot\",\"name\":\"Unrelated\"}',?)",
+                    (extra_tool(seq) for seq in range(previous, total)),
+                )
+                await tx.execute_many(
+                    "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+                    "VALUES(?,?,'assistant','text','\"Other thread\"',?)",
+                    ((session.id, seq + 20_000, json.dumps({**legacy, "native": {**legacy_source, "thread_id": f"other-{seq}"}}))
+                     for seq in range(previous, total)),
+                )
+                await tx.execute_many(
+                    "INSERT INTO messages(session_id,seq,role,type,tool_input,runtime_metadata) "
+                    "VALUES(?,?,'system','native_subagent',?,?)",
+                    ((session.id, seq + 40_000, json.dumps({"task_id": "legacy-child", "card_id": "legacy-card",
+                         "native_thread_id": "legacy-child", "native_turn_id": f"other-turn-{seq}"}),
+                      json.dumps({**legacy, "native": {**legacy_source, "root_turn_id": f"other-root-{seq}",
+                                                     "turn_id": f"other-turn-{seq}"}}))
+                     for seq in range(previous, total)),
+                )
+            write_ms = (time.perf_counter() - start) * 1_000
+        previous = total
+        for operation, url in operations.items():
+            metrics = dict(metadata_parses=0, strict_json=0, rows=0, sql_ms=0.0, sqlite_steps=0)
+            await db.conn.set_progress_handler(count_steps, 100)
+            tracemalloc.start()
+            try:
+                response = await client.get(url)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+                await db.conn.set_progress_handler(None, 0)
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            if operation == "paging":
+                assert payload["messages"][0]["acp_subagent_invocation"] is True
+            elif operation == "message detail":
+                assert payload["content"]["name"] == "invoke_subagent"
+            elif operation == "native detail":
+                assert payload["messages"][0]["content"] == "Selected child output"
+            else:
+                assert payload["messages"][0]["content"] == "Selected legacy output"
+            if not total:
+                baseline[operation] = metrics.copy()
+            else:
+                for key in ("metadata_parses", "strict_json", "rows"):
+                    assert metrics[key] == baseline[operation][key]
+                assert metrics["sqlite_steps"] <= baseline[operation]["sqlite_steps"] + 1_000
+            report = json.dumps({"operation": operation, "unrelated": total, "encoding": encoding, **metrics,
+                                 "write_lock_ms": round(write_ms, 3), "peak_python_bytes": peak}, sort_keys=True)
+            record_testsuite_property("history_lookup", report)

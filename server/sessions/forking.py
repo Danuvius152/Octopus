@@ -20,6 +20,7 @@ from ..attachments import get_path as get_attachment_path
 from ..credential_bindings import CredentialBindingError
 from ..db.applications import ApplicationDeleting
 from ..db.base import DatabaseBusy
+from ..db.sessions import DuplicateMessageSequences
 from ..fork_git import (
     GitRetirementCancelled,
     GitRetirementPending,
@@ -59,6 +60,13 @@ if TYPE_CHECKING:
     from ..database import Database
     from ..fork_git import GitResult, Worktree
     from .owner import SessionOwner
+
+
+def _duplicate_transcript_error() -> ForkError:
+    return ForkError(
+        "Transcript has duplicate sequences; export and review the original rows",
+        reason="duplicate_message_sequences", status_code=409,
+    )
 
 
 class ForkingMixin(SessionManagerBase):
@@ -118,10 +126,7 @@ class ForkingMixin(SessionManagerBase):
         ambiguous = ((await self.db.message_sequence_state(parent.id))[2] != 0
                      if self.db else parent._transcript_integrity != "ok")
         if ambiguous:
-            raise ForkError(
-                "Transcript has duplicate sequences; export and review the original rows",
-                reason="duplicate_message_sequences", status_code=409,
-            )
+            raise _duplicate_transcript_error()
 
     async def _recover_incomplete_forks(self) -> None:
         """Sweep forks left mid-saga by a crash (session-rewind.md §5.6.7).
@@ -375,6 +380,8 @@ class ForkingMixin(SessionManagerBase):
             return await self._run_agent_operation(parent.agent_id, rewind)
         except WorktreeChanged as exc:
             raise ForkError(str(exc), reason="fork_worktree_changed", status_code=409) from exc
+        except DuplicateMessageSequences as exc:
+            raise _duplicate_transcript_error() from exc
         except ValueError as exc:
             raise ForkError(str(exc), reason="agent_admission_closed", status_code=409) from exc
 
@@ -619,6 +626,8 @@ class ForkingMixin(SessionManagerBase):
             return await self._run_agent_operation(
                 parent.agent_id, lambda: self._duplicate_session(parent_id, label=label, user_id=user_id),
             )
+        except DuplicateMessageSequences as exc:
+            raise _duplicate_transcript_error() from exc
         except ValueError as exc:
             raise ForkError(str(exc), reason="agent_admission_closed", status_code=409) from exc
 

@@ -37,6 +37,7 @@ class SubmissionReceipt:
     _completion: asyncio.Future[RequestCompletion] = field(repr=False, compare=False)
     execution: RequestObservation | None = field(default=None, repr=False, compare=False)
     operation: OperationKind = "message"
+    previous_writer_retired: bool = field(default=False, kw_only=True)
 
     @classmethod
     def closed(cls, request_id: str, reason: Literal["shutdown", "withdrawn"]) -> SubmissionReceipt:
@@ -50,12 +51,29 @@ class SubmissionReceipt:
         return self.disposition in {"accepted", "duplicate", "steered"}
 
     @property
+    def driver_retirement_confirmed(self) -> bool:
+        """Report retirement evidence independently of the saved result."""
+        return self.previous_writer_retired or (
+            self.execution is not None and self.execution.request_id == self.request_id
+            and self.execution.driver_state == "proven"
+        )
+
+    @property
     def completion(self) -> RequestCompletion | None:
         """Read an already observed completion without waiting for execution."""
         return self._completion.result() if self._completion.done() else None
 
     async def wait(self) -> RequestCompletion:
         return await asyncio.shield(self._completion)
+
+    async def wait_for_schedule_withdrawal_or_completion(self) -> bool:
+        """Wake the settlement consumer on withdrawal even while the driver drains."""
+        withdrawal = self.execution._schedule_withdrawal if self.execution is not None else None
+        if withdrawal is None:
+            await self.wait()
+            return False
+        await asyncio.wait((withdrawal, self._completion), return_when=asyncio.FIRST_COMPLETED)
+        return withdrawal.done()
 
 
 @dataclass(frozen=True, kw_only=True)

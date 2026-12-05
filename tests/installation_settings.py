@@ -1,6 +1,9 @@
 """Shared temporary installation preparation; no resources at import time."""
 
 import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -33,3 +36,18 @@ def installation_settings(tmp_path):
     config_file = tmp_path / "settings.json"
     config_file.write_text(json.dumps(paths))
     return Settings(_env_file=None, **paths), config_file
+
+
+def main_table_rows(path: Path) -> dict[str, list[tuple]]:
+    """Capture each stored value, preserving row IDs where the table has them."""
+    with closing(sqlite3.connect(path)) as reader:
+        tables = reader.execute("SELECT name,wr FROM pragma_table_list "
+                                "WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*'")
+        snapshot = {}
+        for name, without_rowid in tables:
+            table = '"' + name.replace('"', '""') + '"'
+            if without_rowid:
+                snapshot[name] = sorted(reader.execute(f"SELECT * FROM {table}"), key=repr)  # noqa: S608
+            else:
+                snapshot[name] = reader.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid").fetchall()  # noqa: S608
+        return snapshot

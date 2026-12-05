@@ -24,6 +24,14 @@ from .harness.antigravity_output import (
     is_acp_subagent_invocation,
     query_has_competing_launch,
 )
+from .message_relations import (
+    ACP_ORIGIN_FIELDS,
+    CODEX_GENERATION_FIELDS,
+    RELATION_FALLBACK_BYTES,
+    UNINDEXABLE_MESSAGES,
+    scoped_relation_join,
+    unindexed_candidate_ctes,
+)
 from .models import (
     FinalAnswerRef,
     MessageContent,
@@ -53,6 +61,7 @@ from .runtime_records import (
     RuntimeAttemptContext,
     RuntimeRecord,
     RuntimeTerminalInput,
+    ToolPatchUpdate,
     ToolSourceKey,
     VersionedFinalAnswerRef,
     child_key,
@@ -76,20 +85,25 @@ class RuntimeRecordError(ValueError):
         super().__init__(code)
 
 
+class MessageRelationsUnconfirmed(RuntimeRecordError):
+    def __init__(self) -> None:
+        super().__init__("message_runtime_relations_unconfirmed")
+
+
 class RuntimeRecordReadBudgetExceeded(RuntimeRecordError):
     def __init__(self) -> None:
         super().__init__("runtime_record_read_budget_exceeded")
 
 
 FACT_COLUMNS = "m.seq,m.role,m.type,m.content,m.runtime_metadata,m.tool_input,m.terminal_request_id"
-_RELATION_KEYS = "SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)"
+_RELATION_KEYS = "SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')"
 # The iterative fallback checks every token. Account for its total input
 # independently of the normal decoder before starting any fallback scans.
-_RELATION_FALLBACK_BYTES = 1024 * 1024
 _DEEP_RELATION = "deep"
+_INVALID_RELATION = "invalid"
 
 
-def _relation_scopes(*, command_candidates: bool = False, resume_audit: bool = False) -> str:
+def _relation_scopes(*, indexed: bool = False, command_candidates: bool = False, resume_audit: bool = False) -> str:
     bounds = """
           AND m.seq<(SELECT max(association_seq) FROM windows)
           AND m.type IN ('tool_use','tool_patch','tool_result','tool_progress')
@@ -107,7 +121,11 @@ def _relation_scopes(*, command_candidates: bool = False, resume_audit: bool = F
             ) ELSE 1 END
         """
     project_acp = int(command_candidates or resume_audit)
-    decode = f"octopus_runtime_relation_keys(CAST(m.runtime_metadata AS BLOB),CAST(m.type AS BLOB),?,0,{project_acp})"
+    scopes = ":scopes" if indexed else "?"
+    origin = ("candidate_ids i CROSS JOIN messages m ON m.id=i.id" if indexed else "messages m")
+    condition = ("m.session_id=:session AND (:through_id IS NULL OR m.id<=:through_id)" if indexed
+                 else "m.session_id=? AND (? IS NULL OR m.id<=?) AND m.runtime_metadata IS NOT NULL")
+    decode = f"octopus_runtime_relation_keys(CAST(m.runtime_metadata AS BLOB),CAST(m.type AS BLOB),{scopes},0,{project_acp})"
     oversized_guard = ""
     fallback_claims = f"d.claims='{_DEEP_RELATION}'"
     if resume_audit:
@@ -118,17 +136,17 @@ def _relation_scopes(*, command_candidates: bool = False, resume_audit: bool = F
     decoded AS MATERIALIZED (
         SELECT m.id,m.type AS kind,
             {decode} AS claims
-        FROM messages m
-        WHERE m.session_id=? AND (? IS NULL OR m.id<=?) AND m.runtime_metadata IS NOT NULL {bounds}
+        FROM {origin}
+        WHERE {condition} {bounds}
     ),
     fallback_budget AS MATERIALIZED (
-        SELECT coalesce(sum(length(CAST(m.runtime_metadata AS BLOB))),0)<={_RELATION_FALLBACK_BYTES}
+        SELECT coalesce(sum(length(CAST(m.runtime_metadata AS BLOB))),0)<={RELATION_FALLBACK_BYTES}
                {oversized_guard} AS available
-        FROM decoded d JOIN messages m ON m.id=d.id WHERE {fallback_claims}
+        FROM decoded d CROSS JOIN messages m ON m.id=d.id WHERE {fallback_claims}
     ),
     headers AS MATERIALIZED (
         SELECT d.id,d.kind,CASE WHEN d.claims='{_DEEP_RELATION}' THEN (
-            SELECT octopus_runtime_relation_keys(CAST(m.runtime_metadata AS BLOB),CAST(d.kind AS BLOB),?,1,{project_acp})
+            SELECT octopus_runtime_relation_keys(CAST(m.runtime_metadata AS BLOB),CAST(d.kind AS BLOB),{scopes},1,{project_acp})
             FROM messages m WHERE m.id=d.id
         ) ELSE d.claims END AS claims
         FROM fallback_budget b CROSS JOIN decoded d
@@ -136,19 +154,39 @@ def _relation_scopes(*, command_candidates: bool = False, resume_audit: bool = F
     ),
     scoped AS MATERIALIZED (
         SELECT h.*,json_extract(s.value,'$[0]') AS request,json_extract(s.value,'$[1]') AS attempt
-        FROM headers h JOIN json_each(h.claims,'$.scopes') s
+        FROM headers h JOIN json_each(CASE WHEN h.claims!='{_INVALID_RELATION}' THEN h.claims END,'$.scopes') s
     )
 """
 
 
-_RELATION_SCOPES = _relation_scopes()
-# SQLite's lookup uses the exact field occurrence. Full validation still
-# uses the original payload whenever a row becomes part of the proof.
+_RELATION_SCOPES = _relation_scopes(indexed=True)
+
+
+def _unindexed_scopes(*, commands: bool = False) -> str:
+    """Use the bounded original-row parser before expanding any discovered links."""
+    rows = UNINDEXABLE_MESSAGES
+    if commands:
+        rows += " AND seq<(SELECT max(association_seq) FROM windows)"
+    return f"""
+        WITH {unindexed_candidate_ctes(rows)}, candidate_ids(id) AS (SELECT id FROM unindexed_candidates),
+        {_relation_scopes(indexed=True, command_candidates=commands)}
+        SELECT id,kind,claims,request,attempt FROM scoped
+        UNION ALL
+        SELECT NULL,NULL,NULL,NULL,NULL FROM fallback_budget,unindexed_budget
+        WHERE NOT fallback_budget.available OR NOT unindexed_budget.available
+        UNION ALL
+        SELECT NULL,'invalid',NULL,NULL,NULL
+        WHERE EXISTS (SELECT 1 FROM headers WHERE claims='{_INVALID_RELATION}')
+    """
+
+
+UNINDEXED_SCOPED_RELATIONS = _unindexed_scopes()
+
+# A recognized update does not create an opening. Validate updates from
+# matched calls in SQLite so their off-page bodies need not be returned.
 _PATCH_IS_UPDATE = """
-    CASE WHEN json_valid(m.content) AND instr(m.content,char(0))=0 THEN
-        (SELECT count(*)=1 AND min(j.type='text' AND j.value='update')
-         FROM json_each(m.content) j WHERE j.key='mode')
-        ELSE 0 END
+    EXISTS (SELECT 1 FROM message_runtime_relations r
+            WHERE r.message_id=m.id AND r.relation='patch_mode' AND r.value='update')
 """
 _ACP_COMMAND_EVIDENCE = """
     octopus_acp_command_delta(m.seq,m.role,m.type,CAST(m.tool_name AS BLOB),CAST(m.content AS BLOB),
@@ -186,17 +224,74 @@ _ACP_RESUME_AUDIT = f"""
     UNION ALL
     SELECT NULL,NULL,NULL,NULL,NULL,0,NULL,NULL,NULL
     FROM budget b, fallback_budget f WHERE NOT b.available OR NOT f.available
+        OR EXISTS (SELECT 1 FROM headers WHERE claims='{_INVALID_RELATION}')
     ORDER BY 2
 """
-# SQL batches closure and filtering. Paths here address only our generated
-# JSON, except mode, which uses every exact top-level key from the original.
+# Indexed keys give a superset. The original claims decide exact membership,
+# including which source object supplied a combination of identity fields.
+# A row can have both usable keys and an unindexable declaration. Resolve the
+# fallback outcome before opening original rows via either candidate path.
 _RELATED_FACTS = f"""
     WITH RECURSIVE
-    page_cards(request,attempt,card) AS ({_RELATION_KEYS}),
-    page_calls(request,attempt,call) AS ({_RELATION_KEYS}),
+    page_cards(request,attempt,card) AS ({_RELATION_KEYS} FROM json_each(:cards)),
+    page_calls(request,attempt,call) AS ({_RELATION_KEYS} FROM json_each(:calls)),
+    unindexed AS MATERIALIZED ({UNINDEXED_SCOPED_RELATIONS}),
+    unindexed_cards AS MATERIALIZED (
+        SELECT u.*,c.value AS card FROM unindexed u JOIN json_each(u.claims,'$.cards') c
+    ),
+    candidate_cards(request,attempt,card) AS (
+        SELECT request,attempt,card FROM page_cards
+        UNION
+        SELECT p.request,p.attempt,parent.value
+        FROM candidate_cards p {scoped_relation_join('card', 'p.card')}
+        CROSS JOIN message_runtime_relations parent ON parent.message_id=r.message_id AND parent.relation='parent'
+        UNION
+        SELECT p.request,p.attempt,parent.value FROM candidate_cards p
+        JOIN unindexed_cards u USING (request,attempt,card) JOIN json_each(u.claims,'$.parents') parent
+    ),
+    card_ids AS MATERIALIZED (
+        SELECT DISTINCT p.request,p.attempt,r.message_id
+        FROM candidate_cards p {scoped_relation_join('card', 'p.card')}
+    ),
+    unindexed_work AS MATERIALIZED (
+        SELECT DISTINCT u.id,u.request,u.attempt,u.claims
+        FROM candidate_cards p JOIN unindexed_cards u USING (request,attempt,card)
+    ),
+    candidate_calls(request,attempt,call) AS (
+        SELECT request,attempt,call FROM page_calls
+        UNION
+        SELECT p.request,p.attempt,trigger.value FROM card_ids p
+        CROSS JOIN message_runtime_relations trigger ON trigger.message_id=p.message_id AND trigger.relation='trigger'
+        UNION
+        SELECT u.request,u.attempt,trigger.value FROM unindexed_work u JOIN json_each(u.claims,'$.triggers') trigger
+    ),
+    candidate_generations(request,attempt,generation) AS (
+        SELECT DISTINCT p.request,p.attempt,source.value FROM card_ids p
+        CROSS JOIN message_runtime_relations source ON source.message_id=p.message_id AND source.relation='codex_generation'
+        UNION
+        SELECT u.request,u.attempt,json_array(json_extract(g.value,'$[0]'),json_extract(g.value,'$[1]'),
+            json_extract(g.value,'$[2]'),json_extract(g.value,'$[3]'))
+        FROM unindexed_work u JOIN json_each(u.claims,'$.generations') g
+    ),
+    indexed_ids(id) AS (
+        SELECT message_id FROM card_ids
+        UNION SELECT r.message_id FROM candidate_calls p {scoped_relation_join('call', 'p.call')}
+        UNION SELECT r.message_id FROM candidate_generations p {scoped_relation_join('codex_generation', 'p.generation')}
+        UNION SELECT r.message_id FROM candidate_generations p
+            {scoped_relation_join('codex_ambiguous_turn', "json_extract(p.generation,'$[3]')")}
+    ),
+    candidate_ids(id) AS MATERIALIZED (
+        SELECT id FROM indexed_ids
+        WHERE NOT EXISTS (SELECT 1 FROM unindexed WHERE id IS NULL)
+            AND id NOT IN (SELECT id FROM unindexed)
+    ),
     {_RELATION_SCOPES},
+    linked(id,kind,claims,request,attempt) AS MATERIALIZED (
+        SELECT id,kind,claims,request,attempt FROM scoped
+        UNION ALL SELECT id,kind,claims,request,attempt FROM unindexed WHERE id IS NOT NULL
+    ),
     card_members AS MATERIALIZED (
-        SELECT s.*,c.value AS card FROM scoped s JOIN json_each(s.claims,'$.cards') c
+        SELECT s.*,c.value AS card FROM linked s JOIN json_each(s.claims,'$.cards') c
     ),
     cards(request,attempt,card) AS (
         SELECT request,attempt,card FROM page_cards
@@ -210,7 +305,7 @@ _RELATED_FACTS = f"""
     ),
     call_members AS MATERIALIZED (
         SELECT m.id,m.request,m.attempt,t.value AS call
-        FROM scoped m JOIN json_each(m.claims,'$.calls') t
+        FROM linked m JOIN json_each(m.claims,'$.calls') t
         WHERE m.kind IN ('tool_use','tool_result','tool_progress','tool_patch')
     ),
     command_calls(request,attempt,call) AS MATERIALIZED (
@@ -232,7 +327,7 @@ _RELATED_FACTS = f"""
     ),
     generation_members AS MATERIALIZED (
         SELECT c.id,c.request,c.attempt,s.value AS generation
-        FROM scoped c JOIN json_each(c.claims,'$.generations') s
+        FROM linked c JOIN json_each(c.claims,'$.generations') s
     ),
     generation_groups AS MATERIALIZED (
         SELECT request,attempt,json_group_array(json(generation)) AS keys
@@ -240,7 +335,7 @@ _RELATED_FACTS = f"""
     ),
     ambiguous_generations AS MATERIALIZED (
         SELECT c.id,c.request,c.attempt,s.value AS claims
-        FROM scoped c JOIN json_each(c.claims,'$.ambiguous_generations') s
+        FROM linked c JOIN json_each(c.claims,'$.ambiguous_generations') s
     ),
     matches(id,call_match) AS (
         SELECT id,0 FROM work
@@ -257,22 +352,30 @@ _RELATED_FACTS = f"""
         SELECT id,max(call_match) AS call_match FROM matches GROUP BY id
     ),
     anchors AS MATERIALIZED (
-        SELECT m.id,CASE WHEN m.type='native_subagent' THEN 1
+        SELECT m.id,r.call_match,CASE WHEN m.type='native_subagent' THEN 1
              WHEN NOT r.call_match THEN 0
              WHEN m.type!='tool_patch' THEN 1
              ELSE NOT ({_PATCH_IS_UPDATE}) END AS read_payload
-        FROM related r JOIN messages m ON m.id=r.id
-        WHERE m.seq NOT IN (SELECT value FROM json_each(?))
+        FROM related r CROSS JOIN messages m ON m.id=r.id
+        WHERE m.seq NOT IN (SELECT value FROM json_each(:page_seqs))
     )
-    SELECT m.seq,m.role,m.type,m.runtime_metadata,a.read_payload,
-        CASE WHEN a.read_payload THEN m.tool_input END,
-        CASE WHEN a.read_payload AND m.type='tool_patch' THEN m.content END,
+    SELECT m.seq,m.role,m.type,CAST(m.runtime_metadata AS BLOB),a.read_payload,
+        CASE WHEN a.read_payload THEN CAST(m.tool_input AS BLOB) END,
+        CASE WHEN a.read_payload AND m.type='tool_patch' THEN CAST(m.content AS BLOB) END,
         CASE WHEN c.id IS NOT NULL AND m.type IN ('tool_use','tool_result','tool_patch')
-             THEN {_ACP_COMMAND_EVIDENCE} END
-    FROM anchors a JOIN messages m ON m.id=a.id
+             THEN {_ACP_COMMAND_EVIDENCE}
+             WHEN a.call_match AND NOT a.read_payload AND m.type='tool_patch'
+                  AND NOT octopus_runtime_tool_update_valid(CAST(m.content AS BLOB),CAST(m.tool_input AS BLOB))
+             THEN 'null' END
+    FROM anchors a CROSS JOIN messages m ON m.id=a.id
     LEFT JOIN command_members c ON c.id=m.id
     UNION ALL
     SELECT NULL,NULL,NULL,NULL,0,NULL,NULL,NULL FROM fallback_budget WHERE NOT available
+    UNION ALL
+    SELECT NULL,'invalid',NULL,NULL,0,NULL,NULL,NULL
+    WHERE EXISTS (SELECT 1 FROM headers WHERE claims='{_INVALID_RELATION}')
+    UNION ALL
+    SELECT NULL,kind,NULL,NULL,0,NULL,NULL,NULL FROM unindexed WHERE id IS NULL
 """
 
 # The query links are derived from verified card and tool facts. Select
@@ -283,17 +386,74 @@ _RELATED_FACTS = f"""
 _COMMAND_LAUNCH_FACTS = f"""
     WITH windows AS MATERIALIZED (
         SELECT json_extract(value,'$[0]') AS request, json_extract(value,'$[1]') AS attempt,
-            json_extract(value,'$[2]') AS origin, json_extract(value,'$[3]') AS lower_seq,
+            json_array({','.join(f"json_extract(value,'$[2][{i}]')" for i in range(len(ACP_ORIGIN_FIELDS) + 2))}) AS origin,
+            json_extract(value,'$[3]') AS lower_seq,
             json_extract(value,'$[4]') AS query_opening, json_extract(value,'$[5]') AS association_seq
-        FROM json_each(?)
+        FROM json_each(:windows)
     ),
-    {_relation_scopes(command_candidates=True)},
+    unindexed AS MATERIALIZED ({_unindexed_scopes(commands=True)}),
+    unindexed_calls AS MATERIALIZED (
+        SELECT u.id,m.seq,u.request,u.attempt,c.value AS call,u.claims
+        FROM unindexed u CROSS JOIN messages m ON m.id=u.id JOIN json_each(u.claims,'$.calls') c
+    ),
+    ambiguous_window_ids(request,attempt,association_seq,id) AS MATERIALIZED (
+        SELECT p.request,p.attempt,p.association_seq,r.message_id FROM windows p
+        {scoped_relation_join('acp_origin', 'p.origin', ambiguous_only=True, bounds='p.lower_seq<r.seq AND r.seq<p.association_seq')}
+        UNION
+        SELECT p.request,p.attempt,p.association_seq,r.message_id FROM windows p
+        {scoped_relation_join('acp_ambiguous_origin', "json_extract(p.origin,'$[2]')",
+                              ambiguous_only=True, bounds='p.lower_seq<r.seq AND r.seq<p.association_seq')}
+        UNION
+        SELECT p.request,p.attempt,p.association_seq,r.message_id FROM windows p
+        {scoped_relation_join('ambiguous_command_call', "''", ambiguous_only=True, bounds='r.seq<p.association_seq')}
+    ),
+    window_keys(request,attempt,association_seq,call) AS MATERIALIZED (
+        SELECT p.request,p.attempt,p.association_seq,r.call FROM windows p
+        CROSS JOIN (SELECT 'acp_origin' AS kind UNION ALL SELECT 'acp_ambiguous_origin') claim
+        CROSS JOIN message_relation_command_events r ON r.session_id=:session AND r.kind=claim.kind
+            AND r.origin=CASE claim.kind WHEN 'acp_origin' THEN p.origin ELSE json_extract(p.origin,'$[2]') END
+            AND r.request=p.request AND r.attempt=p.attempt
+            AND p.lower_seq<r.available_seq AND r.available_seq<p.association_seq AND p.lower_seq<r.seq
+            AND (:through_id IS NULL OR r.message_id<=:through_id)
+        UNION
+        SELECT i.request,i.attempt,i.association_seq,c.value FROM ambiguous_window_ids i
+        CROSS JOIN message_runtime_relations c ON c.message_id=i.id AND c.relation='call'
+        UNION
+        SELECT p.request,p.attempt,p.association_seq,u.call FROM windows p
+        JOIN unindexed_calls u USING (request,attempt) JOIN json_each(u.claims,'$.acp_origins') origin
+        WHERE p.lower_seq<u.seq AND u.seq<p.association_seq
+            AND octopus_runtime_scope_overlap(json_array(json(p.origin)),origin.value)
+        UNION
+        SELECT p.request,p.attempt,p.association_seq,u.call FROM windows p JOIN unindexed_calls u USING (request,attempt)
+        CROSS JOIN message_runtime_relations n ON n.message_id=u.id AND n.relation='command_name'
+        WHERE u.seq<p.association_seq
+    ),
+    active_calls AS MATERIALIZED (
+        SELECT p.* FROM window_keys p
+        WHERE EXISTS (SELECT 1 FROM (SELECT 1) {scoped_relation_join('call', 'p.call', bounds='r.seq<p.association_seq')}
+            CROSS JOIN message_runtime_relations n ON n.message_id=r.message_id AND n.relation='command_name')
+        OR EXISTS (SELECT 1 FROM unindexed_calls u
+            CROSS JOIN message_runtime_relations n ON n.message_id=u.id AND n.relation='command_name'
+            WHERE u.request=p.request AND u.attempt=p.attempt AND u.call=p.call AND u.seq<p.association_seq)
+    ),
+    candidate_ids(id) AS MATERIALIZED (
+        SELECT DISTINCT r.message_id FROM active_calls p {scoped_relation_join('call', 'p.call', bounds='r.seq<p.association_seq')}
+        WHERE NOT EXISTS (SELECT 1 FROM unindexed WHERE id IS NULL)
+            AND r.message_id NOT IN (SELECT id FROM unindexed)
+    ),
+    {_relation_scopes(indexed=True, command_candidates=True)},
+    linked(id,kind,claims,request,attempt) AS MATERIALIZED (
+        SELECT id,kind,claims,request,attempt FROM scoped
+        UNION ALL SELECT DISTINCT u.id,u.kind,u.claims,u.request,u.attempt FROM unindexed u
+        JOIN unindexed_calls c ON (c.id,c.request,c.attempt)=(u.id,u.request,u.attempt)
+        JOIN active_calls a ON (a.request,a.attempt,a.call)=(c.request,c.attempt,c.call) AND c.seq<a.association_seq
+    ),
     origins AS MATERIALIZED (
         SELECT DISTINCT request,attempt,origin FROM windows
     ),
     audit AS MATERIALIZED (
         SELECT DISTINCT m.id,m.seq,s.request,s.attempt,o.origin,c.value AS call
-        FROM scoped s JOIN origins o USING (request,attempt) JOIN messages m ON m.id=s.id
+        FROM linked s JOIN origins o USING (request,attempt) CROSS JOIN messages m ON m.id=s.id
         JOIN json_each(s.claims,'$.acp_origins') k JOIN json_each(s.claims,'$.calls') c
         WHERE octopus_runtime_scope_overlap(json_array(json(o.origin)),k.value)
     ),
@@ -301,21 +461,18 @@ _COMMAND_LAUNCH_FACTS = f"""
         SELECT w.request,w.attempt,w.origin,w.lower_seq,w.query_opening,w.association_seq,a.call,
             max(a.seq<w.query_opening
                 AND (m.type='tool_use' OR (m.type='tool_patch' AND NOT ({_PATCH_IS_UPDATE})))) AS could_open
-        FROM windows w JOIN audit a USING (request,attempt,origin) JOIN messages m ON m.id=a.id
+        FROM windows w JOIN audit a USING (request,attempt,origin) CROSS JOIN messages m ON m.id=a.id
         WHERE w.lower_seq<a.seq AND a.seq<w.association_seq
         GROUP BY w.request,w.attempt,w.origin,w.lower_seq,w.query_opening,w.association_seq,a.call
     ),
     named AS MATERIALIZED (
         SELECT w.* FROM window_calls w
         WHERE EXISTS (
-            SELECT 1 FROM audit a JOIN messages m ON m.id=a.id
+            SELECT 1 FROM audit a CROSS JOIN messages m ON m.id=a.id
             WHERE a.request=w.request AND a.attempt=w.attempt AND a.origin=w.origin AND a.call=w.call
               AND a.seq<w.association_seq
-              AND (m.tool_name IN ('run_command','{ACP_UNNAMED_TOOL}')
-                OR CASE WHEN m.type='tool_patch' AND json_valid(m.content) AND instr(m.content,char(0))=0 THEN
-                    EXISTS (SELECT 1 FROM json_each(m.content) j
-                            WHERE j.key='name' AND j.value IN ('run_command','{ACP_UNNAMED_TOOL}'))
-                   ELSE 0 END)
+              AND EXISTS (SELECT 1 FROM message_runtime_relations r
+                          WHERE r.message_id=m.id AND r.relation='command_name')
         )
     ),
     first_claims AS MATERIALIZED (
@@ -331,7 +488,7 @@ _COMMAND_LAUNCH_FACTS = f"""
         WHERE NOT w.could_open AND (a.seq<=w.lower_seq OR a.seq>w.query_opening)
     ),
     proved_openings AS MATERIALIZED (
-        SELECT a.seq FROM outside_claims a JOIN messages m ON m.id=a.id
+        SELECT a.seq FROM outside_claims a CROSS JOIN messages m ON m.id=a.id
         WHERE CASE
             WHEN m.type='tool_use' THEN json_type({_ACP_COMMAND_EVIDENCE})='array'
             WHEN m.type='tool_patch' AND NOT ({_PATCH_IS_UPDATE}) THEN
@@ -347,10 +504,15 @@ _COMMAND_LAUNCH_FACTS = f"""
         SELECT DISTINCT a.id FROM audit a JOIN launches w USING (request,attempt,origin,call)
         WHERE a.seq<w.association_seq
     )
-    SELECT m.seq,m.role,m.type,m.runtime_metadata,0,NULL,NULL,{_ACP_COMMAND_EVIDENCE}
-    FROM selected p JOIN messages m ON m.id=p.id
+    SELECT m.seq,m.role,m.type,CAST(m.runtime_metadata AS BLOB),0,NULL,NULL,{_ACP_COMMAND_EVIDENCE}
+    FROM selected p CROSS JOIN messages m ON m.id=p.id
     UNION ALL
     SELECT NULL,NULL,NULL,NULL,0,NULL,NULL,NULL FROM fallback_budget WHERE NOT available
+    UNION ALL
+    SELECT NULL,'invalid',NULL,NULL,0,NULL,NULL,NULL
+    WHERE EXISTS (SELECT 1 FROM headers WHERE claims='{_INVALID_RELATION}')
+    UNION ALL
+    SELECT NULL,kind,NULL,NULL,0,NULL,NULL,NULL FROM unindexed WHERE id IS NULL
 """
 # Match exact bytes and return only known ASCII values to SQLite callers.
 _ACP_SUBAGENT_NAME_CASES = " ".join(
@@ -360,7 +522,12 @@ _ACP_SUBAGENT_NAME_CASES = " ".join(
 _ACP_INVOCATION_TOOLS = f"""
     WITH page_calls(slot,request,attempt,call) AS (
         SELECT CAST(key AS INTEGER),json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
-        FROM json_each(?)
+        FROM json_each(:calls)
+    ), {unindexed_candidate_ctes(UNINDEXABLE_MESSAGES + ' AND seq<:before_seq')},
+    candidate_ids(id) AS MATERIALIZED (
+        SELECT r.message_id FROM unindexed_budget b CROSS JOIN page_calls p {scoped_relation_join('call', 'p.call')}
+        WHERE b.available AND r.seq<:before_seq
+        UNION SELECT id FROM unindexed_candidates
     ), {_RELATION_SCOPES}
     SELECT p.slot,m.seq,CASE m.role WHEN 'assistant' THEN 'assistant' WHEN 'tool' THEN 'tool' END,
         m.type,CAST(m.runtime_metadata AS BLOB),
@@ -393,10 +560,14 @@ _ACP_INVOCATION_TOOLS = f"""
         ) END END
     FROM scoped s JOIN json_each(s.claims,'$.calls') c
     JOIN page_calls p ON p.request=s.request AND p.attempt=s.attempt AND p.call=c.value
-    JOIN messages m ON m.id=s.id
-    WHERE m.seq<? AND m.type IN ('tool_use','tool_result','tool_progress','tool_patch')
+    CROSS JOIN messages m ON m.id=s.id
+    WHERE m.seq<:before_seq AND m.type IN ('tool_use','tool_result','tool_progress','tool_patch')
     UNION ALL
-    SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM fallback_budget WHERE NOT available
+    SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM fallback_budget,unindexed_budget
+    WHERE NOT fallback_budget.available OR NOT unindexed_budget.available
+    UNION ALL
+    SELECT NULL,-1,NULL,NULL,NULL,NULL,NULL
+    WHERE EXISTS (SELECT 1 FROM headers WHERE claims='{_INVALID_RELATION}')
     ORDER BY 2
 """
 _ANSWER_BODIES = f"""
@@ -444,7 +615,7 @@ def _codex_generation_claims(
                 # Same-card lookup still includes them after the child binds.
                 continue
             components = [sorted({value for value in source.get(field, []) if isinstance(value, str) and value})
-                          for field in ("root_thread_id", "root_turn_id", "thread_id", "turn_id")]
+                          for field in CODEX_GENERATION_FIELDS]
             if not all(components):
                 continue
             if all(len(component) == 1 for component in components):
@@ -518,7 +689,7 @@ def _acp_origin_claims(records: list[dict[str, Any]]) -> list[list[list[_ScopeVa
                 continue
             components: list[list[_ScopeValue]] = [
                 [*sorted(_claimed_strings(source, field))]
-                for field in ("root_session_id", "session_id", "input_group_id", "connection_generation")
+                for field in ACP_ORIGIN_FIELDS
             ]
             segments = source.get("child_work_segment", [None])
             segment_claims: list[_ScopeValue] = [*sorted({value for value in segments if type(value) is int})]
@@ -550,14 +721,21 @@ def runtime_relation_keys(
     except RecursionError:
         return _DEEP_RELATION
     except (ValueError, TypeError):
-        return None
+        return _INVALID_RELATION
     if isinstance(kind, bytes):
         kind = kind.decode("ascii", errors="replace")
-    if not isinstance(metadata, dict) or ("record" not in metadata and kind != "tool_patch"):
+    if not isinstance(metadata, dict):
+        return _INVALID_RELATION if metadata is not None or kind == "tool_patch" else None
+    if "record" not in metadata and kind != "tool_patch":
         return None
     scoped_attempts = _scoped_attempts(scopes)
-    requests = _claimed_strings(metadata, "request_id") & scoped_attempts.keys()
-    attempts = _claimed_strings(metadata, "attempt_id")
+    request_claims = _claimed_strings(metadata, "request_id") - {""}
+    attempts = _claimed_strings(metadata, "attempt_id") - {""}
+    requests = request_claims & scoped_attempts.keys()
+    if not request_claims and any(attempts & branch for branch in scoped_attempts.values()):
+        return _INVALID_RELATION
+    if not attempts and (requests or not request_claims):
+        return _INVALID_RELATION
     matching = [[request, attempt] for request in requests for attempt in attempts & scoped_attempts[request]]
     if not matching:
         return None
@@ -594,6 +772,15 @@ def _runtime_json(raw: str | bytes | None) -> Any:
                           parse_constant=_finite_float) if raw is not None else None
     except RecursionError:
         raise RuntimeRecordError() from None
+
+
+def runtime_tool_update_valid(content: bytes | None, inputs: bytes | None) -> int:
+    """Validate a matched update's original fields without returning its bodies."""
+    try:
+        ToolPatchUpdate.model_validate(_runtime_json(content))
+        return int(inputs is None or isinstance(_runtime_json(inputs), dict))
+    except (ValueError, TypeError, RecursionError):
+        return 0
 
 
 def validate_typed_transcript_json(raw: bytes) -> None:
@@ -1341,15 +1528,17 @@ _CodexGeneration = tuple[str, str, str, str, str, str]
 
 def related_facts_query(
     session_id: str, facts: list[RuntimeFact], through_id: int | None,
-) -> tuple[str, tuple[Any, ...]] | None:
+) -> tuple[str, dict[str, Any]] | None:
     cards = {fact.scope(work.card_id) for fact in facts if (work := fact.record.work) is not None}
     calls = {fact.scope(call) for fact in facts
              if fact.kind in _TOOL_ENVELOPES and (call := fact.metadata.tool_call_id) is not None}
     if not cards and not calls:
         return None
     scopes = json.dumps(sorted({(request, attempt) for request, attempt, _ in cards | calls}))
-    return _RELATED_FACTS, (json.dumps(sorted(cards)), json.dumps(sorted(calls)), scopes,
-                            session_id, through_id, through_id, scopes, json.dumps([fact.seq for fact in facts]))
+    return _RELATED_FACTS, {
+        "cards": json.dumps(sorted(cards)), "calls": json.dumps(sorted(calls)), "scopes": scopes,
+        "session": session_id, "through_id": through_id, "page_seqs": json.dumps([fact.seq for fact in facts]),
+    }
 
 
 def unbound_invocation_scope(message: MessageContent) -> _RelationKey | None:
@@ -1366,12 +1555,12 @@ def unbound_invocation_scope(message: MessageContent) -> _RelationKey | None:
 
 def acp_invocation_tools_query(
     session_id: str, cards: dict[_RelationKey, list[int]], through_id: int | None,
-) -> tuple[str, tuple[Any, ...]]:
+) -> tuple[str, dict[str, Any]]:
     scopes = json.dumps(sorted({(request, attempt) for request, attempt, _ in cards}))
-    return _ACP_INVOCATION_TOOLS, (
-        json.dumps(sorted(cards)), scopes, session_id, through_id, through_id, scopes,
-        max(max(seqs) for seqs in cards.values()),
-    )
+    return _ACP_INVOCATION_TOOLS, {
+        "calls": json.dumps(sorted(cards)), "scopes": scopes, "session": session_id, "through_id": through_id,
+        "before_seq": max(max(seqs) for seqs in cards.values()),
+    }
 
 
 def _acp_invocation_tool(raw: Any, scope: _RelationKey) -> tuple[RuntimeFact, bool, str | None]:
@@ -1400,6 +1589,8 @@ def _acp_invocation_tool(raw: Any, scope: _RelationKey) -> tuple[RuntimeFact, bo
 def proved_acp_invocation_cards(rows: Iterable[Any], cards: dict[_RelationKey, list[int]]) -> set[int]:
     by_slot: dict[int, list[Any]] = {}
     for raw in rows:
+        if raw[0] is None and raw[1] == -1:
+            raise RuntimeRecordError()
         if raw[1] is None:
             return set()  # The shared relation scan exhausted its bounded fallback.
         by_slot.setdefault(raw[0], []).append(raw)
@@ -1525,7 +1716,7 @@ class _CommandQuery:
 
 def command_launch_facts_query(
     session_id: str, queries: list[_CommandQuery], through_id: int | None,
-) -> tuple[str, tuple[Any, ...]] | None:
+) -> tuple[str, dict[str, Any]] | None:
     if not queries:
         return None
     windows = []
@@ -1537,8 +1728,10 @@ def command_launch_facts_query(
         lower = -1 if query.launch_opening is None else query.launch_opening
         windows.append((request, attempt, origin, lower, query.opening, query.association_seq))
     scopes = json.dumps(sorted({query.origin[:2] for query in queries}))
-    return _COMMAND_LAUNCH_FACTS, (json.dumps(windows, separators=(",", ":")), scopes,
-                                   session_id, through_id, through_id, scopes)
+    return _COMMAND_LAUNCH_FACTS, {
+        "windows": json.dumps(windows, separators=(",", ":")), "scopes": scopes,
+        "session": session_id, "through_id": through_id,
+    }
 
 
 def previous_acp_delegation_query(

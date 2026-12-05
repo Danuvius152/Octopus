@@ -157,8 +157,7 @@ controls; a general prompt/recurrence editor remains a
 agent set the schedule up in, so each fire appends there and the user sees
 the run where they asked for it. `in_session=False` gives each fire its own
 throwaway session — the right choice for a noisy routine that shouldn't
-fill a chat. The mode-specific overlap checks and their contract discrepancy
-are described in [scheduled runs](scheduled-runs.md#overlap-checks-and-one-shot-admission).
+fill a chat. Both modes use the same [active slot and admission rules](scheduled-runs.md#overlap-checks-and-one-shot-admission).
 
 <a id="6-the-list-moves-while-you-watch"></a>
 ## The list moves while you watch

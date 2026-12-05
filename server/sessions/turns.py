@@ -26,10 +26,10 @@ from ..credential_bindings import CredentialBindingError
 from ..db.applications import ApplicationDeleting
 from ..db.base import DatabaseBusy
 from ..db.schedules import (
-    OneShotFire,
+    ScheduleAdmission,
     ScheduleChangedError,
+    ScheduleFire,
     ScheduleOriginChanged,
-    schedule_delivery_id,
 )
 from ..diagnostics import exception_diagnostic, safe_diagnostic
 from ..fork_git import drain_git_executions, require_rewind_worktree
@@ -96,6 +96,7 @@ from .runtime_types import (
     _Decision,
     _Turn,
 )
+from .schedule_fires import observed_schedule_receipt, schedule_admission_replies
 from .submission import (
     RequestCompletion,
     ReturnAdmission,
@@ -311,7 +312,9 @@ class TurnsMixin(SessionManagerBase):
     def _new_receipt(session: Session, queued: SessionRequest, disposition: str = "accepted") -> SubmissionReceipt:
         future: asyncio.Future[RequestCompletion] = asyncio.get_running_loop().create_future()
         session._request_completions[queued.request_id] = future
-        observation = RequestObservation(queued.request_id, queued.work_id, asyncio.get_running_loop().create_future())
+        loop = asyncio.get_running_loop()
+        observation = RequestObservation(queued.request_id, queued.work_id, loop.create_future(),
+            _schedule_withdrawal=loop.create_future() if queued.source == "schedule" else None)
         session._request_observations[queued.request_id] = observation
         return SubmissionReceipt(disposition, queued.request_id, future, observation, operation=queued.operation)  # type: ignore[arg-type]
 
@@ -451,7 +454,7 @@ class TurnsMixin(SessionManagerBase):
         request_id: str | None = None, trusted_request: str | None = None,
         knowledge_context: KnowledgeContext | None = None,
         client_request_id: str | None = None, recovery_of_client_id: str | None = None,
-        schedule: OneShotFire | None = None, return_parent: AdmittedRequest | None = None,
+        schedule: ScheduleAdmission | None = None, return_parent: AdmittedRequest | None = None,
         expected_backend: str | None = None,
         before_submit: Callable[[], None] | None = None,
     ) -> SubmissionReceipt:
@@ -470,7 +473,8 @@ class TurnsMixin(SessionManagerBase):
                     payload: dict[str, Any] = {"content": prompt, "attachment_ids": list(attachment_ids or []), "wiki_mode": wiki_mode}
                     if recovery_of_client_id:
                         payload["recovery_of_client_id"] = recovery_of_client_id
-                    if row["payload_sha256"] != input_digest(payload):
+                    if (row["payload_sha256"] != input_digest(payload)
+                            or schedule is not None and not schedule.matches_input(row)):
                         raise SubmissionConflict("This submission identity already belongs to different input.")
                     return observed_input_receipt(row, session)
             return SubmissionReceipt.closed(request_id or uuid.uuid4().hex, "shutdown")
@@ -511,8 +515,10 @@ class TurnsMixin(SessionManagerBase):
         row = await database.get_source_submission(source, delivery_id, session_id=session_id)
         if row is None:
             return None
-        session = self.sessions.get(row["session_id"])
-        return row["session_id"], observed_input_receipt(row, session)
+        session_id = row["session_id"]
+        receipt = (observed_schedule_receipt(self, row) if source == "schedule"
+                   else observed_input_receipt(row, self.sessions.get(session_id)))
+        return session_id, receipt
 
     async def admit_return(
         self, target: ReturnTarget, *, prepare: Callable[[], Awaitable[ReturnBody | ReturnSkipped]],
@@ -604,38 +610,56 @@ class TurnsMixin(SessionManagerBase):
 
     async def start_one_shot(self, schedule: dict[str, Any], prompt: str, context: KnowledgeContext, *,
                              registration_open: Callable[[], bool] | None = None) -> tuple[str, SubmissionReceipt]:
-        """Prepare the target; Owner commits target, input and consumption once."""
+        """Use the original date delivery through rearming and target changes."""
+        fire = ScheduleFire.once(schedule["id"], schedule["run_at"])
+        return await self.start_schedule_fire(fire, schedule, prompt, context, registration_open=registration_open)
+
+    async def start_schedule_fire(
+        self, fire: ScheduleFire, schedule: dict[str, Any], prompt: str, context: KnowledgeContext, *,
+        registration_open: Callable[[], bool] | None = None,
+    ) -> tuple[str, SubmissionReceipt]:
+        """Prepare the target; Owner commits it with the original input and schedule change."""
         from ..submission_models import SubmissionConflict
 
-        delivery_id = schedule_delivery_id(schedule["id"], schedule["run_at"])
-        existing = await self.source_receipt("schedule", delivery_id)
+        async def original_receipt() -> tuple[str, SubmissionReceipt] | None:
+            existing = await self.source_receipt("schedule", fire.delivery_id)
+            if existing is not None and existing[1].request_id != fire.request_id and schedule["run_at"] is None:
+                # A date delivery can also identify a consumed legacy one-shot.
+                raise SubmissionConflict("This delivery belongs to another schedule request")
+            return existing
+
+        existing = await original_receipt()
         if existing is not None:
             return existing
         origin_id = schedule.get("origin_session_id")
         relationship = self._session_relationship(origin_id) if isinstance(origin_id, str) else None
         if relationship is not None and await relationship.wait_for_pending_changes():
-            raise ScheduleOriginChanged("The one-shot origin relationship settled; reread its binding")
+            raise ScheduleOriginChanged("The schedule origin relationship settled; reread its binding")
         version = relationship.version if relationship is not None else None
         origin = self.sessions.get(origin_id) if isinstance(origin_id, str) else None
 
         def validate_origin() -> None:
             if (isinstance(origin_id, str) and relationship is not None
                     and (relationship.version != version or self.sessions.get(origin_id) is not origin)):
-                raise ScheduleOriginChanged("The one-shot origin relationship changed during admission")
+                raise ScheduleOriginChanged("The schedule origin relationship changed during admission")
 
         def validate_admission() -> None:
             if registration_open is not None and not registration_open():
-                raise ScheduleChangedError("The one-shot registration has been replaced or closed")
+                raise ScheduleChangedError("The schedule registration has been replaced or closed")
             validate_origin()
+            if (self._admission_closed or schedule["agent_id"] in self._closed_agents
+                    or origin is not None and (origin._admission_closed or self.session_deleting(origin.id))):
+                raise ScheduleChangedError("The schedule's destination admission closed")
 
-        fire = OneShotFire(schedule, validate_admission)
+        admission = ScheduleAdmission(fire, schedule, validate_admission)
 
         async def admit_temporary() -> tuple[str, SubmissionReceipt]:
             candidate = await self._create_session(schedule["agent_id"], origin="schedule", persist=False)
             owner = self._session_owner(candidate)
             try:
-                request = QueuedPrompt(prompt, [], source="schedule", delivery_id=delivery_id, knowledge_context=context)
-                receipt = await owner.call_runtime(Submit(request, schedule=fire))
+                request = QueuedPrompt(prompt, [], source="schedule", delivery_id=fire.delivery_id,
+                                       request_id=fire.request_id, knowledge_context=context)
+                receipt = await owner.call_runtime(Submit(request, schedule=admission))
                 return candidate.id, receipt
             finally:
                 if candidate.id not in self.sessions:
@@ -656,10 +680,12 @@ class TurnsMixin(SessionManagerBase):
                 if current is None:
                     raise ScheduleChangedError("Schedule disappeared before target preparation")
                 if current["origin_session_id"] != origin_id:
-                    raise ScheduleOriginChanged("The one-shot was rebound before target preparation")
+                    raise ScheduleOriginChanged("The schedule was rebound before target preparation")
             if origin is not None:
-                receipt = await self.start_message(origin.id, prompt, source="schedule", delivery_id=delivery_id,
-                                                   knowledge_context=context, schedule=fire)
+                receipt = await self.start_message(
+                    origin.id, prompt, source="schedule", delivery_id=fire.delivery_id, request_id=fire.request_id,
+                    knowledge_context=context, schedule=admission,
+                )
                 if not receipt.accepted:
                     validate_origin()
                 return origin.id, receipt
@@ -672,18 +698,16 @@ class TurnsMixin(SessionManagerBase):
             validate_origin()
             raise
         except (ScheduleChangedError, SubmissionConflict):
-            existing = await self.source_receipt("schedule", delivery_id)
+            existing = await original_receipt()
             if existing is None:
                 raise
             return existing
 
-    async def wait_for_one_shot_admission(self, delivery_id: str) -> bool:
+    async def wait_for_schedule_admission(self, delivery_id: str) -> None:
         """Join original submitted commands before treating an empty lookup as final."""
-        replies = [reply for owner in self._session_owners.values() for reply in owner.one_shot_replies(delivery_id)]
-        if not replies:
-            return False
-        await asyncio.gather(*(asyncio.shield(reply) for reply in replies), return_exceptions=True)
-        return True
+        while replies := schedule_admission_replies(self, delivery_id):
+            await asyncio.gather(*(asyncio.shield(reply) for reply in replies), return_exceptions=True)
+        self.input_database().health.require_healthy()
 
     async def await_session_execution(self, session_id: str, *, timeout: float | None = None) -> None:
         """Wait on captured execution/retirement resources, never a driver flag."""
@@ -821,12 +845,13 @@ class TurnsMixin(SessionManagerBase):
 
     async def cancel_request(
         self, session_id: str, request_id: str, *, cause: Literal["user", "shutdown"] = "user",
+        schedule_fire: ScheduleFire | None = None,
     ) -> bool:
         session = self.sessions.get(session_id)
         if session is None:
             return False
         owner = self._session_owners.get(id(session)) or self._session_owner(session)
-        cancelled, original_retirement = await owner.call_runtime(CancelRequest(request_id, cause))
+        cancelled, original_retirement = await owner.call_runtime(CancelRequest(request_id, cause, schedule_fire=schedule_fire))
         if original_retirement is not None and not owner.publisher.in_callback():
             await asyncio.shield(original_retirement)
         return bool(cancelled)

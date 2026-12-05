@@ -112,6 +112,7 @@ def test_managed_startup_retries_directory_sync_before_opening_publication_stora
     from server.database import Database
     from server.service_installation import (
         InstallationOwner,
+        PublicationRecovery,
         configure_service,
         publication_start_path,
     )
@@ -130,7 +131,9 @@ def test_managed_startup_retries_directory_sync_before_opening_publication_stora
     owner = InstallationOwner(config)
     owner.acquire_offline()
     try:
-        owner.prepare_publication_start(source, "verification-digest")
+        owner.prepare_publication_start(source, PublicationRecovery(
+            source, tmp_path / "baseline.json", tmp_path / "backup.db", "verification-digest",
+        ))
     finally:
         owner.close()
     configure_service(config, unit="octopus.service", manager="user")
@@ -148,7 +151,11 @@ for name, value in json.loads(configuration.read_text()).items():
     setattr(settings, name, value)
 # Exercise the managed ASGI startup with a real installation lock and profile.
 installation._verify_service = lambda profile: None
+from server import main
 from server.main import app
+
+# The separate release rehearsal exercises the actual v17 snapshot verifier.
+main.verify_publication_recovery = lambda config, recovery: None
 
 real_sync, real_connect = os.fsync, sqlite3.connect
 real_confirm = installation.InstallationOwner.confirm_publication_start
@@ -159,7 +166,7 @@ def confirm(owner):
     global confirming
     confirming = True
     try:
-        real_confirm(owner)
+        return real_confirm(owner)
     finally:
         confirming = False
 

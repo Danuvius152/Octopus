@@ -2,7 +2,7 @@
 
 > **Status:** implemented — 当前格式准入、持久资源、完整记录与离线交接不变量。
 
-The main database and Wiki each use format **17**. Each database
+The main database uses format **18** and Wiki uses format **17**. Each database
 has one `PRAGMA user_version` marker. An existing database must match exactly
 before a writer opens; a genuinely empty database creates the complete current
 layout and marker in one transaction. Startup does not interpret older layouts,
@@ -13,6 +13,9 @@ current authorities. `server/storage_verification.py` verifies complete retained
 layouts and current facts at publication. The marker is an admission check,
 not evidence of content integrity. Current transaction failure handling, account
 ownership, input recovery and Wiki filesystem/job recovery continue to apply.
+An initialized database can reopen before its first account exists. The account
+admission check recognizes the exact initial message relation metadata row
+under the current relation declarations. Other retained rows still require an owner.
 Search, catalog, material hashes and maintenance projections remain rebuildable
 under their existing owners; durable jobs, receipts, sources and event ledgers
 are never recreated as caches.
@@ -68,8 +71,19 @@ Archive affects visibility; it is not a uniform age-based data deletion policy.
 
 ## Current field representations
 
+`message_runtime_relations` and its companion indexes narrow history and native
+detail reads by the recorded session, request, attempt and related identities.
+`messages` remains authoritative. The projection retains competing claims and
+marks unindexable records for bounded inspection. Readers verify selected
+original rows and report unavailable evidence when the projection is unconfirmed.
+Message writes update the projection in the same transaction. Transcript import
+projects the installed rows together before commit. Forks bind the source
+snapshot's claims to their own copied rows, preserving history without
+transferring execution permission. The offline verifier compares the projection
+against its originals.
+
 The live owned-task return binding can identify its original native attempt.
-The saved task binding retains the format 17 shape and an independent return
+The saved task binding retains its existing shape and an independent return
 can use it after restart. A submission admitted for managed inline delivery
 records the target attempt with its source, work and delivery identity. The
 attempt is checked against any retained native steer and its carrier.
@@ -197,7 +211,7 @@ submissions. Evidence belongs to terminal rows.
 Ordinary tool arguments and unbound result extensions may use the same field
 name. An unbound result claiming version 1 with populated native and attempt
 identities is invalid. Readers detect those claims before folding duplicate
-JSON members. Older terminals and storage format 17 remain readable.
+JSON members. Older terminals remain readable after main storage is converted.
 
 Complete-record SELECTs for agents, applications, background tasks, research
 jobs, connector installations, custom connectors and credentials use explicit
@@ -319,8 +333,8 @@ retain their typed actions. System closure and account DELETE can omit the actio
 records `cancelled` or `communication_failure`. Each retained original question
 precedes at most one saved resolution, including closure, which must match its
 request, attempt and work. Reply evidence independently matches the original request, attempt,
-connection and RPC. This representation uses existing format 17 message JSON
-and the same 16-to-17 handoff. A restored conversation has no active form handles.
+connection and RPC. The main storage conversion preserves this message JSON.
+A restored conversation has no active form handles.
 
 Antigravity stores `native_compaction` as ordered system message patches with
 versioned ACP source metadata. The native session and compaction ID identify
@@ -336,7 +350,7 @@ installation load and its tail produce no compaction records. The compaction
 request's terminal stores its durably acknowledged return independently of
 these observations. Typed import, retained history and full verification
 require the record's ACP source and validate the patch and applicable original
-terminal evidence. These records use the same main format 17 and 16-to-17 handoff.
+terminal evidence. The main storage conversion preserves these records.
 
 The same resolution may include the submitting `client_command_id`; missing
 legacy correlation stays unknown. Human native optional snooze uses an ordinary
@@ -688,8 +702,7 @@ entry carries its own prompt response stop reason. An optional
 `response_error_code` or stop reason can also preserve a matched response
 while acceptance is unknown. The optional `write_order` preserves the steer's
 position behind the opening. The values run from 1 through 255 and are unique
-within the original execution attempt. Format 17 readers accept entries that
-omit these fields.
+within the original execution attempt. Older entries may omit these fields.
 
 The verifier checks typed entries, input association, attempt uniqueness and
 transport ownership against the joined session's backend. A rejected or unsent
@@ -831,23 +844,39 @@ the conversion's stop scope when the conversion touches their data. Complete
 installation recovery follows the separate
 [backup and restore guide](../backup-and-migrate.md#complete-backup-and-restore).
 
-The [main-format 16 to 17 converter](../../scripts/upgrade-main-16-to-17.py)
+The [main-format 17 to 18 converter](../../scripts/upgrade-main-17-to-18.py)
 runs under offline installation ownership after writer retirement. It checks
-that its detached main database matches the pinned format-16 declaration
-and retained facts, then syncs a baseline bound to the original database,
-backup database, source, candidate, converter and configuration. It rebuilds
-`messages` with the current physical column order and advances `user_version`
-in one transaction. It preserves original values, row IDs, indexes, allocation
-high-water mark and foreign-key relationships. Before the first candidate writer
-starts, offline reentry checks the same committed baseline, verified backup and
-writer retirement. Start verification prepares a receipt bound to the verified
-release and the database and WAL on disk. Under the installation lock, the
-managed candidate confirms the receipt and syncs its directory before opening
-writable storage, including when a prior start already made the confirmation
-visible. Reentry after confirmation checks current storage and preserves
-committed startup writes. The publisher records business admission after the
-bound candidate reports ready on the original database, then removes the startup
-receipt.
+the detached main database against the pinned v17 declaration and verifies
+its account keys with the effective master key. The synced baseline binds the
+original and backup database files, source and candidate, converter, settings
+and master key. The converter installs the schedule and submission layouts,
+rebuilds the message relation projection from original rows and advances
+`user_version` in one transaction. It verifies the complete v18 layout and
+preserves original values, row IDs, indexes, allocation high-water marks and
+foreign-key relationships. The legacy schedule time and link remain independent
+clues tagged `legacy/unknown`. The verifier binds each current active fire to
+its original input and admission receipt on a session of the plan's Agent
+and account. Wiki keeps format 17.
+
+The publisher uses the same offline lock to recheck the recovery point and
+prepare the first start receipt. The receipt binds the verified release, the
+database and WAL, the recovery files and the current boot. Before opening a
+writable connection, the managed candidate confirms the receipt, syncs its
+directory and rechecks the paired recovery point and effective key. Startup
+keeps business admission closed and the schedule runner paused until the
+complete current storage and saved application resources pass verification.
+Before first confirmation, offline reentry compares the converted facts to the
+baseline. After confirmation, reentry verifies current facts, including WAL, and
+preserves committed startup writes and legitimate startup cleanup. The publisher
+rechecks the recovery point and current storage before recording admission for
+the matching ready process. The final publication result is synced before
+retiring the startup receipt and previous release source.
+After a reboot, an accepted publication keeps that result and the original
+admission intact. The publisher binds retirement to the current boot's managed
+process and readiness on the same database. If the startup receipt still
+exists, the offline owner verifies and rebinds it for that boot. If startup
+retirement already completed, the publisher verifies the current store and
+continues source retirement using the persisted acceptance.
 
 Only verified current storage permits candidate start and credential writes.
 Do not rotate or clean credentials by opening an uncertain store. A running

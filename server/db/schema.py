@@ -6,10 +6,11 @@ import sqlite3
 from contextlib import closing
 
 from ..account_baseline import persistent_database_file
+from ..message_relations import MESSAGE_RELATION_SCHEMA
 from ..sqlite_schema import statements
 from .transaction import Transaction
 
-CURRENT_VERSION = 17
+CURRENT_VERSION = 18
 _DEFAULT_MCP_SERVERS = ["ask", "bg", "ask_agent", "research", "schedule"]
 AGENT_DELETION_COLUMN = """deletion_pending INTEGER NOT NULL DEFAULT 0 CHECK (
     deletion_pending = 0 OR
@@ -220,6 +221,7 @@ CREATE TABLE client_submissions (
     state_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     updated_at TEXT,
+    withdrawn_at TEXT,
     recovery_of TEXT,
     dismissed INTEGER NOT NULL DEFAULT 0,
     native_inputs TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(native_inputs) AND json_type(native_inputs)='array'),
@@ -374,14 +376,29 @@ CREATE TABLE schedules (
     recurrence_label TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
-    last_run_at TEXT,
-    -- The session the most recent fire ran in. Two jobs: the UI links "last
-    -- run" to what actually happened, and the runner refuses to start a fire
-    -- while the previous one is still going (scheduler.md — overlap guard).
+    active_fire_id TEXT,
+    active_request_id TEXT,
+    active_session_id TEXT,
+    active_fired_at TEXT,
+    last_completed_fire_id TEXT,
+    last_fired_at TEXT,
+    last_completed_at TEXT,
     last_run_session_id TEXT,
+    last_run_outcome TEXT,
+    last_run_reason TEXT,
+    last_unknown_fire_id TEXT,
+    last_unknown_fired_at TEXT,
+    last_unknown_session_id TEXT,
     run_at TEXT,  -- nullable ISO datetime; when set, fires once at that time then auto-deletes
-    knowledge_context TEXT
-, wiki_mode TEXT, invalid_reason TEXT);
+    knowledge_context TEXT,
+    wiki_mode TEXT,
+    invalid_reason TEXT,
+    CHECK ((active_fire_id IS NULL) = (active_request_id IS NULL)
+       AND (active_fire_id IS NULL) = (active_session_id IS NULL)
+       AND (active_fire_id IS NULL) = (active_fired_at IS NULL)),
+    CHECK ((last_unknown_fire_id IS NULL) = (last_unknown_fired_at IS NULL)
+       AND (last_unknown_fire_id IS NULL) = (last_unknown_session_id IS NULL))
+);
 
 CREATE TABLE sessions (
     -- Who owns this row (multi-tenancy.md §5). NULL means the install:
@@ -518,4 +535,4 @@ CREATE UNIQUE INDEX messages_unique_sequence ON messages(session_id, seq);
 
 CREATE INDEX wiki_job_notifications_target
   ON wiki_job_notifications(user_id,target,vault_id,job_id,state_version DESC);
-"""
+""" + MESSAGE_RELATION_SCHEMA

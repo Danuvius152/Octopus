@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from .config import Settings
+    from .service_installation import PublicationRecovery
 
 
 @contextmanager
@@ -47,6 +48,7 @@ def _reader(path: Path) -> Iterator[sqlite3.Connection]:
 def verify_main_layout_and_facts(db: sqlite3.Connection) -> int:
     """Check the layout and retained facts common to full and account inspection."""
     from .db.schema import _SCHEMA, CURRENT_VERSION
+    from .message_relations import verify_message_relations
 
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version != CURRENT_VERSION:
@@ -66,6 +68,7 @@ def verify_main_layout_and_facts(db: sqlite3.Connection) -> int:
         )
     if actual != expected or not ordered_layouts_match:
         raise RuntimeError("Primary database does not have the complete current structure")
+    verify_message_relations(db)
     _verify_main_facts(db)
     for (identity,) in db.execute("SELECT external_account_id FROM connector_installations WHERE kind='github'"):
         if not isinstance(identity, str) or re.fullmatch(r"[1-9][0-9]*", identity) is None:
@@ -247,6 +250,42 @@ def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
         raise RuntimeError("Primary database contains invalid ACP resume exit evidence") from None
 
 
+def _verify_schedule_facts(db: sqlite3.Connection) -> None:
+    from .db.schedules import periodic_schedule_delivery_id
+    from .session_operations import decode_payload, source_submission_client_id
+
+    if db.execute("""SELECT 1 FROM schedules WHERE CASE last_run_outcome
+        WHEN 'legacy/unknown' THEN last_completed_fire_id IS NOT NULL OR last_completed_at IS NOT NULL
+            OR last_run_reason IS NOT NULL OR (last_fired_at IS NULL AND last_run_session_id IS NULL)
+        ELSE CASE WHEN last_run_outcome IS NULL THEN last_completed_fire_id IS NOT NULL OR last_fired_at IS NOT NULL
+            OR last_completed_at IS NOT NULL OR last_run_session_id IS NOT NULL OR last_run_reason IS NOT NULL
+        ELSE last_run_outcome NOT IN ('success','failed','interrupted','withdrawn','cancelled_before_start')
+            OR last_completed_fire_id IS NULL OR last_fired_at IS NULL OR last_run_session_id IS NULL END
+        END LIMIT 1""").fetchone():
+        raise RuntimeError("Primary database contains an invalid schedule run snapshot")
+
+    active = db.execute("""SELECT s.id,s.active_fire_id,s.active_request_id,i.client_id,i.payload,i.receipt,i.execution_owner,
+            u.id IS NOT NULL AND target.agent_id IS a.id AND target.user_id IS u.id
+        FROM schedules s LEFT JOIN agents a ON a.id=s.agent_id
+        LEFT JOIN users u ON u.id=a.user_id
+        LEFT JOIN sessions target ON target.id=s.active_session_id
+        LEFT JOIN client_submissions i
+          ON i.session_id=s.active_session_id AND i.request_id=s.active_request_id
+        WHERE s.active_fire_id IS NOT NULL""")
+    try:
+        for schedule, fire, request, client, payload, receipt, owner, matches_scope in active:
+            delivery = periodic_schedule_delivery_id(schedule, fire)
+            if (not matches_scope or client != source_submission_client_id("schedule", delivery) or owner not in {None, request}
+                    or json.loads(receipt)["accepted"] is not True):
+                raise ValueError("Schedule fire and receipt differ")
+            submitted = decode_payload(json.loads(payload))
+            if (submitted.get("source") != "schedule" or submitted.get("delivery_id") != delivery
+                    or submitted["operation"]["kind"] != "message"):
+                raise ValueError("Schedule fire and input differ")
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise RuntimeError("Primary database contains an active schedule fire without its original admission") from None
+
+
 def _verify_main_facts(db: sqlite3.Connection) -> None:
     """Check retained facts shared by current inspection and finite publication."""
     from pydantic import ValidationError
@@ -291,6 +330,7 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
         LIMIT 1""").fetchone()
     if invalid:
         raise RuntimeError("Primary database contains inputs outside the current contract")
+    _verify_schedule_facts(db)
     if db.execute("SELECT 1 FROM agents WHERE typeof(context_settings_revision)!='integer' OR context_settings_revision<0 LIMIT 1").fetchone():
         raise RuntimeError("Primary database contains an invalid context settings revision")
     pending_deletions = db.execute("""
@@ -754,6 +794,28 @@ def verify_storage(config: Settings) -> dict:
         main_version = verify_main(db)
     return {"passed": True, "read_only": True, "main_integrity": "ok",
             "main_format_version": main_version, "registered_wiki_ledgers": _verify_registered_wikis(config)}
+
+
+def verify_publication_recovery(config: Settings, recovery: PublicationRecovery) -> None:
+    """Use the bound release's finite verifier while its start receipt exists."""
+    import runpy
+
+    converter = Path(__file__).resolve().parents[1] / "scripts" / "upgrade-main-17-to-18.py"
+    verify = runpy.run_path(str(converter))["verify_running_recovery"]
+    verify(config, recovery.source, recovery.proof, recovery.backup, recovery.digest)
+
+
+def verify_publication_storage(config: Settings) -> dict:
+    """Validate the current store and retained application resource bindings."""
+    from .application_resources import require_application_resources
+
+    report = verify_storage(config)
+    main_path = persistent_database_file(config.db_path)
+    if main_path is None:
+        raise RuntimeError("Publication requires the retained primary database")
+    with _reader(main_path) as db:
+        require_application_resources(db.execute("SELECT id,user_id,app_dir FROM applications ORDER BY id"))
+    return report
 
 
 def _verify_registered_wikis(config: Settings) -> list[dict]:

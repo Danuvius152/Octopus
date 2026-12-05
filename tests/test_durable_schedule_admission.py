@@ -980,3 +980,82 @@ async def _one_shot_process_loss_child(monkeypatch):
     monkeypatch.setattr(db.conn, "commit", lose_commit)
     await dispatch_schedule(ScheduleRunner(manager, db), "crash-once")
     raise AssertionError("An uncertain admission commit returned")
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_periodic_settlement_commit_loss_exits_then_reconciles_original(tmp_path, monkeypatch, committed):
+    proof = tmp_path / "periodic.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(Path(__file__).resolve()),
+         "-o", "python_functions=_periodic_settlement_commit_loss_child"],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15,
+        env={**os.environ, "PERIODIC_PROOF": str(proof), "PERIODIC_COMMITTED": str(int(committed))},
+    )
+    assert result.returncode == 70, result.stdout + result.stderr
+    evidence = json.loads(proof.read_text())
+    db = Database(str(proof.with_suffix(".db")))
+    await db.initialize()
+    deps.set_user_manager(UserManager(db))
+    manager = SessionManager()
+    await manager.initialize(db, previous_writers_retired=True)
+    runner = ScheduleRunner(manager, db)
+    runs = capture_model_runs(manager, monkeypatch)
+    try:
+        prior = await db.get_schedule_definition("crash-periodic")
+        assert (prior["active_fire_id"] is None) is committed
+        await runner.initialize(paused=True)
+        restored = await db.get_schedule_definition("crash-periodic")
+        assert restored["active_fire_id"] is None
+        assert (restored["last_completed_fire_id"], restored["last_run_session_id"], restored["last_run_outcome"]) == (
+            evidence["fire_id"], evidence["session_id"], "success",
+        )
+        terminal = next(row for row in await db.load_messages(evidence["session_id"]) if row["type"] == "result")
+        assert restored["last_completed_at"] == terminal["created_at"]
+        assert [row["id"] for row in await db.load_sessions(include_archived=True)] == [evidence["session_id"]]
+        target, receipt = await manager.source_receipt("schedule", evidence["delivery_id"])
+        assert (target, receipt.request_id) == (evidence["session_id"], evidence["request_id"])
+        assert (await receipt.wait()).outcome.status == "success" and not runs
+    finally:
+        await runner.shutdown()
+        await db.close()
+
+
+async def _periodic_settlement_commit_loss_child(monkeypatch):
+    proof = Path(os.environ["PERIODIC_PROOF"])
+    db = Database(str(proof.with_suffix(".db")))
+    await db.initialize()
+    await create_account(db)
+    manager = SessionManager()
+    await manager.initialize(db)
+    capture_model_runs(manager, monkeypatch)
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    await save_schedule(db, schedule_id="crash-periodic", agent_id=agent["id"], name="Periodic", prompt="Run once here",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00Z")
+    execute, commit = db.conn.execute, db.conn.commit
+    settling = False
+    start = manager.start_schedule_fire
+
+    async def capture(fire, *args, **kwargs):
+        session_id, receipt = await start(fire, *args, **kwargs)
+        proof.write_text(json.dumps({"session_id": session_id, "delivery_id": fire.delivery_id,
+                                     "fire_id": fire.fire_id, "request_id": receipt.request_id}))
+        return session_id, receipt
+
+    async def observe(sql, parameters=()):
+        nonlocal settling
+        cursor = await execute(sql, parameters)
+        settling |= sql.startswith("UPDATE schedules SET last_completed_fire_id=")
+        return cursor
+
+    async def lose_commit():
+        if not settling or os.environ["PERIODIC_COMMITTED"] == "1":
+            await commit()
+        if settling:
+            raise OSError("Schedule settlement commit acknowledgment lost")
+
+    monkeypatch.setattr(manager, "start_schedule_fire", capture)
+    monkeypatch.setattr(db.conn, "execute", observe)
+    monkeypatch.setattr(db.conn, "commit", lose_commit)
+    await dispatch_schedule(ScheduleRunner(manager, db), "crash-periodic")
+    raise AssertionError("An uncertain schedule settlement returned")

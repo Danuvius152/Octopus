@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { IconArrowRight, IconClock, IconTrash } from "@tabler/icons-react";
 import { useSessionStore, type Agent, type Schedule } from "../stores/sessionStore";
 import { schedules as scheduleList, selectNextScheduleRun } from "../lib/scheduleList";
@@ -71,6 +71,65 @@ function formatWhen(iso: string | null | undefined): string {
   yesterday.setDate(today.getDate() - 1);
   if (d.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
   return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
+const outcomeLabels = {
+  success: "Succeeded",
+  failed: "Failed",
+  interrupted: "Interrupted",
+  withdrawn: "Withdrawn before starting",
+  cancelled_before_start: "Cancelled before starting",
+};
+
+const withdrawalLabels = new Map([
+  ["service_restart_before_start", "Withdrawn before starting after a service restart"],
+  ["shutdown", "Withdrawn before starting during shutdown"],
+  ["archived", "Withdrawn before starting when the session was archived"],
+  ["deleted", "Withdrawn before starting during session deletion"],
+  ["session_owner_ended", "Withdrawn before starting when session processing ended"],
+  ["working_directory_changed", "Withdrawn before starting because the working directory changed"],
+]);
+
+function CancelFireButton({ cancel }: { cancel: () => Promise<void> }) {
+  const [pending, setPending] = useState(false);
+  const submit = async () => {
+    setPending(true);
+    try { await cancel(); }
+    finally { setPending(false); }
+  };
+  return <button type="button" onClick={() => void submit()} disabled={pending}
+    className="mt-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-destructive hover:bg-gray-100 disabled:opacity-60">
+    {pending ? "Cancelling…" : "Cancel fire"}
+  </button>;
+}
+
+function ScheduleRun({ label, agentId, sessionId, sessionAvailable, unverifiedSession, children }: {
+  label: string;
+  agentId?: string | null;
+  sessionId?: string | null;
+  sessionAvailable?: boolean | null;
+  unverifiedSession?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <section aria-label={label} className="flex flex-wrap items-start gap-x-2.5 border-b border-gray-200 py-2 last:border-0">
+      <div className="grow space-y-0.5 text-[12.5px] text-gray-700">
+        <div className="font-medium text-gray-900">{label}</div>
+        {children}
+      </div>
+      {sessionId && (sessionAvailable === false ? (
+        <span className="px-1.5 py-1 text-[11px] text-gray-600">
+          {unverifiedSession ? "Unverified session unavailable" : "Session unavailable"}
+        </span>
+      ) : (
+        <button type="button" aria-label={unverifiedSession ? "Open unverified session" : `Open ${label.toLowerCase()} session`}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-primary transition-colors hover:bg-gray-100"
+          onClick={() => void selectSession(sessionId, agentId)}>
+          {unverifiedSession ? "Open unverified session" : "Open session"} <IconArrowRight size={13} />
+        </button>
+      ))}
+    </section>
+  );
 }
 
 /** The Schedules manage page — one card per schedule in the main area.
@@ -156,6 +215,9 @@ export function SchedulesPage({
           <div className="schedules-list flex flex-col gap-3.5">
             {schedules.map((sched) => {
               const agent = sched.agent_id ? agentById(sched.agent_id) : undefined;
+              const { active_fire_id: fireId, active_request_id: requestId } = sched;
+              const cancelled = sched.last_run_outcome === "cancelled_before_start";
+              const completedLabel = cancelled ? "Cancelled" : "Completed";
               return (
                 <div key={sched.id} className={`schedule-item card overflow-hidden ${sched.enabled ? "" : "disabled"}`}>
                   <div className="flex items-start gap-3.5 px-5 py-4">
@@ -242,44 +304,42 @@ export function SchedulesPage({
                     <div>
                       <div className="text-[12.5px] text-gray-700">Recent runs</div>
                       <div className="mt-1.5 flex flex-col">
-                        {sched.last_run_at ? (
-                          // Clickable when we know which session the fire ran
-                          // in: "it ran at 07:18" is only half the answer —
-                          // what it *did* is in that session.
-                          <div
-                            className={`flex items-center gap-2.5 border-b border-gray-200 py-2 last:border-0 ${
-                              sched.last_run_session_id
-                                ? "schedule-last-run cursor-pointer rounded-md transition-colors hover:bg-gray-100"
-                                : ""
-                            }`}
-                            onClick={() =>
-                              sched.last_run_session_id &&
-                              selectSession(
-                                sched.last_run_session_id,
-                                sched.agent_id
-                              )
-                            }
-                            title={
-                              sched.last_run_session_id
-                                ? "Open the session this run happened in"
-                                : undefined
-                            }
+                        {fireId && (
+                          <ScheduleRun label="Active fire" agentId={sched.agent_id} sessionId={sched.active_session_id}
+                            sessionAvailable={sched.active_session_available}>
+                            <p>Fired <time dateTime={sched.active_fired_at ?? undefined}>{formatWhen(sched.active_fired_at)}</time></p>
+                            {sched.active_reconciliation_pending && <p>Awaiting confirmation</p>}
+                            {requestId && <CancelFireButton key={requestId}
+                              cancel={() => change(() => scheduleList.cancelActiveFire(sched.id, fireId, requestId))} />}
+                          </ScheduleRun>
+                        )}
+                        {sched.last_unknown_fire_id && (
+                          <ScheduleRun label="Unconfirmed fire" agentId={sched.agent_id} sessionId={sched.last_unknown_session_id}
+                            sessionAvailable={sched.last_unknown_session_available}>
+                            <p>Fired <time dateTime={sched.last_unknown_fired_at ?? undefined}>{formatWhen(sched.last_unknown_fired_at)}</time></p>
+                            <p>Outcome unknown</p>
+                          </ScheduleRun>
+                        )}
+                        {sched.last_run_outcome === "legacy/unknown" ? (
+                          <ScheduleRun label="Legacy history" agentId={sched.agent_id} sessionId={sched.last_run_session_id}
+                            sessionAvailable={sched.last_run_session_available} unverifiedSession>
+                            {sched.last_fired_at && <p>Recorded trigger time <time dateTime={sched.last_fired_at}>{formatWhen(sched.last_fired_at)}</time></p>}
+                            <p>Outcome unknown</p>
+                          </ScheduleRun>
+                        ) : sched.last_run_outcome ? (
+                          <ScheduleRun
+                            label="Last completed"
+                            agentId={sched.agent_id} sessionId={sched.last_run_session_id}
+                            sessionAvailable={sched.last_run_session_available}
                           >
-                            <span className="inline-block size-1.5 shrink-0 rounded-full bg-success" />
-                            <span className="text-[13px] text-gray-900">
-                              {formatWhen(sched.last_run_at)}
-                            </span>
-                            <span className="ml-auto font-mono text-[11px] text-gray-700">
-                              last run
-                            </span>
-                            {sched.last_run_session_id && (
-                              <IconArrowRight
-                                size={13}
-                                className="shrink-0 text-gray-600"
-                              />
-                            )}
-                          </div>
-                        ) : (
+                            {sched.last_fired_at && <p>Fired <time dateTime={sched.last_fired_at}>{formatWhen(sched.last_fired_at)}</time></p>}
+                            {sched.last_completed_at && <p>{completedLabel} <time dateTime={sched.last_completed_at}>{formatWhen(sched.last_completed_at)}</time></p>}
+                            {sched.last_completed_fire_id && !sched.last_completed_at &&
+                              <p>{cancelled ? "Cancellation" : "Completion"} time unknown</p>}
+                            <p>{(sched.last_run_outcome === "withdrawn" && sched.last_run_reason
+                              ? withdrawalLabels.get(sched.last_run_reason) : undefined) ?? outcomeLabels[sched.last_run_outcome]}</p>
+                          </ScheduleRun>
+                        ) : !sched.active_fire_id && !sched.last_unknown_fire_id && (
                           <div className="py-2 text-[13px] text-gray-700">
                             Hasn't run yet
                           </div>

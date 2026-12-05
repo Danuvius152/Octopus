@@ -178,7 +178,9 @@ with `name="Vera"` and `purpose="ticket_review"` for the authorized, confirmed
 active ticket. Bind each round to its ticket/spec and the version or fixed
 reference for the applicable rules. Reassess obligations when requirements,
 rules, consumers or recovery paths change. Apply the agreed ticket and rules
-in force. Drafts, retrospectives and personal preferences can inform discussion.
+in force. Each round follows the
+[parallel acceptance handoff](../testing.md#fixed-candidates-and-parallel-acceptance).
+Drafts, retrospectives and personal preferences can inform discussion.
 
 #### Review stages
 

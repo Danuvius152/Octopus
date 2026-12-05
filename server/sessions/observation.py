@@ -41,6 +41,7 @@ class RequestObservation:
     work_id: str | None
     _driver: asyncio.Future[None] = field(repr=False)
     _attempts: list[AttemptResource] = field(default_factory=list, repr=False)
+    _schedule_withdrawal: asyncio.Future[None] | None = field(default=None, repr=False, kw_only=True)
 
     @property
     def driver_state(self) -> EvidenceState:
@@ -52,6 +53,14 @@ class RequestObservation:
 
     async def wait_driver(self) -> None:
         await asyncio.shield(self._driver)
+
+    @property
+    def schedule_withdrawal_confirmed(self) -> bool:
+        return self._schedule_withdrawal is not None and self._schedule_withdrawal.done()
+
+    def confirm_schedule_withdrawal(self) -> None:
+        if self._schedule_withdrawal is not None and not self._schedule_withdrawal.done():
+            self._schedule_withdrawal.set_result(None)
 
     def follow(self, original: RequestObservation) -> None:
         """An inline input observes its actual carrier, including cleanup."""

@@ -5,6 +5,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -519,6 +520,26 @@ async def test_import_message_failure_rolls_back_the_session_and_history(client,
     await _assert_no_import(client)
 
 
+async def test_import_refuses_an_unconfirmed_relation_projection_without_committing(client):
+    db = session_manager.input_database()
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE message_relation_integrity SET dirty=1 WHERE id=1")
+
+    invalid = await client.post("/api/sessions/import", json={
+        **_TRANSCRIPT, "backend": "claude-code", "typed_transcript": True,
+    })
+    assert invalid.status_code == 400, invalid.text
+    assert invalid.json() == {"detail": "invalid_transcript_sequence"}
+
+    response = await client.post("/api/sessions/import", json=_TRANSCRIPT)
+    assert response.status_code == 409, response.text
+    assert response.json() == {"detail": {"code": "message_runtime_relations_unconfirmed"}}
+    assert response.headers["Cache-Control"] == "private, no-store"
+    await _assert_no_import(client)
+    async with db.transaction(write=False) as tx:
+        assert await tx.fetch_one("SELECT dirty FROM message_relation_integrity WHERE id=1") == (1,)
+
+
 async def _assert_no_import(client):
     assert not session_manager.sessions
     assert (await client.get("/api/sessions")).json() == []
@@ -541,6 +562,43 @@ async def test_failure_after_writing_final_message_rolls_back_everything(client,
     with pytest.raises(sqlite3.IntegrityError, match="test refusal after final message"):
         await client.post("/api/sessions/import", json=_TRANSCRIPT)
     await _assert_no_import(client)
+
+
+async def test_typed_import_projects_command_history_and_can_retry_after_a_failed_projection(client, tmp_path):
+    source = {"kind": "acp", "session_id": "root", "root_session_id": "root",
+              "input_group_id": "group", "connection_generation": "connection"}
+    messages = [{"seq": 0, "role": "assistant", "type": "text", "content": "Retained legacy output"}]
+    expected = []
+    for index in range(512):
+        seq = 3 * index + 1
+        metadata = {"request_id": f"request-{index}", "attempt_id": "attempt", "tool_call_id": "shared-call",
+                    "record": {"version": 1, "source": source}}
+        for offset, mode, name in ((0, "snapshot", "Read"), (1, "snapshot", "Other"), (2, "update", "run_command")):
+            messages.append({"seq": seq + offset, "role": "tool", "type": "tool_patch",
+                             "runtime_metadata": {**metadata, "attempt_id": "other"} if offset == 1 else metadata,
+                             "content": {"mode": mode, "name": name}})
+        expected.extend(((seq, seq + 2, "attempt"), (seq + 2, seq + 2, "attempt")))
+    payload = {"name": "Mixed tool history", "backend": "antigravity-cli", "typed_transcript": True,
+               "messages": messages}
+    db = session_manager.input_database()
+    async with db.transaction() as tx:
+        await tx.execute("CREATE TEMP TRIGGER reject_import_event BEFORE INSERT ON message_relation_command_events "
+                         "BEGIN SELECT RAISE(ABORT, 'test command event rejection'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="test command event rejection"):
+        await client.post("/api/sessions/import", json=payload)
+    await _assert_no_import(client)
+    with closing(sqlite3.connect(tmp_path / "import.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+
+    async with db.transaction() as tx:
+        await tx.execute("DROP TRIGGER reject_import_event")
+    imported = await client.post("/api/sessions/import", json=payload)
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["message_count"] == len(messages)
+    with closing(sqlite3.connect(tmp_path / "import.db")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+        assert reader.execute("SELECT seq,available_seq,attempt FROM message_relation_command_events "
+                              "WHERE session_id=? ORDER BY seq", (imported.json()["id"],)).fetchall() == expected
 
 
 async def test_import_validates_history_before_persisting_unserializable_response_content(client):
@@ -690,8 +748,17 @@ async def test_import_response_is_fixed_before_waiting_agent_archive_evicts_it(c
     _assert_complete_history(response.json())
 
 
-async def test_long_import_commits_a_complete_ordered_transcript(client):
+async def test_long_import_commits_a_complete_ordered_transcript(client, monkeypatch, record_testsuite_property):
     count = 50_000
+    database = session_manager.input_database()
+    install = database.install_session_history
+
+    async def measure_install(*args, **kwargs):
+        started = time.perf_counter()
+        await install(*args, **kwargs)
+        record_testsuite_property("long_import_commit_ms", round((time.perf_counter() - started) * 1000, 3))
+
+    monkeypatch.setattr(database, "install_session_history", measure_install)
     response = await client.post("/api/sessions/import", json={
         "name": "Long transcript",
         "messages": [{"role": "user", "type": "text", "content": f"Message {seq}"} for seq in range(count)],

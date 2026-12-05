@@ -16,6 +16,7 @@ from server.scheduler import ScheduleRunner
 from server.session_manager import SessionManager
 from server.users import UserManager
 from tests.accounts import create_account
+from tests.fake_run import capture_model_runs
 from tests.schedule_support import dispatch_schedule
 
 
@@ -63,6 +64,51 @@ async def test_internal_session_creation_inherits_agent_backend(domain):
     assert explicit.backend == "claude-code"
 
 
+@pytest.mark.parametrize("scope", ["account", "session"])
+async def test_pause_returns_the_fire_snapshot_at_definition_commit(domain, monkeypatch, scope):
+    db, manager, runner, agent, _other = domain
+    origin = await manager.create_session(agent["id"])
+    await save(db, agent, origin_session_id=origin.id)
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    update_entered, write_definition = asyncio.Event(), asyncio.Event()
+    update = runner.update
+
+    async def pause_before_write(existing, updates, **kwargs):
+        assert existing["active_fire_id"] is not None
+        assert existing["last_completed_fire_id"] is None
+        update_entered.set()
+        await write_definition.wait()
+        return await update(existing, updates, **kwargs)
+
+    monkeypatch.setattr(runner, "update", pause_before_write)
+    token = await UserManager(db).issue_token(agent["user_id"])
+    path = "/api/schedules" if scope == "account" else f"/api/sessions/{origin.id}/schedules"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": f"Bearer {token}"}) as client:
+        firing = asyncio.create_task(dispatch_schedule(runner, "schedule"))
+        patch = None
+        try:
+            async with asyncio.timeout(3):
+                while not runs:
+                    await asyncio.sleep(0.01)
+            patch = asyncio.create_task(client.patch(f"{path}/schedule", json={"enabled": False}))
+            await asyncio.wait_for(update_entered.wait(), 3)
+            runs[0].release.set()
+            await asyncio.wait_for(firing, 3)
+            write_definition.set()
+            response = await asyncio.wait_for(patch, 3)
+            assert response.status_code == 200, response.text
+            row, = (await client.get(path)).json()
+            assert not row["enabled"] and row["active_fire_id"] is None
+            assert row["last_completed_fire_id"] and row["last_run_session_id"] == origin.id
+            assert response.json() == row
+        finally:
+            write_definition.set()
+            for run in runs:
+                run.release.set()
+            await asyncio.gather(*(task for task in (firing, patch) if task is not None), return_exceptions=True)
+
+
 async def test_rebinding_a_manager_does_not_call_a_retired_database_scheduler():
     old, current = Database(":memory:"), Database(":memory:")
     await old.initialize()
@@ -89,10 +135,10 @@ async def test_stale_timer_cannot_launch_work(domain, monkeypatch, state):
         await db.delete_schedule("schedule")
     if state == "archived":
         await db.archive_agent(agent["id"])
-    create = AsyncMock(side_effect=ValueError("unexpected launch"))
-    monkeypatch.setattr(manager, "create_session", create)
+    admit = AsyncMock(side_effect=ValueError("unexpected launch"))
+    monkeypatch.setattr(manager, "start_schedule_fire", admit)
     await dispatch_schedule(runner, "schedule")
-    create.assert_not_called()
+    admit.assert_not_called()
 
 
 async def test_fire_reloads_target_and_trusted_prompt(domain, monkeypatch):
@@ -255,10 +301,10 @@ async def test_archive_closes_creation_restore_and_existing_session_sends(domain
             await manager.start_message(origin.id, "too late", steerable=True)
         with pytest.raises(ValueError, match="not confirmed"):
             await manager.unarchive_agent(agent["id"], agent["user_id"])
-        create = AsyncMock(side_effect=AssertionError("closed agent must not run"))
-        monkeypatch.setattr(manager, "create_session", create)
+        admit = AsyncMock(side_effect=AssertionError("closed agent must not run"))
+        monkeypatch.setattr(manager, "start_schedule_fire", admit)
         await dispatch_schedule(runner, "schedule")
-        create.assert_not_called()
+        admit.assert_not_called()
         assert (await db.load_schedules())[0]["enabled"] is True
     finally:
         release.set()

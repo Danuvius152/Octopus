@@ -473,8 +473,11 @@ def test_established_tunnel_reset_is_attributed_to_its_actual_endpoint(tmp_path,
             if write_phase.is_set() and len(read) == 2:
                 # Exercise the legal readiness order which receives one side's
                 # data before noticing that the destination peer has closed.
-                peer = read[1] if endpoint == "client_write" else read[0]
-                return select([peer], write, exceptional, timeout)
+                source, destination = (read[1], read[0]) if endpoint == "client_write" else read
+                reset = codex_live.select.poll()
+                reset.register(destination, codex_live.select.POLLERR | codex_live.select.POLLHUP)
+                assert reset.poll(1500), "The destination socket must have received the reset before the write"
+                return select([source], write, exceptional, timeout)
             return ready
 
         if endpoint.endswith("_write"):

@@ -1,8 +1,11 @@
 """Holes are legal; reused identities and ambiguous history are not."""
 
 import asyncio
+import json
 import sqlite3
 import sys
+import time
+from contextlib import closing
 
 import pytest
 
@@ -14,7 +17,7 @@ from server.harness.claude_code import ClaudeDriver
 from server.main import app
 from server.models import MessageContent
 from server.routers.sessions import get_session
-from server.session_manager import SessionManager
+from server.session_manager import ForkError, SessionManager
 from server.users import UserManager
 from tests.accounts import create_account
 from tests.harness_profiles import process_profile
@@ -153,3 +156,89 @@ async def test_unique_sequences_are_enforced_after_reopening_current_storage(his
             await tx.execute("UPDATE messages SET seq = 5 WHERE session_id = ? AND seq = 6", (session.id,))
     rows = await db.load_messages(session.id)
     assert [row["content"] for row in rows] == ["one", "safe new key"]
+
+
+@pytest.mark.parametrize("entry", ["database", "duplicate", "rewind"])
+async def test_fork_rejects_duplicate_sequences_added_after_preflight(history, monkeypatch, entry):
+    db, manager, parent = history
+    await db.append_message(parent.id, 1, "assistant", "text", "first",
+                            runtime_metadata={"request_id": "first", "attempt_id": "first"})
+    await db.append_message(parent.id, 2, "user", "text", "rewind here")
+    with closing(sqlite3.connect(db._db_path)) as stored, stored:
+        stored.execute("DROP INDEX messages_unique_sequence")
+    preflight = manager._require_unambiguous_transcript
+
+    async def introduce_duplicate(session):
+        await preflight(session)
+        with closing(sqlite3.connect(db._db_path)) as stored, stored:
+            stored.execute(
+                """INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata)
+                   VALUES(?,1,'assistant','text','"second"','{"request_id":"second","attempt_id":"second"}')""",
+                (session.id,),
+            )
+
+    if entry == "database":
+        await introduce_duplicate(parent)
+        with pytest.raises(ValueError, match="duplicate_message_sequences"):
+            await db.create_fork_session(
+                fork_id="conflict", name="Conflict", working_dir=parent.working_dir,
+                created_at=parent.created_at, parent_id=parent.id, backend=parent.backend, user_id=parent.user_id,
+                agent_id=parent.agent_id, credential_id=None, resume_id=None, fork_after_seq=1,
+            )
+    else:
+        monkeypatch.setattr(manager, "_require_unambiguous_transcript", introduce_duplicate)
+        with pytest.raises(ForkError) as caught:
+            if entry == "duplicate":
+                await manager.duplicate_session(parent.id)
+            else:
+                await manager.fork_session(parent.id, 2)
+        assert (caught.value.status_code, caught.value.reason) == (409, "duplicate_message_sequences")
+    async with db.transaction(write=False) as tx:
+        assert await tx.fetch_all("SELECT id FROM sessions WHERE forked_from_session_id=?", (parent.id,)) == []
+        assert await tx.fetch_all("SELECT id FROM messages WHERE session_id<>?", (parent.id,)) == []
+        assert await tx.fetch_all("SELECT message_id FROM message_runtime_relations WHERE session_id<>?", (parent.id,)) == []
+
+
+async def test_fork_copies_large_unique_history_without_the_sequence_index(history, monkeypatch, record_testsuite_property):
+    from server.message_relations import verify_message_relations
+
+    db, _, parent = history
+    count = 10_000
+    metadata = '{"request_id":"original","attempt_id":"attempt"}'
+    with closing(sqlite3.connect(db._db_path)) as stored, stored:
+        stored.executemany(
+            """INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata)
+               VALUES(?,?,'assistant','text','"copied"',?)""",
+            ((parent.id, seq, metadata) for seq in range(count)),
+        )
+        stored.execute("DROP INDEX messages_unique_sequence")
+
+    def storage_failed(exit_code):
+        raise AssertionError(f"fork exceeded its storage deadline ({exit_code})") from db.health.cause
+
+    monkeypatch.setattr(db.health, "_exit_process", storage_failed)
+    steps = 0
+
+    def count_steps():
+        nonlocal steps
+        steps += 1_000
+        return 0
+
+    await db.conn.set_progress_handler(count_steps, 1_000)
+    started = time.perf_counter()
+    await db.create_fork_session(
+        fork_id="indexless-fork", name="Copy", working_dir=parent.working_dir,
+        created_at=parent.created_at, parent_id=parent.id, backend=parent.backend, user_id=parent.user_id,
+        agent_id=parent.agent_id, credential_id=None, resume_id=None, fork_after_seq=count - 1,
+    )
+    fork_ms = round((time.perf_counter() - started) * 1_000, 3)
+    await db.conn.set_progress_handler(None, 0)
+    record_testsuite_property("indexless_fork", json.dumps({"messages": count, "relations": count * 2,
+                                                           "sqlite_steps": steps, "fork_ms": fork_ms}))
+    assert steps <= 5_000_000
+    with closing(sqlite3.connect(db._db_path)) as stored:
+        assert stored.execute("SELECT count(*) FROM messages WHERE session_id='indexless-fork'").fetchone() == (count,)
+        assert stored.execute(
+            "SELECT count(*) FROM message_runtime_relations WHERE session_id='indexless-fork'",
+        ).fetchone() == (count * 2,)
+        verify_message_relations(stored)

@@ -2301,6 +2301,23 @@ export interface paths {
         patch: operations["update_schedule_api_schedules__schedule_id__patch"];
         trace?: never;
     };
+    "/api/schedules/{schedule_id}/active-fire/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Schedule Fire */
+        post: operations["cancel_schedule_fire_api_schedules__schedule_id__active_fire_cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions/{session_id}/schedules": {
         parameters: {
             query?: never;
@@ -4531,6 +4548,13 @@ export interface components {
             reason?: string | null;
             /** Work Id */
             work_id?: string | null;
+        };
+        /** CancelScheduleFireRequest */
+        CancelScheduleFireRequest: {
+            /** Fire Id */
+            fire_id: string;
+            /** Request Id */
+            request_id: string;
         };
         /** ClaudeAnswerSource */
         ClaudeAnswerSource: {
@@ -7496,14 +7520,47 @@ export interface components {
             enabled: boolean;
             /** Created At */
             created_at: string;
-            /** Last Run At */
-            last_run_at?: string | null;
             /** Origin Session Id */
             origin_session_id?: string | null;
             /** Run At */
             run_at?: string | null;
+            /** Active Fire Id */
+            active_fire_id?: string | null;
+            /** Active Request Id */
+            active_request_id?: string | null;
+            /** Active Session Id */
+            active_session_id?: string | null;
+            /** Active Session Available */
+            active_session_available?: boolean | null;
+            /** Active Fired At */
+            active_fired_at?: string | null;
+            /**
+             * Active Reconciliation Pending
+             * @default false
+             */
+            active_reconciliation_pending: boolean;
+            /** Last Completed Fire Id */
+            last_completed_fire_id?: string | null;
+            /** Last Fired At */
+            last_fired_at?: string | null;
+            /** Last Completed At */
+            last_completed_at?: string | null;
             /** Last Run Session Id */
             last_run_session_id?: string | null;
+            /** Last Run Session Available */
+            last_run_session_available?: boolean | null;
+            /** Last Run Outcome */
+            last_run_outcome?: ("success" | "failed" | "interrupted" | "withdrawn" | "cancelled_before_start" | "legacy/unknown") | null;
+            /** Last Run Reason */
+            last_run_reason?: string | null;
+            /** Last Unknown Fire Id */
+            last_unknown_fire_id?: string | null;
+            /** Last Unknown Fired At */
+            last_unknown_fired_at?: string | null;
+            /** Last Unknown Session Id */
+            last_unknown_session_id?: string | null;
+            /** Last Unknown Session Available */
+            last_unknown_session_available?: boolean | null;
             /** Next Run At */
             next_run_at?: string | null;
         };
@@ -13628,6 +13685,41 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ScheduleInfo"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_schedule_fire_api_schedules__schedule_id__active_fire_cancel_post: {
+        parameters: {
+            query?: {
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                schedule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CancelScheduleFireRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

@@ -775,6 +775,14 @@ def _publication_database_stamp(database: Path) -> tuple[list[int], list[int] | 
     return stamp(database), wal
 
 
+@dataclass(frozen=True)
+class PublicationRecovery:
+    source: Path
+    proof: Path
+    backup: Path
+    digest: str
+
+
 class InstallationOwner:
     def __init__(self, config: Settings):
         self.config = config
@@ -799,25 +807,54 @@ class InstallationOwner:
             raise InstallationError("An offline owner of the persistent database is required")
         return self.db_path
 
-    def prepare_publication_start(self, release: Path, verification_digest: str) -> None:
+    def prepare_publication_start(self, release: Path, recovery: PublicationRecovery) -> None:
         database = self.offline_database()
+        files = {"source": str(recovery.source.resolve(strict=True)),
+                 "proof": str(recovery.proof.absolute()), "backup": str(recovery.backup.absolute())}
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        receipt = publication_start_path(database)
+        if self.publication_writer_started(release, recovery.digest):
+            record = json.loads(receipt.read_text())
+            if record["recovery"] != files:
+                raise InstallationError("Publication recovery files changed")
+            if record["boot_id"] != boot:
+                _publish(receipt, json.dumps(record | {"boot_id": boot}))
+            else:
+                _sync_directory(database.parent)
+            return
         record = {
             "release": str(release.resolve(strict=True)),
-            "verification_digest": verification_digest,
+            "verification_digest": recovery.digest,
+            "recovery": files,
             "database_files": _publication_database_stamp(database),
-            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "boot_id": boot,
             "writer_started": False,
         }
-        _publish(publication_start_path(database), json.dumps(record))
+        _publish(receipt, json.dumps(record))
 
-    def confirm_publication_start(self) -> None:
+    def publication_writer_started(self, release: Path, verification_digest: str) -> bool:
+        """Observe the first writer under the offline lock for this publication."""
+        database = self.offline_database()
+        try:
+            record = json.loads(publication_start_path(database).read_text())
+        except FileNotFoundError:
+            return False
+        identity = database.stat()
+        if (record["release"] != str(release.resolve(strict=True))
+                or record["verification_digest"] != verification_digest
+                or record["database_files"][0][:2] != [identity.st_dev, identity.st_ino]
+                or type(record["writer_started"]) is not bool):
+            raise InstallationError("Publication start receipt is bound to a different conversion")
+        return record["writer_started"]
+
+    def confirm_publication_start(self) -> PublicationRecovery | None:
         if self.db_path is None or self._lock is None:
-            return
+            return None
         path = publication_start_path(self.db_path)
         try:
             record = json.loads(path.read_text())
         except FileNotFoundError:
-            return
+            return None
         # Only a service holding the installation lock can cross this boundary.
         if (self._offline or self.profile is None
                 or record["release"] != str(Path(__file__).resolve().parents[1])):
@@ -825,15 +862,19 @@ class InstallationOwner:
         current_files = _publication_database_stamp(self.db_path)
         if record["database_files"][0][:2] != current_files[0][:2]:
             raise InstallationError("Publication is bound to a different database file")
+        if record["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+            raise InstallationError("Publication start must be verified for the current boot")
+        files = record["recovery"]
+        recovery = PublicationRecovery(Path(files["source"]), Path(files["proof"]),
+                                       Path(files["backup"]), record["verification_digest"])
         if record["writer_started"] is True:
             # A prior rename could have become visible before directory sync failed.
             _sync_directory(path.parent)
-            return
-        if (record["writer_started"] is not False
-                or record["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                or record["database_files"] != list(current_files)):
+            return recovery
+        if record["writer_started"] is not False or record["database_files"] != list(current_files):
             raise InstallationError("Publication storage changed before its first writer started")
         _publish(path, json.dumps(record | {"writer_started": True}))
+        return recovery
 
     def _acquire(self, *, service_process: bool) -> None:
         self._acquire_lock()

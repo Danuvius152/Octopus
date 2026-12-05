@@ -1,6 +1,7 @@
 """Product references read the collected child work without opening a host."""
 
 import asyncio
+import json
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -170,6 +171,27 @@ async def test_unreadable_saved_item_is_query_failure_instead_of_uncollected_his
     assert response.status_code == 500
     assert (await database.get_committed_terminal(session.id, receipt["request_id"]))["status"] == "success"
     assert len(starts) == 1
+
+
+async def test_legacy_details_reject_off_page_output_with_conflicting_attempt(native_runtime, detail_client, tmp_path):
+    manager, database, session, _, _, _ = native_runtime
+    await start_output(native_runtime)
+    inject(tmp_path, child_start(), item("child", "child-turn", "one", "First"),
+           item("child", "child-turn", "two", "Later"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    card = next(row for row in rows if row["type"] == "native_subagent")
+    first = next(row for row in rows if row["content"] == "First")
+    later = next(row for row in rows if row["content"] == "Later")
+    raw = json.dumps(later["runtime_metadata"])
+    raw = raw[:-1] + r', "attem\u0070t_id": "different-attempt"}'
+    async with database.transaction() as tx:
+        await tx.execute("UPDATE messages SET runtime_metadata=? WHERE session_id=? AND seq=?",
+                         (raw, session.id, later["seq"]))
+    for anchor in (card, first):
+        response = await detail_client.get(f"/api/sessions/{session.id}/native-details/{anchor['seq']}?limit=1")
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "conflicting_native_identity"
 
 
 async def test_product_details_reject_cross_account_and_non_child_references(native_runtime, detail_client, tmp_path):

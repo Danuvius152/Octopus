@@ -636,7 +636,7 @@ overdue, unconsumed one-shot; a transient refusal retries the same source.
 An accepted fire is not recreated after restart, including when its execution
 is unknown. Confirming the original fire returns its original session and
 receipt, including after automatic archive. Recurring schedules retain their
-existing overlap policy.
+current active slot until settlement and share the [one-shot overlap boundary](scheduled-runs.md#overlap-checks-and-one-shot-admission).
 
 ## 公共返回接管
 

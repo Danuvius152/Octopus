@@ -12,6 +12,7 @@ import pytest
 
 from server import deps
 from server.database import Database
+from server.db.base import DatabaseBusy
 from server.harness import HarnessEvent, HarnessRun, get_harness
 from server.sessions import SessionManager
 from server.users import UserManager
@@ -331,7 +332,7 @@ async def test_actual_dispatch_waits_for_storage_then_preserves_stop_pause(datab
     assert len(results) == 2 and results[0]["content"]["request_id"] == first.request_id
 
 
-@pytest.mark.parametrize("failure", ["projection", "publication"])
+@pytest.mark.parametrize("failure", ["projection", "projection_and_confirmation", "publication"])
 async def test_committed_outcome_survives_failure_and_duplicate_input_observation(tmp_path, monkeypatch, failure):
     from server.sessions.client_submissions import (
         submission_status,
@@ -365,8 +366,13 @@ async def test_committed_outcome_survives_failure_and_duplicate_input_observatio
 
     async def fail_projection(session_id):
         if committed.is_set():
+            if failure == "projection_and_confirmation":
+                raise DatabaseBusy("post-commit projection lock timed out")
             raise RuntimeError("post-commit projection failed")
         return await projection(session_id)
+
+    async def fail_confirmation(*args, **kwargs):
+        raise DatabaseBusy("terminal confirmation lock timed out")
 
     async def fail_publication(event, **kwargs):
         if event.get("type") == "result":
@@ -374,10 +380,12 @@ async def test_committed_outcome_survives_failure_and_duplicate_input_observatio
         return await broadcast(event, **kwargs)
 
     monkeypatch.setattr(database, "record_terminal", record_original)
-    if failure == "projection":
+    if failure != "publication":
         monkeypatch.setattr(database, "message_sequence_state", fail_projection)
     else:
         monkeypatch.setattr(manager, "_broadcast", fail_publication)
+    if failure == "projection_and_confirmation":
+        monkeypatch.setattr(database, "get_committed_terminal", fail_confirmation)
     try:
         accepted = await submit_client_message(manager, session.id, "Execute once", [], "original", wiki_mode=None)
         # Observe the original receipt even if its Owner has failed after commit.
@@ -386,7 +394,7 @@ async def test_committed_outcome_survives_failure_and_duplicate_input_observatio
         receipt = observed_input_receipt(row, session)
         completion = await asyncio.wait_for(receipt.wait(), 5)
         assert completion.outcome.status == "success" and completion.recording_state == "committed"
-        assert completion.notification_state == ("unavailable" if failure == "projection" else "failed")
+        assert completion.notification_state == ("failed" if failure == "publication" else "unavailable")
         original = await submission_status(manager, session.id, "original")
         assert original["execution"]["state"] == "done"
         duplicate = await submit_client_message(manager, session.id, "Execute once", [], "original", wiki_mode=None)

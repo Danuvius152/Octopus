@@ -425,7 +425,8 @@ async def test_antigravity_ticket_facts_survive_restart_and_full_restore_but_not
         saved_agent = reader.execute("SELECT backend, credential_id, model, reasoning_effort FROM agents WHERE id=?",
                                      (agent_id,)).fetchone()
         assert saved_agent == (BACKEND, None, "fixture-next", "high")
-        assert all(not reader.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchall() for table in chat_tables)
+        assert all(not reader.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchall()
+                   for table in (*chat_tables, "message_runtime_relations", "message_relation_command_events"))
     with monkeypatch.context() as target_environment:
         target_environment.setattr(Path, "home", classmethod(lambda cls: destination))
         profile = configure_service(imported, unit="octopus-portable-test.service", manager="user")
@@ -456,7 +457,9 @@ async def test_antigravity_ticket_facts_survive_restart_and_full_restore_but_not
                 if name not in {"manifest.json", member}:
                     package.writestr(name, content)
         refused_target = tmp_path / f"refused-{table}"
-        with pytest.raises(ValueError, match=f"Archive contains excluded {table} rows"):
+        # Inserting the saved messages also restores their relation rows.
+        excluded = "(?:messages|message_runtime_relations)" if table == "messages" else table
+        with pytest.raises(ValueError, match=f"Archive contains excluded {excluded} rows"):
             import_account(rejected, home=refused_target)
         assert not (refused_target / db_entry).exists()
 
@@ -9897,6 +9900,139 @@ async def test_acp_native_form_unattended_schedule_needs_input(acp_installation,
             await runner.shutdown()
 
 
+@pytest.mark.parametrize(("operation", "reservation_committed"), [
+    ("cancel", False), ("cancel", True), ("archive", False), ("delete", False),
+])
+async def test_schedule_stop_respects_the_acp_send_reservation(
+    acp_installation, monkeypatch, operation, reservation_committed,
+):
+    from functools import partial
+
+    from fastapi import FastAPI
+
+    from server.routers import schedules as schedule_routes
+    from server.scheduler import ScheduleRunner
+    from tests.schedule_support import dispatch_schedule, save_schedule
+
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    reserved, proceed, stopping, allow_exit = (asyncio.Event() for _ in range(4))
+    withdrawing, allow_withdrawal, busy = (asyncio.Event() for _ in range(3))
+    process = None
+    record, stop_process = db.record_native_input, HarnessRun._stop_process
+    withdraw = db.withdraw_unsent_schedule_input
+
+    async def hold_at_reservation(session_id, request_id, evidence, **options):
+        nonlocal process
+        if evidence.kind == "start" and evidence.state == "unknown":
+            process = options["process_group"]
+            if reservation_committed:
+                await record(session_id, request_id, evidence, **options)
+            reserved.set()
+            await proceed.wait()
+            if reservation_committed:
+                return
+        return await record(session_id, request_id, evidence, **options)
+
+    async def hold_original_exit(run):
+        if process is not None and run.process_group_id == process:
+            stopping.set()
+            await allow_exit.wait()
+        await stop_process(run)
+
+    async def hold_first_withdrawal(*args, **kwargs):
+        if withdrawing.is_set():
+            return await withdraw(*args, **kwargs)
+        withdrawing.set()
+        await allow_withdrawal.wait()
+        try:
+            return await withdraw(*args, **kwargs)
+        except DatabaseBusy:
+            busy.set()
+            raise
+
+    monkeypatch.setattr(db, "record_native_input", hold_at_reservation)
+    monkeypatch.setattr(HarnessRun, "_stop_process", hold_original_exit)
+    if operation != "cancel":
+        monkeypatch.setattr(db, "withdraw_unsent_schedule_input", hold_first_withdrawal)
+    async with boot(managers.append) as (client, _address):
+        manager = managers[0]
+        sid = await _conversation(client, work, agent_id)
+        runner = ScheduleRunner(manager, db)
+        schedule_id = "acp-cancel-before-prompt"
+        await save_schedule(db, schedule_id=schedule_id, agent_id=agent_id, name="Scheduled work", prompt="Run schedule",
+                            interval_seconds=3600, origin_session_id=sid, created_at="2026-01-01T00:00:00+00:00")
+        api = FastAPI()
+        api.include_router(schedule_routes.router)
+        api.dependency_overrides[get_session_manager] = lambda: manager
+        monkeypatch.setattr(schedule_routes, "_db", db)
+        monkeypatch.setattr(schedule_routes, "_runner", runner)
+        firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+        click = None
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://schedule",
+                                         headers=client.headers) as schedules:
+                await asyncio.wait_for(reserved.wait(), 5)
+                assert process is not None and group_exists(process)
+                active, = (await schedules.get("/api/schedules")).json()
+                if operation == "cancel":
+                    click = asyncio.create_task(schedules.post(f"/api/schedules/{schedule_id}/active-fire/cancel", json={
+                        "fire_id": active["active_fire_id"], "request_id": active["active_request_id"],
+                    }))
+                else:
+                    if operation == "archive":
+                        click = asyncio.create_task(client.post(f"/api/sessions/{sid}/archive?replace=false"))
+                    else:
+                        click = asyncio.create_task(client.delete(f"/api/sessions/{sid}"))
+                    await asyncio.wait_for(withdrawing.wait(), 3)
+                    async with db.transaction(write=True):
+                        with monkeypatch.context() as contention:
+                            contention.setattr(db, "transaction", partial(db.transaction, lock_timeout=0.05))
+                            allow_withdrawal.set()
+                            await asyncio.wait_for(busy.wait(), 3)
+                await asyncio.wait_for(stopping.wait(), 5)
+                if operation != "cancel":
+                    await asyncio.wait_for(asyncio.shield(firing), 3)
+                    owner = manager._session_owners[id(manager.sessions[sid])]
+                    assert not owner.failed and not click.done()
+                    original = await db.get_submission_for_request(sid, active["active_request_id"])
+                    reason = "archived" if operation == "archive" else "deleted"
+                    assert (original["execution_state"], original["reason_code"]) == ("withdrawn", reason)
+                    allow_exit.set()
+                elif reservation_committed:
+                    pending, = (await schedules.get("/api/schedules")).json()
+                    assert pending["active_fire_id"] == active["active_fire_id"]
+                    assert not click.done()
+                    allow_exit.set()
+                response = await asyncio.wait_for(asyncio.shield(click), 3)
+                assert response.status_code == 204, response.text
+                await asyncio.wait_for(asyncio.shield(firing), 3)
+                snapshot, = (await schedules.get("/api/schedules")).json()
+                assert snapshot["active_fire_id"] is None
+                assert snapshot["last_completed_fire_id"] == active["active_fire_id"]
+                if operation == "cancel":
+                    assert snapshot["last_run_outcome"] == snapshot["last_run_reason"] == "cancelled_before_start"
+                else:
+                    assert snapshot["last_run_outcome"] == "withdrawn" and snapshot["last_run_reason"] == reason
+                    assert snapshot["last_completed_at"] == original["withdrawn_at"]
+                    assert snapshot["last_run_session_available"] is (operation == "archive")
+                assert snapshot["last_completed_at"] is not None and snapshot["last_run_session_id"] == sid
+                if operation == "cancel" and not reservation_committed:
+                    assert group_exists(process)
+                assert not any(frame.get("method") == "session/prompt" for frame in _wire(work))
+        finally:
+            allow_withdrawal.set()
+            allow_exit.set()
+            proceed.set()
+            if click is not None:
+                await asyncio.wait_for(asyncio.gather(click, return_exceptions=True), 5)
+            await asyncio.wait_for(firing, 5)
+            await manager.await_session_execution(sid, timeout=5)
+            await runner.shutdown()
+        assert not group_exists(process)
+        assert not any(frame.get("method") == "session/prompt" for frame in _wire(work))
+
+
 async def test_acp_wrapped_delegation_response_uses_committed_http_receipt(acp_installation):
     boot, db, work, agent_id = acp_installation
     async with boot() as (client, address):
@@ -10225,10 +10361,11 @@ async def test_acp_command_details_coexist_with_a_late_named_background_receipt(
         assert detail.json()["child"]["status"] == "completed"
 
 
-@pytest.mark.parametrize("unrelated", [
-    "child scope", "after association", "earlier opening", "earlier snapshot", "later opening", "later snapshot",
-])
-@pytest.mark.parametrize("damage", ["tool input", "metadata"])
+@pytest.mark.parametrize(("unrelated", "damage"), [
+    (unrelated, damage)
+    for unrelated in ("child scope", "after association", "earlier opening", "earlier snapshot", "later opening", "later snapshot")
+    for damage in ("tool input", "metadata")
+] + [("earlier opening", "blob rename")])
 async def test_acp_command_details_ignore_corruption_outside_the_ownership_evidence(
     acp_installation, monkeypatch, unrelated, damage,
 ):
@@ -10277,6 +10414,11 @@ async def test_acp_command_details_ignore_corruption_outside_the_ownership_evide
         with closing(sqlite3.connect(work.parent / "product.sqlite")) as writer:
             if damage == "tool input":
                 writer.execute("UPDATE messages SET tool_input='[]' WHERE session_id=? AND seq=?", (sid, damaged["seq"]))
+            elif damage == "blob rename":
+                writer.execute("UPDATE messages SET tool_name='Other' WHERE session_id=? AND seq=?", (sid, old_seq))
+                writer.execute("UPDATE messages SET content=?,runtime_metadata=? WHERE session_id=? AND seq=?",
+                               (json.dumps({**damaged["content"], "name": "run_command"}),
+                                json.dumps(damaged["runtime_metadata"]).encode("utf-16-le"), sid, damaged["seq"]))
             else:
                 metadata = json.dumps({**damaged["runtime_metadata"], "unexpected": True})
                 writer.execute("UPDATE messages SET runtime_metadata=? WHERE session_id=? AND seq=?",
@@ -10285,9 +10427,59 @@ async def test_acp_command_details_ignore_corruption_outside_the_ownership_evide
         detail = await client.get(route, params={"limit": 1})
         assert detail.status_code == 200, detail.text
         assert detail.json() == healthy.json()
-        with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
-            with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
-                verify_main(reader)
+        if damage != "blob rename":
+            with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
+                with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
+                    verify_main(reader)
+
+
+async def test_acp_command_details_seek_the_competition_window(acp_installation, record_testsuite_property):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        managers[0].get_session(sid)._next_message_seq = 20_000
+        frames = await _turn(address, sid, "scoped-command", "fixture earlier command update")
+        command = next(row for row in reversed(frames) if row.get("name") == "Antigravity native command"
+                       and row.get("status") == "failed")
+        saved = await db.load_messages(sid)
+        launch = next(row for row in saved if row["type"] == "tool_use" and row["tool_use_id"].endswith(":selected-launch"))
+        metadata = launch["runtime_metadata"]
+        assert launch["seq"] >= 20_000
+        url = f"/api/sessions/{sid}/native-details/{command['seq']}?limit=1"
+        expected = None
+        previous = 0
+        baseline_steps = 0
+        for total in (0, 1_000, 10_000):
+            async with db.transaction(write=True, timeout=60) as tx:
+                await tx.execute_many(
+                    "INSERT INTO messages(session_id,seq,role,type,tool_name,tool_use_id,runtime_metadata) "
+                    "VALUES(?,?,'assistant','tool_use','run_command',?,?)",
+                    ((sid, seq, f"outside-{seq}", json.dumps({**metadata, "tool_call_id": f"outside-{seq}"}))
+                     for seq in range(previous, total)),
+                )
+            previous = total
+            steps = 0
+
+            def count_steps():
+                nonlocal steps
+                steps += 100
+                return 0
+
+            await db.conn.set_progress_handler(count_steps, 100)
+            start = time.perf_counter()
+            try:
+                response = await client.get(url)
+            finally:
+                await db.conn.set_progress_handler(None, 0)
+            assert response.status_code == 200, response.text
+            if expected is None:
+                expected = response.json()
+                baseline_steps = steps
+            assert response.json() == expected
+            assert steps <= baseline_steps + 1_000
+            record_testsuite_property("acp_competition_window", json.dumps({"unrelated": total, "sqlite_steps": steps,
+                "request_ms": round((time.perf_counter() - start) * 1_000, 3)}))
 
 
 @pytest.mark.parametrize("identified", [False, True])
@@ -10344,6 +10536,7 @@ async def test_acp_command_ignores_queries_opened_before_the_launch(acp_installa
     (False, None), (False, "extension"), (False, "duplicate scope claim"), (False, "deep extension"),
     (True, None), (True, "deep extension"),
     (False, "earlier duplicate call claim"), (False, "damaged snapshot"), (False, "missing snapshot"),
+    (False, "text late rename"), (False, "utf16 late rename"),
 ])
 async def test_acp_command_history_rejects_association_while_a_newer_launch_is_unproved(
     acp_installation, monkeypatch, child, damage,
@@ -10401,6 +10594,16 @@ async def test_acp_command_history_rejects_association_while_a_newer_launch_is_u
                 writer.execute("UPDATE messages SET content='{}' WHERE session_id=? AND seq=?", (sid, damaged["seq"]))
             elif damage == "missing snapshot":
                 writer.execute("DELETE FROM messages WHERE session_id=? AND seq=?", (sid, damaged["seq"]))
+            elif damage in ("text late rename", "utf16 late rename"):
+                rename = next(row for row in rows if row["type"] == "tool_patch"
+                              and row["tool_use_id"].endswith(":poll-a")
+                              and (row["content"].get("raw_output") or {}).get("command_id") == "shared-command")
+                raw = json.dumps({"mode": "update", "name": "run_command"})
+                writer.execute("UPDATE messages SET tool_name='Other' WHERE session_id=? AND seq=?",
+                               (sid, competing["seq"]))
+                writer.execute("UPDATE messages SET content=?,runtime_metadata=? WHERE session_id=? AND seq=?",
+                               (raw.encode("utf-16-le") if damage == "utf16 late rename" else raw,
+                                competing_metadata, sid, rename["seq"]))
             else:
                 writer.execute("UPDATE messages SET runtime_metadata=? WHERE session_id=? AND seq=?",
                                (competing_metadata, sid, damaged["seq"]))
@@ -11478,7 +11681,7 @@ async def test_acp_unattended_question_cannot_extend_a_scheduled_attempt(
         try:
             started = (await _events(socket, lambda frame: frame.get("task_id") == "deadline-child"))[-1]
             sid, request_id = started["session_id"], started["request_id"]
-            assert (await db.get_schedule_definition(schedule_id))["last_run_at"] is None
+            assert (await db.get_schedule_definition(schedule_id))["last_completed_at"] is None
             acp_deadline_clock.offset = 6
             await manager.create_pending_question(sid, [{"question": "Who can decide?"}])
             closed = (await _events(socket, lambda frame: frame["type"] == "question_closed"))[-1]
@@ -11487,7 +11690,7 @@ async def test_acp_unattended_question_cannot_extend_a_scheduled_attempt(
             manager._session_owners[id(manager.get_session(sid))].wake()
             await asyncio.wait_for(firing, 4)
             row = await db.get_schedule_definition(schedule_id)
-            assert row["last_run_session_id"] == sid and row["last_run_at"] is not None
+            assert row["last_run_session_id"] == sid and row["last_completed_at"] is not None
             saved = await db.read_session_result(sid, request_id)
             assert saved.outcome.code == "turn_timeout"
             assert "10s without validated activity" in saved.outcome.message

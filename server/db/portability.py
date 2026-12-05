@@ -28,7 +28,8 @@ _ACCOUNT_FILTERS = {
 # Chat exclusions include message-private Git baselines, pending revert writer
 # identities, and generated BG summaries.
 EXCLUDED = {"auth_tokens", "invites", "sessions", "messages", "schedules", "bg_tasks", "client_submissions",
-            "research_jobs", "wiki_job_notifications"}
+            "research_jobs", "wiki_job_notifications", "message_runtime_relations", "message_relation_integrity",
+            "message_relation_command_events"}
 _INITIAL_CONTEXT_REVISION = 0
 _OAUTH_ARCHIVE_STATE = {
     "status": "needs_reconnect",
@@ -44,6 +45,9 @@ def verify_account_archive_rows(db: sqlite3.Connection, user_id: str) -> None:
         if db.execute(f'SELECT 1 FROM "{table}" WHERE ({where}) IS NOT TRUE LIMIT 1', (user_id,)).fetchone():
             raise ValueError(f"Archive contains {table} rows outside the selected account")
     for table in sorted(EXCLUDED):
+        if table == "message_relation_integrity":
+            # The empty archive schema initializes its local integrity marker.
+            continue
         if db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
             raise ValueError(f"Archive contains excluded {table} rows")
     if db.execute("SELECT 1 FROM agents WHERE context_settings_revision IS NOT ? LIMIT 1",

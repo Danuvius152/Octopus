@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from ..auth import verify_token
-from ..deps import ScopeUser, SessionMgr
+from ..db.base import DatabaseBusy
+from ..db.schedules import ScheduleCancellationBusy, ScheduleFire
+from ..deps import CurrentUser, ScopeUser, SessionMgr
 from ..knowledge import (
     AdmittedRequest,
     KnowledgeContext,
@@ -20,6 +22,7 @@ from ..knowledge import (
 )
 from ..models import (
     AgentScheduleRequest,
+    CancelScheduleFireRequest,
     CreateScheduleRequest,
     ScheduleInfo,
     UpdateScheduleRequest,
@@ -73,6 +76,7 @@ def to_schedule_info(row: dict) -> ScheduleInfo:
             **row,
             "recurrence_label": recurrence_label_for(row),
             "next_run_at": next_run_at,
+            "active_reconciliation_pending": _runner is not None and _runner.fire_reconciliation_pending(row),
         }
     )
 
@@ -168,7 +172,6 @@ async def create_schedule_for_agent(
         "recurrence_label": label,
         "enabled": True,
         "created_at": now,
-        "last_run_at": None,
         "run_at": run_at,
         "wiki_mode": wiki_mode,
         "knowledge_context": encode(knowledge_context),
@@ -208,14 +211,12 @@ async def apply_schedule_edit(existing: dict, req: UpdateScheduleRequest,
         return existing
     await validate_schedule_enabling(existing, updates)
     try:
-        await _get_runner().update(existing, updates, request=edit,
-                                   require_future=req.run_at is not None)
+        return await _get_runner().update(existing, updates, request=edit,
+                                          require_future=req.run_at is not None)
     except ScheduleParseError as exc:
         raise HTTPException(422, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
-    existing = {**existing, **updates}
-    return existing
 
 
 async def validate_schedule_target(agent_id: str | None, origin_session_id: str | None, *, allow_missing_origin: bool = False) -> dict:
@@ -354,6 +355,24 @@ async def delete_schedule(
     if not any(r["id"] == schedule_id for r in rows):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Schedule not found")
     await _get_runner().delete(schedule_id)
+
+
+@router.post("/{schedule_id}/active-fire/cancel", status_code=status.HTTP_204_NO_CONTENT)
+async def cancel_schedule_fire(
+    session_manager: SessionMgr, user: CurrentUser, schedule_id: str, req: CancelScheduleFireRequest,
+) -> None:
+    try:
+        row = await _get_db().get_schedule_definition(schedule_id, user_id=user["id"])
+        if row is None:
+            raise HTTPException(404, "Schedule not found")
+        fire = ScheduleFire.from_active(row)
+        if (fire is not None and (fire.fire_id, fire.request_id) == (req.fire_id, req.request_id)
+                and session_manager.get_session(row["active_session_id"], user["id"]) is not None
+                and await session_manager.cancel_request(row["active_session_id"], fire.request_id, schedule_fire=fire)):
+            return
+    except (DatabaseBusy, ScheduleCancellationBusy) as exc:
+        raise HTTPException(503, "Storage is busy. Try cancelling the fire again.") from exc
+    raise HTTPException(409, "This fire is no longer active.")
 
 
 # --------------------------------------------------------------------------- #

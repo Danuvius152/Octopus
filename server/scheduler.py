@@ -14,13 +14,13 @@ from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from .agent_configuration import AgentConfigurationError
 from .credential_bindings import CredentialBindingError
 from .db.applications import ApplicationDeleting
 from .db.base import DatabaseBusy
 from .knowledge import RequestingWorkClosedError, decode_context
-from .models import SessionStatus
 from .schedule_ai import (
     ScheduleParseError,
     cron_trigger,
@@ -36,7 +36,9 @@ from .sessions.runtime_types import (
     SessionMailboxFull,
     SessionOwnerUnavailable,
 )
+from .sessions.schedule_fires import settle_original_fire
 from .sessions.submission import TemporaryScheduleReceipt
+from .submission_models import SubmissionConflict
 
 if TYPE_CHECKING:
     from server.database import Database
@@ -46,6 +48,8 @@ if TYPE_CHECKING:
 
 from .db.schedules import (
     ScheduleChangedError,
+    ScheduleFire,
+    ScheduleFireOutstanding,
     ScheduleOriginChanged,
     schedule_delivery_id,
     stored_run_at,
@@ -102,8 +106,9 @@ class ScheduleRunner:
         self._closing = False
         self._registration_lock = asyncio.Lock()
         self._registrations: dict[str, _ScheduleRegistration] = {}
-        self._control_tasks: set[asyncio.Task[None]] = set()
-        self._shutdown_controls: tuple[asyncio.Task[None], ...] = ()
+        self._unsettled_fires: set[ScheduleFire] = set()
+        self._control_tasks: set[asyncio.Task[dict | None]] = set()
+        self._shutdown_controls: tuple[asyncio.Task[dict | None], ...] = ()
         self._shutdown_tasks: tuple[asyncio.Future, ...] | None = None
         self._session_mgr.set_schedule_runner(self)
 
@@ -121,11 +126,25 @@ class ScheduleRunner:
         run_time = getattr(job, "next_run_time", None) if job else None
         return run_time.isoformat() if run_time else None
 
+    def fire_reconciliation_pending(self, row: dict) -> bool:
+        return row.get("active_fire_id") is not None and ScheduleFire.from_active(row) in self._unsettled_fires
+
     async def initialize(self, *, paused: bool = False) -> None:
         if self._closing:
             raise RuntimeError("ScheduleRunner is shutting down")
         for row in await self._db.load_schedules():
+            if (fire := ScheduleFire.from_active(row)) is not None:
+                try:
+                    settled = await settle_original_fire(self._session_mgr, fire, row["active_session_id"])
+                except DatabaseBusy:
+                    settled = False
+                if not settled:
+                    self._unsettled_fires.add(fire)
             await self.reconcile(row["id"])
+        self._scheduler.add_job(
+            self._recheck_active_fires, IntervalTrigger(seconds=_RETRY_DELAY.total_seconds()),
+            id="__schedule_fire_reconciliation__", replace_existing=True,
+        )
         # Metrics retention, on the durable scheduler this class already owns
         # rather than a second timer or a cron entry (§9 G2). Daily at 04:00
         # local: cheap, and outside any plausible working hour.
@@ -193,40 +212,20 @@ class ScheduleRunner:
             self._registrations.pop(registration.schedule_id)
 
     async def _fire(self, registration: _ScheduleRegistration) -> None:
-        """Run the schedule's prompt for this fire.
-
-        Delivery modes (docs/implemented/scheduled-runs.md):
-
-        * **Append into the origin session** — when the schedule was created from
-          a `/schedule` chat command and that session is still live, the run is
-          queued into it (`start_message`, so it lands behind any in-flight turn
-          instead of being dropped) and the result shows up in the conversation
-          the user already has open. The session is *not* archived.
-        * **Fresh schedule-origin session** — no origin recorded, or it has since
-          been deleted/archived. Materialize a throwaway session under the agent,
-          run the prompt, and hide it on idle. Continuity across fires comes from
-          agent memory, not a reused session.
-
-        Origin delivery checks queued schedule inputs; the temporary-session
-        branch waits for its turn. These are different overlap boundaries;
-        the time-field and overlap discrepancy is documented in the contract.
-
-        A one-shot is removed only by the target/input admission transaction.
-        Returning or losing this callback cannot consume an unaccepted fire.
-        """
+        """Capture an occurrence before asynchronously preparing its admission."""
         if not self._owns_registration(registration):
             return
         if registration.timing.run_at is not None:
             await self._fire_date(registration, registration.timing.run_at)
             return
-        fired_at = datetime.now(UTC).isoformat()
+        fire = ScheduleFire.periodic(registration.schedule_id, datetime.now(UTC).isoformat())
         try:
             row = await self._capture_fire(registration)
-        except (TimeoutError, ConnectionError, ServiceUnavailable):
+        except (TimeoutError, ConnectionError, DatabaseBusy, ServiceUnavailable):
             logger.warning("Schedule %s: could not capture periodic fire", registration.schedule_id, exc_info=True)
             return
         if row is not None:
-            await self._fire_periodic(row, fired_at)
+            await self._fire_periodic(registration, fire, row)
 
     async def _capture_fire(self, registration: _ScheduleRegistration) -> dict | None:
         row = await self._db.get_schedule_definition(registration.schedule_id)
@@ -240,7 +239,7 @@ class ScheduleRunner:
                 if self._owns_registration(registration):
                     await self._register(registration.schedule_id)
             return None
-        if registration.timing.run_at is not None and not self._owns_registration(registration):
+        if not self._owns_registration(registration):
             return None
         return row
 
@@ -252,7 +251,7 @@ class ScheduleRunner:
                 row = await self._capture_fire(registration)
             except ServiceUnavailable:
                 return
-            except (TimeoutError, ConnectionError):
+            except (TimeoutError, ConnectionError, DatabaseBusy):
                 logger.info("Schedule %s: definition temporarily unreadable", schedule_id)
                 await self._recover_date(registration, delivery_id)
                 return
@@ -276,32 +275,45 @@ class ScheduleRunner:
                 await self._recover_date(registration, delivery_id)
                 return
             except (ApplicationDeleting, DatabaseBusy, ScheduleChangedError, QuotaExceeded,
-                    SessionAdmissionBusy, SessionAdmissionClosed, SessionMailboxFull):
+                    SessionAdmissionBusy, SessionAdmissionClosed, SessionMailboxFull, SubmissionConflict):
                 await self._recover_date(registration, delivery_id)
                 return
             except (TimeoutError, ConnectionError, SessionOwnerUnavailable):
                 logger.warning("Schedule %s: admission acknowledgment unconfirmed", schedule_id)
-                await self._recover_date(registration, delivery_id, unconfirmed=True)
+                await self._recover_date(registration, delivery_id, unconfirmed=True, user_id=context.origin.user_id)
                 return
             if not receipt.accepted:
                 await self._recover_date(registration, delivery_id)
                 return
-            self._forget_date(registration)
-            if isinstance(receipt, TemporaryScheduleReceipt):
-                await asyncio.shield(receipt.retirement)
+            await self._finish_date(registration, receipt, context.origin.user_id)
             return
 
-    async def _recover_date(self, registration: _ScheduleRegistration, delivery_id: str, *, unconfirmed: bool = False) -> None:
+    async def _finish_date(self, registration: _ScheduleRegistration, receipt: SubmissionReceipt, user_id: str | None) -> None:
+        self._db.health.require_healthy()
+        self._forget_date(registration)
+        await self._notify_fire_change(user_id)
+        if isinstance(receipt, TemporaryScheduleReceipt):
+            await asyncio.shield(receipt.retirement)
+
+    async def _original_admission(self, delivery_id: str) -> tuple[str, SubmissionReceipt] | None:
+        existing = await self._session_mgr.source_receipt("schedule", delivery_id)
+        if existing is not None:
+            return existing
+        await self._session_mgr.wait_for_schedule_admission(delivery_id)
+        # COMMIT can land after the first read and before joining the Owner.
+        return await self._session_mgr.source_receipt("schedule", delivery_id)
+
+    async def _recover_date(self, registration: _ScheduleRegistration, delivery_id: str, *, unconfirmed: bool = False,
+                            user_id: str | None = None) -> None:
         """Keep the original date responsibility until it is settled or rearmed."""
         while not self._closing:
             try:
                 self._db.health.require_healthy()
                 if unconfirmed:
-                    if await self._session_mgr.source_receipt("schedule", delivery_id) is not None:
-                        break
-                    if await self._session_mgr.wait_for_one_shot_admission(delivery_id):
-                        # The original Owner could commit after the empty read.
-                        continue
+                    existing = await self._original_admission(delivery_id)
+                    if existing is not None and existing[1].accepted:
+                        await self._finish_date(registration, existing[1], user_id)
+                        return
                 if not self._owns_registration(registration):
                     return
                 async with self._registration_lock:
@@ -323,100 +335,117 @@ class ScheduleRunner:
                     return
             except ServiceUnavailable:
                 return
-            except (TimeoutError, ConnectionError):
+            except (TimeoutError, ConnectionError, DatabaseBusy):
                 await asyncio.sleep(_RETRY_DELAY.total_seconds())
         self._forget_date(registration)
 
-    async def _fire_periodic(self, row: dict, fired_at: str) -> None:
-        schedule_id = row["id"]
-        agent_id = row["agent_id"]
-        origin_session_id = row.get("origin_session_id")
-        prompt = row["prompt"]
-        body = self._compose_prompt(row, prompt)
+    async def _fire_periodic(self, registration: _ScheduleRegistration, fire: ScheduleFire, row: dict) -> None:
         context = decode_context(row.get("knowledge_context"))
         assert context is not None  # Target validation checked this exact definition snapshot.
+        try:
+            session_id, receipt = await self._session_mgr.start_schedule_fire(
+                fire, row, self._compose_prompt(row, row["prompt"]), context,
+                registration_open=lambda: self._owns_registration(registration),
+            )
+        except ScheduleFireOutstanding:
+            _mon_record(_MonEvent(kind="schedule_fire", agent_id=row["agent_id"], ok=False,
+                                  error_code="overlap_skip", detail={"schedule_id": fire.schedule_id}))
+            return
+        except (ApplicationDeleting, DatabaseBusy, QuotaExceeded, SessionAdmissionBusy, SessionAdmissionClosed,
+                SessionMailboxFull, ValueError) as error:
+            logger.info("Schedule %s admission refused: %s", fire.schedule_id, error)
+            return
+        except ServiceUnavailable:
+            return
+        except (TimeoutError, ConnectionError, SessionOwnerUnavailable):
+            logger.warning("Schedule %s: admission acknowledgment unconfirmed", fire.schedule_id)
+            while not self._closing:
+                try:
+                    original = await self._original_admission(fire.delivery_id)
+                except ServiceUnavailable:
+                    return
+                except (TimeoutError, ConnectionError, DatabaseBusy):
+                    await asyncio.sleep(_RETRY_DELAY.total_seconds())
+                    continue
+                if original is None or original[1].request_id != fire.request_id:
+                    return
+                session_id, receipt = original
+                break
+            else:
+                return
+        except Exception:
+            logger.exception("Schedule %s admission failed", fire.schedule_id)
+            return
+        if not receipt.accepted:
+            return
+        _mon_record(_MonEvent(kind="schedule_fire", agent_id=row["agent_id"], ok=True,
+                              detail={"schedule_id": fire.schedule_id, "fire_id": fire.fire_id}))
+        settled_withdrawal = False
+        try:
+            self._db.health.require_healthy()
+            await self._notify_fire_change(context.origin.user_id)
+            if await receipt.wait_for_schedule_withdrawal_or_completion():
+                settled_withdrawal = await self._settle_with_retry(fire, session_id, receipt)
+                if settled_withdrawal:
+                    await self._notify_fire_change(context.origin.user_id)
+                    return
+            await receipt.wait()
+            execution = receipt.execution
+            if execution is not None and execution.driver_state == "pending":
+                try:
+                    await execution.wait_driver()
+                except asyncio.CancelledError:
+                    task = asyncio.current_task()
+                    if task is None or task.cancelling():
+                        raise
+                except Exception:
+                    self._db.health.require_healthy()
+            settled = await self._settle_with_retry(fire, session_id, receipt)
+            if settled:
+                await self._notify_fire_change(context.origin.user_id)
+            else:
+                self._unsettled_fires.add(fire)
+                await self._notify_fire_change(context.origin.user_id)
+        except ServiceUnavailable:
+            return
+        finally:
+            # The SessionManager still owns temporary-session retirement.
+            if isinstance(receipt, TemporaryScheduleReceipt) and not settled_withdrawal:
+                await asyncio.shield(receipt.retirement)
 
-        if origin_session_id and self._session_mgr.get_session(origin_session_id):
-            if self._backlogged(origin_session_id):
-                logger.info(
-                    "Schedule %s skipped: its session already has a fire "
-                    "waiting to run",
-                    schedule_id,
-                )
+    async def _settle_with_retry(self, fire: ScheduleFire, session_id: str, receipt: SubmissionReceipt) -> bool:
+        while True:
+            try:
+                return await settle_original_fire(self._session_mgr, fire, session_id, receipt=receipt)
+            except DatabaseBusy:
+                await asyncio.sleep(_RETRY_DELAY.total_seconds())
+
+    async def _recheck_active_fires(self) -> None:
+        """Revisit unresolved slots even when their future triggers are disabled."""
+        for fire in tuple(self._unsettled_fires):
+            if self._closing:
                 return
             try:
-                # Queue-aware: appends to the live session, waiting its turn if
-                # the user is mid-conversation rather than failing on a held lock.
-                receipt = await self._session_mgr.start_message(origin_session_id, body, source="schedule", knowledge_context=context)
-                if not receipt.accepted:
-                    logger.info("Schedule %s suppressed: session admission is closed", schedule_id)
-                    return
-                await self._db.update_schedule(
-                    schedule_id,
-                    last_run_at=fired_at,
-                    last_run_session_id=origin_session_id,
-                )
-            except ValueError as e:
-                _mon_record(_MonEvent(kind="schedule_fire", agent_id=agent_id,
-                                     ok=False, error_code="overlap_skip",
-                                     detail={"schedule_id": schedule_id}))
-                logger.info("Schedule %s skipped: %s", schedule_id, e)
-            except Exception:
-                logger.exception("Schedule %s failed", schedule_id)
-            return
+                row = await self._db.get_schedule_definition(fire.schedule_id)
+                if row is None or ScheduleFire.from_active(row) != fire:
+                    self._unsettled_fires.discard(fire)
+                    continue
+                session_id = row["active_session_id"]
+                user_id = await self._db.get_session_owner(session_id)
+                if await settle_original_fire(self._session_mgr, fire, session_id):
+                    self._unsettled_fires.discard(fire)
+                    if user_id is not None:
+                        await self._notify_fire_change(user_id)
+            except DatabaseBusy:
+                continue
+            except ServiceUnavailable:
+                return
 
-        if self._previous_fire_running(row):
-            logger.info(
-                "Schedule %s skipped: the previous run (session %s) is "
-                "still going",
-                schedule_id,
-                (row or {}).get("last_run_session_id"),
-            )
-            return
-
-        session = None
+    async def _notify_fire_change(self, user_id: str | None) -> None:
         try:
-            session = await self._session_mgr.create_session(
-                agent_id, origin="schedule"
-            )
-            _mon_record(_MonEvent(
-                kind="schedule_fire", agent_id=agent_id, ok=True,
-                detail={"schedule_id": schedule_id},
-            ))
-            # Recorded BEFORE the turn runs: the overlap guard on the next
-            # tick has to be able to see a fire that is still in flight,
-            # and a fire that crashes mid-turn still leaves a session the
-            # user can open and read.
-            await self._db.update_schedule(
-                schedule_id, last_run_session_id=session.id
-            )
-            receipt = await self._session_mgr.start_message(session.id, body, source="schedule", knowledge_context=context)
-            if not receipt.accepted:
-                logger.info("Schedule %s suppressed: session admission is closed", schedule_id)
-                return
-            if not await self._completion_recorded(schedule_id, session.id, receipt):
-                return
-            await self._db.update_schedule(schedule_id, last_run_at=fired_at)
-        except ValueError as e:
-            _mon_record(_MonEvent(kind="schedule_fire", agent_id=agent_id,
-                                 ok=False, error_code="overlap_skip",
-                                 detail={"schedule_id": schedule_id}))
-            logger.info("Schedule %s skipped: %s", schedule_id, e)
+            await self._session_mgr._broadcast({"type": "schedules_changed"}, user_id=user_id)
         except Exception:
-            logger.exception("Schedule %s failed", schedule_id)
-        finally:
-            if session is not None:
-                await self._session_mgr.auto_archive_scheduled_session(session.id)
-
-    async def _completion_recorded(self, schedule_id: str, session_id: str, receipt: SubmissionReceipt) -> bool:
-        """Use the same original completion and retirement evidence for each mode."""
-        completion = await receipt.wait()
-        await self._session_mgr.await_session_execution(session_id)
-        recorded = completion.operation == "message" and completion.state == "completed" and completion.recording_state == "committed"
-        if not recorded:
-            logger.error("Schedule %s completion is %s, recording is %s (session=%s request=%s)",
-                         schedule_id, completion.state, completion.recording_state, session_id, completion.request_id)
-        return recorded
+            logger.debug("schedules_changed broadcast failed", exc_info=True)
 
     async def _prune_metrics(self) -> None:
         """Drop metrics past the retention window. Best-effort: a pruning
@@ -450,49 +479,22 @@ class ScheduleRunner:
             f"questions.\n\n{prompt}"
         )
 
-    def _backlogged(self, session_id: str) -> bool:
-        """True when a session already has something queued.
-
-        A fire queued behind the user's in-flight turn is fine and by design;
-        a *second* fire queued behind the first one is a pile-up.
-        """
-        session = self._session_mgr.get_session(session_id)
-        return bool(session and session._pending_queue)
-
-    def _previous_fire_running(self, row: dict | None) -> bool:
-        """True while the session the last fire ran in is still working.
-
-        Only meaningful for the throwaway-session mode: each fire gets its own
-        session, so a busy one means the previous fire hasn't finished.
-        """
-        sid = (row or {}).get("last_run_session_id")
-        if not sid:
-            return False
-        session = self._session_mgr.get_session(sid)
-        if session is None:
-            return False
-        return (
-            session.status != SessionStatus.idle
-            or bool(session._pending_queue)
-            or session._run.request is not None
-            or self._session_mgr.session_is_executing(session)
-        )
-
     async def create(self, schedule_id: str, **definition: Any) -> None:
         await self._change(schedule_id, lambda: self._db.save_schedule(
             schedule_id=schedule_id, require_future=True, **definition,
         ))
 
     async def update(self, existing: dict, updates: dict, *, request: AdmittedRequest | None = None,
-                     require_future: bool = False) -> None:
-        await self._change(existing["id"], lambda: self._db.update_schedule(
+                     require_future: bool = False) -> dict:
+        committed = await self._change(existing["id"], lambda: self._db.update_schedule(
             existing["id"], expected=existing, request=request, require_future=require_future, **updates,
         ))
+        return committed if committed is not None else existing
 
     async def delete(self, schedule_id: str) -> None:
         await self._change(schedule_id, lambda: self._db.delete_schedule(schedule_id))
 
-    async def _change(self, schedule_id: str, write: Callable[[], Awaitable[None]] | None = None) -> None:
+    async def _change(self, schedule_id: str, write: Callable[[], Awaitable[dict | None]] | None = None) -> dict | None:
         """Take ownership before the first DB/registration wait, until convergence.
 
         Each edit is a distinct operation. Cancelling a waiter cannot cancel an
@@ -501,13 +503,14 @@ class ScheduleRunner:
         if self._closing:
             raise RuntimeError("ScheduleRunner is shutting down")
 
-        async def finish() -> None:
+        async def finish() -> dict | None:
+            committed = None
             if write is not None:
-                await write()
-                # Revoke date admission as soon as the write is acknowledged.
+                committed = await write()
+                # Revoke fire admission as soon as the write is acknowledged.
                 # Reconciliation still needs the old ID to confirm removal.
                 registration = self._registrations.get(schedule_id)
-                if registration is not None and registration.timing.run_at is not None:
+                if registration is not None:
                     registration.admission_revoked = True
             try:
                 async with self._registration_lock:
@@ -519,11 +522,12 @@ class ScheduleRunner:
                     await self._session_mgr._broadcast({"type": "schedules_changed"})
                 except Exception:
                     logger.debug("schedules_changed broadcast failed", exc_info=True)
+            return committed
 
         task = asyncio.create_task(finish(), name=f"schedule-control-{schedule_id}")
         self._control_tasks.add(task)
 
-        def retired(original: asyncio.Task[None]) -> None:
+        def retired(original: asyncio.Task[dict | None]) -> None:
             if original.cancelled():
                 logger.error("Owned schedule control cancelled schedule=%s", schedule_id)
             elif (error := original.exception()) is not None and not isinstance(error, (ScheduleChangedError, RequestingWorkClosedError, ScheduleParseError)):
@@ -531,7 +535,7 @@ class ScheduleRunner:
             self._control_tasks.discard(original)
 
         task.add_done_callback(retired)
-        await asyncio.shield(task)
+        return await asyncio.shield(task)
 
     async def reconcile(self, schedule_id: str) -> None:
         """Rebuild only this identity's trigger from its current definition."""

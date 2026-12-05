@@ -23,7 +23,3 @@
 | [会话分支与文件还原边界](plans/session-history-and-recovery.md) | 同路径文件归因和外部效果恢复的缺口。 |
 | [会话输入与配置反馈](plans/session-input-controls.md) | 活动请求配置、附件及改方向反馈的待决范围。 |
 | [Wiki 与阅读应用的能力边界](plans/wiki-future-plan.md) | 多 client 授权、标签查询和阅读材料交接的缺口。 |
-
-定时执行的 `last_run_at` 及防重叠保证存在明确的
-[代码与合同差异](implemented/scheduled-runs.md#time-fields-and-contract-discrepancy)。
-这类差异须先核对已确认需求，不能通过文档整理追认实现偏差。

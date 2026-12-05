@@ -878,6 +878,14 @@ class BrowserNativeDetailPage(_NativeDetailPageFields):
 
 # Schedules
 
+ScheduleRunOutcome = Literal["success", "failed", "interrupted", "withdrawn", "cancelled_before_start", "legacy/unknown"]
+
+
+class CancelScheduleFireRequest(BaseModel):
+    fire_id: str = Field(min_length=1, max_length=64)
+    request_id: str = Field(min_length=1, max_length=64)
+
+
 class ScheduleInfo(BaseModel):
     invalid_reason: str | None = None
     # Recurrence is exactly one of `interval_seconds` (fire every N seconds) or
@@ -895,7 +903,6 @@ class ScheduleInfo(BaseModel):
     recurrence_label: str = ""
     enabled: bool
     created_at: str
-    last_run_at: str | None = None
     # The session the `/schedule` command was created in. When set and still
     # live, each fire appends into that conversation; otherwise a fresh
     # schedule-origin session is materialized. Null for agent/API-created ones.
@@ -903,10 +910,23 @@ class ScheduleInfo(BaseModel):
     # One-time schedule: fire once at this ISO datetime then auto-delete.
     # Null for recurring schedules (interval or cron).
     run_at: str | None = None
-    # The session the most recent fire ran in, so "last run" in the UI opens
-    # what actually happened. Null before the first fire, and on rows that
-    # predate the column.
+    active_fire_id: str | None = None
+    active_request_id: str | None = None
+    active_session_id: str | None = None
+    active_session_available: bool | None = None
+    active_fired_at: str | None = None
+    active_reconciliation_pending: bool = False
+    last_completed_fire_id: str | None = None
+    last_fired_at: str | None = None
+    last_completed_at: str | None = None
     last_run_session_id: str | None = None
+    last_run_session_available: bool | None = None
+    last_run_outcome: ScheduleRunOutcome | None = None
+    last_run_reason: str | None = None
+    last_unknown_fire_id: str | None = None
+    last_unknown_fired_at: str | None = None
+    last_unknown_session_id: str | None = None
+    last_unknown_session_available: bool | None = None
     # When this schedule fires next, read from APScheduler's live trigger
     # state. Null when disabled (no job registered). The UI shows it in the
     # sidebar summary row and the Schedules page header.

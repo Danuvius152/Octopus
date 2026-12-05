@@ -1123,6 +1123,8 @@ test("saving a table with a positioned file link preserves the text selection an
   send({ type: "assistant_delta", content: "Following native output\n".repeat(12),
     runtime_metadata: identity("root", "following-file-link") });
   const live = scroller.locator(".msg-streaming-text").filter({ hasText: "Keep this passage" });
+  await expect(scroller.locator(".msg-streaming-text").filter({ hasText: "Following native output" })).toBeInViewport();
+  await expect.poll(gap).toBeLessThanOrEqual(2);
   await expect(live).toBeInViewport();
   const original = await selectLiveWords(live, /this passage/);
   const after = "\n\n" + "New content outside the current reading viewport.\n\n".repeat(45) + "Last new line";

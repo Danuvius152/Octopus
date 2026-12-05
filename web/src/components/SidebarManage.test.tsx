@@ -27,7 +27,6 @@ function schedule(overrides: Partial<Schedule> = {}): Schedule {
     recurrence_label: "Daily 09:00",
     enabled: true,
     created_at: "2026-01-01T00:00:00Z",
-    last_run_at: null,
     origin_session_id: null,
     run_at: null,
     next_run_at: null,

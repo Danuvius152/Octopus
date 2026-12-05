@@ -15,12 +15,19 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import aiosqlite
 from pydantic import ValidationError
 
+from ..message_relations import (
+    ForkMessageClaim,
+    install_new_session_relations,
+    require_message_relations,
+    snapshot_fork_relations,
+)
 from ..models import (
     BackendKind,
     FinalAnswerRef,
@@ -109,6 +116,7 @@ from .delegation_evidence import (
     preserve_superseded_delegation_conflicts,
     read_delegation_admissions,
 )
+from .schedules import ScheduleFireDeletionPending
 from .transaction import OptionalReadBudgetExceeded, Transaction
 from .users import owner_is_available
 
@@ -128,6 +136,10 @@ class MessageExportError(ValueError):
     """A scoped export cannot provide a usable fixed-member page."""
 
 
+class DuplicateMessageSequences(ValueError):
+    """A fork snapshot cannot map its relations to unique copied rows."""
+
+
 class SessionImportContentError(ValueError):
     """A prepared transcript cannot be represented as stored JSON and numbers."""
 
@@ -138,6 +150,7 @@ class TerminalCommit:
     content: Any
     ticket_batch_id: str | None
     answer_promotions: tuple[int, ...] = ()
+    schedule_withdrawn: bool = False
 
 
 _HANDOFF_INPUT = ("role='user' AND type='text' AND CASE WHEN json_valid(tool_input) "
@@ -164,6 +177,11 @@ _INSERT_MESSAGE = (
     "git_head, git_status_clean, created_at, runtime_metadata, terminal_request_id, git_ignored_baseline) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
+
+
+async def prepare_message_insert(tx: Transaction) -> None:
+    """Compile the message INSERT and its triggers without adding a row."""
+    await tx.execute_many(_INSERT_MESSAGE, ())
 
 
 def _message_values(
@@ -525,6 +543,7 @@ async def _read_history_rows(
     context_before_seq: int | None = None,
     acp_invocations: set[int] | None = None,
 ) -> list[dict[str, Any]]:
+    await require_message_relations(tx)
     try:
         messages = [_decode_message(row) for row in rows]
     except (ValueError, TypeError, RecursionError):
@@ -563,6 +582,8 @@ async def _read_history_rows(
         if (relations := related_facts_query(session_id, page, through_id)) is not None:
             for raw in await tx.fetch_all(*relations):
                 if raw[0] is None:
+                    if raw[1] == "invalid":
+                        raise RuntimeRecordError()
                     raise RuntimeRecordReadBudgetExceeded()
                 if raw[0] not in history.facts:
                     history.add(inspect_runtime_relation(raw, backend))
@@ -571,6 +592,8 @@ async def _read_history_rows(
             launches = RuntimeHistory()
             for raw in await tx.fetch_all(*launch_query):
                 if raw[0] is None:
+                    if raw[1] == "invalid":
+                        raise RuntimeRecordError()
                     raise RuntimeRecordReadBudgetExceeded()
                 launches.add(inspect_runtime_relation(raw, backend))
             launches.check_command_queries(command_queries)
@@ -614,8 +637,8 @@ async def _read_tool_context(
         return
     if patches:
         fields = await tx.fetch_all(
-            "SELECT m.seq,j.key FROM messages m JOIN json_each(?) p ON m.seq=p.value "
-            "JOIN json_each(CASE WHEN json_valid(m.content) THEN m.content ELSE '{}' END) j "
+            "SELECT m.seq,j.key FROM json_each(?) p CROSS JOIN messages m ON m.seq=p.value "
+            "CROSS JOIN json_each(CASE WHEN json_valid(m.content) THEN m.content ELSE '{}' END) j "
             "WHERE m.session_id=? AND (? IS NULL OR m.id<=?) "
             "AND j.key IN ('name','raw_input','raw_output','content') ORDER BY m.seq",
             (json.dumps(sorted(patches)), session_id, through_id, through_id),
@@ -653,6 +676,7 @@ class ForkMessageSnapshot:
     parent_id: str
     after_seq: int
     rows: tuple[tuple[Any, ...], ...]
+    relations: tuple[ForkMessageClaim, ...]
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -661,6 +685,21 @@ class ForkMessageSnapshot:
     def validate(self, backend: str) -> None:
         _validate_runtime_transcript((_decode_message(row) for row in self.rows
                                       if is_versioned_runtime_fields(row[2], row[3], row[14])), backend)
+
+
+async def has_duplicate_message_sequences(tx: Transaction, session_id: str) -> bool:
+    unique = await tx.fetch_one("""
+        SELECT 1 FROM pragma_index_list('messages') i
+        WHERE i.name='messages_unique_sequence' AND i."unique"=1 AND i.partial=0
+        AND (SELECT count(*)=2 AND max(seqno=0 AND name='session_id')=1 AND max(seqno=1 AND name='seq')=1
+             FROM pragma_index_info(i.name))
+    """)
+    if unique is not None:
+        return False
+    # Retained damaged histories still have a storage-ID-preserving export.
+    return await tx.fetch_one(
+        "SELECT seq FROM messages WHERE session_id=? GROUP BY seq HAVING count(*)>1 LIMIT 1", (session_id,),
+    ) is not None
 
 
 async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int) -> ForkMessageSnapshot:
@@ -681,7 +720,8 @@ async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int
         "m.tool_use_id,m.is_error,m.session_id_ref,m.cost,m.attachments,m.git_head,m.git_status_clean,"
         "m.created_at,CASE WHEN m.type='result' AND i.request_id IS NOT NULL "
         "THEN json_set(COALESCE(m.runtime_metadata,'{}'),'$.compact_copy_request_id',i.request_id) "
-        "ELSE m.runtime_metadata END,m.git_ignored_baseline,m.terminal_request_id FROM messages m "
+        "ELSE m.runtime_metadata END,m.git_ignored_baseline,m.terminal_request_id,"
+        "m.type='result' AND i.request_id IS NOT NULL FROM messages m "
         "LEFT JOIN client_submissions i ON i.session_id=m.session_id AND i.request_id=CASE "
         "WHEN m.role='user' AND m.type='text' THEN json_extract(m.tool_input,'$.request_context.request_id') "
         "WHEN m.role='system' AND m.type='result' THEN m.terminal_request_id END "
@@ -693,7 +733,16 @@ async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int
         "json_extract(m.tool_input,'$.copied_input.request_id')) END AND t.seq<=? "
         "AND (i.execution_owner IS NULL OR i.execution_owner=i.request_id OR i.delivery_state='confirmed') "
         "WHERE m.session_id=? AND m.seq<=? ORDER BY m.seq", (after_seq, parent_id, after_seq))
-    return ForkMessageSnapshot(parent_id, after_seq, tuple(tuple(row) for row in rows))
+    # The target installs relations by sequence. Prove that mapping against
+    # these exact rows even if SQLite's uniqueness constraint is missing.
+    if any(previous[0] == current[0] for previous, current in pairwise(rows)):
+        raise DuplicateMessageSequences("duplicate_message_sequences")
+    # Compact changes runtime metadata. Its frozen replacement must supply its
+    # own claims, including any changed byte count. Copied text input provenance
+    # changes tool_input, which only participates in native card relations.
+    rewritten = {r[0]: (r[0], r[2], r[16], r[4], r[14], r[5], r[3]) for r in rows if r[17]}
+    relations = await snapshot_fork_relations(tx, parent_id, after_seq, rewritten)
+    return ForkMessageSnapshot(parent_id, after_seq, tuple(tuple(row[:-1]) for row in rows), relations)
 
 # A persisted round is usable only through its actual surviving relationship.
 # IS also matches the pre-account installation's NULL owner exactly.
@@ -1032,7 +1081,8 @@ class SessionsMixin(DatabaseBase):
         async with self.transaction(write=True) as tx:
             await insert_session(tx, record)
             if rows:
-                await tx.execute_many(_INSERT_MESSAGE, rows)
+                async with install_new_session_relations(tx, record["id"]):
+                    await tx.execute_many(_INSERT_MESSAGE, rows)
 
     def add_session_delete_hook(self, hook: Callable[[str], None]) -> None:
         """Notify a recording owner after this relationship is truly removed.
@@ -1047,8 +1097,15 @@ class SessionsMixin(DatabaseBase):
         async with self.transaction(write=False) as tx:
             await check_delegation_deletion(tx, session_id)
 
-    async def delete_session(self, session_id: str) -> None:
+    async def delete_session(self, session_id: str) -> bool:
+        """Delete the session and report whether a schedule link changed."""
         async with self.transaction(write=True) as tx:
+            if await tx.fetch_one("SELECT 1 FROM schedules WHERE active_session_id=? LIMIT 1", (session_id,)):
+                raise ScheduleFireDeletionPending("A schedule is still reconciling an original fire in this session")
+            history = await tx.fetch_one(
+                "SELECT 1 FROM schedules WHERE last_run_session_id=? OR last_unknown_session_id=? LIMIT 1",
+                (session_id, session_id),
+            )
             await preserve_deleted_delegation_admissions(tx, session_id)
             deleted = await tx.execute(
                 "DELETE FROM sessions WHERE id=? AND fork_status IS NOT 'reverting'", (session_id,),
@@ -1057,6 +1114,7 @@ class SessionsMixin(DatabaseBase):
                 raise ValueError("Cannot delete a fork awaiting Git execution retirement")
         for hook in tuple(self._session_delete_hooks):
             hook(session_id)
+        return history is not None and deleted.rowcount > 0
 
     async def snapshot_fork_messages(self, parent_id: str, after_seq: int) -> ForkMessageSnapshot:
         """Materialize the actual copy projection once for capacity validation."""
@@ -1122,17 +1180,21 @@ class SessionsMixin(DatabaseBase):
         if message_snapshot is not None and (
                 message_snapshot.parent_id != parent_id or message_snapshot.after_seq != fork_after_seq):
             raise ValueError("Fork message snapshot belongs to a different boundary")
+        if message_snapshot is None:
+            async with self.transaction(write=False) as tx:
+                parent = await tx.fetch_one("SELECT user_id,backend FROM sessions WHERE id=?", (parent_id,))
+                if parent is None or parent[0] != user_id:
+                    raise ValueError("Session history ownership cannot cross accounts")
+                message_snapshot = await _fork_message_snapshot(tx, parent_id, fork_after_seq)
+            await asyncio.to_thread(message_snapshot.validate, parent[1])
         async with self.transaction(write=True) as tx:
             # Admission and ownership share the deletion phase's commit order.
             # A full copy reads the original files but owns independent resources.
             await require_application_writable(tx, parent_id)
             app_id = await retain_application_session_owner(tx, parent_id) if inherit_application else None
-            parent = await tx.fetch_one("SELECT user_id,backend FROM sessions WHERE id=?", (parent_id,))
+            parent = await tx.fetch_one("SELECT user_id FROM sessions WHERE id=?", (parent_id,))
             if parent is None or parent[0] != user_id:
                 raise ValueError("Session history ownership cannot cross accounts")
-            snapshot = message_snapshot or await _fork_message_snapshot(tx, parent_id, fork_after_seq)
-            if message_snapshot is None:
-                snapshot.validate(parent[1])
             await require_agent_not_deleting(tx, agent_id)
             if credential_id is not None:
                 binding = await tx.fetch_one(
@@ -1155,14 +1217,15 @@ class SessionsMixin(DatabaseBase):
                     service_tier, app_id, defaults_source,
                 ),
             )
-            await tx.execute_many(
-                "INSERT INTO messages "
-                "(session_id, seq, role, type, content, tool_name, tool_input, "
-                " tool_use_id, is_error, session_id_ref, cost, attachments, "
-                " git_head, git_status_clean, created_at, runtime_metadata, git_ignored_baseline, terminal_request_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                ((fork_id, *row) for row in snapshot.rows),
-            )
+            async with install_new_session_relations(tx, fork_id, fork_claims=message_snapshot.relations):
+                await tx.execute_many(
+                    "INSERT INTO messages "
+                    "(session_id, seq, role, type, content, tool_name, tool_input, "
+                    " tool_use_id, is_error, session_id_ref, cost, attachments, "
+                    " git_head, git_status_clean, created_at, runtime_metadata, git_ignored_baseline, terminal_request_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ((fork_id, *row) for row in message_snapshot.rows),
+                )
         return app_id
 
     async def load_sessions(
@@ -1511,6 +1574,7 @@ class SessionsMixin(DatabaseBase):
             return original is not None and original[0] >= boundary[0]
 
     async def record_terminal(self, *, request_id: str, restore_unsent_handoff: bool = False,
+                              schedule_stop_reason: str | None = None,
                               attempt_id: str | None = None, execution_generation: str | None = None,
                               answer_promotions: dict[int, dict[str, Any]] | None = None,
                               **message: Any) -> TerminalCommit:
@@ -1600,13 +1664,19 @@ class SessionsMixin(DatabaseBase):
                             raise ValueError("terminal record conflict")
             # This request's ordinary input and terminal are one committed
             # fact. Notification and resource retirement cannot split them.
-            await tx.execute(
+            schedule_unsent = ("delivery_state='none' AND json_array_length(native_inputs)>0 "
+                               "AND json_extract(payload,'$.source')='schedule'")
+            settled_input = await tx.fetch_one(
                 "UPDATE client_submissions SET execution_state=CASE WHEN delivery_state='unknown' THEN 'unknown' "
                 "WHEN delivery_state='none' AND json_array_length(native_inputs)>0 THEN 'withdrawn' ELSE 'done' END,execution_owner=?,"
-                "reason_code=CASE WHEN delivery_state='unknown' THEN reason_code ELSE NULL END,state_version=state_version+1,updated_at=? "
+                f"withdrawn_at=CASE WHEN {schedule_unsent} THEN ? ELSE withdrawn_at END,"
+                "reason_code=CASE WHEN delivery_state='unknown' THEN reason_code "
+                f"WHEN {schedule_unsent} THEN ? ELSE NULL END,"
+                "state_version=state_version+1,updated_at=? "
                 "WHERE session_id=? AND request_id=? AND execution_state IN ('pending','running') "
-                "AND (execution_owner IS NULL OR execution_owner=?)",
-                (request_id, message["created_at"], session_id, request_id, request_id),
+                "AND (execution_owner IS NULL OR execution_owner=?) "
+                "RETURNING execution_state='withdrawn' AND withdrawn_at IS NOT NULL",
+                (request_id, message["created_at"], schedule_stop_reason, message["created_at"], session_id, request_id, request_id),
             )
             await tx.execute(
                 f"UPDATE client_submissions AS i SET execution_state={ACP_INLINE_TERMINAL_STATE},"
@@ -1617,7 +1687,7 @@ class SessionsMixin(DatabaseBase):
                 (message["created_at"], session_id, request_id),
             )
             return TerminalCommit(restored_history, content, instruction.batch_id if instruction is not None else None,
-                                  promoted_seqs)
+                                  promoted_seqs, schedule_withdrawn=bool(settled_input and settled_input[0]))
 
     async def get_session_owner(self, session_id: str) -> str | None:
         """Resolve an event's owner even after its session leaves the live map."""
@@ -1773,6 +1843,7 @@ class SessionsMixin(DatabaseBase):
         include_terminal_identity: bool = False,
         tool_context: SavedToolContext | None = None,
         acp_invocations: set[int] | None = None,
+        require_unique_sequences: bool = False,
     ) -> list[dict[str, Any]]:
         """Messages for a session, oldest first by default.
 
@@ -1788,6 +1859,8 @@ class SessionsMixin(DatabaseBase):
         caller has to care which direction it was fetched in.
         """
         async with self.transaction(write=False) as tx:
+            if require_unique_sequences and await has_duplicate_message_sequences(tx, session_id):
+                raise MessageExportError("duplicate_message_sequences")
             query = f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id = ?"
             params: list = [session_id]
             if max_seq is not None:

@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 import zipfile
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -12,6 +13,7 @@ from server.config import settings
 from server.crypto import master_key
 from server.database import Database
 from server.db.portability import snapshot_account
+from server.db.schedules import ScheduleAdmission, ScheduleFire
 from server.db.schema import CURRENT_VERSION
 from server.models import MessageExportPage
 from server.portability import export_account, import_account
@@ -22,6 +24,7 @@ from server.runtime_record_reads import (
 )
 from server.service_installation import InstallationError, configure_service
 from server.session_manager import SessionManager
+from server.session_operations import source_submission_client_id
 from server.storage_verification import verify_main, verify_storage
 from tests.accounts import create_account
 from tests.test_service_runtime import installation_settings
@@ -102,6 +105,64 @@ async def test_publication_verification_leaves_current_messages_and_input_facts_
         assert submission['request_id'] == 'original-request'
     finally:
         await database.close()
+
+
+def test_publication_checks_legacy_schedule_evidence_without_inventing_a_completion(installation):
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("""INSERT INTO schedules (id,name,prompt,created_at,last_fired_at,last_run_session_id,last_run_outcome)
+            VALUES ('legacy','Legacy schedule','report','created','2026-01-01T07:00:00Z','original','legacy/unknown')""")
+    assert verify_storage(installation)['main_format_version'] == CURRENT_VERSION
+
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE schedules SET last_completed_at='2026-01-01T07:20:00Z' WHERE id='legacy'")
+    with pytest.raises(RuntimeError, match='schedule.*snapshot'):
+        verify_storage(installation)
+
+
+async def _admit_periodic_schedule(database, working_dir):
+    owner, = await database.list_users()
+    agent = await database.get_system_agent(owner["id"])
+    await database.save_session("schedule-carrier", "Scheduled session", str(working_dir), "created",
+                                agent_id=agent["id"], user_id=owner["id"])
+    await database.save_schedule("plan", agent["id"], "Plan", "report", "created", interval_seconds=3600,
+                                 origin_session_id="schedule-carrier")
+    definition = await database.get_schedule_definition("plan")
+    fire = ScheduleFire.periodic("plan", "2026-01-01T07:00:00Z")
+    created, _ = await database.admit_client_submission(
+        "schedule-carrier", source_submission_client_id("schedule", fire.delivery_id), "digest", fire.request_id,
+        payload={"source": "schedule", "delivery_id": fire.delivery_id, "content": "report", "attachment_ids": []},
+        receipt={"accepted": True}, schedule=ScheduleAdmission(fire, definition, lambda: None),
+    )
+    assert created
+    return fire
+
+
+@pytest.mark.parametrize('damage', ['missing receipt', 'wrong delivery', 'wrong agent', 'wrong account'])
+async def test_publication_checks_active_schedule_against_its_original_admission(installation, tmp_path, damage):
+    database = Database(installation.db_path)
+    await database.initialize()
+    try:
+        await _admit_periodic_schedule(database, tmp_path)
+        owner, = await database.list_users()
+        await database.save_agent(agent_id="aaaa00000001", name="Another Agent", created_at="created",
+                                  updated_at="created", user_id=owner["id"])
+        second, _ = await create_account(database, username="another-owner")
+    finally:
+        await database.close()
+    assert verify_storage(installation)['main_format_version'] == CURRENT_VERSION
+
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        if damage == 'missing receipt':
+            stored.execute("DELETE FROM client_submissions WHERE session_id='schedule-carrier'")
+        elif damage == 'wrong delivery':
+            stored.execute("UPDATE client_submissions SET payload=json_set(payload,'$.delivery_id','schedule:other:periodic:fire') "
+                           "WHERE session_id='schedule-carrier'")
+        elif damage == 'wrong agent':
+            stored.execute("UPDATE sessions SET agent_id='aaaa00000001' WHERE id='schedule-carrier'")
+        elif damage == 'wrong account':
+            stored.execute("UPDATE sessions SET user_id=? WHERE id='schedule-carrier'", (second["id"],))
+    with pytest.raises(RuntimeError, match='active schedule fire without its original admission'):
+        verify_storage(installation)
 
 
 async def test_history_and_publication_read_saved_runtime_sources(installation):
@@ -1115,6 +1176,51 @@ async def test_fork_transaction_copies_original_runtime_records(versioned_runtim
         original = stored.execute(projection, ("original",)).fetchall()
         assert stored.execute(projection, ("fork",)).fetchall() == original
         assert [(row[0], row[6]) for row in original] == [(2, None), (3, None), (4, "fork-proof")]
+    if versioned:
+        with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+            _save_runtime_message(stored, 5, "tool", "tool_patch", _retained_runtime_metadata(_ACP_ROOT, tool="call"),
+                                  content={"mode": "snapshot", "name": "Conflicting opening"})
+        with pytest.raises(RuntimeRecordError):
+            await database.read_message_detail("original", owner, 3)
+        assert (await database.read_message_detail("fork", owner, 3)).type == "tool_patch"
+        assert (await database.read_session_result("fork", "fork-proof")).outcome.status == "interrupted"
+
+
+async def test_fork_commits_frozen_relations_with_its_messages(versioned_runtime):
+    from server.message_relations import verify_message_relations
+
+    installation, database, _, owner = versioned_runtime
+    origin = {**_ACP_ROOT, "connection_generation": "connection"}
+    original = _retained_runtime_metadata(origin, tool="before")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", original, content={"mode": "snapshot", "name": "Open"})
+    snapshot = await database.snapshot_fork_messages("original", 3)
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE messages SET runtime_metadata=? WHERE session_id='original' AND seq=3",
+                       (json.dumps(_retained_runtime_metadata(origin, tool="after")),))
+        _save_runtime_message(stored, 4, "tool", "tool_patch", original, content={"mode": "snapshot", "name": "run_command"})
+        stored.execute("""CREATE TRIGGER reject_test_fork_relation BEFORE INSERT ON message_runtime_relations
+                          WHEN NEW.session_id='frozen-fork' BEGIN SELECT RAISE(ABORT,'reject fork relation'); END""")
+
+    arguments = dict(fork_id="frozen-fork", name="Copy", working_dir=".", created_at="time", parent_id="original",
+                     user_id=owner, backend="antigravity-cli", agent_id=None, credential_id=None, resume_id=None,
+                     fork_after_seq=3, message_snapshot=snapshot)
+    with pytest.raises(sqlite3.IntegrityError, match="reject fork relation"):
+        await database.create_fork_session(**arguments)
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        assert stored.execute("SELECT id FROM sessions WHERE id='frozen-fork'").fetchall() == []
+        assert stored.execute("SELECT id FROM messages WHERE session_id='frozen-fork'").fetchall() == []
+        verify_message_relations(stored)
+        stored.execute("DROP TRIGGER reject_test_fork_relation")
+
+    await database.create_fork_session(**arguments)
+    assert (await database.read_message_detail("frozen-fork", owner, 3)).type == "tool_patch"
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        assert stored.execute(
+            "SELECT value FROM message_runtime_relations WHERE session_id='frozen-fork' AND relation='call'",
+        ).fetchall() == [("before",)]
+        assert stored.execute("SELECT seq FROM message_relation_command_events WHERE session_id='frozen-fork'").fetchall() == []
+        verify_message_relations(stored)
 
 
 @pytest.mark.parametrize("damage", ["bare-result", "patch-input-array", "nested-nonfinite", "overflow",
@@ -1148,6 +1254,22 @@ async def test_patch_cannot_use_invalid_off_page_tool_evidence(versioned_runtime
             await database.read_message_detail("original", owner, seq)
     with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
         verify_storage(installation)
+
+
+async def test_saved_call_rejects_an_invalid_off_page_update(versioned_runtime):
+    installation, database, _, owner = versioned_runtime
+    metadata = _retained_runtime_metadata(_ACP_ROOT, tool="call")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", metadata,
+                              content={"mode": "snapshot", "name": "Tool"})
+        stored.execute(
+            "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+            "VALUES('original',4,'tool','tool_patch',?,?)",
+            ('{"mode":"update","raw_output":1e999}', json.dumps(metadata)),
+        )
+        _save_runtime_message(stored, 5, "tool", "tool_patch", metadata, content={"mode": "update", "raw_output": 0})
+    with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+        await database.read_message_detail("original", owner, 5)
 
 
 @pytest.mark.parametrize("valid", [False, True])
@@ -1367,6 +1489,310 @@ async def test_related_tool_lookup_preserves_duplicate_and_escaped_claims(versio
             await database.read_message_detail("original", owner, 5)
         with pytest.raises(RuntimeError, match="invalid versioned runtime record"):
             verify_storage(installation)
+
+
+@pytest.mark.parametrize("damage", ["truncated", "nul", "invalid utf8"])
+async def test_history_reads_reject_unindexable_off_page_tool_claim(versioned_runtime, damage):
+    installation, database, _, owner = versioned_runtime
+    focus = _retained_runtime_metadata(_ACP_ROOT, tool="focus")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", focus,
+                              content={"mode": "snapshot", "name": "Open"})
+        _save_runtime_message(stored, 4, "tool", "tool_patch", focus,
+                              content={"mode": "update", "raw_output": False})
+        raw = json.dumps(focus).encode()
+        damaged = {
+            "truncated": raw[:-1], "nul": raw + b"\x00garbage",
+            "invalid utf8": raw.replace(b'"focus"', b'"focu\xff"'),
+        }[damage]
+        stored.execute(
+            "INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+            "VALUES('original',5,'tool','tool_patch','{}',CAST(? AS TEXT))", (damaged,),
+        )
+    with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+        await database.load_messages("original", limit=1, max_seq=4, newest_first=True)
+    with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+        await database.read_message_detail("original", owner, 4)
+
+
+@pytest.mark.parametrize("has_index_keys", [False, True])
+async def test_unindexable_history_budget_is_checked_before_decoding(versioned_runtime, monkeypatch, has_index_keys):
+    from server.db.native_details import read_native_details
+    from server.db.transaction import Transaction
+    from server.runtime_record_reads import runtime_relation_keys
+
+    installation, database, _, owner = versioned_runtime
+    focus = _retained_runtime_metadata(_ACP_ROOT, tool="focus")
+    legacy = {"request_id": "old", "attempt_id": "old", "native": {
+        "root_thread_id": "root", "root_turn_id": "root-turn", "thread_id": "child", "turn_id": "child-turn",
+    }}
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Open"})
+        _save_runtime_message(stored, 4, "tool", "tool_patch", focus, content={"mode": "update", "raw_output": False})
+        _save_runtime_message(stored, 5, "assistant", "text", legacy, content="Saved child")
+        for seq in range(6, 16):
+            is_tool = has_index_keys and seq < 11
+            identity = json.dumps(focus if is_tool else legacy).encode()[:-1] if has_index_keys else b"{"
+            prefix = b"," if has_index_keys else b""
+            raw = identity + prefix + b'"undecodable":"' + b"x" * (128 * 1024)
+            if has_index_keys:
+                raw += b'\xff"}'
+            stored.execute("INSERT INTO messages(session_id,seq,role,type,runtime_metadata,content) "
+                           "VALUES('original',?,?,?,CAST(? AS TEXT),?)", (seq, "tool" if is_tool else "assistant",
+                           "tool_patch" if is_tool else "text", raw,
+                           '{"mode":"update","raw_output":false}' if is_tool else '"Output"'))
+        if has_index_keys:
+            assert stored.execute("SELECT count(*) FROM message_runtime_relations WHERE session_id='original' "
+                                  "AND seq BETWEEN 6 AND 15 AND relation IN ('call','legacy_output')").fetchone() == (10,)
+
+    decoded_bytes = 0
+    def checked_decoder(raw, *args):
+        nonlocal decoded_bytes
+        if b'"undecodable"' in raw:
+            decoded_bytes += len(raw)
+        return runtime_relation_keys(raw, *args)
+
+    returned_bytes = 0
+    fetch_all = Transaction.fetch_all
+    async def checked_fetch(tx, *args, **kwargs):
+        nonlocal returned_bytes
+        rows = await fetch_all(tx, *args, **kwargs)
+        returned_bytes += sum(len(value) for row in rows for value in row
+                              if isinstance(value, bytes) and b'"undecodable"' in value)
+        return rows
+
+    await database.conn.create_function("octopus_runtime_relation_keys", 5, checked_decoder, deterministic=True)
+    monkeypatch.setattr(Transaction, "fetch_all", checked_fetch)
+    with pytest.raises(RuntimeRecordReadBudgetExceeded):
+        await database.read_message_detail("original", owner, 4)
+    async with database.transaction() as tx:
+        with pytest.raises(RuntimeRecordReadBudgetExceeded):
+            await read_native_details(tx, "original", owner, 5, after_seq=None, limit=1)
+    assert (decoded_bytes, returned_bytes) == (0, 0)
+    assert (await database.load_messages("original", limit=1))[0]["seq"] == 2
+
+
+async def test_acp_competition_skips_other_tools_within_the_window(versioned_runtime, record_testsuite_property):
+    from server.runtime_record_reads import _CommandQuery, command_launch_facts_query
+    from server.runtime_records import ToolSourceKey
+
+    installation, database, _, _ = versioned_runtime
+    source = {**_ACP_ROOT, "connection_generation": "connection"}
+    scope = ToolSourceKey(("acp", "root", "group"), None, None, None, "connection", None)
+    query = _CommandQuery(("request", "attempt", scope), 15_000, 20_000, 2, "selected")
+    sql, params = command_launch_facts_query("original", [query], None)
+
+    previous = 0
+    for total in (0, 1_000, 10_000):
+        with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+            stored.executemany(
+                "INSERT INTO messages(session_id,seq,role,type,tool_name,runtime_metadata) "
+                "VALUES('original',?,'assistant','tool_use','Read',?)",
+                ((i + 3, json.dumps(_retained_runtime_metadata(source, tool=f"read-{i}")))
+                 for i in range(previous, total)),
+            )
+        previous = total
+        steps = 0
+
+        def count_steps():
+            nonlocal steps
+            steps += 100
+            return 0
+
+        await database.conn.set_progress_handler(count_steps, 100)
+        try:
+            async with database.transaction() as tx:
+                assert await tx.fetch_all(sql, params) == []
+        finally:
+            await database.conn.set_progress_handler(None, 0)
+        record_testsuite_property("acp_other_tools_in_window", json.dumps({"unrelated": total, "sqlite_steps": steps}))
+        assert steps <= 3_000
+
+
+async def test_command_window_events_follow_name_revisions_and_rebuild(versioned_runtime):
+    from server.message_relations import (
+        rebuild_message_relations,
+        verify_message_relations,
+    )
+
+    installation, database, _, owner = versioned_runtime
+    source = {**_ACP_ROOT, "connection_generation": "connection"}
+    focus = _retained_runtime_metadata(source, tool="reused-call")
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        with stored:
+            _save_runtime_message(stored, 3, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Read"})
+            _save_runtime_message(stored, 4, "tool", "tool_patch", {**focus, "attempt_id": "other"},
+                                  content={"mode": "snapshot", "name": "Other"})
+            _save_runtime_message(stored, 5, "tool", "tool_patch", focus, content={"mode": "update", "name": "run_command"})
+            _save_runtime_message(stored, 8, "tool", "tool_patch", focus, content={"mode": "update", "name": "run_command"})
+        keys = "SELECT seq,available_seq FROM message_relation_command_events WHERE session_id='original' ORDER BY seq"
+        assert stored.execute(keys).fetchall() == [(3, 5), (5, 5), (8, 8)]
+        stored.execute("DELETE FROM messages WHERE session_id='original' AND seq=5")
+        assert stored.execute(keys).fetchall() == [(3, 8), (8, 8)]
+        verify_message_relations(stored)
+        stored.rollback()
+        with stored:
+            stored.execute("UPDATE message_relation_command_events SET available_seq=9 WHERE seq=3")
+        with pytest.raises(RuntimeRecordError, match="message_runtime_relations_unconfirmed"):
+            await database.read_message_detail("original", owner, 3)
+        with stored:
+            stored.execute("BEGIN IMMEDIATE")
+            rebuild_message_relations(stored)
+        assert stored.execute(keys).fetchall() == [(3, 5), (5, 5), (8, 8)]
+        assert (await database.read_message_detail("original", owner, 3)).seq == 3
+
+
+@pytest.mark.parametrize(("encoding", "character", "updates"), [
+    ("utf-16-le", "x", 1), ("utf-16-be", "界", 1), ("utf-32", "🔎", 3),
+])
+async def test_fork_copies_large_wide_tool_patches_within_the_storage_deadline(
+    versioned_runtime, monkeypatch, encoding, character, updates, record_testsuite_property,
+):
+    installation, database, _, owner = versioned_runtime
+    focus = _retained_runtime_metadata({**_ACP_ROOT, "connection_generation": "connection"}, tool="focus")
+    body = character * (192 * 1024)
+    # The two projected fields come after the body. Preserve both the raw
+    # encoding and the original value when installing the branch transcript.
+    raw = json.dumps({"raw_output": body, "mode": "update", "name": "run_command"}, ensure_ascii=False).encode(encoding)
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Open"})
+        stored.executemany("INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata) "
+                           "VALUES('original',?,'tool','tool_patch',?,?)",
+                           [(seq, raw, json.dumps(focus)) for seq in range(4, 4 + updates)])
+
+    def storage_failed(exit_code):
+        raise AssertionError(f"fork failed the storage deadline ({exit_code})") from database.health.cause
+
+    monkeypatch.setattr(database.health, "_exit_process", storage_failed)
+    started = time.perf_counter()
+    await database.create_fork_session(fork_id="wide-fork", name="Fork", working_dir=str(Path(installation.db_path).parent),
+        created_at="2026-12-05T00:00:00Z", parent_id="original", backend="antigravity-cli", user_id=owner,
+        agent_id=None, credential_id=None, resume_id=None, fork_after_seq=3 + updates)
+    record_testsuite_property("wide_patch_fork", json.dumps({"encoding": encoding, "bytes": len(raw),
+        "updates": updates,
+        "fork_ms": round((time.perf_counter()-started)*1_000, 3)}))
+    async with database.transaction(write=False) as tx:
+        assert await tx.fetch_all(
+            "SELECT content FROM messages WHERE session_id='wide-fork' AND seq>=4 ORDER BY seq",
+        ) == [(raw,)] * updates
+        assert await tx.fetch_all(
+            "SELECT seq,relation,value FROM message_runtime_relations WHERE session_id='wide-fork' "
+            "AND seq>=4 AND relation IN ('command_name','patch_mode') ORDER BY seq,relation",
+        ) == [(seq, relation, value) for seq in range(4, 4 + updates)
+              for relation, value in [("command_name", "run_command"), ("patch_mode", "update")]]
+        assert await tx.fetch_all(
+            "SELECT seq,available_seq FROM message_relation_command_events WHERE session_id='wide-fork' ORDER BY seq",
+        ) == [(seq, max(seq, 4)) for seq in range(3, 4 + updates)]
+    assert (await database.read_message_detail("wide-fork", owner, 3 + updates)).content.raw_output == body
+
+
+@pytest.mark.parametrize("damage", ["replace key", "delete key", "missing index", "changed index"])
+async def test_unconfirmed_history_projection_is_visible_and_rebuild_uses_original_rows(versioned_runtime, damage):
+    from server.message_relations import (
+        MESSAGE_RELATION_SCHEMA,
+        rebuild_message_relations,
+    )
+    from server.sqlite_schema import statements
+
+    installation, database, _, owner = versioned_runtime
+    focus = _retained_runtime_metadata(_ACP_ROOT, tool="focus")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 3, "tool", "tool_patch", focus, content={"mode": "snapshot", "name": "Open"})
+        _save_runtime_message(stored, 4, "tool", "tool_patch", focus, content={"mode": "update", "raw_output": False})
+        if damage in {"replace key", "delete key"}:
+            edit = ("UPDATE message_runtime_relations SET value='other'" if damage == "replace key"
+                    else "DELETE FROM message_runtime_relations")
+            stored.execute(f"{edit} WHERE session_id='original' AND seq=3 AND relation='call'")
+            _save_runtime_message(stored, 5, "assistant", "text", {**focus, "tool_call_id": None}, content="Later")
+        else:
+            stored.execute("DROP INDEX message_runtime_relations_row")
+            if damage == "changed index":
+                stored.execute("CREATE INDEX message_runtime_relations_row ON message_runtime_relations(seq)")
+    unavailable = "message_runtime_relations_unconfirmed"
+    with pytest.raises(RuntimeRecordError, match=unavailable):
+        await database.load_messages("original", limit=1, max_seq=4, newest_first=True)
+    with pytest.raises(RuntimeRecordError, match=unavailable):
+        await database.read_message_detail("original", owner, 4)
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        with pytest.raises(RuntimeError, match="message runtime relations|complete current structure"):
+            verify_main(stored)
+        stored.execute("BEGIN IMMEDIATE")
+        if damage in {"missing index", "changed index"}:
+            stored.execute("DROP INDEX IF EXISTS message_runtime_relations_row")
+            index = next(sql for sql in statements(MESSAGE_RELATION_SCHEMA)
+                         if sql.lstrip().startswith("CREATE INDEX message_runtime_relations_row "))
+            stored.execute(index)
+        rebuild_message_relations(stored)
+    assert (await database.read_message_detail("original", owner, 4)).content.raw_output is False
+    assert verify_storage(installation)["main_format_version"] == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("foreign_keys", [0, 1])
+@pytest.mark.parametrize("replace_on", ["id", "sequence", "terminal"])
+async def test_history_projection_follows_reidentified_and_replaced_messages(versioned_runtime, foreign_keys, replace_on):
+    from server.message_relations import verify_message_relations
+
+    installation, database, _, owner = versioned_runtime
+    metadata = _retained_runtime_metadata({**_ACP_ROOT, "connection_generation": "connection"}, tool="focus")
+    with closing(sqlite3.connect(installation.db_path)) as stored:
+        stored.execute(f"PRAGMA foreign_keys={foreign_keys}")
+        with stored:
+            for seq in (3, 4):
+                _save_runtime_message(stored, seq, "tool", "tool_patch", metadata,
+                                      content={"mode": "snapshot", "name": "run_command"},
+                                      terminal="old-request" if seq == 4 and replace_on == "terminal" else None)
+        with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+            await database.read_message_detail("original", owner, 3)
+
+        stored.execute("UPDATE messages SET rowid=1000 WHERE session_id='original' AND seq=4")
+        verify_message_relations(stored)
+        stored.rollback()
+        verify_message_relations(stored)
+        with stored:
+            stored.execute("UPDATE messages SET _rowid_=1000 WHERE session_id='original' AND seq=4")
+        verify_message_relations(stored)
+        with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+            await database.read_message_detail("original", owner, 3)
+
+        replace = ("INSERT OR REPLACE INTO messages(id,session_id,seq,role,type,content,terminal_request_id) "
+                   "VALUES(?,'original',?,'assistant','text','\"Replacement\"',?)")
+        parameters = (1000 if replace_on == "id" else None, 4 if replace_on == "sequence" else 5,
+                      "old-request" if replace_on == "terminal" else None)
+        stored.execute(replace, parameters)
+        verify_message_relations(stored)
+        stored.rollback()
+        verify_message_relations(stored)
+        with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+            await database.read_message_detail("original", owner, 3)
+        with stored:
+            stored.execute(replace, parameters)
+        verify_message_relations(stored)
+        assert (await database.read_message_detail("original", owner, 3)).seq == 3
+
+
+@pytest.mark.parametrize("encoding", [None, "utf-8", "utf-16-le"])
+async def test_off_page_binding_expands_history_to_its_generation(versioned_runtime, encoding):
+    installation, database, _, owner = versioned_runtime
+    root = {"kind": "codex", "thread_id": "root", "turn_id": "root-turn",
+            "root_thread_id": "root", "root_turn_id": "root-turn", "item_id": "spawn"}
+    child = {**root, "thread_id": "child", "turn_id": "child-turn", "parent_thread_id": "root"}
+    child.pop("item_id")
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        stored.execute("UPDATE sessions SET backend='codex' WHERE id='original'")
+        _save_runtime_message(stored, 3, "system", "native_subagent",
+                              _retained_runtime_metadata(root, work={"card_id": "card"}),
+                              inputs={"native_thread_id": "child", "parent_thread_id": "root"})
+        _save_runtime_message(stored, 4, "system", "native_subagent",
+                              _retained_runtime_metadata(child, work={"card_id": "card"}))
+        raw = json.dumps(_retained_runtime_metadata(child, work={"card_id": "card"}))
+        stored.execute("UPDATE messages SET runtime_metadata=? WHERE session_id='original' AND seq=4",
+                       (raw.encode(encoding) if encoding else raw,))
+    assert (await database.read_message_detail("original", owner, 3)).seq == 3
+    with closing(sqlite3.connect(installation.db_path)) as stored, stored:
+        _save_runtime_message(stored, 5, "system", "native_subagent",
+                              _retained_runtime_metadata(child, work={"card_id": "other"}))
+    with pytest.raises(RuntimeRecordError, match="invalid_runtime_record"):
+        await database.read_message_detail("original", owner, 3)
 
 
 async def test_same_call_updates_do_not_load_off_page_bodies(versioned_runtime, monkeypatch):
@@ -1720,8 +2146,17 @@ async def test_publication_refuses_incomplete_or_invalid_ignored_baseline(instal
 async def test_full_database_backup_preserves_ignored_proof_while_account_transfer_excludes_chats(installation, tmp_path):
     baseline = '{"version":1,"paths":["private/existing"]}'
     path = Path(installation.db_path)
+    database = Database(str(path))
+    await database.initialize()
+    try:
+        fire = await _admit_periodic_schedule(database, tmp_path)
+    finally:
+        await database.close()
     with closing(sqlite3.connect(path)) as source, source:
         source.execute('UPDATE messages SET git_ignored_baseline=?', (baseline,))
+        source.execute("""INSERT INTO messages(session_id,seq,role,type,content,runtime_metadata)
+            VALUES ('schedule-carrier',1,'tool','tool_use','{}',?)""",
+                       (json.dumps({"request_id": fire.request_id, "attempt_id": "attempt", "tool_call_id": "test-tool"}),))
     backup = tmp_path / 'full-backup.db'
     transfer = tmp_path / 'account.db'
     with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as target:
@@ -1731,11 +2166,19 @@ async def test_full_database_backup_preserves_ignored_proof_while_account_transf
         snapshot_account(source, transfer, owner, key=master_key())
     with closing(sqlite3.connect(backup)) as reader:
         assert verify_main(reader) == CURRENT_VERSION
-        assert reader.execute('SELECT git_ignored_baseline FROM messages').fetchall() == [(baseline,)]
+        assert reader.execute("SELECT git_ignored_baseline FROM messages WHERE session_id='original'").fetchall() == [(baseline,)]
+        assert reader.execute("SELECT active_fire_id FROM schedules WHERE id='plan'").fetchone() == (fire.fire_id,)
+        assert reader.execute("SELECT request_id FROM client_submissions WHERE session_id='schedule-carrier'").fetchone() == (fire.request_id,)
+        assert reader.execute("SELECT 1 FROM message_runtime_relations WHERE session_id='schedule-carrier'").fetchone()
     with closing(sqlite3.connect(transfer)) as reader:
         assert verify_main(reader) == CURRENT_VERSION
         assert reader.execute('SELECT * FROM messages').fetchall() == []
         assert reader.execute('SELECT * FROM sessions').fetchall() == []
+        assert reader.execute('SELECT * FROM schedules').fetchall() == []
+        assert reader.execute('SELECT * FROM client_submissions').fetchall() == []
+        assert reader.execute('SELECT * FROM message_runtime_relations').fetchall() == []
+        assert reader.execute('SELECT * FROM message_relation_command_events').fetchall() == []
+        assert reader.execute('SELECT writing,dirty,working_id FROM message_relation_integrity').fetchall() == [(0, 0, None)]
         assert reader.execute('SELECT id FROM users').fetchall() == [(owner,)]
 
 

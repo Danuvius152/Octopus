@@ -219,9 +219,9 @@ fail-stop behavior.
 selection and account scope. `tests/test_notifier_storage_failure.py` checks
 COMMIT and selection failures in isolated processes.
 
-Known limits remain explicit.
-`schedules_changed` is a global empty invalidation notification; account-scoped
-refetch remains the data boundary, and the event contains no schedule rows.
+Schedule definition edits send a global `schedules_changed` invalidation.
+Fire admission and settlement send it to the schedule's account. The event
+contains no schedule rows, and the list read is scoped to the requesting account.
 
 Host-login fallback applies only when there is no effective explicit credential
 binding. A deleted, foreign, backend-incompatible or otherwise invalid explicit

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..account_baseline import retained_account_data_probe
 from ..expiry import is_expired
 from .agents import create_default_agent
 from .base import DatabaseBase
@@ -61,8 +62,7 @@ class UsersMixin(DatabaseBase):
             "AND name NOT GLOB 'sqlite_*'"
         )
         for (name,) in tables:
-            quoted = name.replace('"', '""')
-            if await tx.fetch_one(f'SELECT 1 FROM "{quoted}" LIMIT 1') is not None:
+            if await tx.fetch_one(*retained_account_data_probe(name)) is not None:
                 return True
         return False
 

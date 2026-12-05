@@ -154,14 +154,14 @@ async def test_schedule_records_original_result_and_archives_only_after_retireme
         await asyncio.wait_for(retirement_gate[0].wait(), 3)
         assert not operation.done() and manager.get_session(session.id) is session
         assert all(not scope_is_live(scope) for scope in scopes)
-        assert (await database.get_schedule_definition("native-schedule"))["last_run_at"] is None
+        assert (await database.get_schedule_definition("native-schedule"))["last_completed_at"] is None
         retirement_gate[1].set()
         await asyncio.wait_for(operation, 4)
         rows = await database.load_messages(session.id)
         outcomes = [row["content"] for row in rows if row["type"] == "result"]
         assert len(outcomes) == len(starts) == 1
         assert outcomes[0]["status"] == outcome_status(end)
-        assert (await database.get_schedule_definition("native-schedule"))["last_run_at"] is not None
+        assert (await database.get_schedule_definition("native-schedule"))["last_completed_at"] is not None
         assert run.retirement_state == "proven"
         # Stop deliberately pauses dispatch and leaves the conversation visible.
         assert (manager.get_session(session.id) is None) == (end != "stop")

@@ -1,24 +1,34 @@
 """Tests for the agent-scoped ScheduleRunner (agent-refactor.md §5.3/§5.6)."""
 
 import asyncio
+import sqlite3
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 from apscheduler.schedulers import base as apscheduler_base
 from apscheduler.triggers import cron as apscheduler_cron
+from httpx import ASGITransport, AsyncClient
 
 from server import scheduler
+from server.agent_manager import AgentManager
 from server.database import Database
-from server.knowledge import encode, for_account
+from server.db.base import DatabaseBusy
+from server.db.schedules import ScheduleFire
+from server.knowledge import decode_context, encode, for_account
 from server.scheduler import ScheduleRunner
 from server.session_manager import SessionManager
+from server.session_operations import source_submission_client_id
+from server.users import UserManager
 from tests.accounts import create_account
+from tests.claude_runtime import SID, inject, inputs
+from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.fake_run import capture_model_runs
 from tests.schedule_support import dispatch_schedule, schedule_job
 from tests.schedule_support import save_schedule as save_schedule
 from tests.session_runtime import wait_dispatch_idle
-from tests.submission import accepted_receipt
 
 
 @pytest.fixture
@@ -55,7 +65,7 @@ async def test_scheduler_shutdown_waits_for_its_cancelled_callback_cleanup(setup
         finally:
             cleaning.set()
             await release.wait()
-            await db.update_schedule("shutdown-schedule", last_run_at="cleanup-confirmed")
+            await db.update_schedule("shutdown-schedule", name="cleanup-confirmed")
 
     await save_schedule(db,
         schedule_id="shutdown-schedule", agent_id=agent["id"], name="shutdown",
@@ -72,7 +82,7 @@ async def test_scheduler_shutdown_waits_for_its_cancelled_callback_cleanup(setup
         assert not stopping.done(), "scheduler returned while its callback still owned a DB write"
         release.set()
         await stopping
-        assert (await db.load_schedules())[0]["last_run_at"] == "cleanup-confirmed"
+        assert (await db.load_schedules())[0]["name"] == "cleanup-confirmed"
     finally:
         release.set()
         if stopping is not None:
@@ -293,6 +303,1109 @@ async def test_runner_restart_rebuilds_from_reopened_persistent_definitions(tmp_
         await restored_db.close()
 
 
+@asynccontextmanager
+async def open_schedule_database(path):
+    db = Database(str(path))
+    await db.initialize()
+    try:
+        yield db
+    finally:
+        await db.close()
+
+
+@asynccontextmanager
+async def schedule_http(monkeypatch, manager, runner, account_token):
+    from server import deps
+    from server.main import app
+    from server.routers import schedules as routes
+
+    with monkeypatch.context() as bindings:
+        bindings.setattr(deps, "_user_manager", UserManager(manager.db))
+        bindings.setitem(app.dependency_overrides, deps.get_session_manager, lambda: manager)
+        bindings.setattr(routes, "_db", manager.db)
+        bindings.setattr(routes, "_runner", runner)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                               headers={"Authorization": f"Bearer {account_token}"}) as client:
+            yield client
+
+
+async def schedule_read(client, schedule_id):
+    response = await client.get("/api/schedules")
+    assert response.status_code == 200, response.text
+    return next(row for row in response.json() if row["id"] == schedule_id)
+
+
+async def wait_for_active_schedule(client, schedule_id):
+    async with asyncio.timeout(3):
+        while True:
+            row = await schedule_read(client, schedule_id)
+            if row["active_fire_id"] is not None:
+                return row
+            await asyncio.sleep(0)
+
+
+async def cancel_schedule_fire(client, row, **options):
+    return await client.post(f"/api/schedules/{row['id']}/active-fire/cancel", json={
+        "fire_id": row["active_fire_id"], "request_id": row["active_request_id"],
+    }, **options)
+
+
+async def test_account_cancels_only_the_queued_fire_over_http(setup, monkeypatch):
+    from server.mcp_identity import mint
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    token = await UserManager(db).issue_token(agent["user_id"])
+    _, other_token = await create_account(db, username="other-owner")
+    origin = await manager.create_session(agent["id"])
+    await save_schedule(db, schedule_id="queued-cancel", agent_id=agent["id"], name="Reminder", prompt="Schedule",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    human = await manager.start_message(origin.id, "Keep working")
+    firing = asyncio.create_task(dispatch_schedule(runner, "queued-cancel"))
+    try:
+        async with schedule_http(monkeypatch, manager, runner, token) as client:
+            active = await wait_for_active_schedule(client, "queued-cancel")
+            async with asyncio.timeout(3):
+                while not runs:
+                    await asyncio.sleep(0)
+            original = runs[0]
+            mcp = mint(origin.id, user_id=agent["user_id"], run_lease_id=original.run_lease_id,
+                       work_id=original.work_id)
+            mcp_headers = {"Authorization": f"Bearer {mcp}"}
+            read = await client.get("/api/schedules", headers=mcp_headers)
+            assert read.status_code == 200 and read.json()[0]["active_fire_id"] == active["active_fire_id"]
+            with monkeypatch.context() as auth:
+                async def unexpected_cancel(*args, **kwargs):
+                    pytest.fail("Unauthorised cancellation reached the session Owner")
+
+                auth.setattr(manager, "cancel_request", unexpected_cancel)
+                assert (await cancel_schedule_fire(client, active, headers=mcp_headers)).status_code == 401
+                assert (await cancel_schedule_fire(client, active, headers={"Authorization": f"Bearer {other_token}"})).status_code == 404
+                assert (await cancel_schedule_fire(client, {**active, "active_request_id": human.request_id})).status_code == 409
+            assert (await schedule_read(client, "queued-cancel"))["active_fire_id"] == active["active_fire_id"]
+            assert manager.dispatch_snapshot(origin.id)["active_request_id"] == human.request_id
+            assert not original.release.is_set()
+
+            response = await cancel_schedule_fire(client, active)
+            assert response.status_code == 204, response.text
+            await asyncio.wait_for(asyncio.shield(firing), 3)
+            completed = await schedule_read(client, "queued-cancel")
+            assert completed["active_fire_id"] is None
+            assert completed["last_completed_fire_id"] == active["active_fire_id"]
+            assert completed["last_run_outcome"] == "cancelled_before_start"
+            assert completed["last_completed_at"] is not None
+            assert completed["last_run_session_id"] == origin.id
+            row = await db.get_submission_for_request(origin.id, active["active_request_id"])
+            assert (row["execution_state"], row["delivery_state"], row["native_inputs"]) == ("withdrawn", "none", [])
+            assert [run.request_id for run in runs] == [human.request_id]
+            assert not original.release.is_set()
+            assert (await cancel_schedule_fire(client, active)).status_code == 409
+            original.release.set()
+            assert (await asyncio.wait_for(human.wait(), 3)).outcome.status == "success"
+    finally:
+        for pending in manager.dispatch_snapshot(origin.id)["items"]:
+            await manager.cancel_request(origin.id, pending["request_id"])
+        for run in runs:
+            run.release.set()
+        await asyncio.wait_for(human.wait(), 3)
+        await asyncio.wait_for(firing, 3)
+        await manager.await_session_execution(origin.id, timeout=3)
+
+
+@pytest.mark.parametrize("race", ["started", "replaced", "deleted", "busy"])
+async def test_active_fire_is_rechecked_by_the_original_owner(setup, monkeypatch, race):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    token = await UserManager(db).issue_token(agent["user_id"])
+    origin = await manager.create_session(agent["id"])
+    schedule_id = "cancel-race"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Schedule",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    cancel = manager.cancel_request
+    reached, deliver = asyncio.Event(), asyncio.Event()
+    stopping, finish_stop = asyncio.Event(), asyncio.Event()
+
+    async def hold_after_http_check(*args, **kwargs):
+        if kwargs.get("schedule_fire") is not None:
+            reached.set()
+            await deliver.wait()
+        return await cancel(*args, **kwargs)
+
+    async def wait_for_runs(count):
+        async with asyncio.timeout(3):
+            while len(runs) < count:
+                await asyncio.sleep(0)
+        return runs[count - 1]
+
+    monkeypatch.setattr(manager, "cancel_request", hold_after_http_check)
+    human = await manager.start_message(origin.id, "Original human request")
+    fires = [asyncio.create_task(dispatch_schedule(runner, schedule_id))]
+    click = None
+    try:
+        async with schedule_http(monkeypatch, manager, runner, token) as client:
+            first = await wait_for_active_schedule(client, schedule_id)
+            manual = await wait_for_runs(1)
+            click = asyncio.create_task(cancel_schedule_fire(client, first))
+            await asyncio.wait_for(reached.wait(), 3)
+
+            if race == "busy":
+                from functools import partial
+
+                # Wait on a real occupied transaction after account and route validation.
+                async with db.transaction(write=True):
+                    with monkeypatch.context() as contention:
+                        contention.setattr(db, "transaction", partial(db.transaction, lock_timeout=0.05))
+                        deliver.set()
+                        response = await asyncio.wait_for(asyncio.shield(click), 3)
+                assert response.status_code == 503, response.text
+                assert db.health.cause is None
+                assert not manual.release.is_set()
+                assert (await schedule_read(client, schedule_id))["active_fire_id"] == first["active_fire_id"]
+                assert (await cancel_schedule_fire(client, first)).status_code == 204
+                manual.release.set()
+                assert (await asyncio.wait_for(human.wait(), 3)).outcome.status == "success"
+                return
+
+            manual.release.set()
+            target = await wait_for_runs(2)
+            assert target.request_id == first["active_request_id"]
+            assert (await asyncio.wait_for(human.wait(), 3)).outcome.status == "success"
+
+            replacement = None
+            if race == "replaced":
+                target.release.set()
+                await asyncio.wait_for(asyncio.shield(fires[0]), 3)
+                fires.append(asyncio.create_task(dispatch_schedule(runner, schedule_id)))
+                current = await wait_for_active_schedule(client, schedule_id)
+                replacement = await wait_for_runs(3)
+                assert current["active_fire_id"] != first["active_fire_id"]
+                assert replacement.request_id == current["active_request_id"]
+            elif race == "deleted":
+                deleted = await client.delete(f"/api/schedules/{schedule_id}")
+                assert deleted.status_code == 204
+            else:
+                stop = target._stop_process
+
+                async def hold_retirement():
+                    stopping.set()
+                    await finish_stop.wait()
+                    await stop()
+
+                monkeypatch.setattr(target, "_stop_process", hold_retirement)
+
+            unrelated = await manager.start_message(origin.id, "Follow-up human request")
+            deliver.set()
+            if race == "started":
+                await asyncio.wait_for(stopping.wait(), 3)
+                assert (await schedule_read(client, schedule_id))["active_fire_id"] == first["active_fire_id"]
+                assert not click.done() and not fires[0].done()
+                finish_stop.set()
+            response = await asyncio.wait_for(asyncio.shield(click), 3)
+            assert response.status_code == (204 if race == "started" else 409), response.text
+            if race == "started":
+                await asyncio.wait_for(asyncio.shield(fires[0]), 3)
+                completed = await schedule_read(client, schedule_id)
+                assert completed["last_completed_fire_id"] == first["active_fire_id"]
+                assert completed["last_run_outcome"] == "interrupted"
+            elif replacement is not None:
+                assert not replacement.release.is_set()
+                assert (await schedule_read(client, schedule_id))["active_fire_id"] == current["active_fire_id"]
+                replacement.release.set()
+            else:
+                assert not target.release.is_set()
+                target.release.set()
+
+            last = await wait_for_runs(4 if replacement is not None else 3)
+            assert last.request_id == unrelated.request_id and not last.release.is_set()
+            last.release.set()
+            assert (await asyncio.wait_for(unrelated.wait(), 3)).outcome.status == "success"
+    finally:
+        deliver.set()
+        finish_stop.set()
+        if click is not None:
+            await asyncio.gather(click, return_exceptions=True)
+        for pending in manager.dispatch_snapshot(origin.id)["items"]:
+            await cancel(origin.id, pending["request_id"])
+        for run in runs:
+            run.release.set()
+        await asyncio.wait_for(asyncio.gather(*fires), 3)
+        await manager.await_session_execution(origin.id, timeout=3)
+
+
+@pytest.mark.parametrize(("operation", "reason"), [
+    ("cancel", "cancelled_before_start"), ("archive", "archived"), ("delete", "deleted"),
+])
+async def test_a_stopped_native_preparation_publishes_unsent_evidence(setup, monkeypatch, operation, reason):
+    from tests.fake_run import FakeRunBase
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    token = await UserManager(db).issue_token(agent["user_id"])
+    origin = await manager.create_session(agent["id"], backend="antigravity-cli")
+    schedule_id = "cancel-preparation"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Schedule",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
+    preparing, proceed = asyncio.Event(), asyncio.Event()
+    stopping, retired = asyncio.Event(), asyncio.Event()
+
+    async def hold_before_write(self, prompt, resume_id):
+        stop_process = self._stop_process
+
+        async def hold_retirement():
+            stopping.set()
+            await retired.wait()
+            await stop_process()
+
+        monkeypatch.setattr(self, "_stop_process", hold_retirement)
+        preparing.set()
+        await proceed.wait()
+
+    runs = capture_model_runs(manager, monkeypatch)
+    monkeypatch.setattr(FakeRunBase, "_prepare_scripted_input", hold_before_write)
+    firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    control = None
+    try:
+        await asyncio.wait_for(preparing.wait(), 3)
+        async with schedule_http(monkeypatch, manager, runner, token) as client:
+            active = await wait_for_active_schedule(client, schedule_id)
+            if operation == "cancel":
+                control = asyncio.create_task(cancel_schedule_fire(client, active))
+            elif operation == "archive":
+                control = asyncio.create_task(client.post(f"/api/sessions/{origin.id}/archive?replace=false"))
+            else:
+                control = asyncio.create_task(client.delete(f"/api/sessions/{origin.id}"))
+            await asyncio.wait_for(stopping.wait(), 3)
+            await asyncio.wait_for(asyncio.shield(firing), 3)
+            completed = await schedule_read(client, schedule_id)
+            row = await db.get_submission_for_request(origin.id, active["active_request_id"])
+            assert (row["execution_state"], row["reason_code"]) == ("withdrawn", reason)
+            assert [proof["state"] for proof in row["native_inputs"]] == ["not_sent"]
+            assert not runs
+            assert completed["last_completed_fire_id"] == active["active_fire_id"]
+            assert completed["last_run_reason"] == reason
+            assert completed["last_run_outcome"] == (reason if operation == "cancel" else "withdrawn")
+            assert completed["last_completed_at"] == row["withdrawn_at"] == row["terminal_created_at"]
+            assert completed["last_completed_at"] is not None
+            if operation == "cancel":
+                assert (await asyncio.wait_for(asyncio.shield(control), 2)).status_code == 204
+                assert manager.session_is_executing(origin)
+            else:
+                assert not control.done()
+            retired.set()
+            assert (await asyncio.wait_for(asyncio.shield(control), 3)).status_code == 204
+    finally:
+        proceed.set()
+        retired.set()
+        if control is not None:
+            await asyncio.wait_for(asyncio.gather(control, return_exceptions=True), 3)
+        await asyncio.wait_for(firing, 3)
+        await manager.await_session_execution(origin.id, timeout=3)
+
+
+@pytest.mark.parametrize("backend", ["antigravity-cli", "claude-code"])
+async def test_schedule_cancellation_settles_before_the_original_preparation_drains(setup, monkeypatch, backend):
+    from server.sessions.owner_runtime import OwnerRuntime
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    token = await UserManager(db).issue_token(agent["user_id"])
+    origin = await manager.create_session(agent["id"], backend=backend)
+    schedule_id = "during-preparation"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Schedule",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
+    preparing, release = asyncio.Event(), asyncio.Event()
+    prepare = OwnerRuntime._prepare_input
+
+    async def held_preparation(self, configured, request, execution):
+        result = await prepare(self, configured, request, execution)
+        if request.source == "schedule":
+            preparing.set()
+            await release.wait()
+        return result
+
+    runs = capture_model_runs(manager, monkeypatch)
+    monkeypatch.setattr(OwnerRuntime, "_prepare_input", held_preparation)
+    firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    control = None
+    try:
+        await asyncio.wait_for(preparing.wait(), 3)
+        async with schedule_http(monkeypatch, manager, runner, token) as client:
+            active = await wait_for_active_schedule(client, schedule_id)
+            control = asyncio.create_task(cancel_schedule_fire(client, active))
+            await asyncio.wait_for(asyncio.shield(firing), 2)
+            snapshot = await schedule_read(client, schedule_id)
+            original = await db.get_submission_for_request(origin.id, active["active_request_id"])
+            reason = "cancelled_before_start"
+            assert (original["execution_state"], original["delivery_state"], original["reason_code"]) == ("withdrawn", "none", reason)
+            assert (snapshot["last_run_reason"], snapshot["last_completed_fire_id"], snapshot["last_completed_at"]) == (
+                reason, active["active_fire_id"], original["withdrawn_at"],
+            )
+            assert snapshot["last_completed_at"] is not None
+            assert snapshot["last_run_outcome"] == reason
+            assert not runs
+            assert (await asyncio.wait_for(asyncio.shield(control), 2)).status_code == 204
+            assert manager.session_is_executing(origin), "The original preparation still needs to retire"
+            fire = ScheduleFire.from_active(active)
+            assert fire is not None
+            _, receipt = await manager.source_receipt("schedule", fire.delivery_id)
+            assert receipt.execution is not None and receipt.execution.driver_state == "pending"
+            release.set()
+    finally:
+        release.set()
+        if control is not None:
+            await asyncio.wait_for(asyncio.gather(control, return_exceptions=True), 3)
+        await asyncio.wait_for(firing, 3)
+        await manager.await_session_execution(origin.id, timeout=3)
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_fire_cancellation_write_contention_preserves_the_owner_and_human_queue(setup, monkeypatch, started):
+    from functools import partial
+
+    from server.sessions.owner_runtime import OwnerRuntime
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    token = await UserManager(db).issue_token(agent["user_id"])
+    origin = await manager.create_session(agent["id"])
+    schedule_id = "cancel-write-contention"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Scheduled work",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
+    preparing, release_preparation = asyncio.Event(), asyncio.Event()
+    before_write, allow_write, busy_write = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    retiring, release_retirement = asyncio.Event(), asyncio.Event()
+    terminal_events = []
+
+    async def observe(event, **kwargs):
+        if event.get("type") == "result" and event.get("session_id") == origin.id:
+            terminal_events.append(event)
+
+    manager.on_broadcast("cancel-write-contention", observe)
+    if not started:
+        prepare = OwnerRuntime._prepare_input
+
+        async def hold_preparation(self, configured, request, execution):
+            result = await prepare(self, configured, request, execution)
+            if request.source == "schedule":
+                preparing.set()
+                await release_preparation.wait()
+            return result
+
+        monkeypatch.setattr(OwnerRuntime, "_prepare_input", hold_preparation)
+
+    write_name = "record_terminal" if started else "withdraw_unsent_schedule_input"
+    original_write = getattr(db, write_name)
+
+    async def hold_first_write(*args, **kwargs):
+        if before_write.is_set():
+            return await original_write(*args, **kwargs)
+        before_write.set()
+        await allow_write.wait()
+        try:
+            return await original_write(*args, **kwargs)
+        except DatabaseBusy:
+            busy_write.set()
+            raise
+
+    monkeypatch.setattr(db, write_name, hold_first_write)
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    click = None
+    try:
+        async with schedule_http(monkeypatch, manager, runner, token) as client:
+            active = await wait_for_active_schedule(client, schedule_id)
+            if started:
+                async with asyncio.timeout(3):
+                    while not runs:
+                        await asyncio.sleep(0)
+                assert runs[0].request_id == active["active_request_id"]
+                stop_process = runs[0]._stop_process
+
+                async def hold_retirement():
+                    retiring.set()
+                    await release_retirement.wait()
+                    await stop_process()
+
+                monkeypatch.setattr(runs[0], "_stop_process", hold_retirement)
+            else:
+                await asyncio.wait_for(preparing.wait(), 3)
+            human = await manager.start_message(origin.id, "Queued human work")
+            click = asyncio.create_task(cancel_schedule_fire(client, active))
+            await asyncio.wait_for(before_write.wait(), 3)
+            async with db.transaction(write=True):
+                with monkeypatch.context() as contention:
+                    contention.setattr(db, "transaction", partial(db.transaction, lock_timeout=0.05))
+                    allow_write.set()
+                    await asyncio.wait_for(busy_write.wait(), 3)
+                    if not started:
+                        assert (await asyncio.wait_for(asyncio.shield(click), 3)).status_code == 503
+            if started:
+                await asyncio.wait_for(retiring.wait(), 3)
+                assert await manager.retain_result_notice(origin.id, "late-delivery", "Background result")
+                reconnected = await client.get(f"/api/sessions/{origin.id}", params={"view": "browser"})
+                assert reconnected.status_code == 200, reconnected.text
+                history = reconnected.json()
+                notice, = [message for message in history["messages"] if message["type"] == "delivery_notice"]
+                assert history["next_message_seq"] == notice["seq"] + 1
+                assert not any(message["type"] == "result" for message in history["messages"])
+                release_retirement.set()
+                assert (await asyncio.wait_for(asyncio.shield(click), 3)).status_code == 204
+            else:
+                original = await db.get_submission_for_request(origin.id, active["active_request_id"])
+                assert original["execution_state"] == "running"
+                assert (await cancel_schedule_fire(client, active)).status_code == 204
+            assert db.health.cause is None
+            await asyncio.wait_for(asyncio.shield(firing), 3)
+            snapshot = await schedule_read(client, schedule_id)
+            assert snapshot["last_completed_fire_id"] == active["active_fire_id"]
+            assert snapshot["last_run_outcome"] == ("interrupted" if started else "cancelled_before_start")
+            release_preparation.set()
+            async with asyncio.timeout(3):
+                while not runs or runs[-1].request_id != human.request_id:
+                    await asyncio.sleep(0)
+            runs[-1].release.set()
+            assert (await asyncio.wait_for(human.wait(), 3)).outcome.status == "success"
+            if started:
+                original_terminal, = [event for event in terminal_events if event["request_id"] == active["active_request_id"]]
+                assert original_terminal["seq"] >= history["next_message_seq"]
+    finally:
+        allow_write.set()
+        release_preparation.set()
+        release_retirement.set()
+        for pending in manager.dispatch_snapshot(origin.id)["items"]:
+            await manager.cancel_request(origin.id, pending["request_id"])
+        for run in runs:
+            run.release.set()
+        if click is not None:
+            await asyncio.wait_for(asyncio.gather(click, return_exceptions=True), 3)
+        await asyncio.wait_for(firing, 3)
+        await manager.await_session_execution(origin.id, timeout=3)
+
+
+@pytest.mark.parametrize("hard_delete", [False, True])
+async def test_cancelled_fire_keeps_its_withdrawal_through_recovery(tmp_path, monkeypatch, hard_delete):
+    path = tmp_path / "cancel-schedule.db"
+    schedule_id = "recover-cancellation"
+    async with open_schedule_database(path) as db:
+        _, token = await create_account(db, extra_roots=[tmp_path])
+        manager = SessionManager()
+        await manager.initialize(db)
+        runner = ScheduleRunner(manager, db)
+        agent = await db.get_system_agent()
+        origin = await manager.create_session(agent["id"])
+        await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Schedule",
+                            interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T00:00:00+00:00")
+        runs = capture_model_runs(manager, monkeypatch, hold=True)
+        human = await manager.start_message(origin.id, "Manual input")
+        firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+        async def runner_cannot_publish(*args, **kwargs):
+            return False
+
+        cancel = manager.cancel_request
+        committed = asyncio.Event()
+        async def lose_cancel_reply(*args, **kwargs):
+            result = await cancel(*args, **kwargs)
+            assert result
+            committed.set()
+            await asyncio.Future()
+
+        click = None
+        try:
+            with monkeypatch.context() as barrier:
+                barrier.setattr(scheduler, "settle_original_fire", runner_cannot_publish)
+                barrier.setattr(manager, "cancel_request", lose_cancel_reply)
+                async with schedule_http(monkeypatch, manager, runner, token) as client:
+                    active = await wait_for_active_schedule(client, schedule_id)
+                    click = asyncio.create_task(cancel_schedule_fire(client, active))
+                    await asyncio.wait_for(committed.wait(), 3)
+                    click.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await click
+                    await asyncio.wait_for(asyncio.shield(firing), 3)
+                    row = await db.get_submission_for_request(origin.id, active["active_request_id"])
+                    assert (row["execution_state"], row["delivery_state"], row["native_inputs"]) == ("withdrawn", "none", [])
+                    withdrawn_at = row["withdrawn_at"]
+                    assert withdrawn_at and withdrawn_at == row["updated_at"]
+                    assert [run.request_id for run in runs] == [human.request_id]
+                    assert not runs[0].release.is_set()
+                    assert (await schedule_read(client, schedule_id))["active_fire_id"] == active["active_fire_id"]
+                    hidden = await client.delete(f"/api/sessions/{origin.id}/submissions/{row['client_id']}/recovery")
+                    assert hidden.status_code == 204, hidden.text
+                    hidden_row = await db.get_submission_for_request(origin.id, active["active_request_id"])
+                    assert hidden_row["updated_at"] != withdrawn_at and hidden_row["withdrawn_at"] == withdrawn_at
+                    if hard_delete:
+                        deleted = await client.delete(f"/api/sessions/{origin.id}")
+                        assert deleted.status_code == 204, deleted.text
+                        snapshot = await schedule_read(client, schedule_id)
+                        assert snapshot["last_run_session_available"] is False
+                        assert snapshot["last_completed_at"] == withdrawn_at
+                        assert snapshot["last_run_outcome"] == "cancelled_before_start"
+                    else:
+                        runs[0].release.set()
+                        assert (await asyncio.wait_for(human.wait(), 3)).outcome.status == "success"
+        finally:
+            if click is not None and not click.done():
+                click.cancel()
+                await asyncio.gather(click, return_exceptions=True)
+            if manager.get_session(origin.id) is not None:
+                for pending in manager.dispatch_snapshot(origin.id)["items"]:
+                    await cancel(origin.id, pending["request_id"])
+            for run in runs:
+                run.release.set()
+            await asyncio.wait_for(firing, 3)
+            await manager.await_session_execution(origin.id, timeout=3)
+            await runner.shutdown()
+
+    async with open_schedule_database(path) as db:
+        manager = SessionManager()
+        await manager.initialize(db)
+        runner = ScheduleRunner(manager, db)
+        runs = capture_model_runs(manager, monkeypatch)
+        await runner.initialize(paused=True)
+        try:
+            async with schedule_http(monkeypatch, manager, runner, token) as client:
+                snapshot = await schedule_read(client, schedule_id)
+                assert snapshot["active_fire_id"] is None
+                assert snapshot["last_completed_fire_id"] == active["active_fire_id"]
+                assert snapshot["last_run_outcome"] == "cancelled_before_start"
+                assert snapshot["last_run_reason"] == "cancelled_before_start"
+                assert snapshot["last_completed_at"] == withdrawn_at
+                assert snapshot["last_run_session_id"] == origin.id
+                assert snapshot["last_run_session_available"] is not hard_delete
+                assert not runs
+                await dispatch_schedule(runner, schedule_id)
+                assert len(runs) == 1
+                subsequent = await schedule_read(client, schedule_id)
+                assert subsequent["last_completed_fire_id"] != active["active_fire_id"]
+                assert subsequent["last_run_outcome"] == "success"
+                assert subsequent["last_run_reason"] is None
+        finally:
+            await runner.shutdown()
+
+
+@pytest.mark.parametrize("verified", [False, True])
+async def test_runner_reconciles_the_original_committed_fire_after_restart(tmp_path, monkeypatch, verified):
+
+    path = tmp_path / "schedule-recovery.db"
+    schedule_id = "original-fire"
+    fired_at = "2026-01-01T01:00:00+00:00"
+    async with open_schedule_database(path) as db:
+        _, token = await create_account(db, extra_roots=[tmp_path])
+        manager = SessionManager()
+        await manager.initialize(db)
+        runner = ScheduleRunner(manager, db)
+        runs = capture_model_runs(manager, monkeypatch)
+        agent = await db.get_system_agent()
+        origin = await manager.create_session(agent["id"])
+        await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder",
+                            prompt="Keep the original result", interval_seconds=3600,
+                            created_at=fired_at, origin_session_id=origin.id)
+        await runner.initialize(paused=True)
+        before_cas = asyncio.Event()
+        start = manager.start_schedule_fire
+
+        async def lose_admission_reply(*args, **kwargs):
+            await start(*args, **kwargs)
+            raise TimeoutError("The original acceptance acknowledgment was lost")
+
+        async def hold_cas(*args, **kwargs):
+            before_cas.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(manager, "start_schedule_fire", lose_admission_reply)
+        monkeypatch.setattr(db, "settle_schedule_fire", hold_cas)
+        dispatch = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+        try:
+            await asyncio.wait_for(before_cas.wait(), 3)
+        finally:
+            dispatch.cancel()
+            await asyncio.gather(dispatch, return_exceptions=True)
+            await runner.shutdown()
+
+        original = await db.get_schedule_definition(schedule_id)
+        fire = ScheduleFire.from_active(original)
+        session_id = original["active_session_id"]
+        assert fire and original["last_completed_fire_id"] is None and session_id == origin.id
+        assert [run.request_id for run in runs] == [fire.request_id]
+        terminal = next(row for row in await db.load_messages(session_id) if row["type"] == "result")
+
+    async with open_schedule_database(path) as reopened:
+        manager = SessionManager()
+        await manager.initialize(reopened, previous_writers_retired=verified)
+        runs = capture_model_runs(manager, monkeypatch)
+        runner = ScheduleRunner(manager, reopened)
+        try:
+            await runner.initialize(paused=True)
+            async with schedule_http(monkeypatch, manager, runner, token) as client:
+                completed = await schedule_read(client, schedule_id)
+                if verified:
+                    assert completed["active_fire_id"] is None
+                    assert (completed["last_completed_fire_id"], completed["last_fired_at"], completed["last_completed_at"],
+                            completed["last_run_outcome"], completed["last_run_session_id"], completed["last_run_session_available"]) == (
+                        fire.fire_id, fire.fired_at, terminal["created_at"], "success", session_id, True,
+                    )
+                else:
+                    assert completed["active_fire_id"] == fire.fire_id and completed["active_reconciliation_pending"]
+                    assert completed["last_completed_fire_id"] is None
+            duplicate, recovered = await manager.source_receipt("schedule", fire.delivery_id)
+            assert duplicate == session_id and recovered.request_id == fire.request_id
+            assert (await recovered.wait()).outcome.status == "success"
+            assert not runs
+
+            await dispatch_schedule(runner, schedule_id)
+            assert len(runs) == int(verified)
+            assert all(run.request_id != fire.request_id for run in runs)
+        finally:
+            await runner.shutdown()
+
+
+@pytest.mark.parametrize("destination", ["origin", "temporary"])
+@pytest.mark.parametrize("verified", [False, True])
+async def test_consumed_once_keeps_its_original_result_and_target_across_restart(tmp_path, monkeypatch, destination, verified):
+    path = tmp_path / "consumed-once.db"
+    schedule_id = "consumed-once"
+    run_at = "2020-01-01T01:00:00Z"
+    delivery = f"schedule:{schedule_id}:{run_at}"
+    async with open_schedule_database(path) as db:
+        await create_account(db, extra_roots=[tmp_path])
+        manager = SessionManager()
+        await manager.initialize(db)
+        runner = ScheduleRunner(manager, db)
+        agent = await db.get_system_agent()
+        origin = await manager.create_session(agent["id"]) if destination == "origin" else None
+        runs = capture_model_runs(manager, monkeypatch)
+        await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Once", prompt="Run once",
+                            origin_session_id=origin.id if origin else None, created_at=run_at, run_at=run_at)
+        definition = await db.get_schedule_definition(schedule_id)
+        start = manager.start_one_shot
+
+        async def lose_acknowledgment(*args, **kwargs):
+            await start(*args, **kwargs)
+            raise ConnectionError("The committed once acknowledgment was lost")
+
+        monkeypatch.setattr(manager, "start_one_shot", lose_acknowledgment)
+        await runner.initialize(paused=True)
+        try:
+            await dispatch_schedule(runner, schedule_id)
+            assert await db.get_schedule_definition(schedule_id) is None
+            assert runner.next_run_at(schedule_id) is None
+            session_id, receipt = await manager.source_receipt("schedule", delivery)
+            assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+            assert [run.session_id for run in runs] == [session_id]
+            if origin is None:
+                async with asyncio.timeout(3):
+                    while manager.get_session(session_id) is not None:
+                        await asyncio.sleep(.01)
+            else:
+                assert session_id == origin.id
+        finally:
+            await runner.shutdown()
+
+    async with open_schedule_database(path) as db:
+        manager = SessionManager()
+        await manager.initialize(db, previous_writers_retired=verified)
+        runner = ScheduleRunner(manager, db)
+        runs = capture_model_runs(manager, monkeypatch)
+        try:
+            await runner.initialize(paused=True)
+            context = decode_context(definition["knowledge_context"])
+            restored_id, restored = await manager.start_one_shot(definition, "Observe the original", context)
+            assert (restored_id, restored.request_id, restored.disposition) == (session_id, receipt.request_id, "duplicate")
+            assert (await restored.wait()).outcome.status == "success"
+            assert restored.execution is None and restored.driver_retirement_confirmed is verified
+            assert await db.get_schedule_definition(schedule_id) is None and runner.next_run_at(schedule_id) is None
+            stored = await db.load_sessions(include_archived=True)
+            assert [(row["id"], bool(row["archived"])) for row in stored] == [(session_id, origin is None)]
+            assert not runs
+        finally:
+            await runner.shutdown()
+
+
+async def test_preparation_failure_with_unsent_evidence_releases_fire_without_writer_proof(tmp_path, monkeypatch):
+    path = tmp_path / "schedule-unsent.db"
+    workdir = tmp_path / "original-workdir"
+    workdir.mkdir()
+    schedule_id = "unsent-periodic"
+    fire = ScheduleFire.periodic(schedule_id, "2026-01-01T01:00:00+00:00")
+    async with open_schedule_database(path) as db:
+        _, token = await create_account(db, extra_roots=[tmp_path])
+        manager = SessionManager()
+        await manager.initialize(db)
+        agent = await db.get_system_agent()
+        origin = await manager.create_session(agent["id"], backend="antigravity-cli", working_dir=str(workdir))
+        await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Run", prompt="Check",
+                            interval_seconds=3600, origin_session_id=origin.id, created_at=fire.fired_at)
+        definition = await db.get_schedule_definition(schedule_id)
+        runs = capture_model_runs(manager, monkeypatch)
+        workdir.rmdir()
+        _, receipt = await manager.start_schedule_fire(fire, definition, "Check", decode_context(definition["knowledge_context"]))
+        result = await asyncio.wait_for(receipt.wait(), 3)
+        assert result.outcome.status == "failed" and result.outcome.code == "working_directory_changed"
+        original = await db.get_source_submission("schedule", fire.delivery_id)
+        assert original["execution_state"] == "withdrawn" and original["delivery_state"] == "none"
+        assert [item["state"] for item in original["native_inputs"]] == ["not_sent"]
+        assert not runs and (await db.get_schedule_definition(schedule_id))["active_fire_id"] == fire.fire_id
+
+    async with open_schedule_database(path) as db:
+        manager = SessionManager()
+        await manager.initialize(db)
+        runner = ScheduleRunner(manager, db)
+        try:
+            await runner.initialize(paused=True)
+            async with schedule_http(monkeypatch, manager, runner, token) as client:
+                recovered = await schedule_read(client, schedule_id)
+                assert (recovered["active_fire_id"], recovered["last_completed_fire_id"], recovered["last_run_outcome"]) == (
+                    None, fire.fire_id, "withdrawn",
+                )
+                assert recovered["last_completed_at"] == original["terminal_created_at"]
+                assert recovered["last_run_reason"] == "working_directory_changed"
+                deletion = await client.delete(f"/api/sessions/{origin.id}")
+                assert deletion.status_code == 204, deletion.text
+                assert (await schedule_read(client, schedule_id))["last_run_session_available"] is False
+        finally:
+            await runner.shutdown()
+
+
+async def test_unknown_fire_keeps_previous_completion_until_original_writer_is_verified(setup, tmp_path, monkeypatch):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    token = await UserManager(db).issue_token(agent["user_id"])
+    schedule_id = "unknown-periodic"
+    fired_at = "2026-01-01T01:00:00+00:00"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Check",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at=fired_at)
+    capture_model_runs(manager, monkeypatch)
+    await dispatch_schedule(runner, schedule_id)
+    previous = await db.get_schedule_definition(schedule_id)
+    assert previous["last_run_outcome"] == "success"
+
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    fire = ScheduleFire.periodic(schedule_id, fired_at)
+    context = decode_context(previous["knowledge_context"])
+    _, receipt = await manager.start_schedule_fire(fire, previous, previous["prompt"], context)
+    path = tmp_path / "interrupted-schedule.db"
+    try:
+        async with asyncio.timeout(3):
+            while not runs:
+                await asyncio.sleep(.01)
+        # Capture committed state at process loss, then retire the source writer.
+        with sqlite3.connect(path, check_same_thread=False) as snapshot:
+            await db.conn.backup(snapshot)
+    finally:
+        for run in runs:
+            run.release.set()
+        await asyncio.wait_for(receipt.wait(), 3)
+        await asyncio.wait_for(receipt.execution.wait_driver(), 3)
+
+    for verified in (False, True):
+        async with open_schedule_database(path) as recovered:
+            manager = SessionManager()
+            await manager.initialize(recovered, previous_writers_retired=verified)
+            runner = ScheduleRunner(manager, recovered)
+            runs = capture_model_runs(manager, monkeypatch)
+            try:
+                await runner.initialize(paused=True)
+                async with schedule_http(monkeypatch, manager, runner, token) as client:
+                    current = await schedule_read(client, schedule_id)
+                    assert current["last_completed_fire_id"] == previous["last_completed_fire_id"]
+                    assert current["last_completed_at"] == previous["last_completed_at"]
+                    if verified:
+                        assert current["active_fire_id"] is None
+                        assert (current["last_unknown_fire_id"], current["last_unknown_fired_at"],
+                                current["last_unknown_session_id"]) == (fire.fire_id, fired_at, origin.id)
+                    else:
+                        assert current["active_fire_id"] == fire.fire_id and current["active_reconciliation_pending"]
+                        denied = await client.delete(f"/api/sessions/{origin.id}")
+                        assert denied.status_code == 409 and denied.json()["detail"]["reason"] == "schedule_fire_reconciliation_pending"
+                existing, duplicate = await manager.source_receipt("schedule", fire.delivery_id)
+                assert existing == origin.id and duplicate.request_id == fire.request_id
+                assert duplicate.execution is None and (await duplicate.wait()).state == "unavailable"
+                assert (await recovered.get_submission_for_request(existing, fire.request_id))["execution_state"] == "unknown"
+                await dispatch_schedule(runner, schedule_id)
+                assert len(runs) == int(verified) and all(run.request_id != fire.request_id for run in runs)
+            finally:
+                await runner.shutdown()
+
+
+@pytest.mark.parametrize("entry", ["session-http", "archived-app-batch"])
+async def test_hard_delete_hands_off_every_original_fire_before_cascading(tmp_path, monkeypatch, entry):
+    from server.app_agent import AppAgentManager
+    from server.applications import ApplicationManager
+
+    path = tmp_path / "schedule-deletion.db"
+    schedule_ids = ("first-reference", "second-reference")
+    fired_at = "2026-01-01T01:00:00+00:00"
+    archived_app = entry == "archived-app-batch"
+    originals = {}
+    async with open_schedule_database(path) as db:
+        user, token = await create_account(db, extra_roots=[tmp_path])
+        manager = SessionManager()
+        await manager.initialize(db)
+        runner = ScheduleRunner(manager, db)
+        agent = await AgentManager(db).create_agent(name="Schedule deletion", user_id=user["id"])
+        if archived_app:
+            app_id = "schedule-app"
+            await db.save_application(app_id=app_id, name="Scheduled app", app_dir=str(tmp_path / "app"),
+                                      user_id=user["id"], agent_id=agent["id"], created_at=fired_at, updated_at=fired_at)
+            origin = await manager.create_session(agent["id"], origin="app", app_id=app_id)
+        else:
+            origin = await manager.create_session(agent["id"])
+        capture_model_runs(manager, monkeypatch)
+        for schedule_id in schedule_ids:
+            await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name=schedule_id, prompt="Run",
+                                interval_seconds=3600, origin_session_id=origin.id, created_at=fired_at)
+        await runner.initialize(paused=True)
+        try:
+            for schedule_id in schedule_ids:
+                definition = await db.get_schedule_definition(schedule_id)
+                fire = ScheduleFire.periodic(schedule_id, fired_at)
+                _, receipt = await manager.start_schedule_fire(fire, definition, "Run", decode_context(definition["knowledge_context"]))
+                assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+                await asyncio.wait_for(receipt.execution.wait_driver(), 3)
+                terminal = [row for row in await db.load_messages(origin.id) if row["type"] == "result"][-1]
+                originals[schedule_id] = (fire, terminal["created_at"])
+                assert (await db.get_schedule_definition(schedule_id))["active_fire_id"] == fire.fire_id
+
+            async with schedule_http(monkeypatch, manager, runner, token) as client:
+                if archived_app:
+                    await manager.archive_agent(agent["id"], user_id=user["id"])
+                    assert manager.get_session(origin.id) is None and (await db.get_session_binding(origin.id))["archived"]
+                    app_agent = AppAgentManager()
+                    app_agent.bind(manager, db, ApplicationManager())
+                    try:
+                        assert await app_agent.delete_conversations_for_app(app_id) == 1
+                    finally:
+                        app_agent.shutdown()
+                    await manager.unarchive_agent(agent["id"], user["id"])
+                else:
+                    deleted = await client.delete(f"/api/sessions/{origin.id}")
+                    assert deleted.status_code == 204, deleted.text
+                assert await db.get_session_binding(origin.id) is None
+                for schedule_id in schedule_ids:
+                    fire, completed_at = originals[schedule_id]
+                    saved = await schedule_read(client, schedule_id)
+                    assert (saved["active_fire_id"], saved["last_completed_fire_id"], saved["last_completed_at"],
+                            saved["last_run_session_id"], saved["last_run_session_available"]) == (
+                        None, fire.fire_id, completed_at, origin.id, False,
+                    )
+        finally:
+            await runner.shutdown()
+
+    async with open_schedule_database(path) as db:
+        manager = SessionManager()
+        await manager.initialize(db, previous_writers_retired=True)
+        runner = ScheduleRunner(manager, db)
+        runs = capture_model_runs(manager, monkeypatch, hold=True)
+        await runner.initialize(paused=True)
+        first_id = schedule_ids[0]
+        old_fire, completed_at = originals[first_id]
+        dispatch = asyncio.create_task(dispatch_schedule(runner, first_id))
+        try:
+            async with asyncio.timeout(3):
+                while not runs:
+                    await asyncio.sleep(.01)
+            assert not await db.settle_schedule_fire(old_fire, completed_at="2099-01-01T00:00:00Z", outcome="failed")
+            async with schedule_http(monkeypatch, manager, runner, token) as client:
+                waiting = await schedule_read(client, first_id)
+                assert waiting["active_request_id"] == runs[0].request_id != old_fire.request_id
+                assert (waiting["last_completed_fire_id"], waiting["last_completed_at"], waiting["last_run_session_available"]) == (
+                    old_fire.fire_id, completed_at, False,
+                )
+                assert waiting["next_run_at"] is not None
+        finally:
+            for run in runs:
+                run.release.set()
+            await asyncio.wait_for(dispatch, 3)
+            await runner.shutdown()
+
+
+async def test_app_batch_delete_settles_two_active_fires_for_a_cold_archived_session(tmp_path, monkeypatch):
+    from server.app_agent import AppAgentManager
+    from server.applications import ApplicationManager
+
+    path = tmp_path / "cold-app-schedule.db"
+    app_id = "cold-schedule-app"
+    fired_at = "2026-01-01T01:00:00+00:00"
+    fires = [ScheduleFire.periodic(identifier, fired_at) for identifier in ("first-cold", "second-cold")]
+    terminal_times = {}
+    async with open_schedule_database(path) as db:
+        user, token = await create_account(db, extra_roots=[tmp_path])
+        manager = SessionManager()
+        await manager.initialize(db)
+        agent = await db.get_system_agent()
+        await db.save_application(app_id=app_id, name="Cold app", app_dir=str(tmp_path / "app"),
+                                  user_id=user["id"], agent_id=agent["id"], created_at=fired_at, updated_at=fired_at)
+        origin = await manager.create_session(agent["id"], origin="app", app_id=app_id)
+        capture_model_runs(manager, monkeypatch)
+        for fire in fires:
+            await save_schedule(db, schedule_id=fire.schedule_id, agent_id=agent["id"], name="Run", prompt="Check",
+                                interval_seconds=3600, origin_session_id=origin.id, created_at=fired_at)
+            definition = await db.get_schedule_definition(fire.schedule_id)
+            _, receipt = await manager.start_schedule_fire(fire, definition, "Check", decode_context(definition["knowledge_context"]))
+            assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+            terminal_times[fire.fire_id] = (await db.get_source_submission("schedule", fire.delivery_id))["terminal_created_at"]
+
+    async with open_schedule_database(path) as db:
+        manager = SessionManager()
+        await manager.initialize(db)
+        # A standalone generation can archive the history while leaving the
+        # previous generation's unresolved schedule references in SQLite.
+        await manager.archive_session(origin.id, replace=False)
+
+    async with open_schedule_database(path) as db:
+        manager = SessionManager()
+        await manager.initialize(db, previous_writers_retired=True)
+        assert manager.get_session(origin.id) is None
+        assert (await db.get_session_binding(origin.id))["archived"]
+        runner = ScheduleRunner(manager, db)
+        async with schedule_http(monkeypatch, manager, runner, token) as client:
+            for fire in fires:
+                active = await schedule_read(client, fire.schedule_id)
+                assert (active["active_fire_id"], active["active_request_id"]) == (fire.fire_id, fire.request_id)
+
+            app_agent = AppAgentManager()
+            app_agent.bind(manager, db, ApplicationManager())
+            try:
+                # Delete before initializing the Runner, so this path must
+                # publish both original fire outcomes itself.
+                assert await app_agent.delete_conversations_for_app(app_id) == 1
+            finally:
+                app_agent.shutdown()
+            assert await db.get_session_binding(origin.id) is None
+            for fire in fires:
+                saved = await schedule_read(client, fire.schedule_id)
+                assert (saved["active_fire_id"], saved["last_completed_fire_id"], saved["last_completed_at"],
+                        saved["last_run_outcome"], saved["last_run_session_available"]) == (
+                    None, fire.fire_id, terminal_times[fire.fire_id], "success", False,
+                )
+
+
+async def test_schedule_change_is_published_when_a_later_fire_handoff_is_busy(setup, monkeypatch):
+    manager, db, _runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    capture_model_runs(manager, monkeypatch)
+    for identifier in ("first-handoff", "second-handoff"):
+        fire = ScheduleFire.periodic(identifier, "2026-01-01T01:00:00+00:00")
+        await save_schedule(db, schedule_id=identifier, agent_id=agent["id"], name="Run", prompt="Check",
+                            interval_seconds=3600, origin_session_id=origin.id, created_at=fire.fired_at)
+        definition = await db.get_schedule_definition(identifier)
+        _, receipt = await manager.start_schedule_fire(fire, definition, "Check", decode_context(definition["knowledge_context"]))
+        assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+
+    settle = db.settle_schedule_fire
+    attempted, foreign_notifications = [], []
+    notified = asyncio.Event()
+
+    async def hold_second(fire, **fields):
+        attempted.append(fire)
+        if len(attempted) == 2:
+            raise DatabaseBusy("The second handoff did not acquire the writer")
+        return await settle(fire, **fields)
+
+    async def observe(frame):
+        if frame["type"] == "schedules_changed":
+            notified.set()
+
+    async def other_account(frame):
+        if frame["type"] == "schedules_changed":
+            foreign_notifications.append(frame)
+
+    manager.on_broadcast("fire-handoff-notice", observe, user_id=origin.user_id)
+    manager.on_broadcast("foreign-fire-handoff-notice", other_account, user_id="another-account")
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(db, "settle_schedule_fire", hold_second)
+            with pytest.raises(DatabaseBusy):
+                await manager.delete_session(origin.id)
+        first, second = attempted
+        assert await db.get_session_binding(origin.id) is not None
+        assert (await db.get_schedule_definition(first.schedule_id))["last_completed_fire_id"] == first.fire_id
+        assert (await db.get_schedule_definition(second.schedule_id))["active_fire_id"] == second.fire_id
+        await asyncio.wait_for(notified.wait(), 3)
+        assert not foreign_notifications
+        assert await manager.delete_session(origin.id)
+        assert (await db.get_schedule_definition(second.schedule_id))["last_completed_fire_id"] == second.fire_id
+    finally:
+        manager.remove_broadcast("fire-handoff-notice")
+        manager.remove_broadcast("foreign-fire-handoff-notice")
+
+
+async def test_periodic_empty_lookup_waits_for_original_admission_and_revisits_unavailable(setup, monkeypatch):
+    from server.sessions.submission import receipt_for_input
+
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    schedule_id = "in-flight-commit"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Run",
+                        interval_seconds=3600, origin_session_id=origin.id, created_at="2026-01-01T01:00:00+00:00")
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    monkeypatch.setattr(scheduler, "_RETRY_DELAY", timedelta(milliseconds=20))
+    await runner.initialize(paused=True)
+    writing, allow_commit, empty_lookup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    admit, start, observe = db.admit_client_submission, manager.start_message, manager.source_receipt
+    original = None
+    delivery = None
+
+    async def hold_admission(*args, **kwargs):
+        writing.set()
+        await allow_commit.wait()
+        return await admit(*args, **kwargs)
+
+    async def lose_reply(*args, **kwargs):
+        nonlocal original, delivery
+        delivery = kwargs["delivery_id"]
+        original = asyncio.create_task(start(*args, **kwargs))
+        await writing.wait()
+        raise TimeoutError("Owner still owns the original admission")
+
+    async def observe_original(source, identity, **kwargs):
+        result = await observe(source, identity, **kwargs)
+        if identity == delivery:
+            if result is None:
+                empty_lookup.set()
+            else:
+                # The saved admission can be read before its result can be
+                # observed. The Runner has to revisit the original input.
+                saved = await db.get_source_submission(source, identity)
+                return result[0], receipt_for_input(saved)
+        return result
+
+    monkeypatch.setattr(db, "admit_client_submission", hold_admission)
+    monkeypatch.setattr(manager, "start_message", lose_reply)
+    monkeypatch.setattr(manager, "source_receipt", observe_original)
+    dispatch = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    try:
+        await asyncio.wait_for(empty_lookup.wait(), 3)
+        assert not dispatch.done() and not original.done() and not runs
+        assert await db.get_source_submission("schedule", delivery) is None
+        allow_commit.set()
+        await asyncio.wait_for(dispatch, 3)
+        waiting = await db.get_schedule_definition(schedule_id)
+        input_row = await db.get_source_submission("schedule", delivery)
+        assert input_row["execution_state"] in {"pending", "running"}
+        assert waiting["active_request_id"] == input_row["request_id"] and runner.fire_reconciliation_pending(waiting)
+        runner.start()
+        async with asyncio.timeout(3):
+            while not runs:
+                await asyncio.sleep(.01)
+            runs[0].release.set()
+            while (completed := await db.get_schedule_definition(schedule_id))["active_fire_id"] is not None:
+                await asyncio.sleep(.01)
+        assert completed["last_completed_fire_id"] == waiting["active_fire_id"]
+        assert completed["last_run_session_id"] == origin.id and completed["last_run_outcome"] == "success"
+        assert [run.request_id for run in runs] == [input_row["request_id"]]
+    finally:
+        allow_commit.set()
+        for run in runs:
+            run.release.set()
+        await asyncio.gather(dispatch, *([original] if original is not None else []), return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_scheduler_shutdown_timeout_retains_callback_cleanup_for_later_join(setup):
     _mgr, _db, runner = setup
@@ -431,9 +1544,128 @@ async def test_fire_materializes_scheduled_session_and_auto_archives(
     assert mgr.get_session(fired_sid) is None
     assert fired["archived"] is True
 
-    # last_run_at recorded.
-    scheds = await db.load_schedules()
-    assert scheds[0]["last_run_at"] is not None
+    row = await db.get_schedule_definition("sch1")
+    assert row["active_fire_id"] is None and row["last_completed_fire_id"]
+    assert row["last_run_session_id"] == fired_sid and row["last_run_outcome"] == "success"
+    assert row["last_completed_at"] is not None and row["last_fired_at"] is not None
+
+
+@pytest.mark.parametrize("reuse_host", [False, True], ids=["interactive-follow-up", "compatible-host"])
+async def test_temporary_fire_finishes_while_next_request_is_active(
+    claude_runtime, tmp_path, monkeypatch, short_process_shutdown, reuse_host,
+):
+    manager, db, session, _, _ = claude_runtime
+    runner = ScheduleRunner(manager, db)
+    await db.update_agent(session.agent_id, backend="claude-code")
+    await save_schedule(db, schedule_id="periodic-claude", agent_id=session.agent_id,
+                        name="daily", prompt="Scheduled work", interval_seconds=3600,
+                        created_at="2026-01-01T00:00:00+00:00")
+    (tmp_path / "claude-plan.json").write_text('{"hold": true}')
+    admitted = asyncio.get_running_loop().create_future()
+    release_ack = asyncio.Event()
+    start_message = manager.start_message
+    start_fire = manager.start_schedule_fire
+
+    async def delay_schedule_ack(*args, **kwargs):
+        result = await start_fire(*args, **kwargs)
+        admitted.set_result(result)
+        await release_ack.wait()
+        return result
+
+    monkeypatch.setattr(manager, "start_schedule_fire", delay_schedule_ack)
+    fire = asyncio.create_task(dispatch_schedule(runner, "periodic-claude"))
+    session_id = None
+    try:
+        session_id, scheduled = await asyncio.wait_for(admitted, 3)
+        first, = await inputs(tmp_path, 1)
+        prompt = "Manual follow-up"
+        manual_id = "manual-follow-up"
+        manual_context = None
+        if reuse_host:
+            # Match the scheduled turn's spawn-time instructions on the real Claude driver.
+            manual_context = replace(for_account(session_id=session_id, request_id=manual_id,
+                                                 user_id=session.user_id, prompt=prompt),
+                                     interaction_policy="unattended")
+        manual = await start_message(session_id, prompt, request_id=manual_id, knowledge_context=manual_context)
+        assert manual.accepted
+
+        inject(tmp_path, {"type": "result", "session_id": SID, "subtype": "success",
+                          "is_error": False, "user_message_uuid": first["input"]["uuid"],
+                          "result": "Scheduled result"})
+        completion = await asyncio.wait_for(scheduled.wait(), 3)
+        assert completion.outcome.status == "success" and completion.recording_state == "committed"
+        _, second = await inputs(tmp_path, 2)
+        assert (second["pid"] == first["pid"]) is reuse_host
+        assert scheduled.execution.driver_state == "proven"
+        resource, = scheduled.execution.attempts
+        assert resource.state == ("pending" if reuse_host else "proven")
+        active = await db.get_schedule_definition("periodic-claude")
+        assert active["last_completed_at"] is None and active["active_request_id"] == scheduled.request_id
+
+        release_ack.set()
+        await asyncio.wait_for(asyncio.shield(fire), 3)
+        row = await db.get_schedule_definition("periodic-claude")
+        assert row["last_completed_at"] is not None and row["last_run_session_id"] == session_id
+        assert row["active_fire_id"] is None
+        assert resource.state == ("pending" if reuse_host else "proven")
+        assert manual.completion is None
+        assert manager.dispatch_snapshot(session_id)["active_request_id"] == manual.request_id
+    finally:
+        release_ack.set()
+        if session_id is not None:
+            await manager.interrupt(session_id)
+            await wait_dispatch_idle(manager, session_id)
+        await asyncio.wait_for(fire, 3)
+        await runner.shutdown()
+
+
+async def test_temporary_fire_archives_if_follow_up_finishes_during_archive_refusal(setup, monkeypatch):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    await save_schedule(db, schedule_id="temporary", agent_id=agent["id"], name="Reminder",
+                        prompt="Scheduled work", interval_seconds=3600,
+                        created_at="2026-01-01T00:00:00+00:00")
+    archive_refused, return_refusal = asyncio.Event(), asyncio.Event()
+    auto_archive = manager.auto_archive_scheduled_session
+
+    async def delay_archive_refusal(*args, **kwargs):
+        archived = await auto_archive(*args, **kwargs)
+        if not archived and not archive_refused.is_set():
+            archive_refused.set()
+            await return_refusal.wait()
+        return archived
+
+    monkeypatch.setattr(manager, "auto_archive_scheduled_session", delay_archive_refusal)
+    firing = asyncio.create_task(dispatch_schedule(runner, "temporary"))
+    session_id = None
+    try:
+        async with asyncio.timeout(3):
+            while not runs:
+                await asyncio.sleep(0.01)
+        session_id = runs[0].session_id
+        manual = await manager.start_message(session_id, "Manual follow-up")
+        assert manual.accepted
+        runs[0].release.set()
+        await asyncio.wait_for(archive_refused.wait(), 3)
+        async with asyncio.timeout(3):
+            while len(runs) < 2:
+                await asyncio.sleep(0.01)
+        assert manager.dispatch_snapshot(session_id)["active_request_id"] == manual.request_id
+        runs[1].release.set()
+        assert (await asyncio.wait_for(manual.wait(), 3)).outcome.status == "success"
+        await wait_dispatch_idle(manager, session_id)
+        return_refusal.set()
+        await asyncio.wait_for(firing, 3)
+        row = await db.get_schedule_definition("temporary")
+        assert row["active_fire_id"] is None and row["last_run_session_id"] == session_id
+        assert (await db.get_session_binding(session_id))["archived"]
+        assert manager.get_session(session_id) is None
+    finally:
+        return_refusal.set()
+        if session_id is not None and manager.get_session(session_id) is not None:
+            await manager.interrupt(session_id)
+        await asyncio.wait_for(firing, 3)
 
 
 @pytest.mark.asyncio
@@ -442,16 +1674,7 @@ async def test_fire_creates_a_fresh_session_for_each_durable_schedule_run(setup,
     mgr, db, runner = setup
     agent = await db.get_system_agent()
 
-    created_sessions: list[str] = []
-    orig_create = mgr.create_session
-
-    async def tracking_create(agent_id, *args, **kwargs):
-        sess = await orig_create(agent_id, *args, **kwargs)
-        created_sessions.append(sess.id)
-        return sess
-
     runs = capture_model_runs(mgr, monkeypatch)
-    monkeypatch.setattr(mgr, "create_session", tracking_create)
 
     await save_schedule(db,
         schedule_id="schX", agent_id=agent["id"], name="repeat", prompt="first",
@@ -462,9 +1685,8 @@ async def test_fire_creates_a_fresh_session_for_each_durable_schedule_run(setup,
     await dispatch_schedule(runner, "schX")
 
     # Two fires → two distinct fresh sessions.
-    assert len(created_sessions) == 2
-    assert created_sessions[0] != created_sessions[1]
-    assert [run.session_id for run in runs] == created_sessions
+    assert len(runs) == 2 and runs[0].session_id != runs[1].session_id
+    assert {row["id"] for row in await db.load_sessions(include_archived=True)} == {run.session_id for run in runs}
     assert runs[0].prompt.endswith("first") and runs[1].prompt.endswith("second")
 
 
@@ -479,24 +1701,7 @@ async def test_fire_appends_into_live_origin_session(setup, monkeypatch):
     # The session the command was issued from (a normal user session).
     origin = await mgr.create_session(agent["id"], name="chat")
 
-    started: dict = {}
-
-    async def fake_start(session_id, prompt, *, source, knowledge_context):
-        assert source == "schedule"
-        started["session_id"] = session_id
-        started["prompt"] = prompt
-        return accepted_receipt()
-
-    created: list[str] = []
-    orig_create = mgr.create_session
-
-    async def tracking_create(agent_id, *args, **kwargs):
-        sess = await orig_create(agent_id, *args, **kwargs)
-        created.append(sess.id)
-        return sess
-
-    monkeypatch.setattr(mgr, "start_message", fake_start)
-    monkeypatch.setattr(mgr, "create_session", tracking_create)
+    runs = capture_model_runs(mgr, monkeypatch)
 
     await save_schedule(db,
         schedule_id="sch1",
@@ -511,18 +1716,18 @@ async def test_fire_appends_into_live_origin_session(setup, monkeypatch):
     await dispatch_schedule(runner, "sch1")
 
     # Ran in the origin session, not a fresh one.
-    assert started["session_id"] == origin.id
+    assert len(runs) == 1 and runs[0].session_id == origin.id
     # …carrying the marker every machine-injected turn in Octopus carries, so
     # the agent can tell its 07:00 run from something the user typed.
-    assert started["prompt"].startswith("[scheduled:daily — Every 1m]")
-    assert started["prompt"].endswith("summarize")
+    submitted, = [row for row in await db.load_messages(origin.id) if row["role"] == "user"]
+    assert submitted["content"].startswith("[scheduled:daily — Every 1m]")
+    assert runs[0].prompt.endswith("summarize")
     # The session the fire ran in is recorded, so "last run" can open it.
     assert (await db.load_schedules())[0]["last_run_session_id"] == origin.id
-    assert created == []  # no throwaway session materialized
+    assert [row["id"] for row in await db.load_sessions(include_archived=True)] == [origin.id]
     # Origin session is left intact (it's a user session, never archived).
     assert mgr.get_session(origin.id) is not None
-    # last_run_at recorded.
-    assert (await db.load_schedules())[0]["last_run_at"] is not None
+    assert (await db.load_schedules())[0]["last_completed_at"] is not None
 
 
 @pytest.mark.asyncio
@@ -614,11 +1819,12 @@ def schedule_clock(monkeypatch):
 
     monkeypatch.setattr(scheduler, "datetime", Clock)
     monkeypatch.setattr(apscheduler_base, "datetime", Clock)
+    monkeypatch.setattr("server.sessions.owner_runtime.datetime", Clock)
     return Clock
 
 
 @pytest.mark.parametrize("live", [False, True])
-async def test_periodic_last_run_time_is_the_callback_entry_before_database_read(setup, schedule_clock, monkeypatch, live):
+async def test_snapshot_keeps_callback_time_separate_from_completion(setup, schedule_clock, monkeypatch, live):
     manager, db, runner = setup
     entered_at = datetime(2035, 1, 1, 1, tzinfo=UTC)
     schedule_clock.current = entered_at
@@ -645,7 +1851,8 @@ async def test_periodic_last_run_time_is_the_callback_entry_before_database_read
         release.set()
         await asyncio.wait_for(firing, 3)
         current = await read("entry-time")
-        assert current["last_run_at"] == "2035-01-01T01:00:00+00:00"
+        assert current["last_fired_at"] == "2035-01-01T01:00:00+00:00"
+        assert current["last_completed_at"] == "2035-01-01T01:00:30+00:00"
         if origin is not None:
             await wait_dispatch_idle(manager, origin.id)
         assert len(runs) == 1 and current["last_run_session_id"] == runs[0].session_id
@@ -996,6 +2203,415 @@ async def test_run_at_schedule_deleted_after_fire_with_origin_session(setup, mon
     assert await db.load_schedules() == []
 
 
+async def test_due_once_waits_for_the_original_periodic_fire_in_the_same_runner(setup, monkeypatch):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"], name="chat")
+    schedule_id = "periodic-to-once"
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder",
+                        prompt="Periodic work", interval_seconds=3600, origin_session_id=origin.id,
+                        created_at="2026-01-01T00:00:00+00:00")
+    await runner.initialize()
+    date_attempted = asyncio.Event()
+    start_once = manager.start_one_shot
+    settle = db.settle_schedule_fire
+    settlement_attempts = []
+
+    async def observe_date_admission(*args, **kwargs):
+        try:
+            return await start_once(*args, **kwargs)
+        finally:
+            date_attempted.set()
+
+    async def refuse_first_settlement(fire, **facts):
+        settlement_attempts.append((fire, facts))
+        if len(settlement_attempts) == 1:
+            raise DatabaseBusy("The first settlement did not acquire the writer")
+        return await settle(fire, **facts)
+
+    monkeypatch.setattr(manager, "start_one_shot", observe_date_admission)
+    monkeypatch.setattr(db, "settle_schedule_fire", refuse_first_settlement)
+    monkeypatch.setattr(scheduler, "_RETRY_DELAY", timedelta(milliseconds=50))
+    periodic = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    try:
+        async with asyncio.timeout(3):
+            while not runs:
+                await asyncio.sleep(0.01)
+        run_at = (datetime.now(UTC) + timedelta(milliseconds=100)).isoformat()
+        delivery = f"schedule:{schedule_id}:{run_at}"
+        await runner.update(await db.get_schedule_definition(schedule_id), {
+            "run_at": run_at, "interval_seconds": None, "prompt": "Once work",
+        })
+        await asyncio.wait_for(date_attempted.wait(), 3)
+        waiting = await db.get_schedule_definition(schedule_id)
+        assert waiting is not None and waiting["enabled"] and waiting["run_at"] == run_at
+        assert await manager.source_receipt("schedule", delivery) is None
+
+        runs[0].release.set()
+        await asyncio.wait_for(periodic, 3)
+        assert len(settlement_attempts) == 2 and settlement_attempts[0] == settlement_attempts[1]
+        async with asyncio.timeout(3):
+            while len(runs) < 2:
+                await asyncio.sleep(0.01)
+        assert await db.get_schedule_definition(schedule_id) is None
+        session_id, receipt = await manager.source_receipt("schedule", delivery)
+        assert session_id == origin.id and receipt.request_id == runs[1].request_id
+        assert [run.prompt.split("\n\n")[-1] for run in runs] == ["Periodic work", "Once work"]
+        runs[1].release.set()
+        assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
+        await wait_dispatch_idle(manager, origin.id)
+    finally:
+        runner.begin_shutdown()
+        for item in manager.dispatch_snapshot(origin.id)["items"]:
+            await manager.cancel_request(origin.id, item["request_id"])
+        await manager.interrupt(origin.id)
+        await wait_dispatch_idle(manager, origin.id)
+        await asyncio.wait_for(periodic, 3)
+        await runner.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["origin", "temporary"])
+async def test_replayed_fire_and_late_settlement_preserve_the_paired_snapshots(setup, monkeypatch, mode):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"]) if mode == "origin" else None
+    schedule_id = "paired-snapshots"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder",
+                        prompt="Periodic work", interval_seconds=3600, created_at="2026-01-01T00:00:00+00:00",
+                        origin_session_id=origin.id if origin else None)
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    admitted = asyncio.Queue()
+    published = asyncio.Queue()
+    other_account = []
+    start_fire = manager.start_schedule_fire
+    source_receipt = manager.source_receipt
+
+    async def observe_admission(fire, definition, prompt, context, **kwargs):
+        if runs:
+            result = await start_fire(fire, definition, prompt, context, **kwargs)
+        else:
+            # Both attempts see an empty lookup, then race at the Owner's
+            # write boundary. Temporary mode prepares distinct candidates.
+            both_read = asyncio.Event()
+            empty_reads = 0
+
+            async def hold_empty_lookup(*args, **options):
+                nonlocal empty_reads
+                value = await source_receipt(*args, **options)
+                if value is None and empty_reads < 2:
+                    empty_reads += 1
+                    if empty_reads == 2:
+                        both_read.set()
+                    await both_read.wait()
+                return value
+
+            with monkeypatch.context() as fault:
+                fault.setattr(manager, "source_receipt", hold_empty_lookup)
+                a, b = await asyncio.gather(
+                    start_fire(fire, definition, prompt, context, **kwargs),
+                    start_fire(fire, definition, prompt, context, **kwargs),
+                )
+            assert a[0] == b[0] and a[1].request_id == b[1].request_id == fire.request_id
+            assert {a[1].disposition, b[1].disposition} == {"accepted", "duplicate"}
+            result = a if a[1].disposition == "accepted" else b
+        admitted.put_nowait((fire, definition, prompt, context, result))
+        return result
+
+    async def record_publication(frame):
+        if frame["type"] == "schedules_changed":
+            published.put_nowait(await db.get_schedule_definition(schedule_id))
+
+    async def record_other_account(frame):
+        if frame["type"] == "schedules_changed":
+            other_account.append(frame)
+
+    monkeypatch.setattr(manager, "start_schedule_fire", observe_admission)
+    manager.on_broadcast("schedule-snapshots", record_publication, user_id=agent["user_id"])
+    manager.on_broadcast("other-account", record_other_account, user_id="another-account")
+    firings = []
+    try:
+        firings.append(asyncio.create_task(dispatch_schedule(runner, schedule_id)))
+        first, definition, prompt, context, (first_session, _) = await asyncio.wait_for(admitted.get(), 3)
+        first_active = await asyncio.wait_for(published.get(), 3)
+        assert (first_active["active_fire_id"], first_active["active_request_id"],
+                first_active["active_session_id"], first_active["active_fired_at"]) == (
+            first.fire_id, first.request_id, first_session, first.fired_at,
+        )
+        assert first_active["last_completed_fire_id"] is None
+        async with asyncio.timeout(3):
+            while len(runs) < 1:
+                await asyncio.sleep(0.01)
+        runs[0].release.set()
+        await asyncio.wait_for(firings[0], 3)
+        first_completed = await asyncio.wait_for(published.get(), 3)
+        assert first_completed["active_fire_id"] is None
+        assert (first_completed["last_completed_fire_id"], first_completed["last_fired_at"],
+                first_completed["last_run_session_id"], first_completed["last_run_outcome"]) == (
+            first.fire_id, first.fired_at, first_session, "success",
+        )
+        if origin is not None:
+            assert first.delivery_id not in origin._delivery_receipts
+
+        firings.append(asyncio.create_task(dispatch_schedule(runner, schedule_id)))
+        second, _, _, _, (second_session, _) = await asyncio.wait_for(admitted.get(), 3)
+        second_active = await asyncio.wait_for(published.get(), 3)
+        assert second_active["active_fire_id"] == second.fire_id != first.fire_id
+        assert second_active["active_session_id"] == second_session
+        assert second_active["last_completed_fire_id"] == first.fire_id
+        assert second_active["last_run_session_id"] == first_session
+        assert second_active["last_completed_at"] == first_completed["last_completed_at"]
+
+        replay_session, replay_receipt = await start_fire(first, definition, prompt, context)
+        assert replay_session == first_session and replay_receipt.request_id == first.request_id
+        assert replay_receipt.disposition == "duplicate"
+        late_time = "2035-01-01T00:00:00+00:00"
+        assert not await db.settle_schedule_fire(first, completed_at=late_time, outcome="failed")
+        assert await db.get_schedule_definition(schedule_id) == second_active
+        async with asyncio.timeout(3):
+            while len(runs) < 2:
+                await asyncio.sleep(0.01)
+        runs[1].release.set()
+        await asyncio.wait_for(firings[1], 3)
+        second_completed = await asyncio.wait_for(published.get(), 3)
+        assert second_completed["active_fire_id"] is None
+        assert second_completed["last_completed_fire_id"] == second.fire_id
+        assert second_completed["last_run_session_id"] == second_session
+        assert not await db.settle_schedule_fire(first, completed_at=late_time, outcome="failed")
+        assert await db.get_schedule_definition(schedule_id) == second_completed
+        assert [run.request_id for run in runs] == [first.request_id, second.request_id]
+        assert {row["id"] for row in await db.load_sessions(include_archived=True)} == {first_session, second_session}
+        assert not other_account
+    finally:
+        for run in runs:
+            run.release.set()
+        for firing in firings:
+            if not firing.done():
+                firing.cancel()
+        await asyncio.gather(*firings, return_exceptions=True)
+        manager.remove_broadcast("schedule-snapshots")
+        manager.remove_broadcast("other-account")
+
+
+@pytest.mark.parametrize("interruption", ["owner-cancelled", "registration-closed", "agent-archive"])
+async def test_periodic_admission_interrupted_after_sql_leaves_no_target_or_input(setup, monkeypatch, interruption):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    if interruption == "agent-archive":
+        agent = await AgentManager(db).create_agent(name="Agent to archive", user_id=agent["user_id"])
+    schedule_id = "interrupted-admission"
+    runs = capture_model_runs(manager, monkeypatch)
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder",
+                        prompt="Periodic work", interval_seconds=3600, created_at="2026-01-01T00:00:00+00:00")
+    await runner.initialize(paused=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_owner = None
+    fire_id = None
+    execute = db.conn.execute
+    archive = None
+    archive_read, release_archive_read = asyncio.Event(), asyncio.Event()
+    configured, release_configuration = asyncio.Event(), asyncio.Event()
+
+    if interruption == "agent-archive":
+        load_configuration = db.get_live_agent_configuration
+        load_agent = AgentManager.get_agent
+
+        async def hold_configuration(*args, **kwargs):
+            config = await load_configuration(*args, **kwargs)
+            if args[0] == agent["id"] and not configured.is_set():
+                configured.set()
+                await release_configuration.wait()
+            return config
+
+        async def hold_archive_read(*args, **kwargs):
+            snapshot = await load_agent(*args, **kwargs)
+            if asyncio.current_task() is archive:
+                archive_read.set()
+                await release_archive_read.wait()
+            return snapshot
+
+        monkeypatch.setattr(db, "get_live_agent_configuration", hold_configuration)
+        monkeypatch.setattr(AgentManager, "get_agent", hold_archive_read)
+
+    async def hold_active_write(sql, *args, **kwargs):
+        nonlocal original_owner, fire_id
+        cursor = await execute(sql, *args, **kwargs)
+        if sql.startswith("UPDATE schedules SET active_fire_id="):
+            original_owner = db._write_owner
+            fire_id = args[0][0]
+            entered.set()
+            await release.wait()
+        return cursor
+
+    monkeypatch.setattr(db.conn, "execute", hold_active_write)
+    firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    try:
+        if interruption == "agent-archive":
+            await asyncio.wait_for(configured.wait(), 3)
+            archive = asyncio.create_task(manager.archive_agent(agent["id"], user_id=agent["user_id"]))
+            await asyncio.wait_for(archive_read.wait(), 3)
+            release_configuration.set()
+        await asyncio.wait_for(entered.wait(), 3)
+        if interruption == "owner-cancelled":
+            original_owner.cancel()
+            await asyncio.sleep(0)
+        elif interruption == "agent-archive":
+            release_archive_read.set()
+            async with asyncio.timeout(3):
+                while agent["id"] not in manager._closed_agents:
+                    await asyncio.sleep(0)
+            assert not archive.done()
+        else:
+            runner.begin_shutdown()
+        release.set()
+        await asyncio.wait_for(firing, 3)
+        if archive is not None:
+            assert (await asyncio.wait_for(archive, 3))["archived"]
+        row = await db.get_schedule_definition(schedule_id)
+        assert row["active_fire_id"] is None and row["last_completed_fire_id"] is None
+        assert await manager.source_receipt("schedule", f"schedule:{schedule_id}:periodic:{fire_id}") is None
+        assert not await db.load_sessions(include_archived=True)
+        assert not manager.sessions and not runs
+    finally:
+        release.set()
+        release_archive_read.set()
+        release_configuration.set()
+        await asyncio.gather(*(task for task in (firing, archive) if task is not None), return_exceptions=True)
+        await runner.shutdown()
+
+
+@pytest.mark.parametrize(("change", "target", "once"), [
+    ("disable-account", "origin", False),
+    ("disable-account", "temporary", False),
+    ("disable-account", "temporary", True),
+    ("change-backend", "temporary", False),
+    ("change-backend", "origin", False),
+])
+async def test_schedule_writer_rechecks_account_and_temporary_backend(setup, monkeypatch, change, target, once):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    await db.update_agent(agent["id"], backend="claude-code")
+    origin = await manager.create_session(agent["id"]) if target == "origin" else None
+    runs = capture_model_runs(manager, monkeypatch)
+    run_at = (datetime.now(UTC) - timedelta(seconds=1)).isoformat() if once else None
+    await save_schedule(db, schedule_id="target", agent_id=agent["id"], name="Reminder",
+                        prompt="Scheduled work", interval_seconds=None if once else 3600, run_at=run_at,
+                        origin_session_id=origin.id if origin is not None else None,
+                        created_at="2026-01-01T00:00:00+00:00")
+    sessions_before = await db.load_sessions(include_archived=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    admit = db.admit_client_submission
+    delivery = None
+
+    async def before_writer(*args, **kwargs):
+        nonlocal delivery
+        delivery = kwargs["schedule"].fire.delivery_id
+        entered.set()
+        await release.wait()
+        return await admit(*args, **kwargs)
+
+    monkeypatch.setattr(db, "admit_client_submission", before_writer)
+    await runner.initialize(paused=True)
+    firing = asyncio.create_task(dispatch_schedule(runner, "target"))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if change == "disable-account":
+            assert await db.set_user_disabled(agent["user_id"], at=datetime.now(UTC).isoformat())
+        else:
+            await db.update_agent(agent["id"], backend="codex")
+        release.set()
+        await asyncio.wait_for(firing, 3)
+        row = await db.get_schedule_definition("target")
+        assert row is not None and row["enabled"] and row["run_at"] == run_at
+        assert row["active_fire_id"] is None
+        assert delivery is not None
+        if change == "change-backend" and origin is not None:
+            assert [run.session_id for run in runs] == [origin.id]
+            assert origin.backend == "claude-code"
+            assert (await db.get_source_submission("schedule", delivery))["session_id"] == origin.id
+            assert row["last_run_session_id"] == origin.id and row["last_run_outcome"] == "success"
+        else:
+            assert await db.get_source_submission("schedule", delivery) is None
+            assert await db.load_sessions(include_archived=True) == sessions_before
+            assert row["last_completed_fire_id"] is None
+            assert not runs
+    finally:
+        release.set()
+        await asyncio.wait_for(firing, 3)
+
+
+@pytest.mark.parametrize("control", ["pause-resume", "delete", "rebind"])
+async def test_periodic_callback_cannot_admit_after_its_captured_definition_changes(setup, monkeypatch, control):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"]) if control == "rebind" else None
+    schedule_id = "superseded-callback"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder",
+                        prompt="Periodic work", interval_seconds=3600, created_at="2026-01-01T00:00:00+00:00",
+                        origin_session_id=origin.id if origin else None)
+    await runner.initialize(paused=True)
+    runs = capture_model_runs(manager, monkeypatch)
+    captured = asyncio.Queue()
+    release = asyncio.Event()
+    start_fire = manager.start_schedule_fire
+
+    async def hold_captured_fire(fire, definition, *args, **kwargs):
+        captured.put_nowait((fire, definition))
+        await release.wait()
+        return await start_fire(fire, definition, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "start_schedule_fire", hold_captured_fire)
+    firing = asyncio.create_task(dispatch_schedule(runner, schedule_id))
+    try:
+        fire, original = await asyncio.wait_for(captured.get(), 3)
+        if control == "pause-resume":
+            await runner.update(original, {"enabled": False})
+            paused = await db.get_schedule_definition(schedule_id)
+            await runner.update(paused, {"enabled": True})
+        elif control == "delete":
+            await runner.delete(schedule_id)
+        else:
+            replacement = await manager.create_session(agent["id"])
+            await db.repoint_schedules_origin(origin.id, replacement.id)
+        current = await db.get_schedule_definition(schedule_id)
+        sessions = await db.load_sessions(include_archived=True)
+        release.set()
+        await asyncio.wait_for(firing, 3)
+        assert await db.get_schedule_definition(schedule_id) == current
+        assert await db.load_sessions(include_archived=True) == sessions
+        assert await manager.source_receipt("schedule", fire.delivery_id) is None
+        assert not runs
+    finally:
+        release.set()
+        await asyncio.gather(firing, return_exceptions=True)
+        await runner.shutdown()
+
+
+async def test_once_does_not_treat_a_human_submission_with_its_client_key_as_accepted(setup, monkeypatch):
+    manager, db, runner = setup
+    agent = await db.get_system_agent()
+    origin = await manager.create_session(agent["id"])
+    schedule_id = "same-client-key"
+    run_at = "2020-01-01T01:00:00Z"
+    delivery = f"schedule:{schedule_id}:{run_at}"
+    await save_schedule(db, schedule_id=schedule_id, agent_id=agent["id"], name="Reminder", prompt="Once work",
+                        run_at=run_at, created_at=run_at, origin_session_id=origin.id)
+    await runner.initialize(paused=True)
+    definition = await db.get_schedule_definition(schedule_id)
+    runs = capture_model_runs(manager, monkeypatch)
+    human = await manager.start_message(origin.id, runner._compose_prompt(definition, definition["prompt"]),
+                                        client_request_id=source_submission_client_id("schedule", delivery))
+    assert (await asyncio.wait_for(human.wait(), 2)).outcome.status == "success"
+    await wait_dispatch_idle(manager, origin.id)
+
+    await dispatch_schedule(runner, schedule_id)
+
+    assert await db.get_schedule_definition(schedule_id) == definition
+    assert runner.next_run_at(schedule_id) is not None
+    assert await manager.source_receipt("schedule", delivery) is None
+    assert [run.request_id for run in runs] == [human.request_id]
+
+
 @pytest.mark.parametrize("busy_reads", [0, 2])
 async def test_consumed_one_shot_is_visible_after_owner_cancel_during_commit(setup, monkeypatch, busy_reads):
     from server.db.base import DatabaseBusy
@@ -1276,7 +2892,7 @@ async def test_a_fire_is_skipped_while_the_previous_one_is_still_running(
         async with asyncio.timeout(2):
             while not runs:
                 await asyncio.sleep(0)
-        first_sid = (await db.load_schedules())[0]["last_run_session_id"]
+        first_sid = (await db.load_schedules())[0]["active_session_id"]
         assert first_sid == runs[0].session_id
         assert mgr.session_is_executing(mgr.get_session(first_sid))
         await dispatch_schedule(runner, "busy1")
@@ -1313,10 +2929,11 @@ async def test_a_gone_or_idle_previous_session_never_blocks(setup, monkeypatch):
         interval_seconds=60,
         created_at="2026-01-01T00:00:00+00:00",
     )
-    await db.update_schedule("gone1", last_run_session_id="deleted-long-ago")
+    await dispatch_schedule(runner, "gone1")
+    await mgr.delete_session(runs[0].session_id)
 
     await dispatch_schedule(runner, "gone1")
-    assert len(runs) == 1
+    assert len(runs) == 2 and runs[0].session_id != runs[1].session_id
 
 
 @pytest.mark.asyncio
@@ -1341,27 +2958,38 @@ async def test_a_fire_does_not_pile_up_behind_another_fire_in_a_chat(
     )
 
     human = await mgr.start_message(origin.id, "The user's original task")
+    firing = None
     try:
         async with asyncio.timeout(2):
             while not runs:
                 await asyncio.sleep(0)
-        await dispatch_schedule(runner, "chat1")
+        queued_human = await mgr.start_message(origin.id, "An unrelated queued input")
+        firing = asyncio.create_task(dispatch_schedule(runner, "chat1"))
+        async with asyncio.timeout(2):
+            while (await db.get_schedule_definition("chat1"))["active_fire_id"] is None:
+                await asyncio.sleep(0)
         first = mgr.dispatch_snapshot(origin.id)["items"]
-        assert len(first) == 1 and first[0]["source"] == "schedule"
-        assert first[0]["summary"].endswith("summarize")
+        assert [item["source"] for item in first] == ["human", "schedule"]
+        assert first[0]["request_id"] == queued_human.request_id
+        assert first[1]["summary"].endswith("summarize")
         await dispatch_schedule(runner, "chat1")
         assert mgr.dispatch_snapshot(origin.id)["items"] == first, "a second fire queued behind the first"
         assert len(runs) == 1
-
-        assert await asyncio.wait_for(mgr.cancel_request(origin.id, first[0]["request_id"]), 1)
-        await dispatch_schedule(runner, "chat1")
-        second = mgr.dispatch_snapshot(origin.id)["items"]
-        assert len(second) == 1 and second[0]["source"] == "schedule"
-        assert second[0]["request_id"] != first[0]["request_id"]
-        assert await asyncio.wait_for(mgr.cancel_request(origin.id, second[0]["request_id"]), 1)
+        for n in range(3):
+            async with asyncio.timeout(2):
+                while len(runs) <= n:
+                    await asyncio.sleep(0)
+            runs[n].release.set()
+        await asyncio.wait_for(firing, 2)
+        row = await db.get_schedule_definition("chat1")
+        assert row["active_fire_id"] is None and row["last_run_outcome"] == "success"
     finally:
+        for item in mgr.dispatch_snapshot(origin.id)["items"]:
+            await mgr.cancel_request(origin.id, item["request_id"])
         await mgr.interrupt(origin.id)
         await asyncio.wait_for(human.wait(), 2)
+        if firing is not None:
+            await asyncio.wait_for(firing, 2)
         await mgr.await_session_execution(origin.id, timeout=2)
 
 

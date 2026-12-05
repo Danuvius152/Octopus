@@ -120,6 +120,15 @@ review material is usable, then consider run time.
   and the executor in the task's acceptance record. Complete those checks
   before accepting the candidate.
 
+Octo owns routine check results. In each review brief, identify the completed
+evidence and mark running checks as pending with their evidence locations. Vera
+returns her independent verdict when her review is complete, using the evidence
+already available, even while tests are running. Her verdict records pending
+checks and any judgment that still requires their evidence.
+
+Octo collects the background check results and Vera's verdict through their
+automatic returns. If a check result could change the verdict or resolve a
+judgment Vera deferred, send it for focused follow-up on the same delegation.
 Record each check's command, scope, result and evidence location. Review and
 applicable checks must pass on the integrated candidate before the
 [full commit gate](#full-checks-before-code-commits) and applicable

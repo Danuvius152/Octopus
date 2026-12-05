@@ -1,16 +1,9 @@
-/**
- * The Schedules page's run history.
- *
- * "It ran at 07:18" is half an answer — what it *did* is in the session that
- * fire ran in, so the row opens it (native scheduling parity, VM0 links its
- * schedules to `lastRunId` for the same reason).
- */
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { SchedulesPage } from "./SchedulesPage";
 import { SidebarManage } from "./SidebarManage";
+import { handleWsMessage } from "../hooks/useWebSocket";
 import { useSessionStore, type Schedule } from "../stores/sessionStore";
 
 const schedule = (o: Partial<Schedule> = {}): Schedule =>
@@ -25,7 +18,6 @@ const schedule = (o: Partial<Schedule> = {}): Schedule =>
     recurrence_label: "Every day at 7:18 AM",
     enabled: true,
     created_at: "2026-01-01T00:00:00Z",
-    last_run_at: new Date().toISOString(),
     origin_session_id: null,
     run_at: null,
     next_run_at: null,
@@ -110,29 +102,162 @@ describe("Schedule summaries", () => {
 });
 
 describe("SchedulesPage run history", () => {
-  it("opens the session a run happened in", async () => {
-    const { container } = mount([
-      schedule({ last_run_session_id: "sess-42" }),
-    ]);
-    // The card starts collapsed; open it to reach the run history.
+  it("shows the legacy trigger time and unverified session without claiming a completion", async () => {
+    const current = schedule({
+      last_fired_at: "2026-01-02T07:00:00Z",
+      last_run_session_id: "session-from-a-different-fire",
+      last_run_session_available: true,
+      last_run_outcome: "legacy/unknown",
+    });
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      Response.json(String(url).endsWith("/api/schedules") ? [current] : []));
+    mount([current]);
+    await waitFor(() => expect(useSessionStore.getState().scheduleRead.loaded).toBe(true));
     fireEvent.click(screen.getByText("Daily digest"));
 
-    const row = container.querySelector(".schedule-last-run");
-    expect(row).toBeTruthy();
-    fireEvent.click(row!);
-
-    await waitFor(() =>
-      expect(useSessionStore.getState().activeSessionId).toBe("sess-42")
-    );
+    const history = within(screen.getByRole("region", { name: "Legacy history" }));
+    expect(history.getByText("Recorded trigger time")).toBeTruthy();
+    expect(history.getByText("Outcome unknown")).toBeTruthy();
+    expect(history.getByRole("button", { name: "Open unverified session" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Last completed" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel fire" })).toBeNull();
   });
 
-  it("leaves the row inert when the fire predates the link", () => {
-    // Rows that ran before the column existed still say when they ran; they
-    // just have nothing to open.
-    const { container } = mount([schedule({ last_run_session_id: null })]);
+  it("refreshes an open card as an active fire becomes the last completed fire", async () => {
+    let current = schedule({
+      last_completed_fire_id: "fire-1",
+      last_fired_at: "2026-01-02T07:00:00Z",
+      last_completed_at: "2026-01-02T07:20:00Z",
+      last_run_outcome: "success",
+      last_run_session_id: "sess-older",
+    });
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      Response.json(String(url).endsWith("/api/schedules") ? [current] : []));
+    mount([current]);
+    await waitFor(() => expect(useSessionStore.getState().scheduleRead.loaded).toBe(true));
     fireEvent.click(screen.getByText("Daily digest"));
-    expect(container.querySelector(".schedule-last-run")).toBeNull();
-    expect(screen.getByText(/last run/)).toBeTruthy();
+
+    expect(screen.queryByLabelText("Active fire")).toBeNull();
+    current = { ...current, active_fire_id: "fire-2", active_request_id: "req-2",
+      active_fired_at: "2026-01-03T08:00:00Z", active_session_id: "sess-current" };
+    act(() => handleWsMessage({ type: "schedules_changed" }));
+    const active = await screen.findByLabelText("Active fire");
+    const completed = screen.getByLabelText("Last completed");
+    expect(active.querySelector("time")?.dateTime).toBe(current.active_fired_at);
+    expect(Array.from(completed.querySelectorAll("time"), (time) => time.dateTime))
+      .toEqual([current.last_fired_at, current.last_completed_at]);
+    expect(within(completed).getByText("Succeeded")).toBeTruthy();
+
+    fireEvent.click(within(active).getByRole("button", { name: "Open active fire session" }));
+    expect(useSessionStore.getState().activeSessionId).toBe("sess-current");
+    fireEvent.click(within(completed).getByRole("button", { name: "Open last completed session" }));
+    expect(useSessionStore.getState().activeSessionId).toBe("sess-older");
+
+    current = { ...current, active_fire_id: null, active_request_id: null, active_session_id: null,
+      active_fired_at: null, last_completed_fire_id: "fire-2", last_fired_at: "2026-01-03T08:00:00Z",
+      last_completed_at: "2026-01-03T08:22:00Z", last_run_outcome: "failed", last_run_session_id: "sess-current" };
+    act(() => handleWsMessage({ type: "schedules_changed" }));
+    await within(completed).findByText("Failed");
+    expect(screen.queryByLabelText("Active fire")).toBeNull();
+    expect(Array.from(completed.querySelectorAll("time"), (time) => time.dateTime))
+      .toEqual([current.last_fired_at, current.last_completed_at]);
+    fireEvent.click(within(completed).getByRole("button", { name: "Open last completed session" }));
+    expect(useSessionStore.getState().activeSessionId).toBe("sess-current");
+  });
+
+  it("shows an unverified legacy result without a session link", async () => {
+    const current = schedule({ last_fired_at: "2026-01-01T07:00:00Z", last_run_outcome: "legacy/unknown" });
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      Response.json(String(url).endsWith("/api/schedules") ? [current] : []));
+    mount([current]);
+    await waitFor(() => expect(useSessionStore.getState().scheduleRead.loaded).toBe(true));
+    fireEvent.click(screen.getByText("Daily digest"));
+    const previous = screen.getByLabelText("Legacy history");
+    expect(within(previous).queryByRole("button")).toBeNull();
+    expect(within(previous).getByText("Outcome unknown")).toBeTruthy();
+  });
+
+  it.each([204, 409])("refreshes the active card after cancellation returns %s", async (status) => {
+    const original = schedule({
+      active_fire_id: "clicked-fire", active_request_id: "clicked-request", active_session_id: "original-session",
+      active_fired_at: "2026-01-03T08:00:00Z",
+    });
+    const cancelledAt = "2026-01-03T08:22:00Z";
+    let stored = original;
+    const post = vi.fn();
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (init?.method !== "POST") return Response.json([stored]);
+      post(new URL(String(url)).pathname, JSON.parse(String(init.body)));
+      if (status === 409) {
+        stored = { ...original, active_fire_id: "next-fire", active_request_id: "next-request",
+          active_session_id: "next-session", active_fired_at: "2026-01-03T09:00:00Z" };
+        return Response.json({ detail: "This fire is no longer active." }, { status });
+      }
+      stored = { ...original, active_fire_id: null, active_request_id: null, active_session_id: null,
+        last_completed_fire_id: original.active_fire_id, last_fired_at: original.active_fired_at,
+        last_completed_at: cancelledAt, last_run_outcome: "cancelled_before_start",
+        last_run_session_id: original.active_session_id, last_run_session_available: true };
+      return new Response(null, { status });
+    });
+    mount([original]);
+    await waitFor(() => expect(useSessionStore.getState().scheduleRead.loaded).toBe(true));
+    fireEvent.click(screen.getByText("Daily digest"));
+    fireEvent.click(within(screen.getByLabelText("Active fire")).getByRole("button", { name: "Cancel fire" }));
+    expect(post).toHaveBeenCalledExactlyOnceWith("/api/schedules/sch1/active-fire/cancel", {
+      fire_id: "clicked-fire", request_id: "clicked-request",
+    });
+
+    if (status === 409) {
+      expect((await screen.findByRole("alert")).textContent).toBe("This fire is no longer active.");
+      await waitFor(() => expect(screen.getByLabelText("Active fire").querySelector("time")?.dateTime)
+        .toBe("2026-01-03T09:00:00Z"));
+      fireEvent.click(within(screen.getByLabelText("Active fire")).getByRole("button", { name: "Open active fire session" }));
+      expect(useSessionStore.getState().activeSessionId).toBe("next-session");
+    } else {
+      const completed = await screen.findByLabelText("Last completed");
+      expect(within(completed).getByText("Cancelled before starting")).toBeTruthy();
+      expect(Array.from(completed.querySelectorAll("time"), (time) => time.dateTime))
+        .toEqual([original.active_fired_at, cancelledAt]);
+      expect(screen.queryByLabelText("Active fire")).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(within(completed).getByRole("button", { name: "Open last completed session" }));
+      expect(useSessionStore.getState().activeSessionId).toBe("original-session");
+    }
+  });
+
+  it("shows a cancelled fire with unknown time and an unavailable conversation", async () => {
+    const row = schedule({
+      last_completed_fire_id: "cancelled-fire", last_fired_at: "2026-01-03T08:00:00Z", last_completed_at: null,
+      last_run_outcome: "cancelled_before_start", last_run_session_id: "deleted", last_run_session_available: false,
+    });
+    vi.mocked(fetch).mockImplementation(async () => Response.json([row]));
+    mount([row]);
+    await waitFor(() => expect(useSessionStore.getState().scheduleRead.loaded).toBe(true));
+    fireEvent.click(screen.getByText("Daily digest"));
+    const completed = within(screen.getByLabelText("Last completed"));
+    expect(completed.getByText("Cancelled before starting")).toBeTruthy();
+    expect(completed.getByText("Cancellation time unknown")).toBeTruthy();
+    expect(completed.getByText("Session unavailable")).toBeTruthy();
+    expect(completed.queryByRole("button")).toBeNull();
+  });
+
+  it("keeps the proven completion when a later fire is unknown and its session is gone", () => {
+    mount([schedule({
+      last_completed_fire_id: "fire-proven", last_run_outcome: "success", last_run_session_id: "deleted",
+      last_run_session_available: false, last_completed_at: "2026-01-02T07:20:00Z",
+      last_unknown_fire_id: "fire-unknown", last_unknown_fired_at: "2026-01-03T08:00:00Z",
+      last_unknown_session_id: "unknown-session", last_unknown_session_available: true,
+    })]);
+    fireEvent.click(screen.getByText("Daily digest"));
+
+    const completed = within(screen.getByLabelText("Last completed"));
+    expect(completed.getByText("Succeeded")).toBeTruthy();
+    expect(completed.getByText("Session unavailable")).toBeTruthy();
+    expect(completed.queryByRole("button")).toBeNull();
+    const unknown = within(screen.getByLabelText("Unconfirmed fire"));
+    expect(unknown.getByText("Outcome unknown")).toBeTruthy();
+    fireEvent.click(unknown.getByRole("button", { name: "Open unconfirmed fire session" }));
+    expect(useSessionStore.getState().activeSessionId).toBe("unknown-session");
   });
 });
 

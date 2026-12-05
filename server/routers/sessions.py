@@ -49,6 +49,7 @@ from ..models import (
     SubagentRun,
 )
 from ..runtime_record_reads import (
+    MessageRelationsUnconfirmed,
     RuntimeRecordError,
     SavedToolContext,
     history_message,
@@ -241,6 +242,8 @@ async def import_session(
     except CredentialBindingError as exc:
         code = status.HTTP_404_NOT_FOUND if "not found" in str(exc).lower() else status.HTTP_400_BAD_REQUEST
         raise HTTPException(code, str(exc)) from exc
+    except MessageRelationsUnconfirmed:
+        raise
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
@@ -583,14 +586,15 @@ async def older_messages(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
     if before_seq == 0:
         return MessagePage(messages=[], oldest_loaded_seq=None, has_more_messages=False)
-    if (await session_manager.db.message_sequence_state(session_id))[2]:
-        raise HTTPException(409, {"code": "duplicate_message_sequences", "message": "Export and review the original transcript rows before paging"})
     tool_context: SavedToolContext | None = {} if view == "browser" else None
     acp_invocations: set[int] | None = set() if view == "browser" else None
-    raw = await session_manager.db.load_messages(
-        session_id, limit=limit, max_seq=before_seq - 1, newest_first=True, tool_context=tool_context,
-        acp_invocations=acp_invocations,
-    )
+    try:
+        raw = await session_manager.db.load_messages(
+            session_id, limit=limit, max_seq=before_seq - 1, newest_first=True, tool_context=tool_context,
+            acp_invocations=acp_invocations, require_unique_sequences=True,
+        )
+    except MessageExportError as error:
+        raise HTTPException(409, {"code": str(error), "message": "Export and review the original transcript rows before paging"}) from error
     messages = [history_message(row) for row in raw]
     oldest = messages[0].seq if messages else None
     page = MessagePage(

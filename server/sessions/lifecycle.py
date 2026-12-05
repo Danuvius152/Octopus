@@ -24,6 +24,7 @@ from ..config import settings
 from ..credential_bindings import validate_credential_binding
 from ..db.applications import ApplicationDeleting, application_deletion_blocks_session
 from ..db.base import DatabaseBusy
+from ..db.schedules import ScheduleFire, ScheduleFireDeletionPending
 from ..db.sessions import prepare_imported_message_rows, transcript_result_content
 from ..db.users import owner_is_available as owner_is_available_in_transaction
 from ..fork_git import WorktreeChanged, require_rewind_worktree
@@ -73,6 +74,7 @@ from .owner_runtime import (
 from .presentation import session_info
 from .restoration import RestoreOperation, RestoreRefused
 from .runtime_types import SessionAdmissionBusy, SessionAdmissionClosed
+from .schedule_fires import settle_original_fire
 from .submission import ReturnRefused
 
 if TYPE_CHECKING:
@@ -848,6 +850,22 @@ class LifecycleMixin(SessionManagerBase):
         await self._join_session_owner_commands(session)
         return True
 
+    async def _settle_session_schedule_fires(
+        self, session_id: str, retired_session: Session | None, *, user_id: str | None,
+    ) -> None:
+        if self.db is None:
+            return
+        for row in await self.db.active_schedules_for_session(session_id):
+            fire = ScheduleFire.from_active(row)
+            assert fire is not None
+            if await settle_original_fire(self, fire, session_id, retired_session=retired_session):
+                # Own the notice before another handoff can wait or fail. A
+                # subscriber may itself wait for the session lifecycle.
+                self._own_task(asyncio.create_task(
+                    self._broadcast({"type": "schedules_changed"}, user_id=user_id),
+                    name=f"schedule-handoff-notice-{fire.fire_id}",
+                ))
+
     async def _archive_live_session(
         self, old: Session, *, replace: bool, only_request_id: str | None = None,
     ) -> Session | None:
@@ -948,6 +966,7 @@ class LifecycleMixin(SessionManagerBase):
             await self._retire_application_history(session)
             if automatic and owner.failed:
                 return None
+            await self._settle_session_schedule_fires(session.id, session, user_id=session.user_id)
             if self.db:
                 await self.db.update_session_field(session.id, archived=True)
             if decision is not None:
@@ -1058,7 +1077,9 @@ class LifecycleMixin(SessionManagerBase):
         try:
             for session in sessions:
                 if self.sessions.get(session.id) is session:
-                    await self._retire_archived_session(session, reservations[session.id])
+                    if not await self._retire_archived_session(session, reservations[session.id]):
+                        raise SessionOwnerUnavailable("Original session did not confirm archive retirement")
+                    await self._settle_session_schedule_fires(session.id, session, user_id=session.user_id)
             # A storage failure in any captured request keeps every session
             # available for verification, instead of partially evicting them.
             evicted = []
@@ -1577,14 +1598,18 @@ class LifecycleMixin(SessionManagerBase):
             raise errors[0]
         if errors:
             raise BaseExceptionGroup("Original session work retirement failed", errors)
+        await self._settle_session_schedule_fires(session_id, session, user_id=audience)
         # Materialize descendant ID references before removing the parent row:
         # the ancestor chain cannot resolve a deleted parent afterward.
         await self._blit_attachments_to_descendant_forks(session_id)
-        if self.db is not None and delegation_manager.db is self.db:
-            async with delegation_manager.seal_session_deletion(session_id):
-                await self.db.delete_session(session_id)
-        elif self.db is not None:
-            await self.db.delete_session(session_id)
+        linked_schedule_history = False
+        try:
+            if self.db is not None:
+                seal = delegation_manager.seal_session_deletion(session_id) if delegation_manager.db is self.db else nullcontext()
+                async with seal:
+                    linked_schedule_history = await self.db.delete_session(session_id)
+        except ScheduleFireDeletionPending as error:
+            raise ForkError(str(error), reason="schedule_fire_reconciliation_pending", status_code=409) from error
         if session is not None and self.sessions.get(session_id) is session:
             self.sessions.pop(session_id)
             self._session_removed(session)
@@ -1592,6 +1617,8 @@ class LifecycleMixin(SessionManagerBase):
         self._unavailable_rewind_archives.discard(session_id)
         self._archived_deletions.pop(session_id, None)
         await self._broadcast({"type": "session_deleted", "session_id": session_id}, user_id=audience)
+        if linked_schedule_history:
+            await self._broadcast({"type": "schedules_changed"}, user_id=audience)
         # Native transcripts and already authorized downloads may still use
         # the original attachment/spill paths. Row deletion is not proof that
         # these references have ended, so it does not authorize file removal.
