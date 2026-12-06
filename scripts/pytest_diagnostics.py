@@ -6,6 +6,9 @@ import sys
 
 def main() -> int:
     evidence, entry, *args = sys.argv[1:]
+    observe_selection = entry == "--observe-selection"
+    if observe_selection:
+        entry, *args = args
     module_entry = entry == "-m"
     if not sys.flags.safe_path:
         sys.path[0] = os.getcwd() if module_entry else os.path.dirname(os.path.realpath(entry))
@@ -14,18 +17,25 @@ def main() -> int:
 
         entry = str(pytest_entry.__file__)
         args = args[1:]
-    sys.argv[:] = [entry, *args]
-
     from importlib import import_module
     from pathlib import Path
     from types import ModuleType
 
+    scripts = Path(__file__).parent.resolve()
+    if observe_selection:
+        # xdist copies this search path to local workers. The directory
+        # exposes only the worker plugin, preserving the selected entry's imports.
+        sys.path.append(str(scripts / "pytest_worker"))
+        os.environ["OCTOPUS_PYTEST_WORKER_EVIDENCE"] = str(Path(evidence).resolve())
+        args = ["-p", "octopus_pytest_worker", *args]
+    sys.argv[:] = [entry, *args]
+
     # Load the runner's own modules without exposing checkout paths to pytest imports.
     package = ModuleType("_octopus_pytest_diagnostics")
-    package.__path__ = [str(Path(__file__).parent)]
+    package.__path__ = [str(scripts)]
     sys.modules[package.__name__] = package
     plugin = import_module(f"{package.__name__}.pytest_evidence")
-    return int(plugin.run_diagnostic_pytest(Path(evidence), args))
+    return int(plugin.run_diagnostic_pytest(Path(evidence), args, observe_selection=observe_selection))
 
 
 if __name__ == "__main__":

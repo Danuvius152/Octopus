@@ -1,14 +1,73 @@
-"""A callback host that fails startup must not outlive its missing handle."""
+"""Callback host failures and retirement over the real listener."""
 
 import asyncio
 from contextlib import asynccontextmanager
 
+import httpx
 import pytest
 import uvicorn
 from sse_starlette.sse import AppStatus
 
 from server import mcp_http
 from tests import callback_api
+
+
+async def test_disabled_mcp_fails_even_when_the_caller_ignores_the_response():
+    api = await callback_api.start_callback_api(mcp=False)
+    path = "/mcp/questions/mcp"
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{api.port}") as client:
+            response = await client.post(path, json={"method": "initialize"})
+    finally:
+        with pytest.raises(AssertionError, match=f"Unexpected MCP HTTP request.*POST {path}"):
+            await api.stop()
+
+    assert response.status_code == 503
+    assert "mcp=False" in response.text
+    assert AppStatus.should_exit is False
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", api.port)
+
+
+@pytest.mark.parametrize("unexpected_request", [False, True])
+async def test_cancelled_stop_retires_the_listener_before_reporting(monkeypatch, unexpected_request):
+    release = asyncio.Event()
+
+    async def hold_main_loop(_server):
+        await release.wait()
+
+    monkeypatch.setattr(uvicorn.Server, "main_loop", hold_main_loop)
+    api = await callback_api.start_callback_api(mcp=False)
+    try:
+        if unexpected_request:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{api.port}") as client:
+                response = await client.post("/mcp/ask/mcp")
+            assert response.status_code == 503
+
+        closing = asyncio.create_task(api.stop())
+        async with asyncio.timeout(2):
+            while not api._server.should_exit:
+                await asyncio.sleep(0)
+        closing.cancel()
+        await asyncio.sleep(0)
+        release.set()
+
+        if unexpected_request:
+            with pytest.raises(AssertionError, match="Unexpected MCP HTTP request.*POST /mcp/ask/mcp"):
+                await asyncio.wait_for(closing, 2)
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 2)
+
+        assert AppStatus.should_exit is False
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", api.port)
+        assert api._task.done() and not api._task.cancelled()
+    finally:
+        release.set()
+        for listener in api._server.servers:
+            listener.close()
+            await listener.wait_closed()
 
 
 @pytest.fixture

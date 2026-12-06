@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -2248,10 +2248,14 @@ async def test_partial_deletion_does_not_reuse_or_remove_replacement_resources(
 @pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize("keep_files", [False, True])
 async def test_delete_refuses_overlapping_retained_application_resources(
-    am, db, sent, relation, archived, keep_files,
+    am, db, relation, archived, keep_files,
 ):
-    row = await _create_app(am, db)
-    code = Path(row["app_dir"])
+    from server.workspace import paths_for
+
+    owner_id = (await db.get_system_agent())["user_id"]
+    app_id = uuid4().hex[:12]
+    code = paths_for(owner_id).applications / f"overlap--{app_id}"
+    code.mkdir(parents=True)
     (code / "original.txt").write_text("original code")
     if relation == "shared":
         other_code = code
@@ -2265,20 +2269,29 @@ async def test_delete_refuses_overlapping_retained_application_resources(
         other_code = code.parent / "legacy-alias"
         other_code.symlink_to(code, target_is_directory=True)
     (other_code / "other.txt").write_text("other code")
-    await db.save_application(app_id="legacy-other", name="Legacy other", app_dir=str(other_code),
-                              created_at="time", updated_at="time", user_id=row["user_id"])
-    if archived:
-        await am.set_archived("legacy-other", True)
+    async with db.transaction(write=True) as tx:
+        await tx.execute_many(
+            "INSERT INTO applications(id,name,app_dir,user_id,created_at,updated_at,archived) "
+            "VALUES(?,?,?,?,'time','time',?)",
+            [
+                (app_id, "Overlap target", str(code), owner_id, False),
+                ("legacy-other", "Legacy other", str(other_code), owner_id, archived),
+            ],
+        )
 
     with pytest.raises(ApplicationError, match="legacy-other") as refused:
-        await am.delete_application(row["id"], keep_files=keep_files)
-    assert row["id"] in str(refused.value)
+        await am.delete_application(app_id, keep_files=keep_files)
+    assert refused.value.status_code == 409
+    assert app_id in str(refused.value)
     assert str(code) in str(refused.value)
-    retained = await am.get_application(row["id"])
+    retained = await am.get_application(app_id)
     assert retained["deletion"]["phase"] == "retiring"
+    assert retained["deletion"]["keep_files"] is keep_files
     assert (code / "original.txt").read_text() == "original code"
     assert (other_code / "other.txt").read_text() == "other code"
-    assert (await am.get_application("legacy-other"))["app_dir"] == str(other_code)
+    other = await am.get_application("legacy-other")
+    assert other["app_dir"] == str(other_code)
+    assert other["archived"] is archived
 
 
 @pytest.mark.parametrize("phase", ["retiring", "files"])

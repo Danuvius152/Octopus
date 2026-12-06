@@ -752,7 +752,8 @@ ACP 的原输入与轮内回传可各自保留写后未知，核验根据原请�
 `test_return_admission_lifecycle.py` 验证真实归档等待及单次委派接纳；
 `test_delegation_return_admission.py` 验证准备前不唤醒、准备/恢复期间 work 或问题
 关闭，以及 unknown 后材料丢失、Owner 失败仍得到原输入。
-`test_antigravity_acp.py` 通过产品入口和 ACP 夹具验证回传资格、写前复核、未知回传
+`test_antigravity_acp_tickets.py` 和 `test_antigravity_acp_input.py` 通过产品入口和
+ACP 夹具验证回传资格、写前复核、未知回传
 与持久核验，以及 AGY 委派子工作详情和父端根答复的归属。
 `test_research_return_admission.py` 覆盖同样的报告材料丢失场景；委派重试、诊断
 失败重入和删除材料的边界由 `test_delegation_return_retry.py`、

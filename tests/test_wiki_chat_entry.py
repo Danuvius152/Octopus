@@ -223,6 +223,8 @@ async def test_raw_question_real_websocket_identity_and_terminal_control(tmp_pat
                 assert report["usage_observations"] == [] and report["tool_trace"] == []
     finally:
         await asyncio.gather(*publishers)
-        await api.stop()
-        await manager.stop_all_held_processes()
-        await db.close()
+        try:
+            await api.stop()
+        finally:
+            await manager.stop_all_held_processes()
+            await db.close()

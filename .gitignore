@@ -7,6 +7,7 @@ __pycache__/
 # Windows download metadata copied into WSL.
 *:Zone.Identifier
 node_modules/
+/web/.cache/
 web/dist/
 web/test-results/
 test-results/

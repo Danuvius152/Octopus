@@ -1,12 +1,13 @@
 import { antigravityCatalogFixture, backendCatalogFixture } from "../src/test-support/backendCatalog";
 import { enterAccountCredentials } from "./current-account";
-import { expect, test, type Page, type WebSocketRoute } from "./test";
+import { expect, type Page, type WebSocketRoute } from "./test";
 import type { PendingQuestion } from "../src/stores/sessionStore";
-import { isEmptyChatCollection, mockChatHttp, mockChatTest } from "./mock-chat";
+import { isEmptyChatCollection, mockChatHttp, mockChatTest, routeMockChatSocket } from "./mock-chat";
 
 // Browser projection and actual keyboard/pointer events. The original native
 // Owner's deadline, cancellation and expiry arbitration use the process tests.
-test("optional input pauses only on user interaction and both pages read the paused projection", async ({ page, context }) => {
+mockChatTest("optional input pauses only on user interaction and both pages read the paused projection", async ({ page, context }) => {
+  const token = "optional-browser-token";
   const session = { id: "optional-browser", agent_id: "agent", name: "Optional interaction", backend: "codex",
     status: "running", archived: false, working_dir: "/working", created_at: "2026-11-04T00:00:00Z" };
   const sockets = new Map<Page, WebSocketRoute>();
@@ -19,38 +20,37 @@ test("optional input pauses only on user interaction and both pages read the pau
       deadline: new Date(Date.now() + 90_000).toISOString(), snoozed: false };
   };
   freshQuestion(0);
-  await context.route("**/api/**", async (route) => {
-    const path = new URL(route.request().url()).pathname;
-    if (!path.startsWith("/api/")) { await route.continue(); return; }
-    let data: unknown = [];
-    if (path === "/api/auth/state") data = { accounts_exist: true };
-    else if (path === "/api/auth/login") data = { token: "browser-token" };
-    else if (path === "/api/auth/identity") data = { user_id: "browser-user", label: "Operator", is_admin: false };
-    else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
-    else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
-    else if (path === "/api/sessions") data = [session];
-    else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [] };
-    else if (path === `/api/sessions/${session.id}`) data = { ...session,
-      messages: [{ role: "assistant", type: "question_request", seq, tool_use_id: question.question_id, tool_input: question }],
-      next_message_seq: seq + 1, oldest_loaded_seq: seq, has_more_messages: false,
-      active_attempt: { request_id: "request", attempt_id: "attempt" }, pending_questions: [question], subagents: [],
-      dispatch_state: { generation: "service", revision: seq, paused: false, active_request_id: "request", active_operation: "message" as const, items: [] } };
-    await route.fulfill({ json: data });
-  });
-  const open = async (browser: Page) => {
+  const open = async (browser: Page, login = false) => {
     sent.set(browser, []);
-    await browser.routeWebSocket("**/ws?*", (ws) => {
-      sockets.set(browser, ws);
-      ws.onMessage((raw) => {
-        const command = JSON.parse(String(raw)) as Record<string, unknown>;
-        sent.get(browser)!.push(command);
-        ws.send(JSON.stringify({ type: "command_receipt", session_id: session.id, operation: command.type,
-          client_command_id: command.client_command_id, accepted: true }));
-      });
+    await mockChatHttp(browser, (url) => url.pathname.startsWith("/api/"), async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      let data: unknown;
+      if (path === "/api/auth/login" && request.method() === "POST") data = { token };
+      else if (request.method() !== "GET") return route.fallback();
+      else if (path === "/api/auth/state") data = { accounts_exist: true };
+      else if (path === "/api/auth/identity") data = { user_id: "browser-user", label: "Operator", is_admin: false };
+      else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
+      else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
+      else if (path === "/api/sessions") data = [session];
+      else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
+      else if (path === `/api/sessions/${session.id}`) data = { ...session,
+        messages: [{ role: "assistant", type: "question_request", seq, tool_use_id: question.question_id, tool_input: question }],
+        next_message_seq: seq + 1, oldest_loaded_seq: seq, has_more_messages: false,
+        active_attempt: { request_id: "request", attempt_id: "attempt" }, pending_questions: [question], subagents: [],
+        dispatch_state: { generation: "service", revision: seq, paused: false, active_request_id: "request", active_operation: "message" as const, items: [] } };
+      else if (isEmptyChatCollection(path, [session.id])) data = [];
+      return data === undefined ? route.fallback() : route.fulfill({ json: data });
+    });
+    await routeMockChatSocket(browser, token, (socket) => sockets.set(browser, socket), (command, socket) => {
+      if (command.type !== "snooze_question" || command.session_id !== session.id) return false;
+      sent.get(browser)!.push(command);
+      socket.send(JSON.stringify({ type: "command_receipt", session_id: session.id, operation: command.type,
+        client_command_id: command.client_command_id, accepted: true }));
+      return true;
     });
     await browser.goto("/");
-    await expect(browser.locator("#username, .agent-item").first()).toBeVisible();
-    if (await browser.locator("#username").isVisible()) await enterAccountCredentials(browser);
+    if (login) await enterAccountCredentials(browser, { username: "reader", password: "mock-password" });
     await expect(browser.locator(".agent-item", { hasText: "Octo" })).toBeVisible();
     await browser.locator(".agent-item", { hasText: "Octo" }).click();
     await browser.locator(".session-item", { hasText: session.name }).click();
@@ -58,7 +58,7 @@ test("optional input pauses only on user interaction and both pages read the pau
   };
   const second = await context.newPage();
   try {
-    await open(page);
+    await open(page, true);
     for (const [index, gesture] of ["Tab", "Shift+Tab", "pointer", "typing"].entries()) {
       if (index > 0) {
         freshQuestion(index); seq += 1;

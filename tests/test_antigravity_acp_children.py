@@ -1,0 +1,1498 @@
+"""ACP child work state, communication, activity and cancellation."""
+
+import asyncio
+import json
+import sqlite3
+from contextlib import closing
+
+import pytest
+from websockets.asyncio.client import connect
+
+from server.config import settings
+from server.db.schema import CURRENT_VERSION
+from server.harness import (
+    RunConfig,
+    antigravity_acp,
+    get_harness,
+)
+from server.harness.antigravity_acp import AntigravityDriver
+from server.harness.run import HarnessRun
+from server.process_groups import group_exists
+from server.storage_verification import verify_main
+from tests.agy_acp_support import (
+    BACKEND,
+    NATIVE_SESSION,
+    _conversation,
+    _events,
+    _rewind_at_latest_user,
+    _send,
+    _stop,
+    _turn,
+    _wire,
+)
+from tests.agy_acp_support import acp_installation as acp_installation
+from tests.agy_acp_support import acp_peer as acp_peer
+
+
+async def test_acp_standard_children_keep_shared_tool_ids_in_their_original_details(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "child-tools", "fixture standard child tools")
+        assert frames[-1]["content"]["status"] == "success"
+        cards = {}
+        for event in frames:
+            if event["type"] == "subagent":
+                cards.setdefault(event["task_id"], event)
+        assert cards.keys() == {"first-child", "second-child"}
+        assert all(event["name"] == child for child, event in cards.items())
+
+        results = {event["output"]: event["tool_use_id"] for event in frames if event["type"] == "tool_result"}
+        assert results.keys() == {"root result", "first result", "second result"}
+        assert len(set(results.values())) == 3
+        saved = await db.load_messages(sid)
+        late_root_patch, = [row for row in saved if row["type"] == "tool_patch"
+                            and row["content"].get("raw_output") == "late root detail"]
+        assert late_root_patch["tool_use_id"] == results["root result"]
+        assert any(row["type"] == "text" and row["content"] == "Root progress after the answer." for row in saved)
+        assert any(row["role"] == "system" and row["content"] == "Root communication while closing." for row in saved)
+        assert (await db.read_session_result(sid, frames[-1]["request_id"])).reply_text() == "Root answer"
+
+        for child, output in (("first-child", "first result"), ("second-child", "second result")):
+            url = f"/api/sessions/{sid}/native-details/{cards[child]['seq']}"
+            response = await client.get(url, params={"limit": 1})
+            assert response.status_code == 200, response.text
+            page = response.json()
+            assert page["child"]["card_id"] == cards[child]["card_id"]
+            assert (page["child"]["name"], page["child"]["status"]) == (child, "completed")
+            observation = page["child"]["runtime_metadata"]["record"]["observation"]
+            assert (observation["observation_status"], observation["coverage"], observation["truncated"]) == (
+                "closed", "partial", False,
+            )
+            rows = list(page["messages"])
+            while page["has_more"]:
+                response = await client.get(url, params={"limit": 1, "after_seq": page["next_after_seq"]})
+                assert response.status_code == 200, response.text
+                page = response.json()
+                rows.extend(page["messages"])
+            assert all(row["runtime_metadata"]["record"]["source"]["kind"] == "acp" for row in rows)
+            assert [row["content"] for row in rows if row["type"] == "tool_result"] == [output]
+            if child == "first-child":
+                assert any(row["type"] == "tool_patch" and row["content"].get("raw_output") == "late first detail" for row in rows)
+
+
+async def test_acp_resume_promotes_announced_ancestry_on_the_matching_response(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        stage = work / "announce-resume-children"
+        stage.touch()
+        frames = await _turn(address, sid, "resumed", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "success"
+        cards = {}
+        for event in frames:
+            if event["type"] == "subagent":
+                cards.setdefault(event["task_id"], event)
+        assert list(cards) == ["resume-parent", "resume-leaf"]
+        parent, leaf = cards.values()
+        assert (parent["name"], leaf["name"]) == ("Resume parent", "Resume leaf")
+        record = leaf["runtime_metadata"]["record"]
+        assert record["source"]["parent_session_id"] == "resume-parent"
+        assert record["work"]["parent_card_id"] == parent["card_id"]
+        assert any(event.get("output") == "Resumed child output" for event in frames)
+        response = await client.get(f"/api/sessions/{sid}/native-details/{leaf['seq']}")
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        assert detail["child"]["name"] == "Resume leaf"
+        assert [row["content"] for row in detail["messages"] if row["type"] == "text"] == [
+            "Child update before resume reply.", "Child update after resume reply.",
+        ]
+        assert any(frame.get("disposition_request") == 142 and frame["disposition"] == {"outcome": {"outcome": "cancelled"}}
+                   for frame in _wire(work))
+
+        refusal = work / "refuse-resume"
+        refusal.touch()
+        opening_tool = work / "resume-observation-boundaries"
+        opening_tool.touch()
+        frames = await _turn(address, sid, "refused", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "failed"
+        assert all(event["type"] != "subagent" for event in frames)
+        assert all("Child update " not in str(event.get("content")) for event in frames)
+        assert all(event.get("tool") != "Recovering tool" for event in frames)
+        opening_tool.unlink()
+        refusal.unlink()
+        stage.unlink()
+        frames = await _turn(address, sid, "restored", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "success"
+        assert all(event["type"] != "subagent" and event.get("output") != "Resumed child output" for event in frames)
+
+
+async def test_acp_optional_cancel_stops_only_the_current_declared_child(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(AntigravityDriver, "child_cancel_enabled", True)
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "optional-cancel", "fixture optional child cancel")
+            await _events(socket, lambda event: event.get("content") == "Children running")
+            run = managers[0].get_session(sid)._run.backend
+            assert run is not None
+            driver = run._driver
+            assert isinstance(driver, AntigravityDriver)
+            assert driver.child_cancel_target("untouchable") is None
+            target = driver.child_cancel_target("cancellable")
+            assert target is not None
+            await driver.cancel_child(run, target)
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert frames[-1]["content"]["status"] == "success"
+            assert any(event.get("content") == "Sibling continued" for event in frames)
+            assert any(event["type"] == "subagent" and event.get("status") == "cancelled" for event in frames)
+        assert [frame["session"] for frame in _wire(work) if frame.get("method") == "session/cancel"] == ["cancellable"]
+
+
+async def test_acp_child_reported_paths_cannot_extend_the_authorized_root(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "child-directories", "fixture child directory scope")
+        assert frames[-1]["content"]["status"] == "success"
+        tools = {event["tool"]: event["input"]["_acp"] for event in frames if event["type"] == "tool_use"}
+        assert tools["untrusted-root"]["ambiguous_paths"] is True
+        assert tools["inherited-root"]["ambiguous_paths"] is False
+        response = await client.get(f"/api/sessions/{sid}")
+        assert response.status_code == 200, response.text
+        assert any(row["tool_input"].get("acp_state") == "unknown" for row in response.json()["messages"]
+                   if row["type"] == "native_subagent")
+
+
+async def test_acp_session_communication_and_tool_reference_keep_separate_observations(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "communication", "fixture child communication")
+        assert frames[-1]["content"]["status"] == "success"
+        card = next(event for event in frames if event["type"] == "subagent" and event["name"] == "Recipient")
+        tools = [event for event in frames if event["type"] == "tool_use" and event["tool"] == "invoke_subagent"]
+        assert [event["input"]["_acp"]["content"] for event in tools] == [[{"type": "session", "sessionId": "message-child"}]]
+        response = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+        assert response.status_code == 200, response.text
+        messages = response.json()["messages"]
+        assert [(row["role"], row["content"], row["tool_input"]["acp_session_message"]["message_id"]) for row in messages] == [
+            ("system", "Shared work", "incoming"), ("system", " instructions", "incoming"),
+        ]
+        assert {event["card_id"] for event in frames if event["type"] == "subagent"} == {card["card_id"]}
+        assert [frame["session"] for frame in _wire(work) if frame.get("method") == "session/prompt"] == [NATIVE_SESSION]
+
+
+async def test_acp_split_communication_replaces_once_and_records_overflow(acp_installation, monkeypatch):
+    from server.harness import _agy_acp_messages
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(_agy_acp_messages, "_STREAM_LIMIT", 1)
+    monkeypatch.setattr(settings, "auth_token", "token123")
+    boot, _, work, agent_id = acp_installation
+    (work / "split-session-message").touch()
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "split-communication", "fixture child communication")
+        assert frames[-1]["content"]["status"] == "success"
+        card = next(frame for frame in frames if frame.get("task_id") == "message-child")
+        response = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        patches = [(row["content"], row["tool_input"]["acp_session_message"]) for row in detail["messages"]]
+        assert [content for content, patch in patches if patch.get("replace_content")] == ["Shared work", "first t"]
+        assert patches[-1][0] == "ail."
+        assert {patch["message_id"] for _, patch in patches} == {"incoming"}
+        assert detail["child"]["runtime_metadata"]["record"]["observation"]["truncated"]
+
+
+async def test_acp_repeated_child_announcement_does_not_refresh_activity(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    (work / "split-session-message").touch()
+    activity = []
+    parse_update = AntigravityDriver._update
+
+    def observe(driver, io, params, **kwargs):
+        output = parse_update(driver, io, params, **kwargs)
+        if params["update"] == {"sessionUpdate": "subagent_update", "sessionId": "message-child", "title": "Recipient"}:
+            activity.append(output.activity is True or (output.activity is None and bool(output.events)))
+        return output
+
+    monkeypatch.setattr(AntigravityDriver, "_update", observe)
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "repeat-child", "fixture child communication")
+        assert frames[-1]["content"]["status"] == "success"
+        assert activity == [False]
+
+
+@pytest.mark.parametrize("mode", ["repeated", "changing", "many"])
+async def test_acp_child_announcements_preserve_root_queue_capacity(acp_peer, monkeypatch, mode):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    work = acp_peer
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
+    run.bind_tool_context("request", "attempt")
+
+    async def record(_):
+        pass
+
+    run.bind_input_recorder(record)
+    try:
+        async with asyncio.timeout(5):
+            await run.start(f"fixture {mode} announcements", str(work))
+            while not any("announcement_permission" in row for row in _wire(work)):
+                await asyncio.sleep(.01)
+            # The caller has not drained the burst. The root prompt remains
+            # open until the child state is delivered independently.
+            assert run.collection_error is None
+            stream = run.stream()
+            frames = []
+            expected_completed = {f"child-{index}" for index in range(32)} if mode == "many" else {"announcement-flood"}
+            completed = set()
+            async for event in stream:
+                frames.append(event)
+                if event.work_observation is not None and event.work_observation.status == "completed":
+                    assert event.work_observation.observation_status == "open"
+                    completed.add(event.subagent.task_id)
+                    if completed == expected_completed:
+                        break
+            assert run.native_terminal_status is None
+            (work / "finish-announcements").touch()
+            frames.extend([event async for event in stream])
+            await run.wait_retirement()
+        assert run.collection_error is None
+        assert [row["announcement_permission"] for row in _wire(work) if "announcement_permission" in row] == [
+            {"outcome": {"outcome": "cancelled"}},
+        ]
+        assert any(event.type == "text" and event.content == "Independent root answer after announcements." for event in frames)
+        assert frames[-1].type == "result" and not frames[-1].is_error
+        assert [event.content for event in frames if event.type == "tool_result"] == [
+            f"Independent tool {index}" for index in range(70)
+        ]
+        cards = [event.work_observation for event in frames if event.work_observation is not None]
+        assert cards[-1].status == "completed" and cards[-1].truncated == (mode != "repeated")
+        if mode == "repeated":
+            assert len(cards) == 3
+    finally:
+        await run.stop()
+
+
+async def test_acp_coverage_gap_keeps_full_root_queue_and_original_permission(acp_peer, monkeypatch):
+    from server.harness.events import (
+        EVENT_BUFFER_COUNT,
+        WORK_OBSERVATION_LIMIT,
+        HarnessEvent,
+    )
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    work = acp_peer
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
+    run.bind_tool_context("request", "attempt")
+
+    async def record(_):
+        pass
+
+    run.bind_input_recorder(record)
+    try:
+        async with asyncio.timeout(5):
+            await run.start("fixture saturated coverage queue", str(work))
+            while sum(event.observation_budget == "work_anchor" for event, _ in run._event_queue) < WORK_OBSERVATION_LIMIT:
+                await asyncio.sleep(.01)
+            existing = sum(event.observation_budget is None for event, _ in run._event_queue)
+            prefix = [HarnessEvent(type="text", content=f"Root record {index}")
+                      for index in range(EVENT_BUFFER_COUNT - existing)]
+            for event in prefix:
+                await run.emit_event(event)
+            (work / "release-coverage-gap").touch()
+            while not any("announcement_permission" in row for row in _wire(work)):
+                assert run.collection_error is None
+                await asyncio.sleep(.01)
+            assert run.collection_error is None
+            (work / "finish-announcements").touch()
+            events = [event async for event in run.stream()]
+        assert run.collection_error is None
+        gap, = [event for event in events if event.error_code == "native_observation_truncated"]
+        assert [event for event in events[:events.index(gap)] if event in prefix] == prefix
+        assert [row["announcement_permission"] for row in _wire(work) if "announcement_permission" in row] == [
+            {"outcome": {"outcome": "cancelled"}},
+        ]
+        assert events[-1].type == "result" and not events[-1].is_error
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("presentation", ["visible", "truncated", "unshown"])
+def test_acp_current_child_activity_is_independent_of_presentation(presentation, monkeypatch):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", int(presentation != "unshown"))
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+
+    def update(session, kind, **fields):
+        return driver._receive_update(run, {"sessionId": session, "update": {"sessionUpdate": kind, **fields}})
+
+    update("root", "subagent_update", sessionId="child", state={"state": "idle"})
+    child = driver._children.get("child")
+    assert child is not None and (child.work is None) == (presentation == "unshown")
+    if presentation == "truncated":
+        child.record_detail_loss()
+    running = {"sessionId": "child", "state": {"state": "running"}}
+    assert update("root", "subagent_update", **running).activity is True
+    assert not update("root", "subagent_update", **running, title="New label").activity
+    assert update("child", "agent_message_chunk", content={"type": "text", "text": "Started."}).activity is True
+    assert update("child", "agent_thought_chunk", content={"type": "text", "text": "More work."}).activity is True
+    assert not update("child", "agent_message_chunk", content={"type": "text", "text": ""}).activity
+    assert not update("stranger", "agent_message_chunk", content={"type": "text", "text": "Unknown child."}).activity
+    driver._answer_sealed = True
+    assert not update("child", "agent_message_chunk", content={"type": "text", "text": "Late."}).activity
+
+
+@pytest.mark.parametrize("presentation", ["visible", "truncated", "unshown"])
+async def test_acp_original_tool_and_state_progress_drive_the_activity_callback(presentation, monkeypatch, tmp_path):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", int(presentation != "unshown"))
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+    driver._working_dir = str(tmp_path)
+    ticks = []
+    run.bind_activity(ticks.append)
+
+    async def update(session, kind, activity, /, **fields):
+        before = len(ticks)
+        await run.deliver_driver_output(lambda: driver._receive_update(run, {
+            "sessionId": session, "update": {"sessionUpdate": kind, **fields},
+        }))
+        assert len(ticks) - before == int(activity), (session, kind, fields)
+
+    try:
+        await update("root", "subagent_update", True, sessionId="child", state={"state": "running"})
+        child = driver._children.get("child")
+        assert child is not None
+        if presentation == "truncated":
+            child.record_detail_loss()
+        for state in (None, {"state": "unknown"}, None, {"state": "running"}):
+            await update("root", "subagent_update", False, sessionId="child", state=state)
+        for kind, fields in [("session_info_update", {"title": "Display"}), ("usage_update", {"used": 20}),
+                             ("plan", {"entries": []})] * 2:
+            await update("child", kind, False, **fields)
+        tool = {"toolCallId": "compile"}
+        await update("child", "tool_call_update", False, **tool, status="in_progress")
+        await update("child", "tool_call", True, **tool, status="pending", name="compile")
+        await update("child", "tool_call_update", True, **tool, status="in_progress")
+        await update("child", "tool_call_update", False, **tool, title="Working")
+        await update("root", "subagent_update", False, sessionId="reference")
+        await update("child", "tool_call_update", False, **tool, content=[{"type": "session", "sessionId": "reference"}])
+        text_block = {"type": "content", "content": {"type": "text", "text": "Tool output"}}
+        await update("child", "tool_call_update", True, **tool, content=[text_block])
+        await update("child", "tool_call_update", False, **tool,
+                     content=[{"type": "session", "sessionId": "reference"}, text_block])
+        for priority in (.1, .6, .1):
+            annotated = {"type": "content", "content": {**text_block["content"], "annotations": {"priority": priority}}}
+            await update("child", "tool_call_update", False, **tool, content=[annotated])
+        diff = {"type": "diff", "path": "/outside-one.py", "oldText": "Before", "newText": "Changed"}
+        await update("child", "tool_call_update", True, **tool, content=[diff])
+        await update("child", "tool_call_update", False, **tool, content=[{**diff, "path": "/outside-two.py"}])
+        await update("child", "tool_call_update", True, **tool, content=[{**diff, "newText": "Changed again"}])
+        await update("child", "tool_call_update", True, **tool, rawOutput="Step one", status="in_progress")
+        await update("child", "tool_call_update", False, **tool, rawOutput="Step one", status="in_progress")
+        await update("child", "tool_call_update", True, **tool, status="completed", rawOutput="Compiled")
+        await update("child", "tool_call_update", False, **tool, status="completed", rawOutput="Compiled")
+        await update("child", "tool_call", False, **tool, status="in_progress", name="compile")
+        await update("child", "tool_call_update", False, **tool, rawOutput="Unattributed")
+        read = {"toolCallId": "read"}
+        paths = [[{"path": str(tmp_path / file)}] for file in ("before.py", "after.py")]
+        await update("child", "tool_call", True, **read, kind="read", status="in_progress", locations=paths[0])
+        await update("child", "tool_call_update", False, **read, locations=paths[0])
+        await update("child", "tool_call_update", False, **read, locations=[{"path": "/outside-activity.py"}])
+        await update("child", "tool_call_update", True, **read, locations=paths[1])
+        await update("child", "tool_call_update", False, **read, locations=paths[0])
+        executed = {"toolCallId": "execute"}
+        await update("child", "tool_call", True, **executed, kind="execute", status="in_progress")
+        await update("child", "tool_call_update", False, **executed, kind="read", locations=paths[0])
+        await update("child", "tool_call_update", False, **executed, locations=paths[1])
+        regressed = {"toolCallId": "regressed-read"}
+        await update("child", "tool_call", True, **regressed, kind="read", status="in_progress")
+        await update("child", "tool_call_update", False, **regressed, kind="execute", status="pending")
+        await update("child", "tool_call_update", False, **regressed, status="in_progress", locations=paths[0])
+        await update("child", "tool_call_update", True, **regressed, rawOutput="Independent output")
+        await update("child", "tool_call_update", True, **regressed, status="completed")
+        untyped = {"toolCallId": "untyped-read"}
+        await update("child", "tool_call", True, **untyped, status="completed")
+        await update("child", "tool_call_update", False, **untyped, kind="read", status="pending")
+        await update("child", "tool_call_update", False, **untyped, locations=paths[0])
+        await update("child", "tool_call_update", True, **untyped, kind="read", status="completed", locations=paths[0])
+        editing = {"toolCallId": "edit"}
+        reported_diff = {**diff, "path": paths[0][0]["path"]}
+        await update("child", "tool_call", True, **editing, kind="edit", status="in_progress", content=[reported_diff])
+        await update("child", "tool_call_update", False, **editing, locations=paths[1], content=[reported_diff])
+        next_diff = {**reported_diff, "path": paths[1][0]["path"]}
+        await update("child", "tool_call_update", True, **editing, locations=paths[1], content=[next_diff])
+        await update("root", "subagent_update", True, sessionId="child", state={"state": "idle", "stopReason": "end_turn"})
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("presentation", ["visible", "truncated", "unshown"])
+async def test_acp_session_message_activity_tracks_content_before_display(presentation, monkeypatch):
+    from server.harness import _agy_acp_children, _agy_acp_messages
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", int(presentation != "unshown"))
+    if presentation == "truncated":
+        monkeypatch.setattr(_agy_acp_messages, "_STREAM_LIMIT", 1)
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+    ticks = []
+    run.bind_activity(ticks.append)
+
+    async def update(session, kind, activity, /, **fields):
+        before = len(ticks)
+        await run.deliver_driver_output(lambda: driver._receive_update(run, {
+            "sessionId": session, "update": {"sessionUpdate": kind, **fields},
+        }))
+        assert len(ticks) - before == int(activity), (session, kind, fields)
+
+    try:
+        await update("root", "subagent_update", True, sessionId="child", state={"state": "running"})
+        child = driver._children.get("child")
+        assert child is not None
+        if presentation == "truncated":
+            await update("child", "session_message", False, messageId="initial", senderSessionId="root")
+        message = {"messageId": "shared-note"}
+        participants = {"senderSessionId": "root", "recipientSessionId": "child"}
+        await update("child", "session_message", True, **message, **participants,
+                     content=[{"type": "text", "text": "Begin "}])
+        assert child.details_truncated == (presentation == "truncated")
+        await update("child", "session_message_chunk", True, **message, content={"type": "text", "text": "working"})
+        await update("child", "session_message", False, **message, **participants)
+        await update("child", "session_message", False, **message,
+                     content=[{"type": "text", "text": "Begin working", "annotations": {"priority": 1}}])
+        await update("child", "session_message", False, **message, content=[{"type": "text", "text": None}])
+        await update("child", "session_message", False, **message, content=[{"type": "text", "text": "Begin working"}])
+        await update("child", "session_message_chunk", False, **message, content={"type": "text", "text": ""})
+        await update("child", "session_message", False, messageId="", content=[{"type": "text", "text": "Invalid"}])
+        await update("stranger", "session_message", False, **message, content=[{"type": "text", "text": "Unrelated"}])
+        await update("root", "subagent_update", True, sessionId="other-child", state={"state": "running"})
+        await update("other-child", "session_message", True, **message, content=[{"type": "text", "text": "Begin working"}])
+        resource = {"uri": "file:///activity-resource"}
+        for invalid in ({"type": "image", "data": "QQ=="}, {"type": "audio", "data": "QQ=="},
+                        {"type": "image", "mimeType": "image/png", "data": "not base64"},
+                        {"type": "resource", "resource": {"text": "QQ=="}},
+                        {"type": "resource_link", "uri": resource["uri"], "name": None},
+                        {"type": "resource_link", "uri": resource["uri"]}):
+            await update("other-child", "session_message", False, **message, content=[invalid])
+        for valid in ({"type": "image", "mimeType": "image/png", "data": "QQ=="},
+                      {"type": "audio", "mimeType": "audio/wav", "data": "QQ=="},
+                      {"type": "resource_link", "uri": resource["uri"], "name": ""}):
+            await update("other-child", "session_message", True, **message, content=[valid])
+            await update("other-child", "session_message", False, **message, content=[valid])
+        for field in ("text", "blob"):
+            body = [{"type": "resource", "resource": {**resource, field: "QQ=="}}]
+            await update("other-child", "session_message", True, **message, content=body)
+            await update("other-child", "session_message", False, **message, content=body)
+        await update("other-child", "session_message", False, **message, content=[])
+        await update("other-child", "session_message", True, **message, content=body)
+        driver._answer_sealed = True
+        await update("child", "session_message_chunk", False, **message, content={"type": "text", "text": "Late"})
+    finally:
+        await run.stop()
+
+
+async def test_acp_session_message_participants_leave_activity_capacity_for_siblings(monkeypatch):
+    from server.harness import _agy_acp_messages
+
+    monkeypatch.setattr(_agy_acp_messages, "_ACTIVITY_LIMIT", 2)
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+    ticks = []
+    run.bind_activity(ticks.append)
+
+    async def update(session, kind, **fields):
+        before = len(ticks)
+        await run.deliver_driver_output(lambda: driver._receive_update(run, {
+            "sessionId": session, "update": {"sessionUpdate": kind, **fields},
+        }))
+        return len(ticks) - before
+
+    try:
+        for session in ("left", "right"):
+            await update("root", "subagent_update", sessionId=session, state={"state": "running"})
+        for index in range(3):
+            assert await update("left", "session_message", messageId=f"metadata-{index}", senderSessionId="root") == 0
+        body = {"type": "text", "text": "Work in progress."}
+        for session in ("left", "right"):
+            assert await update(session, "session_message", messageId="work", content=[body]) == 1
+        assert not driver.activity_observation()["activity_coverage_limited"]
+        assert await update("left", "session_message", messageId="untallied", content=[body]) == 0
+        assert driver.activity_observation()["activity_coverage_limited"]
+        assert await update("right", "session_message_chunk", messageId="work", content=body) == 1
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("presentation", ["visible", "unshown", "staging_full"])
+async def test_acp_resume_retains_activity_when_details_cannot_be_staged(presentation, monkeypatch, tmp_path):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", int(presentation != "unshown"))
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._resuming_root, driver._standard_children = "root", True
+    driver._working_dir = str(tmp_path)
+    ticks = []
+    run.bind_activity(ticks.append)
+
+    async def update(session, kind, activity, /, **fields):
+        before = len(ticks)
+        await run.deliver_driver_output(lambda: driver._receive_update(run, {
+            "sessionId": session, "update": {"sessionUpdate": kind, **fields},
+        }))
+        assert len(ticks) - before == int(activity), (session, kind, fields)
+
+    def resumed(_result):
+        driver._session_id = driver._resuming_root
+        driver._resuming_root = None
+        driver._resumed = True
+
+    try:
+        async with driver._connection.request("session/resume", {"sessionId": "root"}, on_result=resumed) as (data, response):
+            await update("root", "subagent_update", False, sessionId="child", state={"state": "running"})
+            if presentation == "staging_full":
+                for _ in range(antigravity_acp.EVENT_BUFFER_COUNT // 4 + 1):
+                    await update("child", "agent_message_chunk", False, content={"type": "text", "text": "Optional."})
+            tool = {"toolCallId": "resume-tool"}
+            await update("child", "tool_call", False, **tool, kind="read", status="pending")
+            untyped = {"toolCallId": "untyped-resumed-tool"}
+            await update("child", "tool_call", False, **untyped, status="completed")
+            message = {"messageId": "resume-note"}
+            body = [{"type": "text", "text": "Before the response."}]
+            await update("child", "session_message", False, **message, content=body)
+            assert isinstance(data, bytes)
+            await run.deliver_driver_output(lambda: driver.receive_frame(run, {
+                "jsonrpc": "2.0", "id": json.loads(data)["id"], "result": {"sessionId": "root"},
+            }))
+            assert await response == {"sessionId": "root"} and not ticks
+        await update("child", "tool_call_update", True, **tool, status="in_progress")
+        await update("child", "tool_call_update", True, **tool, rawOutput="Read successfully")
+        await update("child", "tool_call_update", False, **tool, rawOutput="Read successfully")
+        await update("child", "tool_call_update", False, **untyped, kind="read", status="pending")
+        locations = [{"path": str(tmp_path / "resumed.py")}]
+        await update("child", "tool_call_update", False, **untyped, locations=locations)
+        await update("child", "tool_call_update", True, **untyped, kind="read", status="completed", locations=locations)
+        await update("child", "session_message", False, **message, content=body)
+        await update("child", "session_message_chunk", True, **message, content={"type": "text", "text": " After."})
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["matched-success", "matched-error"])
+async def test_acp_resume_applies_confirmed_child_cancel_to_only_its_original_pending_requests(monkeypatch, accepted):
+    from server.harness.driver_host import HostConnection
+
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    run._connection = HostConnection(run.run_lease_id)
+    driver._resuming_root, driver._standard_children = "root", True
+    written = []
+
+    async def write(frame, *, claim):
+        claim()
+        written.append(json.loads(frame))
+
+    monkeypatch.setattr(run, "_write_control_frame", write)
+
+    def state(value):
+        driver._receive_update(run, {"sessionId": "root", "update": {
+            "sessionUpdate": "subagent_update", "sessionId": "child", "state": value,
+        }})
+
+    def ask(identifier):
+        driver.receive_frame(run, {"jsonrpc": "2.0", "id": identifier, "method": "elicitation/create",
+                                   "params": {"sessionId": "child"}})
+
+    def resumed(_result):
+        driver._session_id = driver._resuming_root
+        driver._resuming_root = None
+        driver._resumed = True
+
+    try:
+        request = driver._connection.request("session/resume", {"sessionId": "root"},
+                                             on_result=resumed, on_error=driver._discard_resume)
+        async with request as (data, response):
+            assert isinstance(data, bytes)
+            state({"state": "running"})
+            ask(50)
+            await asyncio.gather(*tuple(run._question_replies))
+            async with run._write_lock:
+                ask(51)
+                state({"state": "idle", "stopReason": "cancelled"})
+                state({"state": "unknown"})
+                ask(52)
+                outcome = ({"result": {"sessionId": "root"}} if accepted
+                           else {"error": {"code": -32000, "message": "Resume refused"}})
+                driver.receive_frame(run, {"jsonrpc": "2.0", "id": json.loads(data)["id"], **outcome})
+                if accepted:
+                    assert await response == {"sessionId": "root"}
+                else:
+                    with pytest.raises(antigravity_acp.AcpRpcError, match="Resume refused"):
+                        await response
+                pending = tuple(run._question_replies)
+            await asyncio.gather(*pending)
+        assert len(written) == 3
+        assert {frame["id"]: frame.get("result", frame.get("error", {}).get("code")) for frame in written} == {
+            50: -32601, 51: {"action": "cancel"} if accepted else -32601, 52: -32601,
+        }
+    finally:
+        await run.stop()
+
+
+async def test_acp_parent_cancel_keeps_sibling_requests_beyond_the_display_budget(acp_installation, monkeypatch):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", 1)
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "parent-cancel", "fixture parent cancel scope")
+            before = await _events(socket, lambda event: event["type"] == "subagent" and event.get("task_id") == "parent-awaited")
+            run = managers[0].get_session(sid)._run.backend
+            assert run is not None
+            driver = run._driver
+            assert isinstance(driver, AntigravityDriver)
+            await driver.cancel_parent_work(run)
+            after = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert after[-1]["content"]["status"] == "interrupted"
+            assert any(event["type"] == "tool_use" and event.get("tool") == "sibling-response-observed" for event in after)
+        cards = [event for event in before + after if event["type"] == "subagent"]
+        assert {event["task_id"] for event in cards} == {"parent-awaited"}
+        assert cards[-1]["status"] == "cancelled"
+        wire = _wire(work)
+        disposition, = [index for index, frame in enumerate(wire) if frame.get("disposition_request") == 143]
+        close, = [index for index, frame in enumerate(wire) if frame.get("method") == "session/close"]
+        assert disposition < close
+
+
+@pytest.mark.parametrize("write_started", [False, True], ids=["before-write", "possibly-written"])
+async def test_acp_stop_preserves_one_original_response_and_its_write_evidence(acp_installation, monkeypatch, write_started):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    write_frame = HarnessRun._write_control_frame
+    entered_drain = asyncio.Event()
+
+    async def block_original_drain(run, data, **kwargs):
+        if json.loads(data).get("id") != 144:
+            await write_frame(run, data, **kwargs)
+            return
+        assert run._process is not None and run._process.stdin is not None
+
+        async def blocked():
+            entered_drain.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(run._process.stdin, "drain", blocked)
+            await write_frame(run, data, **kwargs)
+
+    if write_started:
+        monkeypatch.setattr(HarnessRun, "_write_control_frame", block_original_drain)
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "response-boundary", "fixture response write boundary")
+            prefix = await _events(socket, lambda event: event["type"] == "subagent" and event.get("task_id") == "pending-form")
+            run = managers[0].get_session(sid)._run.backend
+            assert run is not None
+            marker = work / "release-native-response"
+            async with asyncio.timeout(5):
+                if write_started:
+                    marker.touch()
+                    await entered_drain.wait()
+                    await _stop(socket, sid, prefix)
+                else:
+                    async with run._write_lock:
+                        marker.touch()
+                        while 144 not in run._native_requests:
+                            await asyncio.sleep(0.001)
+                        await _stop(socket, sid, prefix)
+                        while run.admission_closed_at is None:
+                            await asyncio.sleep(0.001)
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert frames[-1]["content"]["status"] == "interrupted"
+        reply, = [frame for frame in _wire(work) if frame.get("disposition_request") == 144]
+        if write_started:
+            assert reply["disposition_error"]["code"] == -32601
+        else:
+            assert reply["disposition"] == {"action": "cancel"}
+        saved = (await client.get(f"/api/sessions/{sid}")).json()["messages"]
+        facts = [fact for row in saved if row["type"] == "result"
+                 for fact in row["tool_input"]["native_response_evidence"]["current"]]
+        fact, = [fact for fact in facts if fact["rpc_id"] == 144]
+        assert (fact["session_id"], fact["local_choice"], fact["protocol_action"], fact["delivery"]) == (
+            "pending-form", "unsupported", "error" if write_started else "cancel",
+            "may_have_written" if write_started else "drained",
+        )
+
+
+async def test_acp_daemon_recipe_keeps_observing_after_the_root_response(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(AntigravityDriver, "prompt_finishes_execution", False)
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "daemon", "fixture daemon prompt response")
+            prefix = await _events(socket, lambda event: event.get("tool") == "daemon-root-ready")
+            (work / "release-daemon-child").touch()
+            later = await _events(socket, lambda event: event.get("task_id") == "daemon-child")
+            assert not any(event.get("terminal") for event in later)
+            assert not any(frame.get("method") == "session/close" for frame in _wire(work))
+            await _stop(socket, sid, prefix)
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert frames[-1]["content"]["status"] == "interrupted"
+
+
+async def test_acp_child_control_overflow_retires_with_the_saved_prefix(acp_installation, monkeypatch):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(_agy_acp_children, "_CHILD_CONTROL_LIMIT", 2)
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "child-overflow", "fixture standard child control limit")
+        terminal = frames[-1]["content"]
+        assert terminal["status"] == "failed"
+        assert terminal["recording_issues"]["native_control_overflow"] == 1
+        cards = {event["task_id"]: event for event in frames if event["type"] == "subagent"}
+        assert cards.keys() == {"within-first", "within-second"}
+        assert all(event["runtime_metadata"]["record"]["observation"]["observation_status"] == "closed" and
+                   event["status"] == "unknown" for event in cards.values())
+        assert not group_exists(_wire(work)[0]["pid"])
+
+
+async def test_acp_optional_detail_budget_keeps_control_available_while_recording_waits(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    append = db.append_message
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_first_detail(**message):
+        if isinstance(message.get("content"), str) and message["content"].startswith("Optional child frame"):
+            entered.set()
+            await release.wait()
+        return await append(**message)
+
+    monkeypatch.setattr(db, "append_message", hold_first_detail)
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "detail-flood", "fixture optional child detail flood")
+            opening = await _events(socket, lambda event: event.get("task_id") == "detail-flood")
+            try:
+                (work / "release-detail-flood").touch()
+                async with asyncio.timeout(6):
+                    await entered.wait()
+                    while not any(frame.get("disposition_request") == 145 for frame in _wire(work)):
+                        await asyncio.sleep(0.005)
+            finally:
+                release.set()
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert frames[-1]["content"]["status"] == "success"
+        response = await client.get(f"/api/sessions/{sid}/native-details/{opening[-1]['seq']}", params={"limit": 100})
+        assert response.status_code == 200, response.text
+        details = response.json()
+        assert 0 < len(details["messages"]) < 100 and not details["has_more"]
+        observation = details["child"]["runtime_metadata"]["record"]["observation"]
+        assert observation["truncated"] and observation["coverage"] == "partial"
+
+
+async def test_acp_optional_child_tool_flood_preserves_root_tool_and_child_permission(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "tool-flood", "fixture optional child tool flood")
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(frame.get("output") == "Root tool after the flood" for frame in frames)
+        card = next(frame for frame in frames if frame.get("task_id") == "tool-flood")
+        response = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+        assert response.status_code == 200, response.text
+        assert response.json()["child"]["runtime_metadata"]["record"]["observation"]["truncated"]
+        receipt, = [row for row in _wire(work) if row.get("disposition_request") == 148]
+        assert receipt["disposition"] == {"outcome": {"outcome": "cancelled"}}
+
+
+async def test_acp_private_close_cancels_form_before_verifying_installation(acp_installation, monkeypatch):
+    from server.harness._agy_acp_children import AcpChildren
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    historical_binding = []
+    announce = AcpChildren.announce
+
+    def observe_binding(registry, *args, **kwargs):
+        child = announce(registry, *args, **kwargs)
+        if kwargs.get("historical") and child is not None and child.session_id == "install-child":
+            historical_binding.append((child.state, child.stop_reason, child.can_cancel))
+        return child
+
+    monkeypatch.setattr(AcpChildren, "announce", observe_binding)
+    async with boot() as (client, address):
+        parent = await _conversation(client, work, agent_id)
+        assert (await _turn(address, parent, "opening", "Old input"))[-1]["content"]["status"] == "success"
+        child = await _rewind_at_latest_user(client, db, parent)
+        frames = await _turn(address, child, "replacement", "fixture private close requests")
+        wire = _wire(work)
+        reply_index, = [i for i, row in enumerate(wire) if row.get("disposition_request") == 147]
+        assert wire[reply_index]["disposition"] == {"action": "cancel"}
+        assert reply_index < next(i for i, row in enumerate(wire) if row.get("method") == "session/load")
+        assert frames[-1]["content"]["status"] == "success"
+        outcome = await db.get_committed_terminal(child, frames[-1]["request_id"])
+        assert outcome is not None and outcome["status"] == "success"
+        assert historical_binding == [(None, None, False)]
+        card = next(frame for frame in frames if frame.get("task_id") == "install-child")
+        response = await client.get(f"/api/sessions/{child}/native-details/{card['seq']}")
+        assert response.status_code == 200, response.text
+        observation = response.json()["child"]["runtime_metadata"]["record"]["observation"]
+        assert (observation["status"], observation["observation_status"], observation["stop_reason"]) == (
+            "completed", "closed", "end_turn",
+        )
+        row, = await db.load_sessions(session_id=child)
+        assert not row["fork_needs_replay"]
+
+
+async def test_acp_private_load_publishes_changed_labels_after_original_close(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    (work / "current-label-after-load").touch()
+    async with boot() as (client, address):
+        parent = await _conversation(client, work, agent_id)
+        assert (await _turn(address, parent, "opening", "Old input"))[-1]["content"]["status"] == "success"
+        child = await _rewind_at_latest_user(client, db, parent)
+        frames = await _turn(address, child, "replacement", "fixture private close requests")
+        assert frames[-1]["content"]["status"] == "success"
+        cards = [event for event in frames if event.get("task_id") == "install-child"]
+        original = cards[0]
+        close, = [event for event in cards if event["runtime_metadata"]["record"]["observation"].get("close_reason")
+                  == "native_session_closed"]
+        current, = [event for event in cards if event["name"] == "Current"]
+        assert original["card_id"] == close["card_id"] == current["card_id"]
+        assert original["seq"] < close["seq"] < current["seq"] and original["name"] == "Original"
+        response = await client.get(f"/api/sessions/{child}/native-details/{original['seq']}")
+        assert response.status_code == 200, response.text
+        detail = response.json()["child"]
+        assert (detail["name"], detail["description"], detail["status"]) == ("Current", "", "completed")
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_acp_private_close_charges_child_tails_before_load(acp_installation, monkeypatch, limited):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    if limited:
+        monkeypatch.setattr(_agy_acp_children, "_DETAIL_COUNT", 1)
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        parent = await _conversation(client, work, agent_id)
+        assert (await _turn(address, parent, "opening", "Old input"))[-1]["content"]["status"] == "success"
+        child = await _rewind_at_latest_user(client, db, parent)
+        (work / "private-close-child-tail").touch()
+        frames = await _turn(address, child, "replacement", "fixture private close requests")
+        assert frames[-1]["content"]["status"] == "success"
+        original = next(frame for frame in frames if frame.get("task_id") == "install-child")
+        close, = [event for event in frames if event.get("card_id") == original["card_id"] and
+                  event["runtime_metadata"]["record"]["observation"].get("close_reason") == "native_session_closed"]
+        response = await client.get(f"/api/sessions/{child}/native-details/{original['seq']}")
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        assert detail["child"]["runtime_metadata"]["record"]["observation"]["truncated"] is limited
+        expected = ["Old child body auth"] if limited else ["Old child body auth", "Old child message auth"]
+        assert [row["content"] for row in detail["messages"]] == expected
+        assert all(original["seq"] < row["seq"] < close["seq"] for row in detail["messages"])
+
+
+async def test_acp_work_state_pressure_preserves_the_original_close_after_rebind():
+    from server.harness._agy_acp_children import AcpChild
+    from server.runtime_records import NativeWorkRef
+
+    run = get_harness(BACKEND).create_run()
+    child = AcpChild("child", "root", NativeWorkRef(card_id="card"), state="idle", stop_reason="end_turn")
+    anchor = child.observe("root", "group", anchor=True)
+    before_load = child.observe("root", "group", close_reason="native_session_closed")
+    try:
+        for event in (anchor, before_load):
+            await run.emit_event(event)
+        for index in range(150):
+            child.state, child.stop_reason = ("running", None) if index % 2 == 0 else ("idle", "end_turn")
+            await run.emit_event(child.observe("root", "group"))
+        await run.stop()
+        events = [event async for event in run.stream()]
+        assert run.collection_error is None
+        assert events[:2] == [anchor, before_load]
+        assert events[-1].work_observation.status == "completed"
+    finally:
+        await run.stop()
+
+
+async def test_acp_child_presentation_uses_the_serialized_original_scope(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    (work / "root-session-length").write_text("1025")
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "long-root", "fixture standard child tools")
+        assert frames[-1]["content"]["status"] == "success"
+        gaps = [frame for frame in frames if frame.get("code") == "native_observation_truncated"]
+        cards = [frame for frame in frames if frame["type"] == "subagent"]
+        assert {frame["task_id"] for frame in cards} == {"first-child", "second-child"}
+        assert not gaps
+        assert any(frame.get("output") == "root result" for frame in frames)
+
+
+def test_acp_oversized_child_scope_reports_coverage_and_retains_control_association():
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    root = "L" * 60_000
+    driver._session_id, driver._resumed, driver._standard_children = root, True, True
+    for index in range(2):
+        session = f"oversized-{index}"
+        output = driver._receive_update(run, {"sessionId": root, "update": {
+            "sessionUpdate": "subagent_update", "sessionId": session, "state": {"state": "running"},
+        }})
+        assert [event.error_code for event in output.events] == (["native_observation_truncated"] if index == 0 else [])
+        child = driver._children.get(session)
+        assert child is not None and child.work is None and child.state == "running"
+
+
+def test_acp_opaque_state_cannot_exhaust_an_already_reserved_card():
+    from server.harness._agy_acp_children import AcpChildren
+    from server.harness.events import WORK_STATE_EVENT_BYTES, event_payload_size
+
+    root = "L" * 40_000
+    registry = AcpChildren()
+    child = registry.announce(root, root, {"sessionId": "child"}, str, original_directory=None)
+    assert child is not None and child.work is not None
+    source = child.source(root, "group")
+    opening, = registry.present(child, source)
+    child.state, child.stop_reason = "🎋" * 1024, "🎈" * 1024
+    opaque = child.observe(root, "group")
+    assert opaque.work_observation.truncated and opaque.observation_work == opening.observation_work
+    assert event_payload_size(opaque) <= WORK_STATE_EVENT_BYTES
+    child.state, child.stop_reason = "idle", "end_turn"
+    completed = child.observe(root, "group")
+    assert completed.work_observation.status == "completed" and completed.work_observation.stop_reason == "end_turn"
+    assert event_payload_size(completed) <= WORK_STATE_EVENT_BYTES
+
+
+@pytest.mark.parametrize("pressure", ["none", "state", "labels"])
+def test_acp_checks_required_state_before_changing_child_labels(monkeypatch, pressure):
+    from server.harness import _agy_acp_children
+
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    root = "L" * 40_000
+    driver._session_id, driver._resumed, driver._standard_children = root, True, True
+
+    def announce(title, state):
+        return driver._receive_update(run, {"sessionId": root, "update": {
+            "sessionUpdate": "subagent_update", "sessionId": "child", "title": title, "state": state,
+        }}).events
+
+    original, = announce("Original", {"state": "running"})
+    if pressure == "labels":
+        monkeypatch.setattr(_agy_acp_children, "_DETAIL_COUNT", 0)
+    state = {"state": "🎋" * 1024, "stopReason": "🎈" * 1024} if pressure == "state" else {
+        "state": "idle", "stopReason": "end_turn",
+    }
+    events = announce("New title", state)
+    assert all(event.observation_work == original.observation_work for event in events)
+    assert events[-1].work_observation.truncated == (pressure != "none")
+    assert [event.subagent.name for event in events if event.subagent.name] == (
+        ["New title"] if pressure == "none" else []
+    )
+
+
+@pytest.mark.parametrize("root_length, present", [(48166, True), (48194, True), (48195, False)])
+def test_acp_child_scope_measures_required_event_shapes_near_limit(root_length, present):
+    from server.harness._agy_acp_children import AcpChildren
+    from server.harness._agy_acp_codec import new_rpc_id
+    from server.harness.events import WORK_STATE_EVENT_BYTES, event_payload_size
+
+    root = "L" * root_length
+    registry = AcpChildren()
+    child = registry.announce(root, root, {"sessionId": "child"}, str, original_directory=None)
+    assert child is not None and (child.work is not None) == present
+    if present:
+        group = new_rpc_id()
+        child.title = "Long label. " * 80
+        anchor, label = registry.present(child, child.source(root, group))
+        assert label.observation_budget == "work_detail" and label.subagent.name == child.title
+        assert not child.details_truncated
+        child.state, child.stop_reason = "requires_action", "max_turn_requests"
+        state = child.observe(root, group)
+        close = child.observe(root, group, close_reason="native_session_closed")
+        assert max(map(event_payload_size, (anchor, state, close))) == WORK_STATE_EVENT_BYTES - 2 * (48194 - root_length)
+
+
+async def test_acp_load_history_never_arms_child_cancel_but_addresses_new_requests(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(AntigravityDriver, "child_cancel_enabled", True)
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address):
+        parent = await _conversation(client, work, agent_id)
+        assert (await _turn(address, parent, "opening", "Old input"))[-1]["content"]["status"] == "success"
+        child = await _rewind_at_latest_user(client, db, parent)
+        (work / "load-child-history").touch()
+        async with connect(address) as socket:
+            await _send(socket, child, "with-history", "New input")
+            try:
+                async with asyncio.timeout(5):
+                    while (receipt := next((frame for frame in _wire(work) if frame.get("disposition_request") == 146), None)) is None:
+                        await asyncio.sleep(.01)
+                assert receipt["disposition"] == {"outcome": {"outcome": "cancelled"}}
+                run = managers[0].get_session(child)._run.backend
+                assert run is not None
+                driver = run._driver
+                assert isinstance(driver, AntigravityDriver)
+                assert driver.child_cancel_target("historical-child") is None
+            finally:
+                (work / "release-load-history").touch()
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert frames[-1]["content"]["status"] == "success"
+        assert all(event.get("task_id") != "historical-child" for event in frames)
+        assert all("Historical helper output" not in str(row["content"]) for row in await db.load_messages(child))
+        assert not any(frame.get("session") == "historical-child" and frame.get("method") for frame in _wire(work))
+
+
+async def test_acp_resume_observations_keep_the_first_scope_across_prompt(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        (work / "announce-resume-children").touch()
+        (work / "resume-observation-boundaries").touch()
+        frames = await _turn(address, sid, "resume-boundaries", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "success"
+        card = next(frame for frame in frames if frame.get("task_id") == "resume-leaf")
+        details = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+        assert details.status_code == 200, details.text
+        rows = details.json()["messages"]
+        calls = [row for row in rows if row.get("tool_name") == "Recovering tool"]
+        assert {row["type"] for row in calls} == {"tool_use", "tool_patch", "tool_result"}
+        messages = [row for row in rows if (row.get("tool_input") or {}).get("acp_session_message", {}).get("message_id") == "resume-note"]
+        assert [row["content"] for row in messages] == ["Communication before prompt.", " After prompt."]
+        assert all(row["runtime_metadata"]["record"]["source"].get("input_group_id") is None for row in [*calls, *messages])
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
+            assert verify_main(reader) == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_acp_load_anchors_a_new_current_child_detail(acp_installation, monkeypatch, pending):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        parent = await _conversation(client, work, agent_id)
+        assert (await _turn(address, parent, "opening", "Old input"))[-1]["content"]["status"] == "success"
+        child = await _rewind_at_latest_user(client, db, parent)
+        (work / "new-child-after-load").touch()
+        if pending:
+            (work / "pending-child-after-load").touch()
+        assert (await _turn(address, child, "replacement", "fixture private close requests"))[-1]["content"]["status"] == "success"
+        rows = await db.load_messages(child)
+        cards = {row["tool_input"]["task_id"]: row for row in rows if row["type"] == "native_subagent"}
+        assert cards["loaded-parent"]["seq"] < cards["loaded-leaf"]["seq"]
+        response = await client.get(f"/api/sessions/{child}/native-details/{cards['loaded-leaf']['seq']}")
+        assert response.status_code == 200, response.text
+        assert [row["content"] for row in response.json()["messages"]] == ["auth" if pending else "Current output after load."]
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
+            assert verify_main(reader) == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("opening_fits", [False, True], ids=["dropped-opening", "staged-opening"])
+async def test_acp_resume_reserves_root_records_and_saves_root_communication_gap(acp_installation, monkeypatch, opening_fits):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        (work / "announce-resume-children").touch()
+        (work / "resume-detail-flood").touch()
+        if opening_fits:
+            (work / "resume-small-tool-opening").touch()
+        frames = await _turn(address, sid, "resume-flood", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(frame.get("output") == "Recovered root tool" for frame in frames)
+        rows = await db.load_messages(sid)
+        snapshots = [row for row in rows if row.get("tool_name") == "Recovered complete snapshot"]
+        assert [row["type"] for row in snapshots] == ["tool_patch", "tool_result"]
+        assert snapshots[1]["content"] == "Small final result"
+        assert (await db.read_session_result(sid, frames[-1]["request_id"])).reply_text() == (
+            "Resume response begins. Resumed root output"
+        )
+        assert all(row["runtime_metadata"]["record"]["source"].get("input_group_id") is None for row in snapshots)
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
+            assert verify_main(reader) == CURRENT_VERSION
+        root_receipts = [row["content"] for row in rows if str(row["content"]).startswith("Root communication ")]
+        assert root_receipts == [f"Root communication {index}." for index in range(64)]
+        gaps = [row["content"] for row in rows if "root communications were not collected" in str(row["content"])]
+        assert len(gaps) == 1
+        card = next(frame for frame in frames if frame.get("task_id") == "resume-leaf")
+        details = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+        assert details.status_code == 200, details.text
+        assert details.json()["child"]["runtime_metadata"]["record"]["observation"]["truncated"]
+
+
+@pytest.mark.parametrize("staging", ["continuous", "missing-chunks", "gap-index-full"])
+async def test_acp_resume_message_gaps_keep_untrusted_suffixes_out_of_history(acp_installation, monkeypatch, staging):
+    from server.harness import _agy_acp_messages
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    if staging == "gap-index-full":
+        monkeypatch.setattr(_agy_acp_messages, "_ACTIVITY_LIMIT", 1)
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        (work / "announce-resume-children").touch()
+        (work / "resume-message-redaction").touch()
+        if staging != "continuous":
+            (work / "resume-message-gap").touch()
+        frames = await _turn(address, sid, "resume-message", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "success"
+        rows = await db.load_messages(sid)
+        messages = {}
+        for row in rows:
+            if patch := (row.get("tool_input") or {}).get("acp_session_message"):
+                messages.setdefault(patch["message_id"], []).append(row["content"])
+        assert "synthetic-resume-token-74z" not in json.dumps([frames, rows])
+        expected_unrelated = ["Unrelated prefix. "]
+        if staging != "gap-index-full":
+            expected_unrelated.append("Unrelated suffix.")
+        assert messages["resume-unaffected"] == expected_unrelated
+        assert "Continued after replacement." in messages["resume-missing"]
+        assert "Continued after replacement." in messages["resume-prefix"]
+        if staging != "continuous":
+            assert messages["resume-missing"] == ["Replacement.", "Continued after replacement."]
+            assert messages["resume-prefix"] == ["Saved prefix. [redacted]", "Replacement.", "Continued after replacement."]
+            assert sum("root observations during resume were not collected" in str(row["content"]) for row in rows) == 1
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
+            assert verify_main(reader) == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("dropped_kind", [None, "answer", "thought"], ids=["continuous", "missing-answer", "missing-thought"])
+async def test_acp_resume_root_redaction_preserves_context_across_a_staging_gap(acp_installation, monkeypatch, dropped_kind):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        (work / "announce-resume-children").touch()
+        (work / "resume-root-redaction").touch()
+        if dropped_kind is not None:
+            (work / "resume-root-gap").touch()
+        if dropped_kind == "thought":
+            (work / "resume-root-thought").touch()
+        frames = await _turn(address, sid, "resume-root-gap", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "success"
+        rows = await db.load_messages(sid)
+        evidence = json.dumps([frames, rows])
+        assert "synthetic-root-resume-" not in evidence and "secret-37z" not in evidence
+        assert "Old root prefix. [redacted]" in evidence
+        assert (await db.read_session_result(sid, frames[-1]["request_id"])).reply_text().strip() == "Resumed root output"
+        assert sum("root observations during resume were not collected" in str(row["content"]) for row in rows) == int(dropped_kind is not None)
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
+            assert verify_main(reader) == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("phase", ["before", "after"], ids=["before-ack", "after-ack"])
+async def test_acp_resume_exhausted_root_matcher_fails_before_writing_new_input(acp_installation, monkeypatch, phase):
+    original = antigravity_acp.AcpOutputRedactor
+
+    def bounded_redactor(secrets, **limits):
+        return original(secrets, **{"max_bytes": 2048, **limits})
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        monkeypatch.setattr(antigravity_acp, "AcpOutputRedactor", bounded_redactor)
+        for fixture in ("announce-resume-children", "resume-root-redaction", "resume-root-gap", "resume-overrides"):
+            (work / fixture).touch()
+        (work / "resume-root-redaction-exhaustion").write_text(phase)
+        prompt = "fixture resumed child"
+        frames = await _turn(address, sid, "resume-root-exhaustion", prompt)
+        assert frames[-1]["content"]["status"] == "failed"
+        rows = await db.load_messages(sid)
+        evidence = json.dumps([frames, rows])
+        assert "native_output_overflow" in evidence
+        assert "synthetic-root-resume-" not in evidence
+        assert all(event.get("prompt") != prompt for event in _wire(work))
+
+
+@pytest.mark.parametrize("phase", ["before", "after"], ids=["before-ack", "after-ack"])
+async def test_acp_resume_scans_large_omitted_root_frames_at_both_sides_of_ack(acp_installation, monkeypatch, phase):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        (work / "announce-resume-children").touch()
+        (work / "resume-overrides").touch()
+        (work / "resume-root-scan").write_text(phase)
+        frames = await _turn(address, sid, "resume-root-scan", "fixture resumed child")
+        assert frames[-1]["content"]["status"] == "success", frames[-1]
+        assert "Obsolete output." not in json.dumps([frames, await db.load_messages(sid)])
+        assert (await db.read_session_result(sid, frames[-1]["request_id"])).reply_text().strip() == "Resumed root output"
+
+
+@pytest.mark.parametrize("scenario", ["empty", "missing", "projection"])
+async def test_acp_resume_gap_stops_only_affected_child_details(acp_installation, monkeypatch, scenario):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    if scenario == "projection":
+        # The frame fits staging and the matcher. Its expanded observation
+        # batch exceeds the shared detail allowance without using it up.
+        monkeypatch.setattr(_agy_acp_children, "_DETAIL_BYTES", 16 * 1024)
+    missing = scenario != "empty"
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "opening", "Opening"))[-1]["content"]["status"] == "success"
+        (work / "announce-resume-children").touch()
+        (work / "resume-sibling-gap").write_text(scenario)
+        async with connect(address) as socket:
+            await _send(socket, sid, "resume-sibling-gap", "fixture resumed child")
+            try:
+                frames = await _events(socket, lambda event: event["type"] == "assistant_delta"
+                                       and "Resume coverage ready." in event["content"])
+                for side in ("left", "right"):
+                    cards = [frame for frame in frames if frame.get("task_id") == f"resume-gap-{side}"]
+                    anchor = cards[0]
+                    detail = await client.get(f"/api/sessions/{sid}/native-details/{anchor['seq']}")
+                    assert detail.status_code == 200, detail.text
+                    child = detail.json()["child"]
+                    observation = child["runtime_metadata"]["record"]["observation"]
+                    truncated = missing and side == "left"
+                    assert (observation["observation_status"], observation["status"], observation["truncated"]) == (
+                        "open", "running", truncated,
+                    )
+                    assert cards[-1]["runtime_metadata"]["record"]["observation"]["truncated"] == truncated
+                    if truncated:
+                        assert [card["card_id"] for card in cards
+                                if card["runtime_metadata"]["record"]["observation"]["truncated"]] == [anchor["card_id"]]
+                        assert cards[-1]["runtime_metadata"]["record"]["observation"].get("presentation") is None
+                    assert child["name"] == ("resume-gap-left" if truncated else f"{side.title()} renamed")
+            finally:
+                (work / "release-resume-coverage").touch()
+            frames.extend(await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))
+        assert frames[-1]["content"]["status"] == "success"
+        left = ["Left before. "] if missing else ["Left before. ", "Left replacement."]
+        for side, expected in (("left", left), ("right", ["Right before. ", "Right after."])):
+            card = next(frame for frame in frames if frame.get("task_id") == f"resume-gap-{side}")
+            detail = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+            assert detail.status_code == 200, detail.text
+            observation = detail.json()["child"]["runtime_metadata"]["record"]["observation"]
+            assert observation["truncated"] == (missing and side == "left")
+            assert observation["status"] == "completed"
+            assert [row["content"] for row in detail.json()["messages"]] == expected
+
+
+async def test_acp_clean_close_masks_pending_text_only_for_truncated_children():
+    from server.runtime_records import AcpRecordSource
+
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+
+    def update(session, kind, /, **fields):
+        return driver._receive_update(run, {"sessionId": session, "update": {"sessionUpdate": kind, **fields}})
+
+    for child_id in ("left", "right"):
+        update("root", "subagent_update", sessionId=child_id, state={"state": "running"})
+        update(child_id, "agent_thought_chunk", content={"type": "text", "text": "Thinking about auth"})
+        update(child_id, "session_message", messageId="note", content=[{"type": "text", "text": "Message about auth"}])
+    left = driver._children.get("left")
+    assert left is not None
+    left.record_detail_loss()
+    driver._answer_sealed = driver._retirement_close_confirmed = True
+    driver._status = "completed"
+    tail = driver.connection_eof(run, clean=True).events
+    for child_id, ending in (("left", "[redacted]"), ("right", "auth")):
+        contents = [event.content for event in tail
+                    if event.type in {"thinking", "text"} and isinstance(event.observation_source, AcpRecordSource)
+                    and event.observation_source.session_id == child_id]
+        assert contents == [f"Thinking about {ending}", f"Message about {ending}"]
+
+
+async def test_acp_clean_close_charges_each_message_before_finishing_the_next(monkeypatch):
+    from server.harness import _agy_acp_children
+    from server.runtime_records import AcpRecordSource
+
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+
+    def update(session, kind, /, **fields):
+        return driver._receive_update(run, {"sessionId": session, "update": {"sessionUpdate": kind, **fields}})
+
+    for child_id in ("left", "right"):
+        update("root", "subagent_update", sessionId=child_id, state={"state": "running"})
+    assert not update("left", "session_message", messageId="large", senderSessionId="s" * 1024,
+                      recipientSessionId="r" * 1024, content=[{"type": "text", "text": "Omitted auth"}]).events
+    for child_id in ("left", "right"):
+        assert not update(child_id, "session_message", messageId="note",
+                          content=[{"type": "text", "text": f"{child_id} about auth"}]).events
+    monkeypatch.setattr(_agy_acp_children, "_DETAIL_BYTES", 3000)
+    driver._answer_sealed = driver._retirement_close_confirmed = True
+    driver._status = "completed"
+    tail = driver.connection_eof(run, clean=True).events
+    text = {event.observation_source.session_id: event.content for event in tail
+            if event.type == "text" and isinstance(event.observation_source, AcpRecordSource)}
+    assert text == {"left": "left about [redacted]", "right": "right about auth"}
+    closed = {event.subagent.task_id: event.work_observation.truncated
+              for event in driver.retirement_events("native_session_closed")
+              if event.subagent and event.work_observation}
+    assert closed == {"left": True, "right": False}
+
+
+@pytest.mark.parametrize("replacement_fits", [True, False])
+@pytest.mark.parametrize("rejected_at_eof", [True, False])
+async def test_acp_message_tail_keeps_only_the_admitted_prefix_of_each_message(monkeypatch, replacement_fits, rejected_at_eof):
+    from server.harness import _agy_acp_children
+
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+    driver._receive_update(run, {"sessionId": "root", "update": {
+        "sessionUpdate": "subagent_update", "sessionId": "child", "state": {"state": "running"},
+    }})
+
+    def message(kind, identifier, text, **fields):
+        block = {"type": "text", "text": text}
+        return driver._receive_update(run, {"sessionId": "child", "update": {
+            "sessionUpdate": kind, "messageId": identifier,
+            "content": [block] if kind == "session_message" else block, **fields,
+        }}).events
+
+    saved, = message("session_message", "note", "Original body.")
+    assert saved.content == "Original body."
+    assert not message("session_message", "note", "Replacement auth", senderSessionId="s" * 1024, recipientSessionId="r" * 1024)
+    assert not message("session_message_chunk", "note", "oriza")
+    assert not message("session_message", "independent", "Independent auth")
+    allowance = 10000 if replacement_fits else 2800
+    monkeypatch.setattr(_agy_acp_children, "_DETAIL_BYTES", driver._children._detail_bytes + allowance)
+    live = [] if rejected_at_eof else message("session_message_chunk", "note", "tion and end auth")
+    driver._answer_sealed = driver._retirement_close_confirmed = True
+    driver._status = "completed"
+    events = [*live, *driver.connection_eof(run, clean=True).events]
+    patches = [(event.tool_input["acp_session_message"]["message_id"], event.content)
+               for event in events if event.type == "text"]
+    if replacement_fits:
+        expected = [("note", "Replacement auth"), ("note", "oriza")]
+        if not rejected_at_eof:
+            expected += [("note", "tion and end "), ("note", "auth")]
+        assert patches == [*expected, ("independent", "Independent auth")]
+    else:
+        assert patches == [("independent", "Independent [redacted]")]
+
+
+async def test_acp_clip_reports_original_child_coverage_without_stopping_details(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        anchors = {}
+        async with connect(address) as socket:
+            await _send(socket, sid, "clipped-child", "fixture clipped child body")
+            try:
+                frames = await _events(socket, lambda event: event["type"] == "assistant_delta"
+                                       and "Child coverage ready." in event["content"])
+                for child_id, expected in (
+                    ("clipped", ["C" * (64 * 1024) + "…", "Later child output."]),
+                    ("intact", ["Sibling output."]),
+                ):
+                    card = next(frame for frame in frames if frame.get("task_id") == child_id)
+                    anchors[child_id] = card["seq"]
+                    response = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+                    assert response.status_code == 200, response.text
+                    detail = response.json()
+                    observation = detail["child"]["runtime_metadata"]["record"]["observation"]
+                    assert observation["observation_status"] == "open"
+                    assert observation["truncated"] is (child_id == "clipped")
+                    assert [row["content"] for row in detail["messages"]] == expected
+            finally:
+                (work / "release-child-coverage").touch()
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert frames[-1]["content"]["status"] == "success"
+        for child_id, seq in anchors.items():
+            response = await client.get(f"/api/sessions/{sid}/native-details/{seq}")
+            assert response.status_code == 200, response.text
+            detail = response.json()
+            observation = detail["child"]["runtime_metadata"]["record"]["observation"]
+            assert observation["observation_status"] == "closed"
+            assert observation["truncated"] is (child_id == "clipped")
+            assert detail["messages"][-1]["content"] == ("Later child output." if child_id == "clipped" else "Sibling output.")
+
+
+async def test_acp_child_cancel_rechecks_revoked_capability_under_the_write_lock(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(AntigravityDriver, "child_cancel_enabled", True)
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    (work / "revoke-child-cancel").touch()
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "revoking-cancel", "fixture optional child cancel")
+            prefix = await _events(socket, lambda event: event.get("task_id") == "cancellable")
+            run = managers[0].get_session(sid)._run.backend
+            assert run is not None
+            driver = run._driver
+            assert isinstance(driver, AntigravityDriver)
+            target = driver.child_cancel_target("cancellable")
+            assert target is not None
+            async with run._write_lock:
+                queued = asyncio.Task(driver.cancel_child(run, target), loop=asyncio.get_running_loop(), eager_start=True)
+                assert not queued.done()
+                (work / "release-child-cancel-revocation").touch()
+                await _events(socket, lambda event: event.get("tool") == "revocation-observed")
+            with pytest.raises(antigravity_acp.AcpProtocolError, match="target changed"):
+                await queued
+            await _stop(socket, sid, prefix)
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert frames[-1]["content"]["status"] == "interrupted"
+        assert not any(frame.get("session") == "cancellable" and frame.get("method") for frame in _wire(work))

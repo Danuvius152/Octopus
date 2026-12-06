@@ -808,7 +808,7 @@ async def test_a_later_steer_does_not_take_projection_from_an_independent_queued
     runtime, apps, builder = creation
     manager, database, _, mode, _, _ = runtime
     mode[0] = "steer_wait"
-    projected = asyncio.Event()
+    queued_started, projected = asyncio.Event(), asyncio.Event()
     queued_id = None
 
     async def complete(sid, completion):
@@ -819,6 +819,14 @@ async def test_a_later_steer_does_not_take_projection_from_an_independent_queued
     manager.on_request_complete(apps.BROADCAST_KEY, complete)
     row = await apps.create_application(name="Queued then steered", description="Preserve independent build ownership", agent_id=builder["id"])
     session = manager.get_session(row["session_id"])
+
+    async def observe(event):
+        source = event.get("runtime_metadata") or {}
+        if (event.get("session_id") == session.id and event.get("type") == "tool_use"
+                and queued_id is not None and source.get("request_id") == queued_id):
+            queued_started.set()
+
+    manager.on_broadcast("queued-build-started", observe)
     try:
         await until(lambda: any(event.get("session_id") == session.id and event.get("type") == "tool_use" for event in runtime.events))
         Path(row["app_dir"], "index.html").write_text("<p>Built</p>")
@@ -833,13 +841,16 @@ async def test_a_later_steer_does_not_take_projection_from_an_independent_queued
 
         await wait_until(accepted)
         (tmp_path / "native-finish").touch()
-        await until(lambda: manager.dispatch_snapshot(session.id)["active_request_id"] == queued_id
-                    and session._run.backend is not None and session._run.backend.active_turn is not None)
+        # Let the queued request finish preparation and start its own native
+        # turn before releasing the controlled peer a second time.
+        await asyncio.wait_for(queued_started.wait(), 10)
+        assert manager.dispatch_snapshot(session.id)["active_request_id"] == queued_id
         (tmp_path / "native-finish").touch()
         assert (await asyncio.wait_for(queued.wait(), 4)).recording_state == "committed"
         await asyncio.wait_for(projected.wait(), 2)
         assert (await apps.get_application(row["id"]))["status"] == "ready"
     finally:
+        manager.remove_broadcast("queued-build-started")
         await manager.interrupt(session.id)
 
 

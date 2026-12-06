@@ -1367,26 +1367,12 @@ def serve(*, offline_ui=False):
                         14000 if scenario == "near bound" else 24000)
                 elif scenario == "sensitive":
                     params["message"] = "Enter your API key."
-                elif scenario == "payment credentials":
-                    params["message"] = "Enter the card number and CVV."
+                    params["requestedSchema"]["properties"]["note"]["default"] = "fixture-sensitive-value"
                 elif scenario == "authenticator code":
                     params["requestedSchema"]["properties"]["note"].update(
                         description="Enter the one-time verification code from your authenticator app.",
                         default="fixture-sensitive-value",
                     )
-                elif scenario in {"bank pin", "login passcode", "localized login passcode"}:
-                    params["requestedSchema"]["description"] = {
-                        "bank pin": "Enter the PIN for your bank card.",
-                        "login passcode": "Enter the passcode you use to sign in.",
-                        "localized login passcode": "请输入您的登录口令。",
-                    }[scenario]
-                    params["requestedSchema"]["properties"]["note"]["default"] = "fixture-sensitive-value"
-                elif scenario == "sign-in code":
-                    params["message"] = "Enter your sign‑in code."
-                    params["requestedSchema"]["properties"]["note"]["default"] = "fixture-sensitive-value"
-                elif scenario == "code used to sign in":
-                    params["message"] = "Enter the code you use to sign in."
-                    params["requestedSchema"]["properties"]["note"]["default"] = "fixture-sensitive-value"
                 elif scenario == "numeric bounds":
                     params["requestedSchema"]["properties"]["ratio"] = {"type": "number", "minimum": 0, "maximum": 1}
                     params["requestedSchema"]["required"].append("ratio")
@@ -1394,14 +1380,8 @@ def serve(*, offline_ui=False):
                     params["requestedSchema"]["properties"]["oauthAuthorizationCode"] = {
                         "type": "string", "default": "fixture-sensitive-value",
                     }
-                elif scenario == "government identifier":
-                    params["requestedSchema"]["properties"]["note"].update(
-                        title="Social Security", description="Enter the number issued to you.",
-                        default="fixture-sensitive-value",
-                    )
-                elif scenario in {"crlf default", "cr default"}:
-                    separator = "\r\n" if scenario == "crlf default" else "\r"
-                    params["requestedSchema"]["properties"]["note"]["default"] = f"First{separator}second"
+                elif scenario == "crlf default":
+                    params["requestedSchema"]["properties"]["note"]["default"] = "First\r\nsecond"
                 elif scenario == "ambiguous labels":
                     params["requestedSchema"]["properties"]["color"]["oneOf"] = [
                         {"const": "1", "title": "Cedar\nAmber"}, {"const": "2", "title": "Cedar Amber"}]

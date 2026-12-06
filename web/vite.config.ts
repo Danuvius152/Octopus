@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite'
+import { defineConfig, normalizePath, searchForWorkspaceRoot, type Plugin } from 'vite'
 import { configDefaults } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -9,6 +9,8 @@ import { OFFLINE_VITE_HMR_PATH } from './e2e/vite-hmr'
 import { pdfjsAssets } from './pdfjs-assets'
 
 const apiTarget = `http://localhost:${process.env.OCTOPUS_API_PORT || '8000'}`
+const webCache = normalizePath(fileURLToPath(new URL('./.cache/', import.meta.url)))
+const webCachePattern = new RegExp('^' + webCache.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'))
 const evidenceDirectory = process.env.OCTOPUS_VITEST_EVIDENCE_DIR
 const evidence = evidenceDirectory ? new VitestEvidence(evidenceDirectory) : undefined
 const evidencePlugin: Plugin | undefined = evidence && {
@@ -22,15 +24,15 @@ const evidencePlugin: Plugin | undefined = evidence && {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss(), pdfjsAssets()],
-  // Two dev servers run at once during e2e (playwright.config.ts: one proxying
-  // to the shared backend, one to the accounts backend). They share this
-  // project, so they share `node_modules/.vite` — and each one's dependency
-  // pre-bundling invalidates the other's, so both keep re-optimizing and
-  // reloading every page they serve. A full `:fast` run took 9.8 minutes that
-  // way instead of 45 seconds. A cache dir per server costs nothing and ends
-  // it.
-  cacheDir: process.env.VITE_CACHE_DIR || undefined,
+  plugins: [
+    // The checkout cache also serves already optimized dependencies.
+    react({ exclude: [/\/node_modules\//, webCachePattern] }),
+    tailwindcss(),
+    pdfjsAssets(),
+  ],
+  // Dependency optimization writes to the checkout's cache. Each E2E dev
+  // server can choose a directory so its optimization keeps the other stable.
+  cacheDir: process.env.VITE_CACHE_DIR || '.cache/vite',
   // Prepare dependencies for the lazy source and PDF readers so first use
   // doesn't reload open tabs during development.
   optimizeDeps: { include: ['highlight.js', 'pdfjs-dist/legacy/build/pdf.mjs'] },

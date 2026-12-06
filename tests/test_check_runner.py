@@ -108,26 +108,58 @@ def test_cli_records_focused_pytest_as_a_separate_selection(monkeypatch, tmp_pat
     assert output == destination
 
 
-@pytest.mark.parametrize(("edited", "symlink"), [
-    ("test_local.py", False), ("conftest.py", False), ("helper.py", False),
-    pytest.param("conftest.py", True, id="linked-conftest-content"),
-    pytest.param("helper.py", True, id="helper-retarget"),
-])
-def test_focused_evidence_rejects_changes_to_an_ignored_pytest_input(tmp_path, monkeypatch, edited, symlink):
+@pytest.fixture
+def ignored_pytest_root(tmp_path, monkeypatch):
     root = tmp_path / "repo"
+    (root / "tests/.agents").mkdir(parents=True)
+    (root / ".gitignore").write_text(".venv/\n.agents/\n.pytest_cache/\n__pycache__/\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
+    monkeypatch.setattr(runner, "environment_identity", lambda root: {})
+    return root
+
+
+@pytest.mark.parametrize("edited", ["test_local.py", "conftest.py", "helper.py"])
+def test_focused_evidence_rejects_edits_to_ignored_pytest_files(tmp_path, ignored_pytest_root, edited):
+    root = ignored_pytest_root
+    target = "tests/.agents/test_local.py"
+    dependency = f"tests/.agents/{edited}"
+    (root / target).touch()
+    (root / dependency).write_text("# original\n")
+    subprocess.run(["git", "check-ignore", "-q", dependency], cwd=root, check=True)
+
+    extra = (dependency,) if edited == "helper.py" else ()
+    source_files = runner.pytest_source_files((f"{target}::test_edit",), extra)
+    program = f"from pathlib import Path; Path({dependency!r}).write_text('# changed during execution\\n')"
+    probe = replace(gate(root, "edit", program), source_files=source_files)
+    output = tmp_path / "evidence"
+
+    assert runner.run_checks(root, [probe], output) == 1
+    report = json.loads((output / "results.json").read_text())
+    [row] = report["gates"]
+    assert row["returncode"] == 0 and row["status"] == "passed"
+    assert dependency in row["source_files"]
+    assert report["inputs_changed"] and not report["success"]
+
+
+@pytest.mark.parametrize("edited", [
+    pytest.param("conftest.py", id="linked-conftest-content"),
+    pytest.param("helper.py", id="helper-retarget"),
+])
+def test_focused_evidence_rejects_changes_to_linked_pytest_inputs(tmp_path, monkeypatch, ignored_pytest_root, edited):
+    root = ignored_pytest_root
     folder = root / "tests/.agents"
-    folder.mkdir(parents=True)
     target = folder / "test_local.py"
     (folder / "helper.py").write_text("VALUE = 1\n")
     (folder / "conftest.py").write_text("import pytest\nfrom helper import VALUE\n\n@pytest.fixture\ndef value():\n    return VALUE\n")
     dependency = folder / edited
+    original = dependency.rename(folder / f"original-{edited}")
+    dependency.symlink_to(original.name)
     change = 'with dependency.open("a") as source:\n        source.write("\\n# changed while pytest was running\\n")'
-    if symlink:
-        original = dependency.rename(folder / f"original-{edited}")
-        dependency.symlink_to(original.name)
-        if edited == "helper.py":
-            (folder / "alternate-helper.py").write_bytes(original.read_bytes())
-            change = 'dependency.unlink()\n    dependency.symlink_to("alternate-helper.py")'
+    if edited == "helper.py":
+        (folder / "alternate-helper.py").write_bytes(original.read_bytes())
+        change = 'dependency.unlink()\n    dependency.symlink_to("alternate-helper.py")'
     target.write_text(f'''from pathlib import Path
 
 def test_edit(value):
@@ -135,10 +167,6 @@ def test_edit(value):
     dependency = Path(__file__).with_name({edited!r})
     {change}
 ''')
-    (root / ".gitignore").write_text(".venv/\n.agents/\n.pytest_cache/\n__pycache__/\n")
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                    "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
     subprocess.run(["git", "check-ignore", "-q", str(folder / edited)], cwd=root, check=True)
     python = root / ".venv/bin/python"
     python.parent.mkdir(parents=True)
@@ -146,11 +174,12 @@ def test_edit(value):
     python.chmod(0o700)
     project_scripts = Path(runner.__file__).parent
     scripts = root / "scripts"
-    scripts.mkdir()
-    for filename in ("check_runner.py", "pytest_diagnostics.py", "pytest_evidence.py", "python_environment.py"):
-        shutil.copy2(project_scripts / filename, scripts / filename)
+    for filename in ("check_runner.py", "pytest_diagnostics.py", "pytest_evidence.py", "backend_inputs.py", "backend_reuse.py",
+                     "backend_pytest.py", "staged_source.py", "python_environment.py", "pytest_worker/octopus_pytest_worker.py"):
+        destination = scripts / filename
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(project_scripts / filename, destination)
     monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
-    monkeypatch.setattr(runner, "environment_identity", lambda root: {})
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     output = tmp_path / "evidence"
@@ -162,6 +191,7 @@ def test_edit(value):
     report = json.loads((output / "results.json").read_text())
     [focused] = report["gates"]
     assert focused["returncode"] == 0 and focused["counts"]["passed"] == 1
+    assert target.relative_to(root).as_posix() in focused["source_files"]
     assert f"tests/.agents/{edited}" in focused["source_files"]
     assert report["inputs_changed"] and not report["success"]
 
@@ -383,6 +413,35 @@ def test_pytest_evidence_distinguishes_xdist_failure_from_serial_pass(tmp_path, 
     assert serial["execution"]["workers_started"] == 0 and serial["execution"]["failures"] == []
     assert serial["status"] == "passed" and parallel["status"] == "failed"
 
+    for gate_id, sources, exit_code in (("parallel", [failing, other], 1), ("serial", [failing], 0)):
+        rows = [
+            json.loads(line)
+            for line in (output / f"{gate_id}-execution-timing.jsonl").read_text().splitlines()
+        ]
+        assert json.loads((output / f"{gate_id}-execution-timing.json").read_text()) == {
+            "exit_code": exit_code, "row_count": len(rows), "stream_closed": True, "complete": True,
+        }
+        assert len(rows) == 3 * len(sources)
+        assert {row["file"] for row in rows} == {source.name for source in sources}
+        for row in rows:
+            assert set(row) == {
+                "nodeid", "file", "worker", "phase", "outcome", "duration_seconds", "started_at", "finished_at",
+            }
+            assert row["nodeid"].startswith(row["file"] + "::test_")
+            assert row["duration_seconds"] >= 0 and 0 < row["started_at"] <= row["finished_at"]
+        for source in sources:
+            phases = [row for row in rows if row["file"] == source.name]
+            assert [row["phase"] for row in phases] == ["setup", "call", "teardown"]
+            failed = source == failing and gate_id == "parallel"
+            assert phases[1]["outcome"] == ("failed" if failed else "passed")
+            workers = {row["worker"] for row in phases}
+            if gate_id == "serial":
+                assert workers == {None}
+            else:
+                assert workers in ({"gw0"}, {"gw1"})
+                if failed:
+                    assert workers == {failure["worker"]}
+
 
 def test_pytest_evidence_identifies_the_crashed_worker(tmp_path, fixed_inputs):
     root = Path(runner.__file__).resolve().parents[1]
@@ -601,7 +660,10 @@ def test_environment_filtered_focused_pytest_retains_the_actual_execution(tmp_pa
     source = tmp_path / "test_scope.py"
     source.write_text("def test_selected(): pass\ndef test_other(): pass\n")
     output = tmp_path / "evidence"
-    selection = runner.Gate("pytest-focused", "pytest", (sys.executable, "-m", "pytest", str(source), "-q"), tmp_path, "test scope", "pytest")
+    selection = runner.Gate(
+        "filtered-probe", "pytest", (sys.executable, "-m", "pytest", str(source), "-q"),
+        tmp_path, "test scope", "pytest", pytest_selection="focused",
+    )
     assert runner.run_checks(tmp_path, [selection], output) == 1
     report = json.loads((output / "results.json").read_text())
     row = report["gates"][0]
@@ -614,9 +676,9 @@ def test_environment_filtered_focused_pytest_retains_the_actual_execution(tmp_pa
 def test_release_focused_pytest_refuses_plugin_overrides(tmp_path, fixed_inputs, monkeypatch, selector):
     monkeypatch.setenv(selector, "unapproved")
     marker = tmp_path / "started"
-    selection = runner.Gate("pytest-focused", "pytest", (
+    selection = runner.Gate("required-probe", "pytest", (
         sys.executable, "-c", f"open({str(marker)!r}, 'w').close()",
-    ), tmp_path, "test scope", "pytest", pytest_context="required")
+    ), tmp_path, "test scope", "pytest", pytest_context="required", pytest_selection="focused")
     output = tmp_path / "evidence"
     assert runner.run_checks(tmp_path, [selection], output) == 1
     [row] = json.loads((output / "results.json").read_text())["gates"]
@@ -651,6 +713,28 @@ def test_source_identity_includes_untracked_content_modes_links_and_deletions(tm
     assert runner.source_identity(tmp_path) != before_link
     path.unlink()
     assert runner.source_identity(tmp_path) != executable
+
+
+def test_source_identity_detects_replacing_the_frontend_installation_link(tmp_path):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / ".gitignore").write_text("node_modules/\n")
+    subprocess.run(["git", "add", ".gitignore"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "baseline"], cwd=root, check=True)
+    mount = root / "web/node_modules"
+    mount.parent.mkdir()
+    first, second = tmp_path / "install-a", tmp_path / "install-b"
+    first.mkdir()
+    second.mkdir()
+    mount.symlink_to(first, target_is_directory=True)
+    before = runner.source_identity(root)
+    mount.unlink()
+    mount.symlink_to(second, target_is_directory=True)
+    after = runner.source_identity(root)
+    assert before["changes"] == after["changes"]
+    assert before["working_tree_sha256"] != after["working_tree_sha256"]
 
 
 def test_changed_inputs_make_otherwise_passing_evidence_unusable(tmp_path, monkeypatch):

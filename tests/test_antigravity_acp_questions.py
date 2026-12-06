@@ -1,0 +1,991 @@
+"""ACP native and MCP questions, form validation and reply retirement."""
+
+import asyncio
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from websockets.asyncio.client import connect
+
+from server import process_groups
+from server.config import settings
+from server.db.schema import CURRENT_VERSION
+from server.harness import antigravity_acp
+from server.harness.run import HarnessRun
+from server.mcp_identity import mint
+from server.process_groups import group_exists
+from server.storage_verification import verify_main
+from tests.agy_acp_support import (
+    BACKEND,
+    _conversation,
+    _events,
+    _send,
+    _stop,
+    _turn,
+    _wire,
+)
+from tests.agy_acp_support import acp_installation as acp_installation
+from tests.agy_acp_support import acp_peer as acp_peer
+
+
+async def test_acp_ask_routes_original_question_and_answer_over_mcp(acp_installation):
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "ask", "fixture ask")
+            events = await _events(socket, lambda event: event["type"] == "question_request")
+            question = events[-1]
+            reply = await client.post(f"/api/sessions/{sid}/questions/{question['question_id']}/answer",
+                                      json={"answers": [{"text": "Approved fixture answer"}]})
+            assert reply.status_code == 200, reply.text
+            tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert tail[-1]["content"]["status"] == "success", tail[-1]
+            assert any(event["type"] == "tool_result" and "Approved fixture answer" in event["output"] for event in tail)
+            assert tail[-1]["content"]["final_answer"]["source"]["kind"] == "acp"
+
+
+@pytest.mark.parametrize(("ask_limit", "overall_limit", "native_range"), [
+    (15, 0, (300, 300)),
+    (420, 0, (480, 480)),
+    (0, 480, (510, 540)),
+])
+async def test_acp_native_ask_preserves_connection_budget_and_original_tool(
+    acp_installation, tmp_path, monkeypatch, ask_limit, overall_limit, native_range,
+):
+    host = tmp_path / "host"
+    native_dir = host / ".gemini" / "config"
+    native_dir.mkdir(parents=True)
+    (native_dir / ".migrated").touch()
+    native_config = native_dir / "mcp_config.json"
+    original = '{"mcpServers":{"other":{"command":"/usr/bin/false"}}}\n'
+    native_config.write_text(original)
+    monkeypatch.setenv("HOME", str(host))
+    monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", ask_limit)
+    monkeypatch.setattr(settings, "turn_max_seconds", overall_limit)
+    wrapper = tmp_path / "bwrap"
+    wrapper.write_text(f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+arguments = sys.argv[1:]
+private_dir = arguments[arguments.index("--tmp-overlay") - 1]
+os.environ["OCTOPUS_TEST_AGY_PRIVATE_MCP"] = str(Path(private_dir) / "mcp_config.json")
+command = arguments[arguments.index("--") + 1:]
+command = command[command.index("--mounted") + 2:]
+assert Path(command[command.index("--gemini-dir") + 1]) / "config" == Path(arguments[arguments.index("--tmp-overlay") + 1])
+os.write(1, b"mounted\\n")
+os.execv(command[0], command)
+""")
+    wrapper.chmod(0o700)
+    monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", str(wrapper))
+
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "private-ask", "fixture ask")
+        question = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        path = f"/api/sessions/{sid}/questions/{question['question_id']}/answer"
+        reply = await client.post(path, json={"answers": [{"text": "One answer to the original tool"}]})
+        assert reply.status_code == 200, reply.text
+        tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert tail[-1]["content"]["status"] == "success"
+        assert any(event["type"] == "tool_result" and "One answer to the original tool" in event["output"]
+                   for event in tail)
+
+    config, = [entry for entry in _wire(work) if "private_mcp_path" in entry]
+    assert native_range[0] <= config["native_ask_timeout"] <= native_range[1]
+    assert config["native_mcp_names"] == ["ask", "other"]
+    assert "ask" not in config["acp_mcp_names"] and "bg" in config["acp_mcp_names"]
+    assert native_config.read_text() == original
+    assert not Path(config["private_mcp_path"]).exists()
+
+
+@pytest.mark.parametrize("ending", ["late_cleanup", "stop_launch", "replace_executable"])
+async def test_acp_private_ask_startup_retirement(acp_installation, tmp_path, monkeypatch, ending):
+    boot, db, work, agent_id = acp_installation
+    home = tmp_path / "host"
+    (home / ".gemini/config").mkdir(parents=True)
+    (home / ".gemini/config/.migrated").touch()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    wrapper = tmp_path / "bwrap"
+    wrapper.write_text(f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+Path("mount-entered").touch()
+command = sys.argv[sys.argv.index("--") + 1:]
+command = command[command.index("--mounted") + 2:]
+os.write(1, b"mounted\\n")
+os.execv(command[0], command)
+""")
+    wrapper.chmod(0o700)
+    monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", str(wrapper))
+    monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", 30)
+
+    def record_fatal(code):
+        raise RuntimeError(f"Unexpected service fail-stop {code}")
+
+    monkeypatch.setattr(db.health, "_exit_process", record_fatal)
+    parked = asyncio.get_running_loop().create_future()
+    release = tmp_path / "release-scan"
+    drained = asyncio.Event()
+    release_drain = asyncio.Event()
+    spawn = asyncio.create_subprocess_exec
+    drain = process_groups.drain_process_pipes
+    scan = (
+        "import pathlib, runpy, sys, time\n"
+        "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(.01)\n"
+        "sys.argv[:] = sys.argv[2:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+
+    async def park_launch(*argv, **kwargs):
+        if (not parked.done() and len(argv) >= 3 and str(argv[2]).endswith("/_agy_mcp_config.py")
+                and (len(argv) == 3) == (ending == "late_cleanup")):
+            process = await spawn(sys.executable, "-I", "-c", scan, str(release), *argv[2:], **kwargs)
+            parked.set_result(process)
+            return process
+        return await spawn(*argv, **kwargs)
+
+    async def hold_cleanup(process):
+        if parked.done() and process is parked.result():
+            drained.set()
+            await release_drain.wait()
+        await drain(process)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", park_launch)
+    if ending == "late_cleanup":
+        monkeypatch.setattr(process_groups, "drain_process_pipes", hold_cleanup)
+    if ending == "stop_launch":
+        close = HarnessRun.close_admission
+
+        def release_after_stop(run, *, stopped=False):
+            close(run, stopped=stopped)
+            if stopped:
+                release.touch()
+
+        monkeypatch.setattr(HarnessRun, "close_admission", release_after_stop)
+
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        manager, = managers
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "private-start", "fixture response")
+        second_turn = None
+        try:
+            process = await asyncio.wait_for(asyncio.shield(parked), 5)
+            if ending == "replace_executable":
+                binary = Path(settings.antigravity_cli_binary)
+                replacement = tmp_path / "replaced-agy"
+                replacement.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath('replacement-ran').touch()\n")
+                replacement.chmod(0o700)
+                replacement.replace(binary)
+                release.touch()
+            else:
+                assert await manager.interrupt(sid)
+            if ending == "late_cleanup":
+                await asyncio.wait_for(drained.wait(), 2)
+                other = work / "other"
+                other.mkdir()
+                second = await _conversation(client, other, agent_id)
+                second_turn = asyncio.create_task(_turn(address, second, "other-start", "fixture response", match_request=True))
+                await asyncio.sleep(2.2)
+                assert db.health.cause is None and not manager.session_owner_failed(sid)
+                assert (await second_turn)[-1]["content"]["status"] == "success"
+                release_drain.set()
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")
+                                   and event.get("session_id") == sid)
+            terminal = frames[-1]["content"]
+            if ending == "replace_executable":
+                assert terminal["status"] == "failed" and "executable changed before mount" in terminal["message"]
+            else:
+                assert terminal["status"] == "interrupted"
+            await manager.await_session_execution(sid, timeout=3)
+            assert process.returncode is not None and not group_exists(process.pid)
+            assert not (work / "mount-entered").exists() and not (work / "replacement-ran").exists()
+            assert not [frame for frame in _wire(work) if frame.get("method") in {"session/new", "session/resume"}]
+            assert db.health.cause is None and not manager.session_owner_failed(sid)
+        finally:
+            release.touch()
+            release_drain.set()
+            if second_turn is not None:
+                await asyncio.gather(second_turn, return_exceptions=True)
+
+
+def test_acp_private_config_preserves_link_targets(tmp_path):
+    from server.harness._agy_mcp_config import _rebase_config_links
+
+    source = tmp_path / "original/config"
+    configured = tmp_path / "config-alias"
+    private = tmp_path / "run/gemini/config"
+    overlay = tmp_path / "run/overlay"
+    (source / "projects/nested").mkdir(parents=True)
+    configured.symlink_to(source)
+    overlay.mkdir(parents=True)
+    (source / "config.json").write_text("{}")
+    (source / "mcp_config.json").symlink_to("../original-mcp")
+    (source / "relative-mcp").symlink_to("mcp_config.json")
+    (source / "absolute-mcp").symlink_to(configured / "mcp_config.json")
+    (source / "absolute-inside").symlink_to(source / "config.json")
+    (source / "absolute-configured").symlink_to(configured / "config.json")
+    (source / "relative-inside").symlink_to("config.json")
+    (source / "projects/external").symlink_to("../../../native-project-current")
+    (source / "anchor").symlink_to(".")
+    (source / "plugins").symlink_to("anchor/../shared-plugins")
+    (source / "absolute-plugins").symlink_to(configured / "anchor/../shared-plugins")
+    (source / "deeper").symlink_to("projects/nested")
+    (source / "relative-through-deeper").symlink_to("deeper/../../config.json")
+    plugins = source.parent / "shared-plugins"
+    plugins.symlink_to("plugins-old")
+    (source.parent / "plugins-old").write_text("old plugin")
+    (source.parent / "plugins-new").write_text("new plugin")
+    alias = tmp_path / "native-project-current"
+    alias.symlink_to("native-project-old.json")
+    (tmp_path / "native-project-old.json").write_text("old")
+    (tmp_path / "native-project-new.json").write_text("new")
+    (overlay / "mcp_config.json").write_text("merged MCP settings")
+
+    _rebase_config_links(source, configured, private, overlay)
+
+    assert (overlay / "absolute-inside").readlink() == private / "config.json"
+    assert (overlay / "absolute-configured").readlink() == private / "config.json"
+    assert not (overlay / "relative-mcp").is_symlink()
+    assert (overlay / "absolute-mcp").readlink() == private / "mcp_config.json"
+    rebased = overlay / "projects/external"
+    assert rebased.read_text() == "old"
+    alias.unlink()
+    alias.symlink_to("native-project-new.json")
+    assert rebased.read_text() == "new"
+    assert (overlay / "plugins").read_text() == "old plugin"
+    assert (overlay / "absolute-plugins").read_text() == "old plugin"
+    plugins.unlink()
+    plugins.symlink_to("plugins-new")
+    assert (overlay / "plugins").read_text() == "new plugin"
+    assert (overlay / "absolute-plugins").read_text() == "new plugin"
+    assert not (overlay / "relative-through-deeper").is_symlink()
+    assert not (overlay / "relative-inside").is_symlink()
+    assert (overlay / "mcp_config.json").read_text() == "merged MCP settings"
+    assert (source / "mcp_config.json").readlink() == Path("../original-mcp")
+
+
+@pytest.mark.parametrize("transport", ["rest", "websocket"])
+async def test_acp_native_form_rejects_lossy_wire_numbers_before_claim(acp_installation, monkeypatch, transport):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "raw-form", "fixture native typed form numeric bounds")
+        question = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        answer_url = f"/api/sessions/{sid}/questions/{question['question_id']}/answer"
+        content = {"approved": False, "amount": "INTEGER", "ratio": "NUMBER", "color": "2", "choices": [], "note": ""}
+        terminal_seen = False
+        for index, (integer, number, allowed) in enumerate([
+            ("0", "1e309", False),
+            ("9007199254740990.5", "0.1", False),
+            ("1e-400", "0.1", False),
+            ("0", "1.00000000000000001", False),
+            ("9.007199254740991e15", "1e-1", True),
+        ]):
+            form = {"version": 1, "kind": "acp_form", "action": "accept", "content": content}
+            data = {"answers": form}
+            command_id = f"raw-answer-{index}"
+            if transport == "websocket":
+                data.update(type="answer_question", session_id=sid, question_id=question["question_id"],
+                            request_id=question["request_id"], attempt_id=question["attempt_id"],
+                            client_command_id=command_id)
+            body = json.dumps(data).replace('"INTEGER"', integer).replace('"NUMBER"', number)
+            if transport == "rest":
+                response = await client.post(answer_url, content=body, headers={"Content-Type": "application/json"})
+                expected = 422 if number == "1e309" else 200 if allowed else 400
+                assert response.status_code == expected, response.text
+            else:
+                await socket.send(body)
+                events = await _events(socket, lambda event, command_id=command_id: event["type"] == "command_receipt"
+                                       and event.get("client_command_id") == command_id)
+                receipt = events[-1]
+                terminal_seen = any(event["type"] == "result" and event.get("terminal") for event in events)
+                assert receipt["accepted"] == allowed, receipt
+                if not allowed:
+                    assert receipt["code"] == "invalid_command"
+            if not allowed:
+                assert not any("native_form_response" in entry for entry in _wire(work))
+                assert (await client.get(answer_url.removesuffix("/answer") + "/result")).json()["state"] == "pending"
+        if not terminal_seen:
+            await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        reply, = [entry["native_form_response"] for entry in _wire(work) if "native_form_response" in entry]
+        assert reply == {"action": "accept", "content": {**content, "amount": 9007199254740991, "ratio": 0.1}}
+
+
+async def test_acp_native_form_validates_and_returns_original_values(acp_installation, monkeypatch):
+    from server.db.sessions import prepare_imported_message_rows
+    from server.models import MessageContent
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "typed-form", "fixture native typed form near bound")
+            frames = await _events(socket, lambda event: event["type"] == "question_request"
+                                   or event["type"] == "result" and event.get("terminal"))
+            question = frames[-1]
+            assert question["type"] == "question_request", (question, _wire(work))
+            form = question["form"]
+            assert form["requested_schema"]["properties"]["color"]["oneOf"] == [{"const": "2", "title": "Amber"}]
+            detail = await client.get(f"/api/sessions/{sid}?view=browser")
+            pending, = detail.json()["pending_questions"]
+            assert pending["body_state"] == "inline" and pending["form"] == form
+            assert len(form["requested_schema"]["properties"]["note"]["description"]) == 14000
+            url = f"/api/sessions/{sid}/questions/{question['question_id']}"
+            content = {"approved": False, "amount": 0, "color": "2", "choices": ["x", "y"], "note": "First\nSecond 🐙"}
+            submitted = {"version": 1, "kind": "acp_form", "action": "accept", "content": content}
+            chat = managers[0].get_session(sid)
+            assert chat is not None and chat._run.backend is not None
+            bearer = mint(sid, user_id=chat.user_id, run_lease_id=chat._run.backend.run_lease_id)
+            agent_headers = {"Authorization": f"Bearer {bearer}"}
+            assert (await client.get(f"{url}/result", headers=agent_headers)).status_code == 200
+            assert (await client.post(f"{url}/answer", json={"answers": submitted}, headers=agent_headers)).status_code == 404
+            assert (await client.delete(url, headers=agent_headers)).status_code == 404
+            invalid = {**submitted, "content": {**content, "amount": False, "color": "Amber"}}
+            answer = await client.post(f"{url}/answer", json={"answers": invalid})
+            assert answer.status_code == 400, answer.text
+            answer = await client.post(f"{url}/answer", json={"answers": {**submitted, "version": True}})
+            assert answer.status_code == 422, answer.text
+            invalid = {**submitted, "content": {**content, "note": "\ud800"}}
+            answer = await client.post(f"{url}/answer", content=json.dumps({"answers": invalid}),
+                                       headers={"Content-Type": "application/json"})
+            assert answer.status_code == 400, answer.text
+            original = await client.get(f"{url}/result")
+            assert original.json()["state"] == "pending"
+            assert not any("native_form_response" in entry for entry in _wire(work))
+            answer = await client.post(f"{url}/answer", json={"answers": submitted})
+            assert answer.status_code == 200, answer.text
+            tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert tail[-1]["content"]["status"] == "success", tail[-1]
+            assert any(event["type"] == "question_answer" for event in tail)
+            disposition, = [entry["native_form_response"] for entry in _wire(work) if "native_form_response" in entry]
+            assert disposition == {"action": "accept", "content": content}
+            committed = await client.get(f"{url}/result")
+            assert committed.json()["state"] == "resolved"
+            assert committed.json()["resolution"]["form_answer"] == submitted
+        browser = (await client.get(f"/api/sessions/{sid}?view=browser")).json()
+        request, = [row for row in browser["messages"] if row["type"] == "question_request"]
+        assert request["tool_input"]["form"] == form
+        assert browser["pending_questions"] == []
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        records = exported.json()["messages"]
+        opening = next(row for row in records if row["type"] == "question_request")
+        settlement = next(row for row in records if row["type"] == "question_answer")
+        isolated_records = []
+        for record in (opening, settlement):
+            standalone = {"name": "Truncated record", "working_dir": str(work), "agent_id": agent_id,
+                          "typed_transcript": True, "messages": [record]}
+            restored = await client.post("/api/sessions/import", json={**standalone, "backend": BACKEND})
+            assert restored.status_code == 201, restored.text
+            isolated_records.append(restored.json()["id"])
+            for foreign_backend in ("claude-code", "codex"):
+                refused = await client.post("/api/sessions/import", json={**standalone, "backend": foreign_backend})
+                assert refused.status_code == 400, refused.text
+        copied = await client.post("/api/sessions/import", json={"name": "Restored form", "working_dir": str(work),
+            "backend": BACKEND, "agent_id": agent_id, "typed_transcript": True, "messages": records})
+        assert copied.status_code == 201, copied.text
+        copy_id = copied.json()["id"]
+        copied_result = (await client.get(f"/api/sessions/{copy_id}/questions/{question['question_id']}/result")).json()
+        assert copied_result["resolution"]["form_answer"] == submitted
+        assert copied.json()["pending_questions"] == []
+        sparse = json.loads(json.dumps(records))
+        terminal = next(row for row in sparse if row["type"] == "result")
+        original_reply = terminal["tool_input"]["native_response_evidence"]["current"][0]
+        terminal["tool_input"]["native_response_evidence"] = {"version": 1, "current": [
+            original_reply, *[
+                {**original_reply, "rpc_id": f"refused-{index}", "rpc_key": f"{index:064x}", "question_id": None,
+                 "local_choice": "unsupported", "protocol_action": "cancel", "reason": "unsupported_schema"}
+                for index in range(299)
+            ],
+        ]}
+        sparse_copy = await client.post("/api/sessions/import", json={"name": "Sparse reply arrays",
+            "working_dir": str(work), "backend": BACKEND, "agent_id": agent_id,
+            "typed_transcript": True, "messages": sparse})
+        assert sparse_copy.status_code == 201, sparse_copy.text
+        sparse_id = sparse_copy.json()["id"]
+        browser_copy = (await client.get(f"/api/sessions/{sparse_id}?view=browser")).json()
+        summary = next(row for row in browser_copy["messages"] if row["type"] == "result")
+        assert summary["tool_input"]["form_replies_deferred"] is True
+        detail = (await client.get(f"{summary['detail_ref']}?view=browser")).json()
+        assert detail["tool_input"]["native_response_evidence"] == terminal["tool_input"]["native_response_evidence"]
+        partial = [row for row in records if row["type"] != "question_request"]
+        partial_copy = await client.post("/api/sessions/import", json={"name": "Partial form history",
+            "working_dir": str(work), "backend": BACKEND, "agent_id": agent_id,
+            "typed_transcript": True, "messages": partial})
+        assert partial_copy.status_code == 201, partial_copy.text
+        only_answer = json.loads(json.dumps(next(row for row in partial if row["type"] == "question_answer")))
+        untyped = {"name": "Untyped form history", "working_dir": str(work), "backend": BACKEND,
+                   "agent_id": agent_id, "messages": [only_answer]}
+        only_answer["tool_input"]["question_resolution"]["form_answer"]["content"]["amount"] = "EXACT_VALUE"
+        untyped_response = await client.post("/api/sessions/import", headers={"Content-Type": "application/json"},
+                                             content=json.dumps(untyped).replace('"EXACT_VALUE"', "1.00000000000000001"))
+        assert untyped_response.status_code == 400, untyped_response.text
+        assert untyped_response.json()["detail"] == "versioned_history_requires_typed_transcript"
+        for history in (records, partial):
+            damaged_numbers = json.loads(json.dumps(history))
+            answer = next(row for row in damaged_numbers if row["type"] == "question_answer")
+            answer["tool_input"]["question_resolution"]["form_answer"]["content"]["amount"] = 9007199254740993
+            with pytest.raises(ValueError, match="Invalid ACP form record"):
+                prepare_imported_message_rows("restoring", [MessageContent.model_validate(row) for row in damaged_numbers],
+                                              typed_backend=BACKEND)
+            unsafe = await client.post("/api/sessions/import", json={**untyped, "typed_transcript": True,
+                                      "messages": damaged_numbers})
+            assert unsafe.status_code == 400, unsafe.text
+        precise = json.loads(json.dumps(records))
+        original_answer = next(row for row in precise if row["type"] == "question_answer")
+        original_answer["tool_input"]["question_resolution"]["form_answer"]["content"]["amount"] = "EXACT_VALUE"
+        body = json.dumps({"name": "Damaged form", "working_dir": str(work), "backend": BACKEND,
+                           "agent_id": agent_id, "typed_transcript": True, "messages": precise})
+        raw_refusal = await client.post("/api/sessions/import", headers={"Content-Type": "application/json"},
+                                       content=body.replace('"EXACT_VALUE"', "1e-400"))
+        assert raw_refusal.status_code == 400, raw_refusal.text
+        for missing in ("native_question", "form_version", "server_request_id", "mismatched_question_id", "closed_accept",
+                        "reply_before_question", "choice_before_question", "form_answer", "choice_input",
+                        "untyped_choice_before_question", "duplicate_choice"):
+            damaged = json.loads(json.dumps(records))
+            opener = next(row for row in damaged if row["type"] == "question_request")
+            choice = next(row for row in damaged if row["type"] == "question_answer")
+            terminal = next(row for row in damaged if row["type"] == "result")
+            if missing == "native_question":
+                del opener["tool_input"]["native_question"]
+            elif missing == "form_version":
+                del opener["tool_input"]["form"]["version"]
+            elif missing == "server_request_id":
+                del opener["tool_input"]["native_question"]["server_request_id"]
+            elif missing in ("mismatched_question_id", "reply_before_question"):
+                terminal["tool_input"]["native_response_evidence"]["current"][0]["question_id"] = "another-question"
+                if missing == "reply_before_question":
+                    opener["seq"] = records[-1]["seq"] + 1
+                    damaged.remove(choice)
+            elif missing == "closed_accept":
+                choice["tool_input"]["question_resolution"]["disposition"] = "closed"
+            elif missing == "form_answer":
+                del choice["tool_input"]["question_resolution"]["form_answer"]
+            elif missing == "choice_input":
+                choice["tool_input"] = None
+            elif missing == "duplicate_choice":
+                duplicate = json.loads(json.dumps(choice))
+                duplicate["seq"] = damaged[-1]["seq"] + 1
+                duplicate["tool_input"]["question_resolution"]["form_answer"]["content"]["amount"] = 1
+                duplicate["content"] = json.dumps({**submitted["content"], "amount": 1})
+                damaged.append(duplicate)
+            else:
+                if missing == "untyped_choice_before_question":
+                    del choice["tool_input"]["question_resolution"]["form_answer"]
+                choice["seq"], opener["seq"] = opener["seq"], choice["seq"]
+            damaged.sort(key=lambda row: row["seq"])
+            refusal = await client.post("/api/sessions/import", json={"name": "Damaged form", "working_dir": str(work),
+                "backend": BACKEND, "agent_id": agent_id, "typed_transcript": True, "messages": damaged})
+            assert refusal.status_code == 400, (missing, refusal.text)
+    from server.crypto import master_key
+    from server.db.portability import snapshot_account
+
+    transfer = work.parent / "account-transfer.sqlite"
+    with closing(sqlite3.connect(work.parent / "product.sqlite")) as source, closing(sqlite3.connect(":memory:")) as backup:
+        source.backup(backup)
+        assert verify_main(backup) == CURRENT_VERSION
+        for restored_id in isolated_records:
+            backup.execute("SAVEPOINT wrong_form_backend")
+            backup.execute("UPDATE sessions SET backend='claude-code' WHERE id=?", (restored_id,))
+            with pytest.raises(RuntimeError, match="invalid ACP form record"):
+                verify_main(backup)
+            backup.execute("ROLLBACK TO wrong_form_backend")
+            backup.execute("RELEASE wrong_form_backend")
+        restored, = backup.execute("SELECT tool_input FROM messages WHERE session_id=? AND type='question_answer'", (sid,)).fetchone()
+        assert json.loads(restored)["question_resolution"]["form_answer"] == submitted
+        for kind, mutation in (
+            ("question_answer", "json_set(tool_input,'$.question_resolution.form_answer.content.color','Amber')"),
+            ("question_answer", "json_remove(tool_input,'$.question_resolution.form_answer')"),
+            ("question_answer", "replace(json_set(tool_input,'$.question_resolution.form_answer.content.amount',"
+             "'EXACT_VALUE'),'\"EXACT_VALUE\"','1e-400')"),
+            ("question_answer", "NULL"),
+            ("question_request", "json_remove(tool_input,'$.native_question')"),
+            ("question_request", "json_remove(tool_input,'$.form.version')"),
+            ("question_request", "json_remove(tool_input,'$.native_question.server_request_id')"),
+            ("result", "json_set(tool_input,'$.native_response_evidence.current[0].question_id','another-question')"),
+            ("question_answer", "json_set(tool_input,'$.question_resolution.disposition','closed')"),
+        ):
+            backup.execute("SAVEPOINT damage_form")
+            backup.execute(f"UPDATE messages SET tool_input={mutation} WHERE session_id=? AND type=?", (sid, kind))
+            with pytest.raises(RuntimeError, match="invalid ACP form record"):
+                verify_main(backup)
+            backup.execute("ROLLBACK TO damage_form")
+            backup.execute("RELEASE damage_form")
+        for kind in ("question_answer", "result"):
+            backup.execute("SAVEPOINT early_form_fact")
+            backup.execute("UPDATE messages SET seq=seq+10000 WHERE session_id=? AND type='question_request'", (sid,))
+            if kind == "result":
+                backup.execute("DELETE FROM messages WHERE session_id=? AND type='question_answer'", (sid,))
+                backup.execute(
+                    "UPDATE messages SET tool_input=json_set(tool_input,'$.native_response_evidence.current[0].question_id',?)"
+                    " WHERE session_id=? AND type='result'", ("another-question", sid),
+                )
+            with pytest.raises(RuntimeError, match="invalid ACP form record"):
+                verify_main(backup)
+            backup.execute("ROLLBACK TO early_form_fact")
+            backup.execute("RELEASE early_form_fact")
+        backup.execute("SAVEPOINT early_untyped_choice")
+        backup.execute("UPDATE messages SET seq=seq+10000 WHERE session_id=? AND type='question_request'", (sid,))
+        backup.execute(
+            "UPDATE messages SET tool_input=json_remove(tool_input,'$.question_resolution.form_answer')"
+            " WHERE session_id=? AND type='question_answer'", (sid,),
+        )
+        with pytest.raises(RuntimeError, match="invalid ACP form record"):
+            verify_main(backup)
+        backup.execute("ROLLBACK TO early_untyped_choice")
+        backup.execute("RELEASE early_untyped_choice")
+        backup.execute("SAVEPOINT duplicate_choice")
+        backup.execute("""
+            INSERT INTO messages (session_id, seq, role, type, content, tool_use_id, tool_input)
+            SELECT session_id, seq+10000, role, type, content, tool_use_id,
+                json_set(tool_input,'$.question_resolution.form_answer.content.amount',1)
+            FROM messages WHERE session_id=? AND type='question_answer'
+        """, (sid,))
+        with pytest.raises(RuntimeError, match="invalid ACP form record"):
+            verify_main(backup)
+        backup.execute("ROLLBACK TO duplicate_choice")
+        backup.execute("RELEASE duplicate_choice")
+        for retain_question in (True, False):
+            backup.execute("SAVEPOINT unsafe_integer")
+            if not retain_question:
+                backup.execute("DELETE FROM messages WHERE session_id=? AND type='question_request'", (sid,))
+            backup.execute(
+                "UPDATE messages SET tool_input=json_set(tool_input,'$.question_resolution.form_answer.content.amount',"
+                "9007199254740993) WHERE session_id=? AND type='question_answer'", (sid,),
+            )
+            with pytest.raises(RuntimeError, match="invalid ACP form record"):
+                verify_main(backup)
+            backup.execute("ROLLBACK TO unsafe_integer")
+            backup.execute("RELEASE unsafe_integer")
+        source.row_factory = sqlite3.Row
+        owner, = source.execute("SELECT user_id FROM sessions WHERE id=?", (sid,)).fetchone()
+        snapshot_account(source, transfer, owner, key=master_key())
+    with closing(sqlite3.connect(transfer)) as moved:
+        assert verify_main(moved) == CURRENT_VERSION
+        assert moved.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("phase", ["saving choice", "before write", "after write"])
+async def test_acp_native_form_stop_preserves_saved_choice_and_single_wire_disposition(
+    acp_installation, monkeypatch, phase,
+):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    write_frame = HarnessRun._write_control_frame
+
+    async def hold_drain(run, data, **kwargs):
+        if json.loads(data).get("id") != "fixture-form:1":
+            await write_frame(run, data, **kwargs)
+            return
+        process = run._process
+        assert process is not None and process.stdin is not None
+        drain = process.stdin.drain
+
+        async def wait_for_release():
+            entered.set()
+            await release.wait()
+            await drain()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(process.stdin, "drain", wait_for_release)
+            await write_frame(run, data, **kwargs)
+
+    if phase == "after write":
+        monkeypatch.setattr(HarnessRun, "_write_control_frame", hold_drain)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "stop-form", "fixture native typed form")
+        prefix = await _events(socket, lambda event: event["type"] == "question_request")
+        question = prefix[-1]
+        question_url = f"/api/sessions/{sid}/questions/{question['question_id']}"
+        run = managers[0].get_session(sid)._run.backend
+        assert run is not None
+        if phase == "saving choice":
+            persist = managers[0]._persist_message
+
+            async def hold_committed_choice(session, message, **kwargs):
+                seq = await persist(session, message, **kwargs)
+                if message.type == "question_answer":
+                    entered.set()
+                    await release.wait()
+                return seq
+
+            monkeypatch.setattr(managers[0], "_persist_message", hold_committed_choice)
+        if phase == "before write":
+            await run._write_lock.acquire()
+        content = {"approved": False, "amount": 0, "color": "2", "choices": [], "note": ""}
+        accepted = {"version": 1, "kind": "acp_form", "action": "accept", "content": content}
+        submit = asyncio.create_task(client.post(f"{question_url}/answer", json={"answers": accepted}))
+        try:
+            if phase == "before write":
+                answer = await submit
+                assert answer.status_code == 200, answer.text
+            else:
+                await asyncio.wait_for(entered.wait(), 3)
+            await _stop(socket, sid, prefix)
+            async with asyncio.timeout(3):
+                while run.admission_closed_at is None:
+                    await asyncio.sleep(0)
+                if phase == "saving choice":
+                    while not any(entry.get("native_form_response") == {"action": "cancel"} for entry in _wire(work)):
+                        await asyncio.sleep(.01)
+        finally:
+            if phase == "before write":
+                run._write_lock.release()
+            release.set()
+            await submit
+        assert submit.result().status_code == 200, submit.result().text
+        await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        committed = (await client.get(f"{question_url}/result")).json()
+        assert committed["resolution"]["form_answer"] == accepted
+        expected = {"action": "accept", "content": content} if phase == "after write" else {"action": "cancel"}
+        disposition, = [entry["native_form_response"] for entry in _wire(work) if "native_form_response" in entry]
+        assert disposition == expected
+        saved = (await client.get(f"/api/sessions/{sid}")).json()["messages"]
+        fact, = [fact for row in saved if row["type"] == "result"
+                 for fact in row["tool_input"]["native_response_evidence"]["current"]]
+        assert fact["question_id"] == question["question_id"] and fact["local_choice"] == "accept"
+        assert fact["protocol_action"] == expected["action"] and fact["delivery"] == "drained"
+        assert fact.get("reason") == (None if phase == "after write" else "parent_stopped")
+
+
+async def test_acp_native_form_cancels_one_child_and_unpauses_only_after_its_sibling(
+    acp_installation, monkeypatch,
+):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities",
+                        lambda: {"elicitation": {"form": {}}, "subagents": {}})
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "child-forms", "fixture native typed form child siblings")
+        first = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        second = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        for question, label in ((first, "Worker a"), (second, "Worker b")):
+            source = question["form"]["source"]
+            assert (source["scope"], source["label"], source["tool_call_id"]) == ("child", label, "child-form-tool")
+        active = managers[0].get_session(sid)._run.question_clock
+        assert active is not None
+        assert active.waiting_questions == {first["question_id"], second["question_id"]}
+        assert active.idle_deadline is None
+        try:
+            (work / "cancel-first-child-form").touch()
+            closed = (await _events(socket, lambda event: event["type"] == "question_closed"))[-1]
+            assert (closed["question_id"], closed["reason"]) == (first["question_id"], "native_resolved")
+            pending = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["pending_questions"]
+            assert [entry["question_id"] for entry in pending] == [second["question_id"]]
+            assert active.waiting_questions == {second["question_id"]} and active.idle_deadline is None
+            response = await client.post(f"/api/sessions/{sid}/questions/{second['question_id']}/answer", json={
+                "answers": {"version": 1, "kind": "acp_form", "action": "accept", "content": {"value": False}},
+            })
+            assert response.status_code == 200, response.text
+            assert active.waiting_questions == set() and active.idle_deadline is not None
+        finally:
+            (work / "finish-child-forms").touch()
+        terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        assert terminal["content"]["status"] == "success"
+        assert [(row["child"], row["child_form_response"]) for row in _wire(work) if "child_form_response" in row] == [
+            ("child-a", {"action": "cancel"}), ("child-b", {"action": "accept", "content": {"value": False}}),
+        ]
+
+
+async def test_acp_native_form_after_root_reply_retires_only_the_completed_tool(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities",
+                        lambda: {"elicitation": {"form": {}}, "subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "late-root-forms", "fixture native typed form late root tools")
+        first = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        second = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        assert [event["form"]["source"]["tool_call_id"] for event in (first, second)] == ["tail-a", "tail-b"]
+        (work / "finish-first-root-form-tool").touch()
+        closed = (await _events(socket, lambda event: event["type"] == "question_closed"))[-1]
+        assert (closed["question_id"], closed["reason"]) == (first["question_id"], "native_resolved")
+        pending = (await client.get(f"/api/sessions/{sid}")).json()["pending_questions"]
+        assert [entry["question_id"] for entry in pending] == [second["question_id"]]
+        reply = await client.post(f"/api/sessions/{sid}/questions/{second['question_id']}/answer", json={
+            "answers": {"version": 1, "kind": "acp_form", "action": "accept", "content": {"value": False}},
+        })
+        assert reply.status_code == 200, reply.text
+        outcome = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        assert outcome["content"]["status"] == "success"
+        assert [(row["late_root_form"], row["native_form_response"]) for row in _wire(work) if "late_root_form" in row] == [
+            ("fixture-form:tail-a", {"action": "cancel"}),
+            ("fixture-form:tail-b", {"action": "accept", "content": {"value": False}}),
+        ]
+
+
+async def test_acp_native_form_disconnect_keeps_the_original_unwritten_obligation(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "disconnect-form", "fixture native typed form disconnect")
+        question = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        (work / "disconnect-original-form").touch()
+        result = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        assert result["content"]["status"] == "failed"
+        saved = (await client.get(f"/api/sessions/{sid}")).json()
+        assert saved["pending_questions"] == []
+        fact, = [fact for row in saved["messages"] if row["type"] == "result"
+                 for fact in row["tool_input"]["native_response_evidence"]["current"]]
+        assert fact["question_id"] == question["question_id"]
+        assert fact["protocol_action"] is None and fact["delivery"] == "not_written"
+        assert not any("native_form_response" in row for row in _wire(work))
+
+
+@pytest.mark.parametrize(("action", "expected_reason"), [
+    ("decline", "declined"), ("cancel", "user_cancelled"), ("native cancel", "native_resolved"),
+    ("expired", "expired"), ("stop", "parent_stopped"), ("delete", "cancelled"),
+])
+async def test_acp_native_form_closes_original_scope_once(acp_installation, monkeypatch, action, expected_reason):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    if action == "expired":
+        monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", 1)
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            scenario = action if action in {"native cancel", "expired"} else "request scoped"
+            await _send(socket, sid, "form-close", f"fixture native typed form {scenario}")
+            prefix = await _events(socket, lambda event: event["type"] == "question_request")
+            question = prefix[-1]
+            expected_scope = "request" if scenario == "request scoped" else "root"
+            assert question["form"]["source"]["scope"] == expected_scope
+            url = f"/api/sessions/{sid}/questions/{question['question_id']}"
+            if action == "native cancel":
+                (work / "cancel-original-form").touch()
+            elif action == "stop":
+                await _stop(socket, sid, prefix)
+            elif action == "delete":
+                assert (await client.delete(url)).status_code == 200
+            elif action != "expired":
+                await socket.send(json.dumps({
+                    "type": "answer_question", "session_id": sid, "question_id": question["question_id"],
+                    "request_id": question["request_id"], "attempt_id": question["attempt_id"],
+                    "client_command_id": "close-form-once",
+                    "answers": {"version": 1, "kind": "acp_form", "action": action},
+                }))
+            events = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        evidence = (await client.get(f"{url}/result")).json()
+        assert evidence["reason"] == expected_reason
+        if action in {"decline", "cancel"}:
+            assert evidence["resolution"]["form_answer"] == {"version": 1, "kind": "acp_form", "action": action}
+            assert evidence["resolution"]["client_command_id"] == "close-form-once"
+        repeat = await client.post(f"{url}/answer", json={"answers": {
+            "version": 1, "kind": "acp_form", "action": "decline",
+        }})
+        assert repeat.status_code == 404, repeat.text
+        expected_action = "decline" if action == "decline" else "cancel"
+        assert [row["native_form_response"] for row in _wire(work) if "native_form_response" in row] == [
+            {"action": expected_action},
+        ]
+        assert events[-1]["content"]["status"] == ("interrupted" if action == "stop" else "success")
+        messages = (await client.get(f"/api/sessions/{sid}")).json()["messages"]
+        reply, = [fact for row in messages if row["type"] == "result"
+                  for fact in row["tool_input"]["native_response_evidence"]["current"]
+                  if fact["question_id"] == question["question_id"]]
+        assert reply["protocol_action"] == expected_action and reply["delivery"] == "drained"
+        if action not in {"decline", "expired", "delete"}:
+            return
+
+        # Both retained-history entry points enforce the same closure contract.
+        records = (await client.get(f"/api/sessions/{sid}/message-export")).json()["messages"]
+        import_args = {"name": "Closed form history", "working_dir": str(work), "backend": BACKEND,
+                       "agent_id": agent_id, "typed_transcript": True}
+        for history in (records, [row for row in records if row["type"] != "question_request"]):
+            restored = await client.post("/api/sessions/import", json={**import_args, "messages": history})
+            assert restored.status_code == 201, restored.text
+        mutations = ("attempt", "disposition", "order", "missing details", "wrong message identity")
+        if action == "decline":
+            mutations += ("missing explicit choice",)
+        elif action == "expired":
+            mutations += ("account expiry",)
+        else:
+            mutations += ("agent close", "shadowed original", "ordinary duplicate after closure")
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as source, closing(sqlite3.connect(":memory:")) as backup:
+            source.backup(backup)
+            assert verify_main(backup) == CURRENT_VERSION
+            for mutation in mutations:
+                damaged = json.loads(json.dumps(records))
+                opener = next(row for row in damaged if row["type"] == "question_request")
+                closed = next(row for row in damaged if row["type"] == "question_closed")
+                resolution = closed["tool_input"]["question_resolution"]
+                backup.execute("SAVEPOINT damage_closure")
+                if mutation == "attempt":
+                    resolution["attempt_id"] = "wrong-attempt"
+                elif mutation == "disposition":
+                    resolution["disposition"] = "answered"
+                elif mutation == "missing explicit choice":
+                    del resolution["form_answer"]
+                elif mutation == "missing details":
+                    closed["tool_input"] = None
+                elif mutation == "wrong message identity":
+                    closed["tool_use_id"] = "wrong-question"
+                elif mutation == "account expiry":
+                    resolution["source"] = {"kind": "account", "user_id": "account"}
+                elif mutation == "agent close":
+                    resolution["source"] = {"kind": "agent", "user_id": "account"}
+                elif mutation in {"shadowed original", "ordinary duplicate after closure"}:
+                    scope = {key: f"ordinary-{key}" for key in ("request_id", "attempt_id", "work_id")}
+                    ordinary = {"questions": [{"question": "Ordinary question"}], **scope}
+                    duplicate = {**opener, "seq": damaged[-1]["seq"] + 1, "tool_input": ordinary}
+                    if mutation == "shadowed original":
+                        duplicate["seq"] = closed["seq"]
+                        closed["seq"] = damaged[-1]["seq"] + 1
+                        backup.execute(
+                            "UPDATE messages SET seq=? WHERE session_id=? AND type='question_closed'",
+                            (closed["seq"], sid),
+                        )
+                        resolution.update(scope)
+                    backup.execute("""
+                        INSERT INTO messages (session_id,seq,role,type,tool_use_id,tool_input)
+                        VALUES (?,?,'assistant','question_request',?,?)
+                    """, (sid, duplicate["seq"], duplicate["tool_use_id"], json.dumps(ordinary)))
+                    damaged.append(duplicate)
+                else:
+                    closed["seq"], opener["seq"] = opener["seq"], closed["seq"]
+                    backup.execute("UPDATE messages SET seq=-1 WHERE session_id=? AND type='question_request'", (sid,))
+                backup.execute(
+                    "UPDATE messages SET seq=?,tool_use_id=?,tool_input=? WHERE session_id=? AND type='question_closed'",
+                    (closed["seq"], closed["tool_use_id"],
+                     json.dumps(closed["tool_input"]) if closed["tool_input"] is not None else None, sid),
+                )
+                if mutation == "order":
+                    backup.execute("UPDATE messages SET seq=? WHERE session_id=? AND type='question_request'", (opener["seq"], sid))
+                with pytest.raises(RuntimeError, match="invalid ACP form record"):
+                    verify_main(backup)
+                backup.execute("ROLLBACK TO damage_closure")
+                backup.execute("RELEASE damage_closure")
+                damaged.sort(key=lambda row: row["seq"])
+                refused = await client.post("/api/sessions/import", json={**import_args, "messages": damaged})
+                assert refused.status_code == 400, (mutation, refused.text)
+
+
+@pytest.mark.parametrize(("scenario", "expected_error", "expected_reason"), [
+    ("unrepresentable", None, "unsupported_schema"),
+    ("oversized", None, "unsupported_schema"),
+    ("sensitive", None, "sensitive_input"),
+    ("authenticator code", None, "sensitive_input"),
+    ("authorization code", None, "sensitive_input"),
+    ("crlf default", None, "unsupported_schema"),
+    ("lossy schema bound", None, "unsupported_schema"),
+    ("overflowing schema bound", None, "unsupported_schema"),
+    ("wide schema integer", None, "unsupported_schema"),
+    ("ambiguous labels", None, "unsupported_schema"),
+    ("unbound tool", None, "unsupported_scope"),
+    ("unbound request", None, "unsupported_scope"),
+    ("missing scope", -32602, "unsupported_scope"),
+    ("url", -32602, None),
+])
+async def test_acp_native_form_disposes_unavailable_requests(
+    acp_installation, monkeypatch, scenario, expected_error, expected_reason,
+):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "form-unsupported", f"fixture native typed form {scenario}")
+            events = await _events(socket, lambda event: event["type"] == "question_request"
+                                   or event["type"] == "result" and event.get("terminal"))
+        assert not any(event["type"] == "question_request" for event in events)
+        assert events[-1]["content"]["status"] == "success"
+        reply, = [row for row in _wire(work) if "native_form_response" in row]
+        if expected_error is None:
+            assert reply["native_form_response"] == {"action": "cancel"}
+        else:
+            assert reply["native_form_error"]["code"] == expected_error
+        saved = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert not any(row["type"] in {"question_request", "question_answer"} for row in saved)
+        if expected_reason == "sensitive_input":
+            export = await client.get(f"/api/sessions/{sid}/message-export")
+            assert export.is_success and "fixture-sensitive-value" not in export.text
+            assert not any(row["type"] in {"question_request", "question_answer"} for row in export.json()["messages"])
+            with closing(sqlite3.connect(work.parent / "product.sqlite")) as database:
+                stored = database.execute(
+                    "SELECT type, content, tool_input, runtime_metadata FROM messages WHERE session_id = ?", (sid,),
+                ).fetchall()
+            assert any(kind == "result" for kind, *_ in stored)
+            assert all(kind not in {"question_request", "question_answer"} for kind, *_ in stored)
+            assert "fixture-sensitive-value" not in json.dumps(stored)
+        fact, = [fact for row in saved if row["type"] == "result"
+                 for fact in row["tool_input"]["native_response_evidence"]["current"]]
+        assert fact.get("reason") == expected_reason
+        if scenario == "missing scope":
+            assert fact["session_id"] is None
+
+
+@pytest.mark.parametrize("scenario", ["overflow outside schema", "wide integer outside schema", "invalid schema constant"])
+async def test_acp_native_form_keeps_envelope_number_validation_strict(acp_installation, monkeypatch, scenario):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "malformed-form", f"fixture native typed form {scenario}")
+        assert events[-1]["content"]["status"] == "failed"
+        assert not any(event["type"] == "question_request" for event in events)
+        assert not any("native_form_response" in entry for entry in _wire(work))
+
+
+@pytest.mark.parametrize(("scenario", "outcome"), [("early completion", "success"), ("duplicate conflict", "failed")])
+async def test_acp_native_form_closes_when_original_request_loses_eligibility(acp_installation, monkeypatch, scenario, outcome):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "lost-form", f"fixture native typed form {scenario}")
+        assert events[-1]["content"]["status"] == outcome
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        assert detail["pending_questions"] == []
+        requests = [row for row in detail["messages"] if row["type"] == "question_request"]
+        assert len(requests) <= 1
+        replies = [entry["native_form_response"] for entry in _wire(work) if "native_form_response" in entry]
+        assert replies == [{"action": "cancel"}]
+
+
+async def test_acp_native_form_unattended_schedule_needs_input(acp_installation, monkeypatch):
+    from server.scheduler import ScheduleRunner
+    from tests.schedule_support import dispatch_schedule, save_schedule
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"elicitation": {"form": {}}})
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        runner = ScheduleRunner(managers[0], db)
+        schedule = "acp-unattended-form"
+        sid = await _conversation(client, work, agent_id)
+        await save_schedule(db, schedule_id=schedule, agent_id=agent_id, name="Check form handling",
+                            prompt="fixture native typed form", interval_seconds=60, origin_session_id=sid,
+                            created_at="2026-01-01T00:00:00+00:00")
+        await runner.initialize(paused=True)
+        try:
+            await asyncio.wait_for(dispatch_schedule(runner, schedule), 5)
+            await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            row = await db.get_schedule_definition(schedule)
+            detail = (await client.get(f"/api/sessions/{row['last_run_session_id']}")).json()
+            assert detail["pending_questions"] == []
+            closed, = [message for message in detail["messages"] if message["type"] == "question_closed"]
+            assert closed["tool_input"]["reason"] == "needs_input"
+            reply, = [entry["native_form_response"] for entry in _wire(work) if "native_form_response" in entry]
+            assert reply == {"action": "cancel"}
+        finally:
+            await runner.shutdown()

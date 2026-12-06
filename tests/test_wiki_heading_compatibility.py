@@ -24,53 +24,95 @@ def store(tmp_path):
         instance.close()
 
 
-@pytest.mark.parametrize("titles,slugs,preserved", [
-    (["Evidence", "Evidence-1", "Evidence", "Evidence"],
-     ["evidence", "evidence-1-1", "evidence-3", "evidence-2"], {"evidence": 0, "evidence-2": 3}),
-    (["Evidence-1", "Evidence", "Evidence", "Evidence"],
-     ["evidence-1-1", "evidence", "evidence-3", "evidence-2"], {"evidence": 1, "evidence-2": 3}),
-    (["Evidence", "Evidence", "Evidence-1", "Evidence-2"],
-     ["evidence", "evidence-3", "evidence-1-1", "evidence-2"], {"evidence": 0, "evidence-2": 3}),
-    (["证据", "证据-1", "证据", "证据-2", "证据"],
-     ["证据", "证据-1-1", "证据-3", "证据-2-1", "证据-4"], {"证据": 0}),
-    (["Evidence", "Evidence-1", "Evidence", "Evidence-1-1", "Evidence"],
-     ["evidence", "evidence-1-2", "evidence-3", "evidence-1-1", "evidence-2"],
-     {"evidence": 0, "evidence-1-1": 3, "evidence-2": 4}),
-    (["Evidence", "Evidence", "Evidence"],
-     ["evidence", "evidence-1", "evidence-2"], {"evidence": 0, "evidence-1": 1, "evidence-2": 2}),
-])
-@pytest.mark.parametrize("nested", [False, True])
-def test_new_addresses_are_unique_and_old_unique_addresses_keep_their_sections(store, titles, slugs, preserved, nested):
+HEADING_CASES = {
+    "natural-suffix-between-repeats": (
+        ["Evidence", "Evidence-1", "Evidence", "Evidence"],
+        ["evidence", "evidence-1-1", "evidence-3", "evidence-2"],
+        {"evidence": 0, "evidence-2": 3},
+    ),
+    "natural-suffix-first": (
+        ["Evidence-1", "Evidence", "Evidence", "Evidence"],
+        ["evidence-1-1", "evidence", "evidence-3", "evidence-2"],
+        {"evidence": 1, "evidence-2": 3},
+    ),
+    "natural-suffixes-last": (
+        ["Evidence", "Evidence", "Evidence-1", "Evidence-2"],
+        ["evidence", "evidence-3", "evidence-1-1", "evidence-2"],
+        {"evidence": 0, "evidence-2": 3},
+    ),
+    "chinese-suffixes": (
+        ["证据", "证据-1", "证据", "证据-2", "证据"],
+        ["证据", "证据-1-1", "证据-3", "证据-2-1", "证据-4"],
+        {"证据": 0},
+    ),
+    "reserved-compound-suffix": (
+        ["Evidence", "Evidence-1", "Evidence", "Evidence-1-1", "Evidence"],
+        ["evidence", "evidence-1-2", "evidence-3", "evidence-1-1", "evidence-2"],
+        {"evidence": 0, "evidence-1-1": 3, "evidence-2": 4},
+    ),
+    "plain-repeats": (
+        ["Evidence", "Evidence", "Evidence"],
+        ["evidence", "evidence-1", "evidence-2"],
+        {"evidence": 0, "evidence-1": 1, "evidence-2": 2},
+    ),
+}
+
+
+def _heading_document(titles, nested):
     prefix = "> " if nested else ""
-    text = "# Target\n\n" + "\n".join(
-        f"{prefix}## {title}\n{prefix}Marker {index}.\n" for index, title in enumerate(titles)
-    )
-    target = store.root / "Library/target.md"
-    target.write_text(text)
-    source = store.read("Library/target.md")
-    headings = format.parse(text).headings[1:]
-    assert [heading["slug"] for heading in headings] == slugs
-    assert len(set(slugs)) == len(slugs)
+    sections = [f"{prefix}## {title}\n{prefix}Marker {index}.\n" for index, title in enumerate(titles)]
+    text = "# Target\n\n" + "\n".join(sections)
+    # A blank line separates block quotes. A top-level section includes the
+    # blank line before the next heading.
+    passages = sections if nested else [section + "\n" for section in sections[:-1]] + sections[-1:]
+    return text, passages
+
+
+@pytest.mark.parametrize("case", HEADING_CASES)
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "quoted"])
+def test_new_addresses_are_unique_and_old_unique_addresses_keep_their_sections(case, nested):
+    titles, slugs, preserved = HEADING_CASES[case]
+    text, passages = _heading_document(titles, nested)
+    parsed = format.parse(text)
+    assert [heading["slug"] for heading in parsed.headings[1:]] == slugs
+
+    expected_spans = []
+    for passage in passages:
+        start = text.index(passage)
+        expected_spans.append((start, start + len(passage)))
+    for slug, span in zip(slugs, expected_spans, strict=True):
+        assert source_span(text, "#" + slug, parsed=parsed) == span
     for slug, index in preserved.items():
-        assert store.read(source["id"], location="#" + slug)["start"] == headings[index]["start"]
+        assert source_span(text, "#" + slug, parsed=parsed) == expected_spans[index]
+
+
+@pytest.mark.parametrize("case,nested", [
+    pytest.param("reserved-compound-suffix", False, id="top-level-collision"),
+    pytest.param("chinese-suffixes", True, id="quoted-chinese-collision"),
+    pytest.param("plain-repeats", False, id="plain-repeats"),
+])
+def test_heading_addresses_resolve_through_publish_read_and_organize(store, case, nested):
+    titles, slugs, _ = HEADING_CASES[case]
+    text, passages = _heading_document(titles, nested)
+    target = store.root / "Library/target.md"
+    target.write_bytes(text.encode())
+    source = store.read("Library/target.md")
     content = "# Consumer\n\n" + "\n".join(f"[Section {index}](target.md#{quote(slug)})" for index, slug in enumerate(slugs))
     curation = WikiCuration(store)
     published = curation.publish("Library/consumer.md", content, "concept", None, None, "human", "Cite each unique section")
     edges = store.graph(published["path"])["edges"]
-    assert len(edges) == len(titles)
+    assert sorted(edge["location"] for edge in edges) == sorted(slugs)
     assert all(edge["to"] == source["id"] and edge["status"] == "resolved" for edge in edges)
-    for index, slug in enumerate(slugs):
+    for slug, passage in zip(slugs, passages, strict=True):
         read = store.read(source["id"], location="#" + slug)
-        assert read["start"] == headings[index]["start"]
-        assert f"Marker {index}." in read["content"]
-        span = source_span(text, "#" + slug)
-        assert span is not None and text[slice(*span)] == read["content"]
+        assert read["start"] == text.index(passage)
+        assert read["content"] == passage
     consumer = store.read(published["path"])
     curation.organize(consumer["path"], consumer["revision"], "Cite the original sections.", None,
         [{"doc": source["id"], "revision": source["revision"], "location": "#" + slug,
           "explanation": f"Original marker {index}."} for index, slug in enumerate(slugs)],
         None, "human", "Verify each source locator")
-    assert target.read_text() == text
+    assert target.read_bytes() == text.encode()
 
 
 def test_reserved_ambiguity_cannot_fall_back_to_its_unique_display_title(store):

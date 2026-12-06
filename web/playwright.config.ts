@@ -223,11 +223,8 @@ export default defineConfig({
       env: {
         ...process.env,
         OCTOPUS_API_PORT: `${E2E_ACCOUNTS_PORT}`,
-        // Its own dependency-optimizer cache; see `cacheDir` in
-        // vite.config.ts. Kept in node_modules rather than the run's temp
-        // state, so it survives between runs instead of cold-starting each
-        // time.
-        VITE_CACHE_DIR: "node_modules/.vite-e2e-accounts",
+        // Keep the accounts optimizer's cache across runs.
+        VITE_CACHE_DIR: ".cache/vite-e2e-accounts",
       },
     },
   ]) ],

@@ -18,6 +18,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 # Run in an empty directory so the FastAPI schema is the generator's only input.
 (
   cd "$tmp"
+  # A caller may supply an isolated Git index snapshot as the source root.
+  OCTOPUS_FORMAL_PYTEST_ROOT="$root" \
   "$toolchain/.venv/bin/python" "$root/scripts/dump-openapi.py" --typescript |
     "$toolchain/web/node_modules/.bin/openapi-typescript" > contracts.ts
 )

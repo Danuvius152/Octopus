@@ -35,7 +35,7 @@ def check_fixture(tmp_path):
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy2(SOURCE / "scripts/check.sh", scripts)
-    for module in ("check_runner.py", "python_environment.py"):
+    for module in ("backend_pytest.py", "backend_inputs.py", "backend_reuse.py", "check_runner.py", "python_environment.py"):
         shutil.copy2(SOURCE / "scripts" / module, scripts)
     venv_bin = root / ".venv/bin"
     venv_bin.mkdir(parents=True)

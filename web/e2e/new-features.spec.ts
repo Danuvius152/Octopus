@@ -1413,51 +1413,6 @@ test.describe("slash-command autocomplete", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Settings dialog
-// ---------------------------------------------------------------------------
-
-test.describe("Settings dialog", () => {
-  test("opens via account menu, renders General / Account / Notifications tabs", async ({
-    page,
-  }) => {
-    await openApp(page);
-
-    // Settings now live in the account dropdown (no sidebar gear).
-    await page.locator(".btn-account").click();
-    await page.locator(".menu-settings").click();
-    await expect(page.locator('[role="dialog"]')).toBeVisible();
-    await expect(page.locator('[role="dialog"]')).toContainText("Settings");
-
-    const tabs = await page.locator('[role="tab"]').allInnerTexts();
-    expect(tabs).toEqual(["General", "Account", "Notifications"]);
-
-    // General — shows the current origin + Version. We compare against
-    // window.location.origin from the page itself rather than the test
-    // file's SERVER_URL because Playwright loads the vite dev server
-    // (:5174) which proxies API/WS to the backend on :8765.
-    const general = page.locator('[role="tabpanel"]:visible');
-    const origin = await page.evaluate(() => window.location.origin);
-    await expect(general).toContainText(origin);
-    await expect(general).toContainText("Version");
-
-    // Account — shows the full token (no truncation) + Copy / Sign out
-    await page.locator('[role="tab"]', { hasText: "Account" }).click();
-    const account = page.locator('[role="tabpanel"]:visible');
-    const browserBearer = await page.evaluate(() => localStorage.getItem("octopus_token") ?? "");
-    expect(browserBearer).toBeTruthy();
-    await expect(account).toContainText(browserBearer);
-    await expect(account).toContainText("Sign out");
-    await expect(account.locator(".btn-copy-token")).toBeVisible();
-
-    // Notifications — should show the empty-state hint + Add webhook btn
-    await page.locator('[role="tab"]', { hasText: "Notifications" }).click();
-    const notif = page.locator('[role="tabpanel"]:visible');
-    await expect(notif).toContainText("Webhook targets");
-    await expect(notif.locator(".btn-notifier-add")).toBeVisible();
-  });
-});
-
-// ---------------------------------------------------------------------------
 // /archive command — fresh empty session under the same sidebar entry
 // ---------------------------------------------------------------------------
 
@@ -1634,23 +1589,31 @@ test.describe("/archive command", () => {
 // ---------------------------------------------------------------------------
 
 test.describe("Notifier framework", () => {
-  // The session-goes-idle webhook test depends on a real Claude turn
-  // landing the result event. Under full-suite load haiku occasionally
-  // hangs / produces a different shape, identical pattern to the
-  // agent-collaboration spec; one retry rides over that LLM
-  // non-determinism without masking a real defect (passes in
-  // isolation in ~8 s).
-  test.describe.configure({ retries: 1 });
-
   test("add / list / delete a webhook via the Settings dialog", async ({
     page,
     request,
   }) => {
     await openApp(page);
-    await page.locator(".btn-account").click();
-    await page.locator(".menu-settings").click();
-    await page.locator('[role="tab"]', { hasText: "Notifications" }).click();
-    await expect(page.locator(".btn-notifier-add")).toBeVisible();
+    await test.step("open Settings from the account menu and read its tabs", async () => {
+      await page.locator(".btn-account").click();
+      await page.locator(".menu-settings").click();
+      const settings = page.getByRole("dialog", { name: "Settings" });
+      await expect(settings).toBeVisible();
+      await expect(settings.getByRole("tab")).toHaveText(["General", "Account", "Notifications"]);
+
+      const panel = settings.getByRole("tabpanel");
+      await expect(panel).toContainText(new URL(page.url()).origin);
+      await expect(panel).toContainText("Version");
+
+      await settings.getByRole("tab", { name: "Account", exact: true }).click();
+      await expect(panel).toContainText(accountToken());
+      await expect(panel).toContainText("Sign out");
+      await expect(panel.locator(".btn-copy-token")).toBeVisible();
+
+      await settings.getByRole("tab", { name: "Notifications", exact: true }).click();
+      await expect(panel).toContainText("Webhook targets");
+      await expect(panel.locator(".btn-notifier-add")).toBeVisible();
+    });
 
     await page.locator(".btn-notifier-add").click();
     await page.locator("#notifier-label").fill("CRUD probe");
@@ -1688,96 +1651,101 @@ test.describe("Notifier framework", () => {
     expect(after.find((n) => n.label === "CRUD probe")).toBeUndefined();
   });
 
-  test("webhook fires when a real session goes idle (real-CLI) @llm", async ({
-    page,
-    request,
-  }) => {
-    test.skip(
-      !process.env.CLAUDE_BIN && !process.env.PATH?.split(":").length,
-      "claude CLI required"
-    );
+  test.describe(() => {
+    // Retry live delivery once if the Claude turn is intermittent under load.
+    test.describe.configure({ retries: 1 });
 
-    // 1. Stand up a tiny HTTP listener on a random local port. The
-    //    backend POSTs the session_idle payload here; we read it
-    //    after the turn finishes.
-    const received: Array<Record<string, unknown>> = [];
-    const server = http.createServer((req, res) => {
-      if (req.method === "POST") {
-        let body = "";
-        req.on("data", (c) => (body += c));
-        req.on("end", () => {
-          try {
-            received.push(JSON.parse(body));
-          } catch {
-            // ignore malformed
-          }
-          res.writeHead(200);
+    test("webhook fires when a real session goes idle (real-CLI) @llm", async ({
+      page,
+      request,
+    }) => {
+      test.skip(
+        !process.env.CLAUDE_BIN && !process.env.PATH?.split(":").length,
+        "claude CLI required"
+      );
+
+      // 1. Stand up a tiny HTTP listener on a random local port. The
+      //    backend POSTs the session_idle payload here; we read it
+      //    after the turn finishes.
+      const received: Array<Record<string, unknown>> = [];
+      const server = http.createServer((req, res) => {
+        if (req.method === "POST") {
+          let body = "";
+          req.on("data", (c) => (body += c));
+          req.on("end", () => {
+            try {
+              received.push(JSON.parse(body));
+            } catch {
+              // ignore malformed
+            }
+            res.writeHead(200);
+            res.end();
+          });
+        } else {
+          res.writeHead(404);
           res.end();
+        }
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", () => resolve())
+      );
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const hookUrl = `http://127.0.0.1:${port}/hook`;
+
+      try {
+        // 2. Register the webhook target.
+        const create = await request.post(`${API}/notifiers`, {
+          headers: {
+            Authorization: `Bearer ${accountToken()}`,
+            "Content-Type": "application/json",
+          },
+          data: {
+            type: "webhook",
+            label: "FireProbe",
+            config: { url: hookUrl },
+          },
         });
-      } else {
-        res.writeHead(404);
-        res.end();
+        expect(create.ok()).toBeTruthy();
+        await create.json();
+
+        // 3. Create the session via API, THEN log in (login fetches the
+        //    session list on mount, so order matters).
+        const sess = await createSessionApi(request, "Webhook Fire Probe");
+        await openApp(page);
+        await page
+          .locator(".session-item .session-name", {
+            hasText: "Webhook Fire Probe",
+          })
+          .click();
+        await page.locator(".chat-input-bar textarea").fill("Reply only with OK.");
+        await page.locator("button.btn-send").click();
+        // Wait for the turn to complete (result badge appears).
+        await expect(page.locator(".result-badge").first()).toBeVisible({
+          timeout: 60_000,
+        });
+        // Notifier fires in `_drive_messages`'s post-loop hook after the
+        // queue drains. Give the gather + POST a moment to land on our
+        // listener (httpx + node http roundtrip ≈ tens of ms).
+        const deadline = Date.now() + 5_000;
+        while (received.length === 0 && Date.now() < deadline) {
+          await page.waitForTimeout(100);
+        }
+
+        expect(received.length).toBeGreaterThanOrEqual(1);
+        const ev = received[0] as {
+          type: string;
+          session_id: string;
+          session_name: string;
+          title: string;
+        };
+        expect(ev.type).toBe("session_idle");
+        expect(ev.session_id).toBe(sess.id);
+        expect(ev.session_name).toBe("Webhook Fire Probe");
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     });
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", () => resolve())
-    );
-    const addr = server.address();
-    const port = typeof addr === "object" && addr ? addr.port : 0;
-    const hookUrl = `http://127.0.0.1:${port}/hook`;
-
-    try {
-      // 2. Register the webhook target.
-      const create = await request.post(`${API}/notifiers`, {
-        headers: {
-          Authorization: `Bearer ${accountToken()}`,
-          "Content-Type": "application/json",
-        },
-        data: {
-          type: "webhook",
-          label: "FireProbe",
-          config: { url: hookUrl },
-        },
-      });
-      expect(create.ok()).toBeTruthy();
-      await create.json();
-
-      // 3. Create the session via API, THEN log in (login fetches the
-      //    session list on mount, so order matters).
-      const sess = await createSessionApi(request, "Webhook Fire Probe");
-      await openApp(page);
-      await page
-        .locator(".session-item .session-name", {
-          hasText: "Webhook Fire Probe",
-        })
-        .click();
-      await page.locator(".chat-input-bar textarea").fill("Reply only with OK.");
-      await page.locator("button.btn-send").click();
-      // Wait for the turn to complete (result badge appears).
-      await expect(page.locator(".result-badge").first()).toBeVisible({
-        timeout: 60_000,
-      });
-      // Notifier fires in `_drive_messages`'s post-loop hook after the
-      // queue drains. Give the gather + POST a moment to land on our
-      // listener (httpx + node http roundtrip ≈ tens of ms).
-      const deadline = Date.now() + 5_000;
-      while (received.length === 0 && Date.now() < deadline) {
-        await page.waitForTimeout(100);
-      }
-
-      expect(received.length).toBeGreaterThanOrEqual(1);
-      const ev = received[0] as {
-        type: string;
-        session_id: string;
-        session_name: string;
-        title: string;
-      };
-      expect(ev.type).toBe("session_idle");
-      expect(ev.session_id).toBe(sess.id);
-      expect(ev.session_name).toBe("Webhook Fire Probe");
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
   });
 });
 

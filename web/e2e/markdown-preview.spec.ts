@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, request as forwardRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -33,9 +33,8 @@ async function openSession(page: Page, name: string) {
   await page.locator(".session-item").getByText(name, { exact: true }).click();
 }
 
-async function signIn(page: Page, url = "/") {
-  await page.goto(url);
-  await enterAccountCredentials(page);
+async function openPreview(page: Page, cacheOrigin?: URL) {
+  await openAsCurrentAccount(page, cacheOrigin);
   await page.locator(".agent-item", { hasText: "Octo" }).click();
 }
 
@@ -83,7 +82,7 @@ browserZoomTest("reader typography preserves paragraphs and source lines and ref
     if (new URL(request.url()).pathname.startsWith(`/api/sessions/${id}/files`)) fileRequests.push(request.url());
   });
   await page.setViewportSize({ width: 1080, height: 800 });
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Reader layout");
   await showFile(page, JSON.stringify(filename));
   const viewer = page.getByRole("dialog");
@@ -258,7 +257,9 @@ readerAccountsTest("reader text size survives reload and follows the account in 
     await showFile(page, filename);
     await expect(page.getByRole("dialog").getByText(`Account ${account} reader preference`)).toBeVisible();
   };
-  await signIn(page);
+  await page.goto("/");
+  await enterAccountCredentials(page);
+  await page.locator(".agent-item", { hasText: "Octo" }).click();
   await openSession(page, "Reader account A");
   await showFile(page, filename);
   const size = page.getByRole("combobox", { name: "Text size" });
@@ -303,7 +304,7 @@ previewTest("showme searches conversation descriptions in the viewer and recover
       if (String(payload).includes('"send_message"')) submissions.push(String(payload));
     }));
 
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, "Context search session");
     const viewer = page.getByRole("dialog");
     const close = () => viewer.getByRole("button", { name: "Close", exact: true }).click();
@@ -391,7 +392,7 @@ previewTest("showme opens and browses registered application data outside the wo
     }
   });
 
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, sessionName);
   const relative = path.relative(previewDirectory, report);
   await showFile(page, relative);
@@ -448,7 +449,7 @@ previewTest("bare showme browses sources and opens the selected filename without
       if (String(payload).includes('"send_message"')) submissions.push(String(payload));
     }));
 
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, "File picker session");
     const input = page.locator(".chat-input-bar textarea");
     await input.fill("/showm");
@@ -591,7 +592,7 @@ previewTest("ten historical file links open from a saved reply and preserve the 
       if (String(payload).includes('"send_message"')) submissions.push(String(payload));
     }));
 
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, name);
     const reply = page.locator(".msg-content.markdown");
     const buttonName = (label: string, line?: number) => `Open file: ${label}${line ? ` at line ${line}` : ""}`;
@@ -682,7 +683,7 @@ previewTest("opens an archived report and its image while keeping the foreground
   const archiveId = await createSession(request, archiveDirectory, "Archived file source");
   const liveId = await createSession(request, liveDirectory, "Foreground chat");
   expect((await request.post(`${API}/sessions/${archiveId}/archive?replace=false`, { headers })).status()).toBe(204);
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Foreground chat");
   const foreground = page.locator(`[data-chat-session="${liveId}"]:not([inert])`);
   await expect(foreground).toBeVisible();
@@ -735,7 +736,7 @@ previewTest("showme reopens positioned Markdown and corrects literal paths separ
   const absolute = path.join(directory, filename);
   writeFileSync(absolute, "# Plan\n\n**Source target**\n\nFourth paragraph\n");
   const sessionId = await createSession(request, directory, "Positioned Markdown");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Positioned Markdown");
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   const dialog = page.getByRole("dialog");
@@ -836,7 +837,7 @@ previewTest("source copy preserves mixed newlines, wrapping and multiline syntax
       window.addEventListener("start-source-syntax", deliver, { once: true });
     };
   });
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Source clipboard");
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await showFile(page, "sample.js#L2-L4");
@@ -890,7 +891,7 @@ previewTest("reading and source retain the chosen section and copy a long source
   const rows = ["# Sections", ...Array.from({ length: 4000 }, (_, index) => `Line ${index + 2}`)];
   writeFileSync(path.join(directory, "sections.md"), rows.join("\r\n"));
   const sessionId = await createSession(request, directory, "Source sections");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Source sections");
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   const dialog = page.getByRole("dialog");
@@ -942,7 +943,7 @@ previewTest("copied showme commands and position edits retain the canonical file
     const setExtraRoots = await editExtraRoots(request, account.user_id);
     await setExtraRoots([repo, team]);
     const sessionId = await createSession(request, directory, "Positioned source alias");
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, "Positioned source alias");
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     const dialog = page.getByRole("dialog");
@@ -1022,7 +1023,7 @@ previewTest("a position edit before body denial retains its source", async ({ pa
     const setExtraRoots = await editExtraRoots(request, account.user_id);
     await setExtraRoots([repo, team]);
     const sessionId = await createSession(request, directory, "Position edit during revocation");
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, "Position edit during revocation");
 
     const files = `/api/sessions/${sessionId}/files`;
@@ -1083,7 +1084,7 @@ previewTest("a position edit started before metadata uses the confirmed source",
     } });
     expect(imported.status()).toBe(201);
     const { id: sessionId } = await imported.json();
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, name);
     const dialog = page.getByRole("dialog");
 
@@ -1137,7 +1138,7 @@ previewTest("editing a denied Markdown target keeps its original source and pare
     await setExtraRoots([repo, team]);
     const name = "Source binding for a candidate retry";
     const session = await createSession(request, directory, name);
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, name);
     await showFile(page, `${JSON.stringify(guide)} --source ${JSON.stringify(repo)}`);
 
@@ -1201,7 +1202,7 @@ previewTest("editing a denied Markdown target keeps its original source and pare
 previewTest("showme can reach a source line near the end of an exceptionally long file", async ({ page, request, previewDirectory: directory }) => {
   writeFileSync(path.join(directory, "README"), "\n".repeat(1_400_000) + "TARGET SOURCE LINE\n" + "\n".repeat(100));
   await createSession(request, directory, "Long source file");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Long source file");
   await page.setViewportSize({ width: 320, height: 520 });
   await showFile(page, "README:1400001");
@@ -1268,7 +1269,7 @@ previewTest("one workspace chat opens explicit paths from workspace and reposito
     writeFileSync(continuedCrFile, "# Continued edit");
     writeFileSync(path.join(repository, "literal\r\n.mdx"), "# Wrong continued edit");
     const sessionId = await createSession(request, previewDirectory, "Explicit file paths");
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, "Explicit file paths");
     const originalUrl = page.url();
     const dialog = page.getByRole("dialog");
@@ -1444,7 +1445,7 @@ previewTest("file path clipboard selections and guarded drops preserve literal e
   writeFileSync(path.join(directory, "file␛\r.md"), "# Incorrect partial edit");
   writeFileSync(path.join(directory, "plain.md"), "# Plain text drop");
   const sessionId = await createSession(request, directory, name);
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, name);
 
   const dialog = page.getByRole("dialog");
@@ -1618,7 +1619,7 @@ previewTest("Markdown assets and anchors follow the authorized source after its 
 
   const sourceId = await createSession(request, source, "Markdown source");
   const otherId = await createSession(request, other, "Markdown other");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Markdown other");
   await showAlias(page);
   const dialog = page.getByRole("dialog");
@@ -1733,7 +1734,7 @@ previewTest("Markdown local file buttons use the source boundary and preserve we
     const setExtraRoots = await editExtraRoots(request, account.user_id);
     await setExtraRoots([root]);
     const sessionId = await createSession(request, cwd, "Markdown file references");
-    await signIn(page);
+    await openPreview(page);
     await openSession(page, "Markdown file references");
     const originalUrl = page.url();
     const dialog = page.getByRole("dialog");
@@ -1863,7 +1864,7 @@ previewTest("same-document references repeatedly position the loaded Markdown", 
     const url = new URL(request.url());
     if (url.pathname.startsWith(`/api/sessions/${sessionId}/files`)) reads.push(url.pathname);
   });
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Same-document references");
   await showFile(page, "locations.md");
   const dialog = page.getByRole("dialog");
@@ -1914,7 +1915,7 @@ previewTest("heading fragments and generated footnotes reach their own targets",
     "[^a]: The actual footnote.", "[^中文]: 中文脚注内容。",
   ].join("\n\n"));
   await createSession(request, directory, "Anchor collisions");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Anchor collisions");
   await showFile(page, "alias.md#user-content-fn-a");
 
@@ -2014,7 +2015,7 @@ previewTest("an image tab waits for decoding and respects a later reading action
       });
     };
   });
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, name);
   await showFile(page, "first.md");
   const reader = page.getByRole("dialog");
@@ -2183,7 +2184,7 @@ previewTest("a footnote backreference reveals its citation inside a wide table",
     spacing, "", "[^shared]: The shared note.",
   ].join("\n"));
   await createSession(request, directory, "Table footnotes");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Table footnotes");
   await page.setViewportSize({ width: 320, height: 520 });
   await showFile(page, "table-notes.md");
@@ -2196,78 +2197,115 @@ previewTest("a footnote backreference reveals its citation inside a wide table",
   await expect(tableReference).toBeInViewport({ ratio: 0.95 });
 });
 
-// Keep browser HTTP caching enabled for this story. The loopback-only proxy
-// configuration preserves the offline network boundary without Playwright routing.
-const cacheTest = previewTest.extend({
+interface ViewerHttpCache {
+  origin: URL;
+  cacheResponse: (url: URL) => void;
+  networkReads: (url: URL) => number;
+}
+
+// An intercepting browser route disables HTTP caching. Use the offline proxy
+// guard and forward the relevant file responses through a real loopback server.
+const cacheTest = previewTest.extend<{ viewerCache: ViewerHttpCache }>({
   proxy: { server: "http://127.0.0.1:1", bypass: "localhost,127.0.0.1,[::1]" },
   _offlineNetwork: async ({ proxy }, runTest) => {
-    if (!proxy) throw new Error("The cache story requires a loopback-only proxy");
+    if (!proxy) throw new Error("Cache stories require a loopback-only proxy");
     await runTest();
+  },
+  viewerCache: async ({ page, baseURL }, provideCache) => {
+    if (!baseURL) throw new Error("Cache stories require the offline runner");
+    const upstream = new URL(baseURL);
+    const networkReads = new Map<string, number>();
+    let cacheablePath: string | undefined;
+    const proxy = createServer((incoming, outgoing) => {
+      const requested = incoming.url;
+      if (incoming.method === "GET" && requested) {
+        networkReads.set(requested, (networkReads.get(requested) ?? 0) + 1);
+      }
+      const forwarded = forwardRequest(upstream, {
+        path: requested, method: incoming.method, headers: { ...incoming.headers, host: upstream.host },
+      }, (response) => {
+        const headers = { ...response.headers };
+        if (requested === cacheablePath && response.statusCode === 200) {
+          headers["cache-control"] = "private, max-age=600";
+        }
+        outgoing.writeHead(response.statusCode ?? 502, headers);
+        response.pipe(outgoing);
+      });
+      forwarded.on("error", (error) => outgoing.destroy(error));
+      incoming.pipe(forwarded);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        proxy.once("error", reject);
+        proxy.listen(0, "127.0.0.1", resolve);
+      });
+      const address = proxy.address();
+      if (!address || typeof address === "string") throw new Error("Cache proxy has no loopback port");
+      const origin = new URL(`http://127.0.0.1:${address.port}`);
+      // Only HTTP needs the proxy. Keep the app's sockets on the runner.
+      await page.addInitScript((host) => {
+        window.WebSocket = class extends WebSocket {
+          constructor(input: string | URL, protocols?: string | string[]) {
+            const url = new URL(input);
+            if (url.host === location.host) url.host = host;
+            super(url, protocols);
+          }
+        };
+      }, upstream.host);
+      await provideCache({
+        origin,
+        cacheResponse: (url) => { cacheablePath = url.pathname + url.search; },
+        networkReads: (url) => networkReads.get(url.pathname + url.search) ?? 0,
+      });
+    } finally {
+      proxy.closeAllConnections();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
   },
 });
 
-cacheTest("a legacy cached image cannot satisfy a new viewer read after revocation", async ({ page, request, account, baseURL }) => {
-  if (!account || !baseURL) throw new Error("The cache story requires the offline account and runner");
-  const setExtraRoots = await editExtraRoots(request, account.user_id);
-
-  // The loopback proxy supplies the cache policy of a pre-upgrade response.
-  // It forwards the file request to the real API and cannot satisfy a cache miss.
-  let legacyPath: string | undefined;
-  let legacyNetworkReads = 0;
-  const upstream = new URL(baseURL);
-  const proxy = createServer((incoming, outgoing) => {
-    const forwarded = forwardRequest(upstream, {
-      path: incoming.url, method: incoming.method, headers: { ...incoming.headers, host: upstream.host },
-    }, (response) => {
-      const headers = { ...response.headers };
-      if (incoming.url === legacyPath) {
-        legacyNetworkReads++;
-        if (response.statusCode === 200) headers["cache-control"] = "private, max-age=600";
-      }
-      outgoing.writeHead(response.statusCode ?? 502, headers);
-      response.pipe(outgoing);
+async function browserFile(page: Page, url: URL, cache: RequestCache, bearer?: string) {
+  return page.evaluate(async ({ href, cache, bearer }) => {
+    const response = await fetch(href, {
+      cache, mode: "same-origin", headers: bearer ? { Authorization: `Bearer ${bearer}` } : undefined,
     });
-    forwarded.on("error", (error) => outgoing.destroy(error));
-    incoming.pipe(forwarded);
-  });
+    return { status: response.status, bytes: [...new Uint8Array(await response.arrayBuffer())] };
+  }, { href: url.href, cache, bearer });
+}
+
+async function primeViewerCache(page: Page, cache: ViewerHttpCache, url: URL, bytes: Buffer, bearer?: string) {
+  cache.cacheResponse(url);
+  const before = cache.networkReads(url);
+  const original = { status: 200, bytes: [...bytes] };
+  expect(await browserFile(page, url, "reload", bearer)).toEqual(original);
+  expect(cache.networkReads(url)).toBe(before + 1);
+  expect(await browserFile(page, url, "only-if-cached", bearer)).toEqual(original);
+  expect(cache.networkReads(url)).toBe(before + 1);
+}
+
+cacheTest("a legacy cached image cannot satisfy a new viewer read after revocation", async ({ page, request, account, viewerCache }) => {
+  if (!account) throw new Error("The cache story requires the offline account");
+  const setExtraRoots = await editExtraRoots(request, account.user_id);
   const directory = mkdtempSync(path.join(os.tmpdir(), "viewer-legacy-cache-"));
   try {
-    await new Promise<void>((resolve, reject) => {
-      proxy.once("error", reject);
-      proxy.listen(0, "127.0.0.1", resolve);
-    });
-    const address = proxy.address();
-    if (!address || typeof address === "string") throw new Error("Cache proxy has no loopback port");
     writeFileSync(path.join(directory, "logo.png"), png);
     await setExtraRoots([directory]);
     const sessionId = await createSession(request, directory, "Legacy file cache");
-    // Keep WebSocket traffic on the runner's existing loopback connection.
-    await page.addInitScript((host) => {
-      window.WebSocket = class extends WebSocket {
-        constructor(input: string | URL, protocols?: string | string[]) {
-          const url = new URL(input);
-          url.host = host;
-          super(url, protocols);
-        }
-      };
-    }, upstream.host);
-    await signIn(page, `http://127.0.0.1:${address.port}`);
+    await openPreview(page, viewerCache.origin);
     await openSession(page, "Legacy file cache");
 
     const filePath = `/api/sessions/${sessionId}/files`;
-    legacyPath = await page.evaluate((endpoint) => {
-      const token = localStorage.getItem("octopus_token");
-      if (!token) throw new Error("Browser has no file viewer token");
-      return endpoint + "?path=logo.png&token=" + encodeURIComponent(token);
-    }, filePath);
+    const legacyUrl = new URL(filePath, viewerCache.origin);
+    legacyUrl.search = new URLSearchParams({ path: "logo.png", token: accountToken() }).toString();
+    viewerCache.cacheResponse(legacyUrl);
     const loadLegacyImage = (url: string) => page.evaluate((src) => new Promise<number>((resolve) => {
       const image = new Image();
       image.onload = () => resolve(image.naturalWidth);
       image.onerror = () => resolve(0);
       image.src = src;
     }), url);
-    expect(await loadLegacyImage(legacyPath)).toBe(1);
-    expect(legacyNetworkReads).toBe(1);
+    expect(await loadLegacyImage(legacyUrl.href)).toBe(1);
+    expect(viewerCache.networkReads(legacyUrl)).toBe(1);
 
     await page.exposeFunction("revokeViewerFileGrant", () => setExtraRoots([]));
     await page.evaluate((endpoint) => {
@@ -2289,22 +2327,26 @@ cacheTest("a legacy cached image cannot satisfy a new viewer read after revocati
     await page.locator("button.btn-send").click();
     const response = await freshRead;
     expect(response.status()).toBe(403);
-    expect(new URL(response.url()).searchParams.get("viewer")).toBe("1");
+    const viewerUrl = new URL(response.url());
+    expect(viewerUrl.searchParams.get("viewer")).toBe("1");
+    expect(viewerCache.networkReads(viewerUrl)).toBeGreaterThan(0);
     const viewer = page.getByRole("dialog");
     await expect(viewer.getByRole("alert")).toHaveText("You don't have access to this file.");
     await expect(viewer.getByRole("button", { name: "Edit path" })).toBeVisible();
-    expect(await loadLegacyImage(legacyPath)).toBe(1);
-    expect(legacyNetworkReads).toBe(1);
+    expect(await browserFile(page, legacyUrl, "only-if-cached")).toEqual({ status: 200, bytes: [...png] });
+    expect(await loadLegacyImage(legacyUrl.href)).toBe(1);
+    expect(viewerCache.networkReads(legacyUrl)).toBe(1);
   } finally {
-    proxy.closeAllConnections();
-    await new Promise<void>((resolve) => proxy.close(() => resolve()));
     rmSync(directory, { recursive: true, force: true });
   }
 });
 
-cacheTest("reopening a Markdown preview rechecks the canonical path with an HTTP cache present", async ({ page, request, previewDirectory: directory }) => {
+cacheTest("reopening a Markdown preview rechecks the canonical path with an HTTP cache present", async ({
+  page, request, viewerCache, previewDirectory: directory,
+}) => {
   const document = path.join(directory, "readme.md");
-  writeFileSync(document, "# Original Markdown");
+  const originalBytes = Buffer.from("# Original Markdown");
+  writeFileSync(document, originalBytes);
   const old = new Date("2020-01-01");
   utimesSync(document, old, old);
   writeFileSync(path.join(directory, "redirected.md"), "# Redirected Markdown");
@@ -2330,27 +2372,34 @@ cacheTest("reopening a Markdown preview rechecks the canonical path with an HTTP
       return fetch(input, init);
     };
   });
-  await signIn(page);
+  await openPreview(page, viewerCache.origin);
   await openSession(page, "Cache preview");
-  await showAlias(page);
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByRole("heading", { name: "Original Markdown" })).toBeVisible();
-
-  await page.evaluate(() => window.dispatchEvent(new Event("redirect-on-markdown-read")));
-  const attemptedRead = page.waitForResponse((response) => {
+  const initialRead = page.waitForResponse((response) => {
     const url = new URL(response.url());
     return url.pathname === `/api/sessions/${sessionId}/files` && url.searchParams.get("path") === "readme.md";
   });
+  await showAlias(page);
+  const bytesUrl = new URL((await initialRead).url());
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading", { name: "Original Markdown" })).toBeVisible();
+  await primeViewerCache(page, viewerCache, bytesUrl, originalBytes, accountToken());
+
+  await page.evaluate(() => window.dispatchEvent(new Event("redirect-on-markdown-read")));
+  const beforeReload = viewerCache.networkReads(bytesUrl);
+  const attemptedRead = page.waitForResponse((response) => response.url() === bytesUrl.href);
   await dialog.getByRole("button", { name: "Reload file" }).click();
   const conflict = await attemptedRead;
   expect(conflict.status()).toBe(409);
+  expect(viewerCache.networkReads(bytesUrl)).toBeGreaterThan(beforeReload);
   expect((await conflict.json()).code).toBe("target_changed");
   await expect(dialog.getByText(/target file changed/i)).toBeVisible();
   await dialog.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(dialog.getByRole("heading", { name: "Redirected Markdown" })).toBeVisible();
 });
 
-cacheTest("an open Markdown preview keeps relative resources tied to its document directory", async ({ page, request, previewDirectory: directory }) => {
+cacheTest("an open Markdown preview keeps relative resources tied to its document directory", async ({
+  page, request, viewerCache, previewDirectory: directory,
+}) => {
   const original = path.join(directory, "original");
   const replacement = path.join(directory, "replacement");
   for (const [root, title, width] of [[original, "Original", 12], [replacement, "Replacement", 24]] as const) {
@@ -2364,7 +2413,7 @@ cacheTest("an open Markdown preview keeps relative resources tied to its documen
   }
   symlinkSync("original/alias.md", path.join(directory, "alias.md"));
   await createSession(request, directory, "Relative resources");
-  await signIn(page);
+  await openPreview(page, viewerCache.origin);
   await openSession(page, "Relative resources");
   await showAlias(page);
 
@@ -2373,13 +2422,19 @@ cacheTest("an open Markdown preview keeps relative resources tied to its documen
   await expect(article.getByRole("heading", { name: "Original document" })).toBeVisible();
   const diagram = article.getByRole("img", { name: "Diagram" });
   await expect.poll(() => diagram.evaluate((node) => (node as HTMLImageElement).naturalWidth)).toBe(12);
-  const originalImage = (await diagram.getAttribute("src"))!;
+  const originalImage = new URL((await diagram.getAttribute("src"))!);
+  const legacyImage = new URL(originalImage);
+  expect(legacyImage.searchParams.get("viewer")).toBe("1");
+  legacyImage.searchParams.delete("viewer");
+  await primeViewerCache(page, viewerCache, legacyImage, readFileSync(path.join(original, "diagram.svg")));
 
   renameSync(original, path.join(directory, "retired"));
   symlinkSync(replacement, original);
   await article.getByRole("button", { name: /^Open file: Open appendix/ }).click();
   await expect(dialog.getByText(/document directory changed/i)).toBeVisible();
-  expect(await page.evaluate(async (url) => (await fetch(url)).status, originalImage)).toBe(409);
+  const beforeRead = viewerCache.networkReads(originalImage);
+  expect(await page.evaluate(async (url) => (await fetch(url)).status, originalImage.href)).toBe(409);
+  expect(viewerCache.networkReads(originalImage)).toBeGreaterThan(beforeRead);
 
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await showAlias(page);
@@ -2397,7 +2452,7 @@ previewTest("the reader picker opens the current document directory and preserve
   writeFileSync(path.join(docs, "guide.md"), "# Guide\n\n" + "A paragraph in the guide.\n\n".repeat(150));
   writeFileSync(path.join(docs, "note.md"), "# A neighboring note");
   const sessionId = await createSession(request, directory, "Reader directory picker");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Reader directory picker");
   await showFile(page, "docs/guide.md");
   const reader = page.getByRole("dialog");
@@ -2544,7 +2599,7 @@ previewTest("bad links can be dismissed or expire while the original document st
     "# Next document", ...Array.from({ length: 80 }, (_, index) => `Paragraph ${index} in B`),
   ].join("\n\n"));
   await createSession(request, directory, "Reading through broken links");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Reading through broken links");
   await showFile(page, "a.md");
   const reader = page.getByRole("dialog");
@@ -2631,7 +2686,7 @@ previewTest("reloading a showme alias re-resolves the command after a slow retry
     "# Replacement first line", "Replacement third line", "[Back to top](./replacement.md)",
   ].join("\n\n"));
   const sessionId = await createSession(request, directory, "Alias reload binding");
-  await signIn(page);
+  await openPreview(page);
   await openSession(page, "Alias reload binding");
   const dialog = page.getByRole("dialog");
   const fileEndpoint = `/api/sessions/${sessionId}/files`;

@@ -46,8 +46,10 @@ from server.main import app
 from server.models import MessageContent
 from server.routers import agents as agents_mod
 from server.routers import applications as applications_mod
+from server.runtime_record_reads import RuntimeRecordError
 from server.runtime_records import ClaudeAnswerSource
 from server.session_manager import SessionManager, session_manager
+from server.sessions.client_submissions import input_digest
 from server.users import UserManager
 from tests.accounts import create_account
 from tests.app_sse import app_sse_event
@@ -65,13 +67,27 @@ def apps_root(tmp_path, monkeypatch):
     return root
 
 
+@contextlib.asynccontextmanager
+async def _app_database():
+    d = Database(":memory:")
+    try:
+        await d.initialize()
+        yield d
+    finally:
+        await d.close()
+
+
+@pytest.fixture
+async def storage():
+    async with _app_database() as database:
+        yield database
+
+
 @pytest.fixture
 async def db(tmp_path):
-    d = Database(":memory:")
-    await d.initialize()
-    await create_account(d, extra_roots=[tmp_path])
-    yield d
-    await d.close()
+    async with _app_database() as database:
+        await create_account(database, extra_roots=[tmp_path])
+        yield database
 
 
 @pytest.fixture
@@ -750,21 +766,8 @@ async def test_versioned_app_answer_agrees_with_saved_selection(aam, am, db, mgr
     assert [m["text"] for m in history["messages"] if m["role"] == "assistant"] == ([expected] if expected else [])
 
 
-@pytest.mark.parametrize("damage", ["body", "attempt", "duplicate-ref-key", "duplicate-final-answer",
-                                    "nonfinite-seq", "oversized-seq", "deep-reference", "very-deep-reference",
-                                    "very-deep-and-duplicate-status", "very-deep-malformed", "duplicate-outcome-status",
-                                    "utf16-deep-reference", "utf32-deep-reference", "large-deep-reference"])
-async def test_request_status_retains_outcome_when_saved_answer_is_invalid(aam, am, db, turns, damage):
-    from server.runtime_record_reads import RuntimeRecordError
-
-    row = await _make_app(am, db)
-    turns.emit = False
-    turn = await aam.begin_turn(row, message="saved request")
-    aam._release_turn(turn)
-    request = turn.request_id
+async def _save_damaged_app_answer(db: Database, session_id: str, request: str, damage: str) -> None:
     attempt = {"request_id": request, "attempt_id": "completed"}
-    backend = await db.conn.execute_fetchall("SELECT backend FROM sessions WHERE id=?", (turn.session_id,))
-    assert backend[0][0] == "claude-code"
     source = {"kind": "claude", "session_id": "native"}
     answer = {"version": 1, "source": source, "attempt_id": "foreign" if damage == "attempt" else "completed",
               "message_seqs": [0] if damage == "body" else []}
@@ -792,22 +795,68 @@ async def test_request_status_retains_outcome_when_saved_answer_is_invalid(aam, 
     async with db.transaction(write=True) as tx:
         if damage == "body":
             await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,tool_input,runtime_metadata) "
-                             "VALUES(?,0,'assistant','text','\"Saved\"','',?)", (turn.session_id, json.dumps(
+                             "VALUES(?,0,'assistant','text','\"Saved\"','',?)", (session_id, json.dumps(
                                  {**metadata, "record": {**metadata["record"], "text_purpose": "final_answer"}}),))
         await tx.execute("INSERT INTO messages(session_id,seq,role,type,content,tool_input,runtime_metadata,terminal_request_id) "
                          "VALUES(?,1,'system','result',?,?,?,?)",
-                         (turn.session_id, raw_outcome.encode(encoded) if encoded else raw_outcome,
+                         (session_id, raw_outcome.encode(encoded) if encoded else raw_outcome,
                           json.dumps({"attempt_context": attempt}), json.dumps(metadata), request))
-    saved = await db.read_session_result(turn.session_id, request)
+
+
+@pytest.mark.parametrize("damage", ["body", "attempt", "duplicate-ref-key", "duplicate-final-answer",
+                                    "nonfinite-seq", "oversized-seq", "deep-reference", "very-deep-reference",
+                                    "very-deep-and-duplicate-status", "very-deep-malformed", "duplicate-outcome-status",
+                                    "utf16-deep-reference", "utf32-deep-reference", "large-deep-reference"])
+async def test_saved_result_retains_outcome_when_answer_is_invalid(storage, tmp_path, damage):
+    session_id = "app-conversation"
+    request = "saved-request"
+    await storage.save_session(session_id, "App conversation", str(tmp_path), "time", origin="app", backend="claude-code")
+    await _save_damaged_app_answer(storage, session_id, request, damage)
+
+    saved = await storage.read_session_result(session_id, request)
     with pytest.raises(RuntimeRecordError):
-        await db.load_messages(turn.session_id)
+        await storage.load_messages(session_id)
     if damage in {"duplicate-outcome-status", "very-deep-and-duplicate-status", "very-deep-malformed"}:
         assert saved.outcome is None
-        status = await aam.get_request_status(row["id"], turn.session_id, request)
-        assert status["state"] == "unknown"
         return
     assert saved.outcome is not None and saved.outcome.status == "success"
     assert saved.missing == "answer_reference_invalid"
+
+
+@pytest.mark.parametrize(("damage", "confirmed_outcome"), [
+    ("body", True),
+    ("utf16-deep-reference", True),
+    ("very-deep-and-duplicate-status", False),
+], ids=["invalid-body", "unreadable-reference", "unconfirmed-outcome"])
+async def test_request_status_reports_an_unavailable_saved_reply(aam, am, db, turns, damage, confirmed_outcome):
+    row = await _make_app(am, db)
+    turns.emit = False
+    turn = await aam.begin_turn(row, message="saved request")
+    aam._release_turn(turn)
+    request = turn.request_id
+    backend = await db.conn.execute_fetchall("SELECT backend FROM sessions WHERE id=?", (turn.session_id,))
+    assert backend[0][0] == "claude-code"
+    session_id, prompt = turns.prompts[-1]
+    assert session_id == turn.session_id
+    submitted = {"content": prompt, "attachment_ids": [], "wiki_mode": None}
+    created, _ = await db.admit_client_submission(
+        session_id, request, input_digest(submitted), request,
+        payload={"operation": {"kind": "message", **submitted}, "source": "app"},
+        receipt={"accepted": True, "disposition": "accepted"},
+    )
+    assert created
+    assert await db.claim_client_submission(session_id, request, request, "app-reply-fixture")
+    admitted = await db.get_client_submission(turn.session_id, request)
+    assert admitted is not None
+    assert (admitted["session_id"], admitted["request_id"]) == (turn.session_id, request)
+    assert admitted["receipt"]["accepted"] is True
+    assert admitted["execution_owner"] == request
+    await _save_damaged_app_answer(db, turn.session_id, request, damage)
+
+    if not confirmed_outcome:
+        status = await aam.get_request_status(row["id"], turn.session_id, request)
+        assert status["state"] == "unknown"
+        return
     with pytest.raises(AppAgentError, match="The recorded reply is unavailable: answer_reference_invalid") as exc:
         await aam.get_request_status(row["id"], turn.session_id, request)
     assert exc.value.status_code == 409

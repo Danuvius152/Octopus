@@ -18,6 +18,41 @@ const identity = (thread: string, item: string): RuntimeMetadata => ({ request_i
 const helper = { card_id: "helper-card", task_id: "helper", native_thread_id: "helper", native_turn_id: "turn",
   runtime_metadata: identity("helper", "item"), status: "running", name: "Helper", description: "Reading", prompt: "", summary: "", steps: [] };
 
+// Stable behavior is observed across the original window of real browser frames.
+const observationFrames = 24;
+
+async function observeFrames(scroller: Locator) {
+  await scroller.evaluate(async (_viewport, frames) => {
+    for (let frame = 0; frame < frames; frame++) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+  }, observationFrames);
+}
+
+async function observeTail(scroller: Locator, frames = observationFrames) {
+  const maximumGap = await scroller.evaluate(async (viewport, frames) => {
+    let maximum = 0;
+    for (let frame = 0; frame < frames; frame++) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      maximum = Math.max(maximum, viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop);
+    }
+    return maximum;
+  }, frames);
+  expect(maximumGap, "the transcript stays at the tail throughout the observation").toBeLessThanOrEqual(2);
+}
+
+async function observeScrollPosition(scroller: Locator, top: number, tolerance = 2) {
+  const drift = await scroller.evaluate(async (viewport, { top, frames }) => {
+    let maximum = 0;
+    for (let frame = 0; frame < frames; frame++) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      maximum = Math.max(maximum, Math.abs(viewport.scrollTop - top));
+    }
+    return maximum;
+  }, { top, frames: observationFrames });
+  expect(drift, "the reading position stays parked throughout the observation").toBeLessThanOrEqual(tolerance);
+}
+
 async function trackTop(locator: Locator) {
   return locator.evaluateHandle((element) => {
     const top = element.getBoundingClientRect().top;
@@ -30,6 +65,31 @@ async function trackTop(locator: Locator) {
     frame = requestAnimationFrame(sample);
     return { stop: () => { cancelAnimationFrame(frame); return maximum; } };
   });
+}
+
+function trackScrollEnd(scroller: Locator) {
+  return scroller.evaluateHandle((viewport) => {
+    let top = viewport.scrollTop;
+    const ended = () => { top = viewport.scrollTop; };
+    viewport.addEventListener("scrollend", ended);
+    return {
+      settledTop: () => top === viewport.scrollTop ? top : null,
+      stop: () => viewport.removeEventListener("scrollend", ended),
+    };
+  });
+}
+
+async function scrollUpWithWheel(page: Page, scroller: Locator, distance: number) {
+  await scroller.hover();
+  const from = await scroller.evaluate((viewport) => viewport.scrollTop);
+  const scroll = await trackScrollEnd(scroller);
+  try {
+    await page.mouse.wheel(0, -distance);
+    await expect.poll(() => scroll.evaluate((event) => event.settledTop() ?? Infinity)).toBeLessThan(from);
+  } finally {
+    await scroll.evaluate((event) => event.stop());
+    await scroll.dispose();
+  }
 }
 
 function scrollbarThumb(element: Element) {
@@ -64,14 +124,35 @@ function holdAnimationFrames(page: Page) {
     const pending = new Map<number, FrameRequestCallback>();
     window.requestAnimationFrame = (callback) => { const id = --serial; pending.set(id, callback); return id; };
     window.cancelAnimationFrame = (id) => { if (id < 0) pending.delete(id); else cancel(id); };
-    return { count: () => pending.size, flush: () => {
+    const flush = (at?: number) => {
       const batch = [...pending.values()]; pending.clear();
-      for (const callback of batch) callback(performance.now());
-    }, release: () => {
+      for (const callback of batch) callback(at ?? performance.now());
+    };
+    const release = () => {
       window.requestAnimationFrame = request; window.cancelAnimationFrame = cancel;
       for (const callback of pending.values()) request(callback);
       pending.clear();
-    } };
+    };
+    const releaseWhenDrained = (frameLimit: number) => new Promise<boolean>((resolve, reject) => {
+      let delivered = 0;
+      const advance = (at: number) => {
+        try {
+          flush(at);
+        } catch (error) {
+          release();
+          reject(error);
+          return;
+        }
+        delivered++;
+        if (pending.size === 0) {
+          release();
+          resolve(true);
+        } else if (delivered === frameLimit) resolve(false);
+        else request(advance);
+      };
+      request(advance);
+    });
+    return { count: () => pending.size, flush, release, releaseWhenDrained };
   });
 }
 
@@ -158,9 +239,6 @@ async function openChat(page: Page, history: number | ChatSnapshot = 40, pending
   await expect(page.locator(".conn-status.on")).toBeVisible();
   const scroller = page.locator(".chat-messages");
   const gap = () => scroller.evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop);
-  const settle = () => scroller.evaluate(async () => {
-    for (let frame = 0; frame < 24; frame++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  });
   if (!beforeSelect && typeof history === "number") {
     await expect(scroller.getByText(`Saved row ${count}`, { exact: true })).toBeVisible();
     await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -171,7 +249,7 @@ async function openChat(page: Page, history: number | ChatSnapshot = 40, pending
     snapshot = next;
     socket.close({ code: 1012, reason: "Read a replacement transcript window" });
   };
-  return { scroller, gap, send, settle, output, session, replaceOnReconnect };
+  return { scroller, gap, send, output, session, replaceOnReconnect };
 }
 
 async function mockHistoryPages(page: Page) {
@@ -247,10 +325,10 @@ for (const [native, selected, zoom] of [
 ] as const) {
   const source = native ? "native item" : "root text";
   test(`saving a live reply preserves the ${selected ? "selected" : "reading"} paragraph (${source}${zoom === 1 ? "" : `, CSS zoom ${zoom}`})`, async ({ page }, info) => {
-    const { scroller, gap, send, settle } = await openChat(page);
+    const { scroller, gap, send } = await openChat(page);
     if (zoom !== 1) {
       await scroller.evaluate((element, scale) => { element.style.zoom = String(scale); }, zoom);
-      await settle();
+      await expect.poll(gap).toBeLessThanOrEqual(2);
     }
     const content = Array.from({ length: 150 }, (_, index) =>
       `Section ${index + 100} contains part of the same reply, with enough words to wrap across the viewport.`).join(" ");
@@ -259,10 +337,8 @@ for (const [native, selected, zoom] of [
     await expect(scroller.getByTestId("streaming-text")).toContainText("Section 249");
     await expect.poll(gap).toBeLessThanOrEqual(2);
     if (!selected) {
-      await scroller.hover();
-      await page.mouse.wheel(0, -1120);
+      await scrollUpWithWheel(page, scroller, 1120);
       await expect.poll(gap).toBeGreaterThan(900);
-      await settle();
     }
     await capturePaint(page, info, async (paintFrames) => {
       const reading = await scroller.evaluateHandle((viewport, { selected, zoom }) => {
@@ -316,15 +392,17 @@ for (const [native, selected, zoom] of [
       let evidence;
       let savingAt: number | undefined;
       try {
-        await settle();
-        if (selected) await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
+        if (selected) {
+          await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toMatch(/^Section \d{3}$/);
+          await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
+        }
         savingAt = await page.evaluate(() => performance.timeOrigin + performance.now());
         send({ type: "assistant_text", seq: 41, content, ...runtime });
         await expect(scroller.getByTestId("streaming-text")).toHaveCount(0);
         await expect.poll(() => reading.evaluate((frame) => Math.abs(frame.currentOffset() ?? Infinity))).toBeLessThanOrEqual(2);
         await expect.poll(gap).toBeGreaterThan(900);
         if (selected) await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toMatch(/^Section \d{3}$/);
-        if (zoom === 1) await settle();
+        if (zoom === 1) await observeFrames(scroller);
         else await reading.evaluate((probe) => probe.quietFrames());
       } finally {
         evidence = await reading.evaluate((frame) => ({ samples: frame.stop(), paragraph: frame.paragraph }));
@@ -357,7 +435,7 @@ test(`a static tall Footer completes first presentation with ${opening}`, async 
     next_message_seq: 42, oldest_loaded_seq: 40, has_more_messages: false,
   } : hasDisplayedRows ? 40 : 0;
   let gate!: Awaited<ReturnType<typeof holdAnimationFrames>>;
-  const { scroller, gap, send, settle } = await openChat(page, history, [], { beforeSelect: async () => {
+  const { scroller, gap, send } = await openChat(page, history, [], { beforeSelect: async () => {
     gate = await holdAnimationFrames(page);
   } });
   try {
@@ -407,8 +485,7 @@ test(`a static tall Footer completes first presentation with ${opening}`, async 
       expect(await gap()).toBeGreaterThan(700);
       expect(Math.abs(await top() - reading)).toBeLessThanOrEqual(2);
       await gate.evaluate((queued) => queued.release());
-      await settle();
-      expect(Math.abs(await top() - reading)).toBeLessThanOrEqual(2);
+      await observeScrollPosition(scroller, reading);
     }
   } finally { await gate.evaluate((queued) => queued.release()); await gate.dispose(); }
 });
@@ -467,7 +544,7 @@ for (const short of [true, false]) {
       const count = short ? 2 : 80;
       const marker = "Last paragraph under zoom";
       let gate!: Awaited<ReturnType<typeof holdAnimationFrames>>;
-      const { scroller, settle } = await openChat(page, count, [], { beforeSelect: async () => {
+      const { scroller } = await openChat(page, count, [], { beforeSelect: async () => {
         gate = await holdAnimationFrames(page);
         await page.addStyleTag({ content: `
           .chat-messages { zoom: 1.1; flex: none; height: ${short ? 101.5625 : 480.3125}px !important; }
@@ -517,13 +594,17 @@ for (const short of [true, false]) {
           return { count: () => count, restore: () => { viewport.scrollTo = scrollTo; } };
         });
         try {
-          await gate.evaluate((queued) => queued.release());
-          await settle();
+          // The marker can already be visible while the first follow frame is
+          // still queued. Let the handoff run on native frames before counting
+          // any further position requests.
+          const drained = await gate.evaluate((queued, limit) => queued.releaseWhenDrained(limit), observationFrames);
+          expect(drained, "the queued handoff retires within the original frame budget").toBe(true);
+          const settledWrites = await writes.evaluate((scroll) => scroll.count());
+          await expect.poll(reading).toMatchObject({ horizontalScrollbar: true, tailInView: true });
           const following = await reading();
           await info.attach("scrollbar-following", { body: JSON.stringify(following), contentType: "application/json" });
           expect(following).toMatchObject({ horizontalScrollbar: true, tailInView: true });
-          const settledWrites = await writes.evaluate((scroll) => scroll.count());
-          await settle();
+          await observeFrames(scroller);
           expect(await writes.evaluate((scroll) => scroll.count())).toBe(settledWrites);
         } finally { await writes.evaluate((scroll) => scroll.restore()); await writes.dispose(); }
       } finally { await gate.evaluate((queued) => queued.release()); await gate.dispose(); }
@@ -531,20 +612,26 @@ for (const short of [true, false]) {
 }
 
 test("return to latest consumes an unchanged tail measurement after detail refresh under a static tall Footer", async ({ page }) => {
-  const { scroller, gap, send, settle, session, replaceOnReconnect } = await openChat(page);
+  const { scroller, gap, send, replaceOnReconnect } = await openChat(page);
   await scroller.press("Home");
   await expect(scroller.getByText("Saved row 1", { exact: true })).toBeInViewport();
-  const snapshot = { messages: [{ role: "assistant" as const, type: "text", seq: 200, content: "Unchanged saved tail" }],
+  const tail = { role: "assistant" as const, type: "text", seq: 200, content: "Unchanged saved tail",
+    created_at: "2026-11-12T00:00:00Z" };
+  const snapshot = { messages: [tail],
     oldest_loaded_seq: 200, next_message_seq: 201, has_more_messages: false };
   replaceOnReconnect(snapshot);
   await expect(page.getByText(/The previous reading position is unavailable/)).toBeVisible();
   send({ type: "assistant_delta", content: "Static output\n\n".repeat(80) + "### Static Footer final marker" });
   await expect(scroller.getByTestId("streaming-text")).toContainText("Static Footer final marker");
-  await settle();
-  const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/sessions/${session.id}`);
-  replaceOnReconnect(snapshot);
-  await refreshed;
-  await settle();
+  await expect.poll(gap).toBeGreaterThan(500);
+  // An absolutely positioned timestamp confirms the detail was applied
+  // without changing the measured transcript.
+  const dimensions = () => scroller.evaluate((viewport) => [viewport.scrollHeight, viewport.clientHeight]);
+  const beforeRefresh = await dimensions();
+  const refreshedAt = "2026-11-12T00:01:00Z";
+  replaceOnReconnect({ ...snapshot, messages: [{ ...tail, created_at: refreshedAt }] });
+  await expect(scroller.locator('[data-message-key="message:200"] time')).toHaveAttribute("datetime", refreshedAt);
+  await expect.poll(dimensions).toEqual(beforeRefresh);
   await page.getByRole("button", { name: "Jump to latest" }).click();
   await expect.poll(gap).toBeLessThanOrEqual(1);
   await expectFooterMarkerInViewport(scroller);
@@ -552,7 +639,7 @@ test("return to latest consumes an unchanged tail measurement after detail refre
 
 test("a nonempty replacement window uses the current list and keeps history usable", async ({ page }) => {
   const pages = await mockHistoryPages(page);
-  const { scroller, gap, send, settle, replaceOnReconnect } = await openChat(page);
+  const { scroller, gap, send, session, replaceOnReconnect } = await openChat(page);
   const original = await scroller.elementHandle();
   await scroller.press("Home");
   await expect(scroller.getByText("Saved row 1", { exact: true })).toBeVisible();
@@ -563,25 +650,39 @@ test("a nonempty replacement window uses the current list and keeps history usab
   await expect(scroller.getByText("Replacement row 200", { exact: true })).toBeInViewport();
   expect(await scroller.evaluate((element, old) => element === old, original)).toBe(true);
   const readingTop = await scroller.evaluate((element) => element.scrollTop);
-  send({ type: "assistant_text", seq: 260, content: "After the replacement" });
-  await settle();
-  expect(await scroller.evaluate((element) => element.scrollTop)).toBe(readingTop);
-  await page.getByRole("button", { name: "Jump to latest" }).click();
-  await expect(scroller.getByText("After the replacement", { exact: true })).toBeVisible();
+  const height = () => scroller.evaluate((viewport) => viewport.scrollHeight);
+  const beforeOutput = await height();
+  const appended = { seq: 260, content: "After the replacement" };
+  send({ type: "assistant_text", ...appended });
+  // The appended row is still outside the mounted range at this reading position.
+  await expect.poll(() => page.evaluate(async ({ sessionId, appended }) => {
+    const modulePath = "/src/stores/sessionStore.ts";
+    const { useSessionStore }: typeof import("../src/stores/sessionStore") = await import(modulePath);
+    return useSessionStore.getState().messages[sessionId]?.some((message) =>
+      message.seq === appended.seq && message.content === appended.content);
+  }, { sessionId: session.id, appended })).toBe(true);
+  await expect.poll(height).toBeGreaterThan(beforeOutput);
+  const jump = page.getByRole("button", { name: "Jump to latest" });
+  await expect(jump).toBeVisible();
+  await observeScrollPosition(scroller, readingTop, 0);
+  await jump.click();
+  const tail = scroller.locator('[data-message-key="message:260"] .msg-content');
+  await expect(tail).toHaveText(appended.content);
+  await expect(tail).toBeInViewport();
   await expect.poll(gap).toBeLessThanOrEqual(2);
   await scroller.press("Home");
   await expect.poll(() => pages.length).toBe(1);
   expect(new URL(pages[0].request().url()).searchParams.get("before_seq")).toBe("200");
   await pages[0].fulfill({ json: { messages: Array.from({ length: 15 }, (_, index) => row(index + 185)),
     oldest_loaded_seq: 185, has_more_messages: false } });
-  await settle();
+  await expect(scroller.getByText("Loading earlier messages…", { exact: true })).toHaveCount(0);
   await scroller.press("Home");
-  await expect(scroller.getByText("Replacement row 185", { exact: true })).toBeVisible();
+  await expect(scroller.getByText("Replacement row 185", { exact: true })).toBeInViewport();
 });
 
 test("a tall replacement reaches its actual tail without paging before navigation", async ({ page }) => {
   const pages = await mockHistoryPages(page);
-  const { scroller, gap, send, settle, replaceOnReconnect } = await openChat(page);
+  const { scroller, gap, send, replaceOnReconnect } = await openChat(page);
   const content = "Replacement reading\n\n" + Array.from({ length: 45 }, (_, index) =>
     `### Paragraph ${index + 1}\n\nA long saved explanation keeps its reading position when new output arrives. ` +
     "这是需要连续阅读的历史正文，正在查看的段落不应因其他更新反复计算。\n\n" +
@@ -592,10 +693,10 @@ test("a tall replacement reaches its actual tail without paging before navigatio
     { role: "assistant", type: "text", seq: 202, content: "Replacement tail" },
   ], next_message_seq: 203, oldest_loaded_seq: 200, has_more_messages: true });
   await expect(scroller.locator('[data-message-key="message:201"]')).toBeAttached();
-  await settle(); await settle();
-  expect(pages, "a replacement's transient top must not request history and pause following").toHaveLength(0);
   await expect(scroller.getByText("Replacement tail", { exact: true })).toBeInViewport();
   await expect.poll(gap).toBeLessThanOrEqual(2);
+  await observeTail(scroller, 2 * observationFrames);
+  expect(pages, "a replacement's transient top must not request history and pause following").toHaveLength(0);
   send({ type: "assistant_text", seq: 203, content: "After the tall replacement" });
   await expect(scroller.getByText("After the tall replacement", { exact: true })).toBeInViewport();
   await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -606,40 +707,45 @@ test("a tall replacement reaches its actual tail without paging before navigatio
   await pages[0].fulfill({ json: { messages: [
     { role: "assistant", type: "text", seq: 199, content: "Earlier replacement history" },
   ], oldest_loaded_seq: 199, has_more_messages: false } });
-  await settle();
+  await expect(scroller.getByText("Earlier replacement history", { exact: true })).toBeAttached();
 });
 
 test("an empty displayed window keeps manual history retry and later automatic paging usable", async ({ page }) => {
   const pages = await mockHistoryPages(page);
-  const { scroller, settle, replaceOnReconnect } = await openChat(page);
+  const { scroller, gap, replaceOnReconnect } = await openChat(page);
   replaceOnReconnect({ messages: [{ role: "assistant", type: "thinking", seq: 200, content: "Saved reasoning" }],
     next_message_seq: 201, oldest_loaded_seq: 200, has_more_messages: true });
-  await expect(scroller.locator("[data-message-key]")).toHaveCount(0);
-  await settle();
-  expect(pages, "mount-time top must not fetch an older page").toHaveLength(0);
   const load = scroller.getByRole("button", { name: "Load earlier messages" });
+  await expect(load).toBeVisible();
+  await expect(scroller.locator("[data-message-key]")).toHaveCount(0);
+  await observeFrames(scroller);
+  expect(pages, "mount-time top must not fetch an older page").toHaveLength(0);
   await load.click(); await expect.poll(() => pages.length).toBe(1);
   await pages[0].fulfill({ status: 503, json: { detail: "Temporary history read failure" } });
-  await expect(load).toBeVisible(); await settle();
+  await expect(load).toBeVisible(); await observeFrames(scroller);
   expect(pages, "a failed read does not retry itself").toHaveLength(1);
   await load.click(); await expect.poll(() => pages.length).toBe(2);
   const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Recovered row ${seq}` });
   await pages[1].fulfill({ json: { messages: Array.from({ length: 15 }, (_, index) => row(index + 185)),
     oldest_loaded_seq: 185, has_more_messages: true } });
-  await settle();
+  await expect(scroller.getByText("Recovered row 185", { exact: true })).toBeAttached();
+  await observeFrames(scroller);
   expect(pages, "manual recovery does not loop at the old top").toHaveLength(2);
-  await scroller.press("End"); await settle();
+  await scroller.press("End");
+  await expect(scroller.getByText("Recovered row 199", { exact: true })).toBeInViewport();
+  await expect.poll(gap).toBeLessThanOrEqual(2);
   await scroller.press("Home"); await expect.poll(() => pages.length).toBe(3);
   expect(new URL(pages[2].request().url()).searchParams.get("before_seq")).toBe("185");
   await pages[2].fulfill({ json: { messages: Array.from({ length: 15 }, (_, index) => row(index + 170)),
     oldest_loaded_seq: 170, has_more_messages: false } });
-  await settle(); await scroller.press("Home");
-  await expect(scroller.getByText("Recovered row 170", { exact: true })).toBeVisible();
+  await expect(scroller.getByText("Loading earlier messages…", { exact: true })).toHaveCount(0);
+  await scroller.press("Home");
+  await expect(scroller.getByText("Recovered row 170", { exact: true })).toBeInViewport();
 });
 
 for (const opening of ["empty", "tall tail"] as const) {
 test(`a replacement with ${opening} settles and follows its last output`, async ({ page }) => {
-  const { scroller, gap, send, settle, output, replaceOnReconnect } = await openChat(page);
+  const { scroller, gap, send, output, replaceOnReconnect } = await openChat(page);
   const content = Array.from({ length: 80 }, (_, index) => `Saved paragraph ${index + 1}\n\n`).join("") +
     "### Initial final marker";
   replaceOnReconnect({ messages: opening === "empty" ? [] :
@@ -648,19 +754,16 @@ test(`a replacement with ${opening} settles and follows its last output`, async 
   if (opening === "empty") await expect(scroller.locator("[data-message-key]")).toHaveCount(0);
   else await expect(scroller.getByRole("heading", { name: "Initial final marker" })).toBeInViewport();
   await expect.poll(gap).toBeLessThanOrEqual(2);
-  await settle();
-  expect(await gap()).toBeLessThanOrEqual(2);
+  await observeTail(scroller);
   send({ type: "assistant_delta", content: output("Final streaming output") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("Final streaming output line 12");
   await expect.poll(gap).toBeLessThanOrEqual(2);
-  await settle();
-  expect(await gap()).toBeLessThanOrEqual(2);
+  await observeTail(scroller);
   send({ type: "assistant_text", seq: 201, content: "Saved final output\n\n### Persisted final marker" });
   await expect(scroller.getByTestId("streaming-text")).toHaveCount(0);
   await expect(scroller.getByRole("heading", { name: "Persisted final marker" })).toBeInViewport();
   await expect.poll(gap).toBeLessThanOrEqual(2);
-  await settle();
-  expect(await gap()).toBeLessThanOrEqual(2);
+  await observeTail(scroller);
 });
 }
 
@@ -668,7 +771,7 @@ test("navigation before the initial target retires it through late viewport meas
   let gate!: Awaited<ReturnType<typeof page.evaluateHandle<{
     flush: () => void; release: () => void; writes: () => number;
   }>>>;
-  const { scroller, settle } = await openChat(page, 60, [], { beforeSelect: async () => {
+  const { scroller } = await openChat(page, 60, [], { beforeSelect: async () => {
     gate = await page.evaluateHandle(() => {
       const request = window.requestAnimationFrame, cancel = window.cancelAnimationFrame;
       const scroll = HTMLElement.prototype.scrollTo;
@@ -706,36 +809,43 @@ test("navigation before the initial target retires it through late viewport meas
     });
     expect(reading).toBe(200);
     await gate.evaluate((queued) => queued.release());
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - reading)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, reading);
     await expect(scroller).toBeVisible();
   } finally { await gate.evaluate((queued) => queued.release()); await gate.dispose(); }
 });
 
 test("a late downward scroll after expansion cannot restore follow intent", async ({ page }) => {
   await mockHelperDetails(page, 41);
-  const { scroller, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   send({ type: "subagent", ...helper, seq: 41 });
   const card = scroller.locator(".subagent-card");
   await expect(card).toBeVisible();
-  await settle();
+  await expect(card.locator(".subagent-summary-row")).toBeInViewport();
   await card.locator(".subagent-summary-row").click();
-  await expect(card.getByRole("region", { name: "Saved helper details" })).toBeVisible();
-  await settle();
+  await expect(card.getByText("Helper history was not collected. Viewing it cannot recover missing content.")).toBeVisible();
+  await expect.poll(gap).toBeGreaterThan(2);
   // Simulate a late position notification from earlier application/layout
   // work, without a new downward input from the reader.
-  await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await settle();
+  const scrollEnd = await trackScrollEnd(scroller);
+  try {
+    const top = await scroller.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+      return element.scrollTop;
+    });
+    await expect.poll(() => scrollEnd.evaluate((event) => event.settledTop())).toBe(top);
+  } finally {
+    await scrollEnd.evaluate((event) => event.stop());
+    await scrollEnd.dispose();
+  }
   const reading = await scroller.evaluate((element) => element.scrollTop);
   send({ type: "assistant_delta", content: output("After the stale scroll") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After the stale scroll line 12");
-  await settle();
-  expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - reading)).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, reading);
 });
 
 for (const release of ["clear selection", "click return"] as const) {
 test(`a reply selection keeps the current paragraph visible until ${release}`, async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const paragraph = scroller.getByText("Saved row 40", { exact: true });
   await expect(paragraph).toBeInViewport({ ratio: 1 });
   const selected = await paragraph.evaluate((element) => {
@@ -748,7 +858,7 @@ test(`a reply selection keeps the current paragraph visible until ${release}`, a
   const viewport = await scroller.boundingBox();
   send({ type: "assistant_delta", content: "An additional line of output.\n".repeat(24) + "Static Footer final marker" });
   await expect(scroller.getByTestId("streaming-text")).toContainText("Static Footer final marker");
-  await settle();
+  await observeFrames(scroller);
   await expect(paragraph).toBeInViewport({ ratio: 1 });
   expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
   await movement.dispose();
@@ -769,7 +879,7 @@ test(`a reply selection keeps the current paragraph visible until ${release}`, a
 }
 
 test("a saved background result offers a return when its summary leaves the selection viewport", async ({ page }) => {
-  const { scroller, send, settle } = await openChat(page);
+  const { scroller, send } = await openChat(page);
   const paragraph = scroller.getByText("Saved row 40", { exact: true });
   await expect(paragraph).toBeInViewport({ ratio: 1 });
   await paragraph.evaluate((element) => window.getSelection()!.selectAllChildren(element));
@@ -780,11 +890,10 @@ test("a saved background result offers a return when its summary leaves the sele
   send({ type: "user_message", seq: 41, content: `[bg-task-result] ${summary}\nDetails remain collapsed.` });
   const result = scroller.getByRole("button", { name: summary });
   await expect(result).toBeAttached();
-  await settle();
+  await expect(jump).toBeVisible();
   await expect(paragraph).toBeInViewport({ ratio: 1 });
   await expect(result).not.toBeInViewport({ ratio: 1 });
   await expect(page.getByText("Details remain collapsed.", { exact: true })).toHaveCount(0);
-  await expect(jump).toBeVisible();
 });
 
 for (const { label, offscreen = false, observesStart = true, clipping, mounted = false, reshaped = false } of [
@@ -799,7 +908,7 @@ for (const { label, offscreen = false, observesStart = true, clipping, mounted =
   { label: "reshaped Arabic output in an offscreen mounted card", offscreen: true, mounted: true, reshaped: true },
 ]) {
 test(`a completed task's ${label} respects reading without fetching full output`, async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   if (clipping) await page.addStyleTag({ content: ".chat-messages { max-width: 300px }" });
   if (clipping === "ellipsis" || clipping === "one glyph") {
     await page.addStyleTag({ content: ".octo-bgtask-chip .font-mono.truncate { max-width: 19.5ch }" });
@@ -848,7 +957,7 @@ test(`a completed task's ${label} respects reading without fetching full output`
       await expect.poll(() => summaryReads).toBe(1);
       // The second event arrives while the first confirmation is in flight.
       send(completion);
-      await settle();
+      await observeFrames(scroller);
     } finally {
       releaseFirst();
     }
@@ -886,14 +995,14 @@ test(`a completed task's ${label} respects reading without fetching full output`
   if (!reshaped) send(completion);
   try {
     await expect.poll(() => summaryReads).toBe(reshaped ? 2 : 1);
-    await settle();
+    await observeFrames(scroller);
     await expect(jump).toHaveCount(0);
   } finally {
     releaseSummary();
   }
   await (await summary).finished();
   if (clipping) {
-    await settle();
+    await observeFrames(scroller);
     const offers = await jump.count();
     if (mounted) {
       await expect(output).toBeAttached();
@@ -949,7 +1058,7 @@ test(`a completed task's ${label} respects reading without fetching full output`
 }
 
 test("clearing selected text uses the current navigation intent", async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   const paragraph = scroller.getByText("Saved row 40", { exact: true });
   const select = () => paragraph.evaluate((element) => window.getSelection()!.selectAllChildren(element));
   const selection = () => page.evaluate(() => window.getSelection()?.toString());
@@ -965,7 +1074,7 @@ test("clearing selected text uses the current navigation intent", async ({ page 
   await page.evaluate(() => window.getSelection()?.removeAllRanges());
   send({ type: "assistant_delta", content: output("After clearing while reading") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After clearing while reading line 12");
-  await settle();
+  await observeFrames(scroller);
   expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
   await movement.dispose();
 
@@ -986,7 +1095,7 @@ test("clearing selected text uses the current navigation intent", async ({ page 
 });
 
 test("appending to a live reply preserves the selected text offsets", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   send({ type: "assistant_delta", content: "Read these words while the reply continues." });
   const live = scroller.locator(".msg-streaming-text");
   await expect(live).toBeInViewport({ ratio: 1 });
@@ -1004,14 +1113,14 @@ test("appending to a live reply preserves the selected text offsets", async ({ p
   const movement = await trackTop(live);
   send({ type: "assistant_delta", content: "\nMore of the same reply.\n".repeat(24) + "Static Footer final marker" });
   await expect(live).toContainText("Static Footer final marker");
-  await settle();
+  await observeFrames(scroller);
   expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(selected);
   expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
   await movement.dispose();
 });
 
 test("saving the second native preview keeps its selection alongside existing history", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const first = identity("root", "first-preview");
   const second = identity("root", "second-preview");
   send({ type: "assistant_delta", content: "First native preview", runtime_metadata: first });
@@ -1032,17 +1141,11 @@ test("saving the second native preview keeps its selection alongside existing hi
   send({ type: "assistant_text", seq: 41, content: "The second native preview", runtime_metadata: second });
   await expect(scroller.getByText("The second native preview", { exact: true })).toBeInViewport();
   await expect(live).toHaveCount(0);
-  await settle();
-  const saved = await page.evaluate(() => {
-    const selection = window.getSelection()!;
-    return { text: selection.toString(), top: selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect().top : 0 };
-  });
-  expect(saved.text).toBe("second native");
-  expect(Math.abs(saved.top - offset)).toBeLessThanOrEqual(2);
+  await expectSavedSelection(scroller.locator('[data-message-key="message:41"] .msg-content'), { text: "second native", top: offset });
 });
 
 test("saving Markdown keeps the selected occurrence after a link destination disappears", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const source = "[link](https://example.invalid/token)\n\nFirst token to read.\n\nSecond token to read.";
   send({ type: "assistant_delta", content: source });
   send({ type: "assistant_delta", content: "Following native output\n".repeat(10), runtime_metadata: identity("root", "following-item") });
@@ -1060,22 +1163,45 @@ test("saving Markdown keeps the selected occurrence after a link destination dis
     selection.addRange(range);
     const viewport = body.closest<HTMLElement>(".chat-messages")!;
     viewport.scrollTop -= 64;
-    return { top: range.getBoundingClientRect().top, scrollTop: viewport.scrollTop, maximum: viewport.scrollHeight - viewport.clientHeight };
+    return { text: range.toString(), top: range.getBoundingClientRect().top };
   });
   send({ type: "assistant_text", seq: 41, content: source });
-  await expect(scroller.getByText("First token to read.", { exact: true })).toBeInViewport();
-  await settle();
-  const saved = await page.evaluate(() => {
-    const selection = window.getSelection()!;
-    const viewport = document.querySelector<HTMLElement>(".chat-messages")!;
-    return { text: selection.toString(), paragraph: selection.anchorNode?.parentElement?.closest("p")?.textContent,
-      top: selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect().top : 0,
-      scrollTop: viewport.scrollTop, maximum: viewport.scrollHeight - viewport.clientHeight };
-  });
-  expect(saved.text).toBe("token");
-  expect(saved.paragraph).toBe("First token to read.");
-  expect(Math.abs(saved.top - original.top), JSON.stringify({ original, saved })).toBeLessThanOrEqual(2);
+  const paragraph = scroller.locator('[data-message-key="message:41"] .msg-content p').filter({ hasText: /^First token to read\.$/ });
+  await expect(paragraph).toBeInViewport();
+  expect(original.text).toBe("token");
+  await expectSavedSelection(paragraph, original);
 });
+
+async function expectSavedSelection(owner: Locator, expected: { text: string; top?: number }) {
+  const probe = await owner.evaluateHandle((element, expected) => {
+    const mismatch = () => {
+      const selection = window.getSelection()!;
+      const range = selection.rangeCount ? selection.getRangeAt(0) : null;
+      const text = selection.toString();
+      const top = range?.getClientRects()[0]?.top ?? null;
+      const inside = element.isConnected && !!range && element.contains(range.startContainer) &&
+        element.contains(range.endContainer);
+      if (text === expected.text && inside && top !== null &&
+          (expected.top === undefined || Math.abs(top - expected.top) <= 2)) return null;
+      return { text, top, inside, expected };
+    };
+    return { mismatch, observe: async (frames: number) => {
+      for (let frame = 0; frame < frames; frame++) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        const failure = mismatch();
+        if (failure) return { frame: frame + 1, ...failure };
+      }
+      return null;
+    } };
+  }, expected);
+  try {
+    await expect.poll(() => probe.evaluate((selection) => selection.mismatch())).toBeNull();
+    const drift = await probe.evaluate((selection, frames) => selection.observe(frames), observationFrames);
+    expect(drift, "the saved selection stays within its text and position throughout the observation").toBeNull();
+  } finally {
+    await probe.dispose();
+  }
+}
 
 async function selectLiveWords(body: Locator, pattern: RegExp) {
   return body.evaluate((element, source) => {
@@ -1117,7 +1243,7 @@ function textInScrollport(body: Locator, phrase: string) {
 }
 
 test("saving a table with a positioned file link preserves the text selection and reading position", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const before = "| Result |\n| --- |\n| [Report](notes/report.md:12) Keep this passage |";
   send({ type: "assistant_delta", content: before });
   send({ type: "assistant_delta", content: "Following native output\n".repeat(12),
@@ -1133,13 +1259,7 @@ test("saving a table with a positioned file link preserves the text selection an
   await expect(saved.getByRole("button", { name: "Open file: Report at line 12" })).toBeInViewport();
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   await expect(jump).toBeVisible();
-  await settle();
-  const selection = await page.evaluate(() => {
-    const selection = window.getSelection()!;
-    return { text: selection.toString(), top: selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect().top : 0 };
-  });
-  expect(selection.text).toBe(original.text);
-  expect(Math.abs(selection.top - original.top)).toBeLessThanOrEqual(2);
+  await expectSavedSelection(saved.locator("td"), original);
   expect(await textInScrollport(saved, "Last new line")).toBe(false);
   await jump.click();
   await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -1148,7 +1268,7 @@ test("saving a table with a positioned file link preserves the text selection an
 
 for (const format of ["quote", "fenced code", "task list"] as const) {
 test(`saving a multi-line ${format} preserves the selected word and exposes new lines beyond the viewport`, async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const line = format === "quote" ? "> " : format === "task list" ? "  " : "";
   const opening = format === "quote" ? "> " : format === "task list" ? "- [x] " : "```text\n";
   const preview = opening + "Opening line\n" + line + "Read this token here\n" + line + "Last seen line";
@@ -1164,13 +1284,7 @@ test(`saving a multi-line ${format} preserves the selected word and exposes new 
   const saved = scroller.locator('[data-message-key="message:41"] .msg-content');
   await expect(live).toHaveCount(0);
   await expect(jump).toBeVisible();
-  await settle();
-  const selection = await page.evaluate(() => {
-    const selection = window.getSelection()!;
-    return { text: selection.toString(), top: selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect().top : 0 };
-  });
-  expect(selection.text).toBe(original.text);
-  expect(Math.abs(selection.top - original.top)).toBeLessThanOrEqual(2);
+  await expectSavedSelection(saved, original);
   expect(await textInScrollport(saved, "Last new line")).toBe(false);
   await jump.click();
   await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -1193,7 +1307,7 @@ test(`saving a formula keeps the selected literal characters and their offset: $
     await fontsMayFinish;
     await route.continue();
   });
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const source = `Keep $${expression}$ beside the original line`;
   send({ type: "assistant_delta", content: source });
   send({ type: "assistant_delta", content: "Following native output\n".repeat(12), runtime_metadata: identity("root", "following-math-item") });
@@ -1207,11 +1321,12 @@ test(`saving a formula keeps the selected literal characters and their offset: $
   await expect.poll(gap).toBeGreaterThan(12);
   send({ type: "assistant_text", seq: 41, content: source });
   await expect(live).toHaveCount(0);
-  await expect(scroller.locator(".katex-html")).toBeInViewport();
-  await settle();
+  const formula = scroller.locator(".katex-html");
+  await expect(formula).toBeInViewport();
+  await expect.poll(() => page.evaluate(() => document.fonts.status)).toBe("loading");
   releaseFonts();
-  await page.evaluate(async () => { await document.fonts.ready; });
-  await settle();
+  await page.evaluate(() => document.fonts.ready);
+  await expectSavedSelection(formula, original);
   const saved = await scroller.evaluate((viewport) => {
     const selection = window.getSelection()!;
     const range = selection.rangeCount ? selection.getRangeAt(0) : undefined;
@@ -1223,7 +1338,7 @@ test(`saving a formula keeps the selected literal characters and their offset: $
   expect(saved.top).toBeDefined();
   if (expression === "x/y") expect(saved.spansMultipleNodes).toBe(true);
   if (fraction) {
-    const glyphs = await scroller.locator(".katex-html").evaluate((element) => {
+    const glyphs = await formula.evaluate((element) => {
       const range = document.createRange();
       const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
       const tops = [];
@@ -1250,7 +1365,7 @@ test("a later reply offers return while the selected formula is waiting for font
     await fontsMayFinish;
     await route.continue();
   });
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const source = "Keep $x+y$ beside the original line";
   const following = identity("root", "following-math-item");
   send({ type: "assistant_delta", content: source });
@@ -1264,7 +1379,6 @@ test("a later reply offers return while the selected formula is waiting for font
   await expect(scroller.locator(".katex-html")).toBeInViewport();
   await expect.poll(() => page.evaluate(() => document.fonts.status)).toBe("loading");
   await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe("x");
-  await settle();
   const latest = "New reply while math fonts load";
   send({ type: "assistant_delta", content: "\n".repeat(4) + latest, runtime_metadata: following });
   const tail = scroller.locator(".msg-streaming-text").filter({ hasText: latest });
@@ -1277,7 +1391,6 @@ test("a later reply offers return while the selected formula is waiting for font
   await expect.poll(gap).toBeLessThanOrEqual(2);
   releaseFonts();
   await page.evaluate(async () => { await document.fonts.ready; });
-  await settle();
   await expect.poll(gap).toBeLessThanOrEqual(2);
   await expect.poll(() => textInScrollport(tail, latest)).toBe(true);
   expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("");
@@ -1303,7 +1416,7 @@ test("saving a capped native preview preserves its selected prefix and offers re
 });
 
 test("footer spacing and saving an already seen live reply do not offer a return", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   const paragraph = scroller.getByText("Saved row 4", { exact: true });
   await paragraph.evaluate((element) => window.getSelection()!.selectAllChildren(element));
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
@@ -1320,7 +1433,7 @@ test("footer spacing and saving an already seen live reply do not offer a return
   send({ type: "assistant_delta", content: "!" });
   await expect(live).toHaveText("Short readable reply!");
   await expect(live).toBeInViewport({ ratio: 1 });
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
 
   // Moving the scrollport edge by resize is a layout change. Saving the
@@ -1328,15 +1441,17 @@ test("footer spacing and saving an already seen live reply do not offer a return
   await page.setViewportSize({ width: view.width, height: view.height - Math.floor(slack) - 28 });
   await expect(live).not.toBeInViewport();
   for (let repeat = 0; repeat < 2; repeat++) send({ type: "assistant_text", seq: 5, content: "Short readable reply!" });
+  await expect(live).toHaveCount(0);
+  await expect(scroller.locator('[data-message-key="message:5"] .msg-content')).toHaveText("Short readable reply!");
+  await observeFrames(scroller);
   await expect(scroller.getByText("Short readable reply!", { exact: true })).toHaveCount(1);
-  await settle();
   await expect(jump).toHaveCount(0);
   expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("Saved row 4");
 });
 
 test("Markdown completion only measures the visible added source span", async ({ page }) => {
   await page.setViewportSize({ width: 1150, height: 450 });
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const preview = "**Previously read formatting** " + "Words that already belong to this reply. ".repeat(38) + "\n\nTail";
   send({ type: "assistant_delta", content: preview });
   await expect(scroller.locator(".msg-streaming-text")).toContainText("Tail");
@@ -1349,7 +1464,7 @@ test("Markdown completion only measures the visible added source span", async ({
   send({ type: "assistant_text", seq: 41, content: preview + " has a readable addition." });
   await expect(scroller.getByText("Tail has a readable addition.", { exact: true })).toBeInViewport({ ratio: 1 });
   await expect(scroller.getByText("Previously read formatting", { exact: true })).not.toBeInViewport();
-  await settle();
+  await observeFrames(scroller);
   expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("Saved row 40");
   await expect(jump).toHaveCount(0);
 });
@@ -1375,14 +1490,13 @@ test("decoded Markdown entities in offscreen added text offer a return", async (
 
 for (const outside of [false, true]) {
 test(`a saved inline formula ${outside ? "beyond" : "inside"} the viewport ${outside ? "offers" : "omits"} the return`, async ({ page }) => {
-  const { scroller, send, settle } = await openChat(page, 4);
+  const { scroller, send } = await openChat(page, 4);
   const old = "Text that has already been read";
   await scroller.getByText("Saved row 4", { exact: true }).evaluate((body) => window.getSelection()!.selectAllChildren(body));
   send({ type: "assistant_delta", content: old });
   const live = scroller.locator(".msg-streaming-text");
   await expect(live).toHaveText(old);
   await expect(live).toBeInViewport({ ratio: 1 });
-  await settle();
   if (outside) {
     const view = page.viewportSize()!;
     const slack = await live.evaluate((body) => body.closest(".chat-messages")!.getBoundingClientRect().bottom - body.getBoundingClientRect().top);
@@ -1406,14 +1520,13 @@ test(`a saved inline formula ${outside ? "beyond" : "inside"} the viewport ${out
 
 for (const graphic of [false, true]) {
 test(`offscreen ${graphic ? "painted math rule offers" : "transparent math spacer omits"} the return`, async ({ page }) => {
-  const { scroller, send, settle } = await openChat(page, 4);
+  const { scroller, send } = await openChat(page, 4);
   const old = "Text that has already been read";
   await scroller.getByText("Saved row 4", { exact: true }).evaluate((body) => window.getSelection()!.selectAllChildren(body));
   send({ type: "assistant_delta", content: old });
   const live = scroller.locator(".msg-streaming-text");
   await expect(live).toHaveText(old);
   await expect(live).toBeInViewport({ ratio: 1 });
-  await settle();
   const view = page.viewportSize()!;
   const slack = await live.evaluate((body) => body.closest(".chat-messages")!.getBoundingClientRect().bottom - body.getBoundingClientRect().top);
   await page.setViewportSize({ width: view.width, height: view.height - Math.floor(slack) - 8 });
@@ -1424,7 +1537,6 @@ test(`offscreen ${graphic ? "painted math rule offers" : "transparent math space
   const formula = scroller.locator(".katex-html");
   await expect(formula).toHaveCount(1);
   await expect(formula).not.toBeInViewport();
-  await settle();
   if (graphic) {
     const stroke = formula.locator(".katex-rule");
     expect(await stroke.evaluate((element) => Number.parseFloat(getComputedStyle(element).borderTopWidth))).toBeGreaterThan(0);
@@ -1432,6 +1544,7 @@ test(`offscreen ${graphic ? "painted math rule offers" : "transparent math space
     await jump.click();
     await expect(stroke).toBeInViewport({ ratio: 1 });
   } else {
+    await observeFrames(scroller);
     const colors = await formula.evaluate((element) => [...element.querySelectorAll<HTMLElement>("span")]
       .filter((child) => child.firstChild instanceof Text && child.textContent?.trim()).map((child) => getComputedStyle(child).color));
     expect(colors.length).toBeGreaterThan(0);
@@ -1444,7 +1557,7 @@ test(`offscreen ${graphic ? "painted math rule offers" : "transparent math space
 for (const mounted of [true, false]) {
 for (const painted of [true, false]) {
 test(`a ${mounted ? "mounted" : "unmounted"} ${painted ? "stylesheet formula stroke offers" : "zero-width formula omits"} the return`, async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   const old = "Text that has already been read";
   if (mounted) {
@@ -1452,7 +1565,6 @@ test(`a ${mounted ? "mounted" : "unmounted"} ${painted ? "stylesheet formula str
     send({ type: "assistant_delta", content: old });
     const live = scroller.locator(".msg-streaming-text");
     await expect(live).toBeInViewport({ ratio: 1 });
-    await settle();
     const view = page.viewportSize()!;
     const slack = await live.evaluate((body) => body.closest(".chat-messages")!.getBoundingClientRect().bottom - body.getBoundingClientRect().top);
     await page.setViewportSize({ width: view.width, height: view.height - Math.floor(slack) - 8 });
@@ -1466,7 +1578,7 @@ test(`a ${mounted ? "mounted" : "unmounted"} ${painted ? "stylesheet formula str
     await scroller.getByRole("button", { name: "View full message" }).click();
     await expect.poll(gap).toBeGreaterThan(500);
   }
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
   const expression = painted ? String.raw`$\text{\sout{\phantom{x}}}$` : String.raw`$\rule{0mm}{2mm}$`;
   send({ type: "assistant_text", seq: mounted ? 5 : 6, content: mounted ? `${old} ${expression}` : expression });
@@ -1475,7 +1587,7 @@ test(`a ${mounted ? "mounted" : "unmounted"} ${painted ? "stylesheet formula str
     await expect(stroke).toHaveCount(1);
     await expect(stroke).not.toBeInViewport();
   } else {
-    await settle();
+    await observeFrames(scroller);
     await expect(stroke).toHaveCount(0);
   }
   if (painted) {
@@ -1484,7 +1596,7 @@ test(`a ${mounted ? "mounted" : "unmounted"} ${painted ? "stylesheet formula str
     await expect(stroke).toBeInViewport({ ratio: 1 });
     expect(await stroke.evaluate((node) => parseFloat(getComputedStyle(node).borderBottomWidth))).toBeGreaterThan(0);
   } else {
-    await settle();
+    await observeFrames(scroller);
     await expect(jump).toHaveCount(0);
     if (!mounted) await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight; });
     await expect.poll(() => stroke.evaluate((node) => node.getBoundingClientRect().width)).toBe(0);
@@ -1494,7 +1606,7 @@ test(`a ${mounted ? "mounted" : "unmounted"} ${painted ? "stylesheet formula str
 }
 
 test("an unmounted empty Markdown image does not offer a return", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   const reference = "/api/sessions/follow-output/messages/5";
   await mockChatGet(page, `${reference}?view=browser`, (route) => route.fulfill({ json: {
     role: "assistant", type: "text", seq: 5, content: "Reading a long reply.\n\n".repeat(55),
@@ -1505,7 +1617,7 @@ test("an unmounted empty Markdown image does not offer a return", async ({ page 
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   await expect(jump).toHaveCount(0);
   send({ type: "assistant_text", seq: 6, content: "![]()" });
-  await settle();
+  await observeFrames(scroller);
   await expect(scroller.locator('[data-message-key="message:6"]')).toHaveCount(0);
   await expect(jump).toHaveCount(0);
   send({ type: "assistant_text", seq: 7, content: "A readable line" });
@@ -1541,7 +1653,7 @@ function toolReturnResult(kind: "preview" | "error" | "image", seq: number) {
 
 for (const kind of ["root reply", "first helper answer", "tool result", "tool error", "tool image"] as const) {
 test(`a new saved ${kind} outside the mounted rows offers a return`, async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   if (kind === "tool result") {
     await page.addStyleTag({ content: ".msg-tool-result .tool-preview { max-width: 19.5ch }" });
   }
@@ -1556,7 +1668,7 @@ test(`a new saved ${kind} outside the mounted rows offers a return`, async ({ pa
   await expect(paragraph).toBeInViewport({ ratio: 1 });
   await expect.poll(gap).toBeGreaterThan(500);
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
   const movement = await trackTop(paragraph);
   const tool = kind === "tool result" ? toolReturnResult("preview", 11) :
@@ -1564,14 +1676,14 @@ test(`a new saved ${kind} outside the mounted rows offers a return`, async ({ pa
   const response = tool?.text ?? "Newly saved response at the end";
   const reply = scroller.getByText(response, { exact: true });
   send({ type: "assistant_text", seq: 6, content: "[reference]: https://example.invalid" });
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
   if (kind === "tool result") {
     for (const [index, output] of [" ".repeat(120) + "Beyond the preview character limit",
       "\u00a0".repeat(18) + "Clipped", "\u200b\u00a0\u200b", "\u2800"].entries()) {
       const seq = 7 + index;
       send({ type: "tool_result", seq, output });
-      await settle();
+      await observeFrames(scroller);
       await expect(scroller.locator(`[data-message-key="message:${seq}"]`)).toHaveCount(0);
       await expect(jump).toHaveCount(0);
     }
@@ -1615,7 +1727,7 @@ test(`a new saved ${kind} outside the mounted rows offers a return`, async ({ pa
 for (const kind of ["preview", "error", "image"] as const) {
 test(`mounted tool result can offer a return for its ${kind}`, async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 720 });
-  const { scroller, send, settle } = await openChat(page, 4);
+  const { scroller, send } = await openChat(page, 4);
   const last = scroller.getByText("Saved row 4", { exact: true });
   await last.evaluate((element) => window.getSelection()!.selectAllChildren(element));
   const slack = await last.evaluate((element) => {
@@ -1630,7 +1742,7 @@ test(`mounted tool result can offer a return for its ${kind}`, async ({ page }) 
   await expect(clipped).toBeAttached();
   await expect(clipped).not.toBeInViewport();
   await expectToolPreviewSuffixClipped(clipped);
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
 
   for (const [index, output] of ["\u200b\u00a0\u200b", "\u2800"].entries()) {
@@ -1639,7 +1751,7 @@ test(`mounted tool result can offer a return for its ${kind}`, async ({ page }) 
     const preview = row(seq).locator(".tool-preview");
     await expect(preview).toBeAttached();
     await expect(preview).not.toBeInViewport();
-    await settle();
+    await observeFrames(scroller);
     await expect(jump).toHaveCount(0);
   }
 
@@ -1660,7 +1772,7 @@ for (const { source, stationaryWheel } of [
   { source: "live", stationaryWheel: true },
 ] as const) {
 test(`an unmounted existing helper offers a return for a short ${source} continuation${stationaryWheel ? " during a zero-distance wheel" : ""}`, async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   const reference = "/api/sessions/follow-output/messages/5";
   await mockChatGet(page, `${reference}?view=browser`, (route) => route.fulfill({ json: {
     role: "assistant", type: "text", seq: 5,
@@ -1673,7 +1785,7 @@ test(`an unmounted existing helper offers a return for a short ${source} continu
   await scroller.getByRole("button", { name: "View full message" }).click();
   await expect.poll(gap).toBeGreaterThan(500);
   await expect(answer).toHaveCount(0);
-  await settle();
+  await observeFrames(scroller);
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   await expect(jump).toHaveCount(0);
   const continuation = { content: "Short continuation.", runtime_metadata: identity("new-helper", "second") };
@@ -1700,8 +1812,7 @@ test(`an unmounted existing helper offers a return for a short ${source} continu
       await wheel.evaluate((event) => event.stop());
       await wheel.dispose();
     }
-    await settle();
-    expect(await scrollTop()).toBe(readingTop);
+    await observeScrollPosition(scroller, readingTop, 0);
   } else if (source === "live") send({ type: "assistant_delta", ...continuation });
   else send({ type: "assistant_text", seq: 7, ...continuation });
   await expect(jump).toBeVisible();
@@ -1714,7 +1825,7 @@ test(`an unmounted existing helper offers a return for a short ${source} continu
 
 test("a helper answer revealed by preview eviction stays readable without a return offer", async ({ page }) => {
   await mockHelperDetails(page, 5);
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   const nextHelper = { ...helper, card_id: "next-helper-card", task_id: "next-helper", native_thread_id: "next-helper",
     runtime_metadata: identity("next-helper", "item"), name: "Next helper" };
   send({ type: "subagent", ...helper, seq: 5 });
@@ -1730,7 +1841,7 @@ test("a helper answer revealed by preview eviction stays readable without a retu
   await expect.poll(gap).toBeGreaterThan(500);
   await expect(next).toHaveCount(0);
   const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
   const readingTop = await scrollTop();
   const movement = await trackTop(first);
@@ -1743,15 +1854,14 @@ test("a helper answer revealed by preview eviction stays readable without a retu
   send({ type: "assistant_delta", runtime_metadata: nextHelper.runtime_metadata, content: "New answer in view" });
   await expect(scroller.getByText("New answer in view", { exact: true })).toBeInViewport({ ratio: 1 });
   await expect(scroller.getByText(/The oldest helper preview/)).toHaveCount(0);
-  await settle();
-  expect(await scrollTop()).toBe(readingTop);
+  await observeScrollPosition(scroller, readingTop, 0);
   expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
   await movement.dispose();
   await expect(jump).toHaveCount(0);
 });
 
 test("reconnect fills new output around a previously seen sequence without moving the reader", async ({ page }) => {
-  const { scroller, send, settle, replaceOnReconnect } = await openChat(page, 4);
+  const { scroller, send, replaceOnReconnect } = await openChat(page, 4);
   const tool = "Tool detail open during reconnect";
   send({ type: "tool_result", seq: 5, output: tool });
   await scroller.locator(".msg-tool-result .tool-header").click();
@@ -1759,7 +1869,6 @@ test("reconnect fills new output around a previously seen sequence without movin
   await expect(reader).toBeInViewport();
   send({ type: "user_message", seq: 8, content: "Previously received from another tab" });
   await expect(scroller.getByText("Previously received from another tab", { exact: true })).toBeInViewport();
-  await settle();
   const movement = await trackTop(reader);
   const rows: Message[] = Array.from({ length: 4 }, (_, index) => ({ role: "assistant", type: "text", seq: index + 1, content: `Saved row ${index + 1}` }));
   rows.push({ role: "tool", type: "tool_result", seq: 5, content: tool },
@@ -1778,7 +1887,7 @@ test("reconnect fills new output around a previously seen sequence without movin
 });
 
 test("a reconnect matches the cleared preview to its own saved reply among several additions", async ({ page }) => {
-  const { scroller, send, settle, replaceOnReconnect } = await openChat(page, 4);
+  const { scroller, send, replaceOnReconnect } = await openChat(page, 4);
   const tool = "Tool detail stays open";
   const earlier = "Earlier newly collected sentence";
   const alreadySeen = "Already seen preview before the reconnect";
@@ -1787,7 +1896,6 @@ test("a reconnect matches the cleared preview to its own saved reply among sever
   send({ type: "assistant_delta", content: alreadySeen });
   const live = scroller.getByText(alreadySeen, { exact: true });
   await expect(live).toBeInViewport({ ratio: 1 });
-  await settle();
   const view = page.viewportSize()!;
   const slack = await live.evaluate((element) => element.closest(".chat-messages")!.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom);
   await page.setViewportSize({ width: view.width, height: view.height - Math.floor(slack) + 12 });
@@ -1800,13 +1908,13 @@ test("a reconnect matches the cleared preview to its own saved reply among sever
   replaceOnReconnect({ messages: rows, next_message_seq: 8, oldest_loaded_seq: 1, has_more_messages: false });
   await expect(scroller.getByText(earlier, { exact: true })).toBeInViewport({ ratio: 1 });
   await expect(live).not.toBeInViewport();
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
 });
 
 for (const earlierGap of [false, true]) {
 test(`reconnect preserves the first same-text completion and offers the unseen second occurrence (${earlierGap ? "older gap" : "contiguous"})`, async ({ page }) => {
-  const { scroller, send, settle, replaceOnReconnect } = await openChat(page, 4);
+  const { scroller, send, replaceOnReconnect } = await openChat(page, 4);
   const content = "Two distinct replies can have the same words.";
   const earlier: Message = { role: "user", type: "text", seq: 6, content: "Visible before the preview started" };
   if (earlierGap) {
@@ -1828,15 +1936,8 @@ test(`reconnect preserves the first same-text completion and offers the unseen s
   messages.push(reply(completion), reply(completion + 1));
   replaceOnReconnect({ messages, next_message_seq: completion + 2, oldest_loaded_seq: 1, has_more_messages: false });
   await expect(scroller.getByText(content, { exact: true })).toHaveCount(earlierGap ? 3 : 2);
-  await settle();
-  const saved = await page.evaluate(() => {
-    const selection = window.getSelection()!;
-    return { text: selection.toString(), key: selection.anchorNode?.parentElement?.closest<HTMLElement>("[data-message-key]")?.dataset.messageKey,
-      top: selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect().top : 0 };
-  });
-  expect(saved.text).toBe("same words");
-  expect(saved.key).toBe(`message:${completion}`);
-  expect(Math.abs(saved.top - before)).toBeLessThanOrEqual(2);
+  await expectSavedSelection(scroller.locator(`[data-message-key="message:${completion}"] .msg-content`),
+    { text: "same words", top: before });
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   await expect(jump).toBeVisible();
   await jump.click();
@@ -1845,27 +1946,25 @@ test(`reconnect preserves the first same-text completion and offers the unseen s
 }
 
 test("reconnect can fill a gap above the passage the reader is on", async ({ page }) => {
-  const { scroller, gap, send, settle, replaceOnReconnect } = await openChat(page, 4);
+  const { scroller, gap, send, replaceOnReconnect } = await openChat(page, 4);
   const readingText = Array.from({ length: 40 }, (_, index) => `Long reply paragraph ${index + 1}`).join("\n\n");
   const saved: Message = { role: "assistant", type: "text", seq: 8, content: readingText };
   send({ type: "assistant_text", seq: 8, content: readingText });
   await expect(scroller.getByText("Long reply paragraph 40", { exact: true })).toBeInViewport({ ratio: 1 });
-  await scroller.hover();
-  await page.mouse.wheel(0, -300);
+  await scrollUpWithWheel(page, scroller, 300);
   await expect.poll(gap).toBeGreaterThan(240);
-  await settle();
   const reader = scroller.getByText("Long reply paragraph 25", { exact: true });
   await expect(reader).toBeInViewport({ ratio: 1 });
   const offset = (await reader.boundingBox())!.y;
+  const height = await scroller.evaluate((viewport) => viewport.scrollHeight);
   const rows: Message[] = Array.from({ length: 7 }, (_, index) => ({ role: "assistant", type: "text", seq: index + 1,
     content: index < 4 ? `Saved row ${index + 1}` : `Gap filled with reply ${index + 1}` }));
-  const reread = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sessions/follow-output");
   replaceOnReconnect({ messages: [...rows, saved], next_message_seq: 9, oldest_loaded_seq: 1, has_more_messages: false });
-  await reread;
-  await expect(page.locator(".conn-status.on")).toBeVisible();
   // Connection replaces the detail snapshot asynchronously, including rows
   // above the mounted range. The mounted saved passage must retain its offset.
-  await settle();
+  await expect.poll(() => scroller.evaluate((viewport) => viewport.scrollHeight)).toBeGreaterThan(height);
+  await expect.poll(async () => Math.abs((await reader.boundingBox())!.y - offset)).toBeLessThanOrEqual(2);
+  await observeFrames(scroller);
   await expect(reader).toBeInViewport({ ratio: 1 });
   expect(Math.abs((await reader.boundingBox())!.y - offset)).toBeLessThanOrEqual(2);
 });
@@ -1892,7 +1991,7 @@ test("departed transcript selection and composer selection cannot pause the retu
 for (const reading of [true, false]) {
 test(`ordinary send and receipts preserve ${reading ? "history reading" : "latest following"}`, async ({ page }) => {
   const submissions: MockSubmission[] = [];
-  const { scroller, gap, send, settle } = await openChat(page, 40, [], { submit: (message) => submissions.push(message) });
+  const { scroller, gap, send } = await openChat(page, 40, [], { submit: (message) => submissions.push(message) });
   const input = page.locator(".chat-input-bar textarea");
   if (reading) {
     await scroller.hover();
@@ -1920,24 +2019,25 @@ test(`ordinary send and receipts preserve ${reading ? "history reading" : "lates
   send({ type: "user_message", seq: 41, content: "My ordinary message" });
   send({ type: "user_message", seq: 42, content: "Message from another tab" });
   send({ type: "user_message", seq: 42, content: "Message from another tab" });
+  send({ type: "user_message", seq: 43, content: "A later message from the same connection" });
   const other = scroller.getByText("Message from another tab", { exact: true });
-  await settle();
   if (movement) {
+    await observeFrames(scroller);
     await expect(reader).toBeInViewport({ ratio: 1 });
     await expect(other).not.toBeInViewport();
     expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
     await movement.dispose();
     await page.getByRole("button", { name: "Jump to latest", exact: true }).click();
-  } else {
-    await expect.poll(gap).toBeLessThanOrEqual(2);
   }
+  await expect(scroller.getByText("A later message from the same connection", { exact: true })).toBeInViewport();
   await expect(other).toHaveCount(1);
   await expect(other).toBeInViewport({ ratio: 1 });
+  if (!reading) await expect.poll(gap).toBeLessThanOrEqual(2);
 });
 }
 
 test("chat follows output after a card, preserves history reading and resumes at the bottom", async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   const jump = page.getByRole("button", { name: "Jump to latest" });
   await expect(jump).toHaveCount(0);
   send({ type: "assistant_text", seq: 41, content: "Choose the next step", tool_input: { native_item: {
@@ -1948,8 +2048,7 @@ test("chat follows output after a card, preserves history reading and resumes at
   send({ type: "assistant_delta", content: output("First output") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("First output line 12");
   await expect.poll(gap).toBeLessThanOrEqual(2);
-  await settle();
-  expect(await gap()).toBeLessThanOrEqual(2);
+  await observeTail(scroller);
 
   await scroller.hover();
   await page.mouse.wheel(0, 10000);
@@ -1964,15 +2063,7 @@ test("chat follows output after a card, preserves history reading and resumes at
   const top = await scroller.evaluate((element) => element.scrollTop);
   send({ type: "assistant_delta", content: output("While reading history") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("While reading history line 12");
-  const drift = await scroller.evaluate(async (element, initialTop) => {
-    let maximum = 0;
-    for (let frame = 0; frame < 24; frame++) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      maximum = Math.max(maximum, Math.abs(element.scrollTop - initialTop));
-    }
-    return maximum;
-  }, top);
-  expect(drift).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, top);
 
   await jump.press("Enter");
   await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -1981,14 +2072,14 @@ test("chat follows output after a card, preserves history reading and resumes at
   send({ type: "assistant_delta", content: output("Resumed output") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("Resumed output line 12");
   await expect.poll(gap).toBeLessThanOrEqual(2);
-  await settle();
-  expect(await gap()).toBeLessThanOrEqual(2);
+  await observeTail(scroller);
 });
 
 test("a cross-frame reply burst follows one continuous path to the latest output", async ({ page }, info) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  const { scroller, send, settle, gap } = await openChat(page);
-  await page.evaluate(() => document.fonts.ready); await settle();
+  const { scroller, send, gap } = await openChat(page);
+  await page.evaluate(() => document.fonts.ready);
+  await expect.poll(gap).toBeLessThanOrEqual(2);
   const trace = await scroller.evaluateHandle((element) => {
     const samples: { at: number; top: number; bottom: number }[] = [];
     const writes: { at: number; before: number; after: number; gap: number }[] = [];
@@ -2018,8 +2109,8 @@ test("a cross-frame reply burst follows one continuous path to the latest output
         content: `Short reply ${index}\n\n中文短段落保持自然阅读。\n\nA final short paragraph.` });
     }
     await expect(scroller.getByText("Short reply 2", { exact: true })).toBeAttached();
-    await settle();
     await expect.poll(gap).toBeLessThanOrEqual(2);
+    await observeFrames(scroller);
     const result = await trace.evaluate((record) => record.snapshot());
     await info.attach("reply-motion.json", { contentType: "application/json", body: JSON.stringify(result) });
     expect(result.growth, "the fixed reply sample grows approximately 300px").toBeGreaterThanOrEqual(250);
@@ -2034,14 +2125,13 @@ test("a cross-frame reply burst follows one continuous path to the latest output
 });
 
 test("continuous and delayed output stays pinned while history reading stays parked", async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   for (let block = 0; block < 2; block++) {
     send({ type: "assistant_delta", content: output(`Bottom ${block}`) });
     await expect(scroller.getByTestId("streaming-text")).toContainText(`Bottom ${block} line 12`);
     await expect.poll(gap).toBeLessThanOrEqual(2);
     // Also exercise growth after the library's 100ms autoscroll observation.
-    await settle();
-    expect(await gap()).toBeLessThanOrEqual(2);
+    await observeTail(scroller);
   }
   await scroller.hover();
   await page.mouse.wheel(0, -400);
@@ -2050,8 +2140,7 @@ test("continuous and delayed output stays pinned while history reading stays par
   for (let block = 0; block < 2; block++) {
     send({ type: "assistant_delta", content: output(`History ${block}`) });
     await expect(scroller.getByTestId("streaming-text")).toContainText(`History ${block} line 12`);
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - before)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, before);
   }
   await page.mouse.wheel(0, 100000);
   await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -2062,19 +2151,19 @@ test("continuous and delayed output stays pinned while history reading stays par
 
 test("manual helper expansion preserves reading and returning to the bottom follows native output", async ({ page }) => {
   await mockHelperDetails(page, 41);
-  const { scroller, gap, send, output, settle } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   send({ type: "subagent", ...helper, seq: 41 });
   const card = scroller.locator(".subagent-card");
   await expect(card).toHaveCount(1);
   await expect.poll(gap).toBeLessThanOrEqual(2);
   for (let opening = 0; opening < 4; opening++) {
     const header = card.locator(".subagent-summary-row");
-    await settle();
+    await expect(header).toBeInViewport({ ratio: 1 });
     const movement = await trackTop(header);
     await header.click();
     await expect(card.getByRole("region", { name: "Saved helper details" })).toBeVisible();
     await expect(card.getByText("Helper history was not collected. Viewing it cannot recover missing content.")).toBeVisible();
-    await settle();
+    await observeFrames(scroller);
     expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
     await movement.dispose();
     if (opening < 3) {
@@ -2107,7 +2196,7 @@ test("manual helper expansion preserves reading and returning to the bottom foll
 });
 
 test("hiding chat preserves history intent and following resumes only after returning to the bottom", async ({ page }) => {
-  const { scroller, gap, send, settle, output, session } = await openChat(page);
+  const { scroller, gap, send, output, session } = await openChat(page);
   await scroller.hover();
   await page.mouse.wheel(0, -350);
   await expect.poll(gap).toBeGreaterThan(200);
@@ -2117,8 +2206,7 @@ test("hiding chat preserves history intent and following resumes only after retu
   send({ type: "assistant_delta", content: output("Hidden output") });
   await page.locator(".session-item", { hasText: session.name }).click();
   await expect(scroller).toBeVisible();
-  await settle();
-  expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - before)).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, before);
   await scroller.hover();
   await page.mouse.wheel(0, 100000);
   await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -2132,10 +2220,8 @@ test("hiding chat preserves history intent and following resumes only after retu
 
 for (const cadence of ["quick", "sustained", "held"] as const) {
 test(`native touch panning returns to the bottom and resumes following after pointer cancellation (${cadence})`, async ({ page }, info) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
-  await scroller.hover();
-  await page.mouse.wheel(0, cadence === "quick" ? -200 : -350);
-  await settle();
+  const { scroller, gap, send, output } = await openChat(page);
+  await scrollUpWithWheel(page, scroller, cadence === "quick" ? 200 : 350);
   await expect.poll(gap).toBeGreaterThan(150);
   const trace = await scroller.evaluateHandle((element) => {
     const events: { type: string; trusted: boolean; top: number; at: number; y?: number }[] = [];
@@ -2173,7 +2259,6 @@ test(`native touch panning returns to the bottom and resumes following after poi
     }
     send({ type: "assistant_delta", content: output("After native touch return") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("After native touch return line 12");
-    await settle();
     await expect.poll(gap).toBeLessThanOrEqual(2);
   } finally {
     await info.attach("native-touch-events.json", { contentType: "application/json",
@@ -2187,15 +2272,16 @@ test(`native touch panning returns to the bottom and resumes following after poi
 }
 
 test("reversing native touch panning after reaching the bottom keeps reading paused", async ({ page }, info) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
-  await scroller.hover(); await page.mouse.wheel(0, -350); await settle();
+  const { scroller, gap, send, output } = await openChat(page);
+  await scrollUpWithWheel(page, scroller, 350);
   await expect.poll(gap).toBeGreaterThan(300);
   const trace = await scroller.evaluateHandle((element) => {
     const events: { type: string; trusted: boolean; top: number }[] = [];
     const record = (event: Event) => events.push({ type: event.type, trusted: event.isTrusted, top: element.scrollTop });
-    for (const type of ["pointercancel", "touchmove", "touchend", "scroll"]) element.addEventListener(type, record);
+    const types = ["pointercancel", "touchmove", "touchend", "scroll", "scrollend"];
+    for (const type of types) element.addEventListener(type, record);
     return { events: () => events, stop: () => {
-      for (const type of ["pointercancel", "touchmove", "touchend", "scroll"]) element.removeEventListener(type, record);
+      for (const type of types) element.removeEventListener(type, record);
     } };
   });
   const touch = await page.context().newCDPSession(page);
@@ -2215,11 +2301,11 @@ test("reversing native touch panning after reaching the bottom keeps reading pau
     const held = await scroller.evaluate((element) => element.scrollTop);
     send({ type: "assistant_delta", content: output("While contact remains held") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("While contact remains held line 12");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - held)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, held);
     for (const distance of [350, 250, 150]) await move(distance);
     await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await settle();
+    await expect.poll(() => trace.evaluate((record, top) => record.events().some((event) =>
+      event.type === "scrollend" && event.trusted && event.top < top - 200), held)).toBe(true);
     const events = await trace.evaluate((record) => record.events());
     const cancellation = events.findIndex((event) => event.type === "pointercancel" && event.trusted);
     expect(cancellation).toBeGreaterThanOrEqual(0);
@@ -2228,8 +2314,7 @@ test("reversing native touch panning after reaching the bottom keeps reading pau
     expect(held - parked, "the same native gesture actually reversed the main list").toBeGreaterThan(200);
     send({ type: "assistant_delta", content: output("After reversing native touch") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("After reversing native touch line 12");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - parked)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, parked);
   } finally {
     await info.attach("native-touch-reversal.json", { contentType: "application/json", body: JSON.stringify(await trace.evaluate((record) => record.events())) });
     await trace.evaluate((record) => record.stop()); await trace.dispose(); await touch.detach();
@@ -2237,8 +2322,8 @@ test("reversing native touch panning after reaching the bottom keeps reading pau
 });
 
 test("touch release hands ongoing forward scroll evidence to the viewport until it reaches the bottom", async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
-  await scroller.hover(); await page.mouse.wheel(0, -350); await settle();
+  const { scroller, gap, send, output } = await openChat(page);
+  await scrollUpWithWheel(page, scroller, 350);
   await expect.poll(gap).toBeGreaterThan(300);
   // Controlled platform ordering, not a real fling: hold scrollend until the
   // whole progression completes. Programmatic scroll steps otherwise emit
@@ -2273,13 +2358,12 @@ test("touch release hands ongoing forward scroll evidence to the viewport until 
   await expect.poll(gap).toBeLessThanOrEqual(2);
   send({ type: "assistant_delta", content: output("After released touch progression") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After released touch progression line 12");
-  await settle();
   await expect.poll(gap).toBeLessThanOrEqual(2);
 });
 
 test("a native pinch cannot restore paused following", async ({ page }, info) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
-  await scroller.hover(); await page.mouse.wheel(0, -200); await settle();
+  const { scroller, gap, send, output } = await openChat(page);
+  await scrollUpWithWheel(page, scroller, 200);
   await expect.poll(gap).toBeGreaterThan(150);
   const trace = await scroller.evaluateHandle((element) => {
     const events: { type: string; primary: boolean; trusted: boolean }[] = [];
@@ -2316,12 +2400,10 @@ test("a native pinch cannot restore paused following", async ({ page }, info) =>
     const events = await trace.evaluate((record) => record.events());
     expect(events.some((event) => event.type === "pointerdown" && !event.primary && event.trusted)).toBe(true);
     expect(events.some((event) => event.type === "pointercancel" && event.trusted)).toBe(true);
-    await settle();
     const parked = await scroller.evaluate((element) => element.scrollTop);
     send({ type: "assistant_delta", content: output("While pinching") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("While pinching line 12");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - parked)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, parked);
     await expect.poll(gap).toBeGreaterThan(150);
   } finally {
     await info.attach("native-pinch-events.json", { contentType: "application/json",
@@ -2332,12 +2414,13 @@ test("a native pinch cannot restore paused following", async ({ page }, info) =>
 });
 
 test("native touch scrolling inside tool output leaves main chat reading paused", async ({ page }) => {
-  const { scroller, send, settle, output } = await openChat(page);
+  const { scroller, send, output } = await openChat(page);
   send({ type: "tool_result", seq: 41, output: Array.from({ length: 100 }, (_, index) => `Inner line ${index}`).join("\n") });
   const detail = scroller.locator(".msg-tool-result .tool-detail");
   await scroller.locator(".msg-tool-result .tool-header").click();
   await expect(detail).toBeVisible();
-  await detail.scrollIntoViewIfNeeded(); await settle();
+  await detail.scrollIntoViewIfNeeded();
+  await expect(detail).toBeInViewport();
   const parked = await scroller.evaluate((element) => element.scrollTop);
   const innerTop = await detail.evaluate((element) => element.scrollTop);
   const touch = await page.context().newCDPSession(page);
@@ -2352,30 +2435,29 @@ test("native touch scrolling inside tool output leaves main chat reading paused"
     }
     await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     await expect.poll(() => detail.evaluate((element) => element.scrollTop)).toBeGreaterThan(innerTop + 100);
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - parked)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, parked);
     send({ type: "assistant_delta", content: output("After inner touch") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("After inner touch line 12");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - parked)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, parked);
   } finally { await touch.detach(); }
 });
 
 for (const navigation of ["wheel", "PageUp", "scrollbar", "touch"] as const) {
 test(`upward ${navigation} invalidates measured output work before its animation frame`, async ({ page }, testInfo) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   const touch = navigation === "touch" ? await page.context().newCDPSession(page) : null;
   if (touch) {
     await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
-    await settle();
+    await expect.poll(() => page.evaluate(() => navigator.maxTouchPoints)).toBe(1);
   }
   if (navigation === "scrollbar") {
     await scroller.evaluate((element) => { element.style.scrollbarGutter = "stable"; });
-    await settle();
+    await expect.poll(async () => (await scroller.evaluate(scrollbarThumb)).gutter).toBeGreaterThan(0);
   }
   if (navigation === "PageUp") await scroller.focus();
   await scroller.hover();
   const before = await scroller.evaluate((element) => element.scrollTop);
+  const scrollEnd = navigation === "PageUp" || touch ? await trackScrollEnd(scroller) : null;
   // Delay browser frames after the real view has mounted. Flush one batch of
   // measurement notifications, then interrupt before their position writes.
   const frames = await page.evaluateHandle(() => {
@@ -2434,7 +2516,11 @@ test(`upward ${navigation} invalidates measured output work before its animation
       await frames.evaluate((gate, args) => gate.watchNavigation(args.element! as HTMLElement, args.before), { element, before });
     }
     if (navigation === "wheel") await page.mouse.wheel(0, -350);
-    else if (navigation === "PageUp") await page.keyboard.press("PageUp");
+    else if (navigation === "PageUp") {
+      // Let any preceding layout scroll finish before starting keyboard navigation.
+      await expect.poll(() => scrollEnd!.evaluate((event) => event.settledTop())).not.toBeNull();
+      await page.keyboard.press("PageUp");
+    }
     else if (touch) {
       const box = (await scroller.boundingBox())!;
       const x = box.x + box.width / 2;
@@ -2458,15 +2544,21 @@ test(`upward ${navigation} invalidates measured output work before its animation
       expect.soft(movement!.after - movement!.top).toBeLessThanOrEqual(2);
     }
     await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeLessThan(before - 200);
+    if (scrollEnd) {
+      await expect.poll(() => scrollEnd.evaluate((event) => event.settledTop() ?? Infinity)).toBeLessThan(before - 200);
+    }
   } finally {
     await frames.evaluate((gate) => gate.release());
     await frames.dispose();
+    if (scrollEnd) {
+      await scrollEnd.evaluate((event) => event.stop());
+      await scrollEnd.dispose();
+    }
     if (touch) {
       await touch.send("Emulation.setTouchEmulationEnabled", { enabled: false });
       await touch.detach();
     }
   }
-  if (navigation === "PageUp" || navigation === "touch") await settle();
   const jump = page.getByRole("button", { name: "Jump to latest" });
   try {
     await expect(jump).toBeVisible();
@@ -2485,12 +2577,10 @@ test(`upward ${navigation} invalidates measured output work before its animation
     throw error;
   }
   const parked = await scroller.evaluate((element) => element.scrollTop);
-  await settle();
-  expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - parked)).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, parked);
   send({ type: "assistant_delta", content: output("After interruption") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After interruption line 12");
-  await settle();
-  expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - parked)).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, parked);
   expect(await gap()).toBeGreaterThan(500);
   await scroller.hover();
   await page.mouse.wheel(0, 100000);
@@ -2504,10 +2594,9 @@ test(`upward ${navigation} invalidates measured output work before its animation
 
 for (const readingHistory of [false, true]) {
 test(`holding the native scrollbar during output preserves ${readingHistory ? "history reading" : "bottom following"} without dragging`, async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   if (readingHistory) {
-    await scroller.hover();
-    await page.mouse.wheel(0, -350);
+    await scrollUpWithWheel(page, scroller, 350);
     await expect.poll(gap).toBeGreaterThan(200);
   }
   const before = await scroller.evaluate((element) => element.scrollTop);
@@ -2518,9 +2607,8 @@ test(`holding the native scrollbar during output preserves ${readingHistory ? "h
   try {
     send({ type: "assistant_delta", content: output("While holding scrollbar") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("While holding scrollbar line 12");
-    await settle();
     await expect.poll(gap).toBeGreaterThan(100);
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - before)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, before);
     if (!readingHistory) await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
   } finally {
     await page.mouse.up();
@@ -2528,17 +2616,16 @@ test(`holding the native scrollbar during output preserves ${readingHistory ? "h
   if (!readingHistory) await expect.poll(gap).toBeLessThanOrEqual(2);
   send({ type: "assistant_delta", content: output("After scrollbar press") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After scrollbar press line 12");
-  await settle();
   if (readingHistory) {
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - before)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, before);
   } else await expect.poll(gap).toBeLessThanOrEqual(2);
 });
 }
 
 test("clicking above the native scrollbar thumb offers a return to the latest output", async ({ page }) => {
-  const { scroller, gap, settle } = await openChat(page);
+  const { scroller, gap } = await openChat(page);
   await scroller.evaluate((element) => { element.style.scrollbarGutter = "stable"; });
-  await settle();
+  await expect.poll(async () => (await scroller.evaluate(scrollbarThumb)).gutter).toBeGreaterThan(0);
   const thumb = await scroller.evaluate(scrollbarThumb);
   const trackY = (await scroller.boundingBox())!.y + 64;
   expect(thumb.gutter).toBeGreaterThan(0);
@@ -2553,7 +2640,7 @@ test("clicking above the native scrollbar thumb offers a return to the latest ou
 });
 
 test("reversing a native scrollbar drag upward offers a return to the latest output", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page, 4);
+  const { scroller, gap, send } = await openChat(page, 4);
   const jump = page.getByRole("button", { name: "Jump to latest" });
   await scroller.evaluate((element) => { element.style.scrollbarGutter = "stable"; });
   // Establish a stable scroll range while following. Output received after
@@ -2568,7 +2655,7 @@ test("reversing a native scrollbar drag upward offers a return to the latest out
   await scroller.evaluate((element) => {
     element.scrollTop = element.scrollHeight - element.clientHeight - 450;
   });
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
 
   const top = () => scroller.evaluate((element) => element.scrollTop);
@@ -2580,7 +2667,7 @@ test("reversing a native scrollbar drag upward offers a return to the latest out
   try {
     await page.mouse.move(thumb.x, thumb.y + 24);
     await expect.poll(top).toBeGreaterThan(before + 40);
-    await settle();
+    await observeFrames(scroller);
     await expect(jump).toHaveCount(0);
     await page.mouse.move(thumb.x, thumb.y - 80);
     await expect.poll(top).toBeLessThan(before - 100);
@@ -2613,14 +2700,13 @@ test("Home offers a return when layout grows before the first scroll notificatio
 
 for (const intent of ["following", "reading"] as const) {
   test(`a cancelled native wheel preserves ${intent} through new output`, async ({ page }) => {
-    const { scroller, gap, send, settle } = await openChat(page);
+    const { scroller, gap, send } = await openChat(page);
     await scroller.hover();
     if (intent === "reading") {
       await page.mouse.wheel(0, -350);
       await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
       // A layout/application write can reach bottom without restoring reading intent.
       await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-      await settle();
       await expect.poll(gap).toBeLessThanOrEqual(2);
     }
     const before = await scroller.evaluate((element) => {
@@ -2635,19 +2721,18 @@ for (const intent of ["following", "reading"] as const) {
     await expect(scroller).toHaveAttribute("data-wheel-result", "true/true");
     send({ type: "assistant_delta", content: ("New lines of output.\n").repeat(24) + "Static Footer final marker" });
     await expect(scroller.getByTestId("streaming-text")).toContainText("Static Footer final marker");
-    await settle();
     if (intent === "following") {
       await expectFooterMarkerInViewport(scroller);
       await expect.poll(gap).toBeLessThanOrEqual(2);
     } else {
-      expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - before)).toBeLessThanOrEqual(2);
+      await observeScrollPosition(scroller, before);
       expect(await gap()).toBeGreaterThan(100);
     }
   });
 }
 
 test("a touch preserves following when a layout clamp restores the original range", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   await scroller.evaluate((viewport) => {
     viewport.style.overflowAnchor = "none";
     const spacer = document.createElement("div");
@@ -2656,7 +2741,6 @@ test("a touch preserves following when a layout clamp restores the original rang
     viewport.querySelector("[data-viewport-type]")!.append(spacer);
     viewport.scrollTop = viewport.scrollHeight;
   });
-  await settle();
   await expect.poll(gap).toBeLessThanOrEqual(2);
   const touch = await controlledTouch(scroller);
   const movement = await touch.evaluate(({ viewport, emit }) => {
@@ -2676,18 +2760,18 @@ test("a touch preserves following when a layout clamp restores the original rang
   expect(Math.abs(movement.before - movement.after)).toBeGreaterThan(60);
   send({ type: "assistant_delta", content: ("New output after the touch.\n").repeat(24) + "Static Footer final marker" });
   await expect(scroller.getByTestId("streaming-text")).toContainText("Static Footer final marker");
-  await settle();
-  await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
   await expectFooterMarkerInViewport(scroller);
+  await observeFrames(scroller);
+  await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
 });
 
 test("touch navigation survives physical progress past the rounded range under CSS zoom", async ({ page }) => {
-  const { scroller, send, settle } = await openChat(page);
-  await scroller.hover();
-  await page.mouse.wheel(0, -350);
+  const { scroller, send } = await openChat(page);
+  await scrollUpWithWheel(page, scroller, 350);
   await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  const width = await scroller.evaluate((viewport) => viewport.clientWidth);
   await scroller.evaluate((viewport) => { viewport.style.zoom = "2"; });
-  await settle();
+  await expect.poll(() => scroller.evaluate((viewport) => viewport.clientWidth)).toBeLessThan(width);
   const touch = await controlledTouch(scroller);
   try {
     const movement = await touch.evaluate(({ viewport, emit }) => {
@@ -2721,13 +2805,12 @@ test("touch navigation survives physical progress past the rounded range under C
 });
 
 test("touch reading survives a same-line native item update before the scroll report", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const runtime = { runtime_metadata: identity("root", "root-item") };
   const preview = scroller.getByTestId("streaming-text");
   send({ type: "assistant_delta", content: "Short line", ...runtime });
   await expect(preview.getByText("Short line", { exact: true })).toBeVisible();
   await expect.poll(gap).toBeLessThanOrEqual(2);
-  await settle();
   const touch = await controlledTouch(scroller);
   const scrollGate = await holdNativeScroll(scroller);
   try {
@@ -2750,12 +2833,10 @@ test("touch reading survives a same-line native item update before the scroll re
     expect(updated).toEqual({ top: old.top, range: old.range });
     await scrollGate.evaluate((gate) => gate.release());
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
-    await settle();
     const parked = await scroller.evaluate((viewport) => viewport.scrollTop);
     send({ type: "assistant_delta", content: "\n" + "Additional output.\n".repeat(24), ...runtime });
     await expect(preview).toContainText("Additional output.");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((viewport) => viewport.scrollTop) - parked)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, parked);
     expect(await gap()).toBeGreaterThan(200);
   } finally {
     await scrollGate.evaluate((gate) => gate.release());
@@ -2765,9 +2846,9 @@ test("touch reading survives a same-line native item update before the scroll re
 });
 
 test("touch reading survives idle publication before the scroll report", async ({ page }) => {
-  const { scroller, gap, send, settle } = await openChat(page);
+  const { scroller, gap, send } = await openChat(page);
   const loading = scroller.locator(".msg-loading");
-  await settle();
+  await expect(loading).toBeInViewport();
   const touch = await controlledTouch(scroller);
   const scrollGate = await holdNativeScroll(scroller);
   try {
@@ -2791,13 +2872,11 @@ test("touch reading survives idle publication before the scroll report", async (
     expect(after.range).not.toBe(movement.range);
     await scrollGate.evaluate((gate) => gate.release());
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
-    await settle();
     const parked = await scroller.evaluate((viewport) => viewport.scrollTop);
     send({ type: "status", status: "running" });
     send({ type: "assistant_delta", content: ("Output after the state update.\n").repeat(24) });
     await expect(scroller.getByTestId("streaming-text")).toContainText("Output after the state update.");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((viewport) => viewport.scrollTop) - parked)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, parked);
     expect(await gap()).toBeGreaterThan(200);
   } finally {
     await scrollGate.evaluate((gate) => gate.release());
@@ -2807,7 +2886,7 @@ test("touch reading survives idle publication before the scroll report", async (
 });
 
 test("touch reading survives a stationary range change before the next scroll", async ({ page }) => {
-  const { scroller, gap, send, session, settle } = await openChat(page);
+  const { scroller, gap, send, session } = await openChat(page);
   const touch = await controlledTouch(scroller);
   try {
     const result = await touch.evaluate(async ({ viewport, emit }, sessionId) => {
@@ -2834,20 +2913,18 @@ test("touch reading survives a stationary range change before the next scroll", 
     expect(result.before - result.after).toBe(120);
     await expect(scroller.locator(".msg-loading")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
-    await settle();
     const parked = await scroller.evaluate((viewport) => viewport.scrollTop);
     send({ type: "status", status: "running" });
     send({ type: "assistant_delta", content: "Output after the resized touch.\n".repeat(24) });
     await expect(scroller.getByTestId("streaming-text")).toContainText("Output after the resized touch.");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((viewport) => viewport.scrollTop) - parked)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, parked);
     expect(await gap()).toBeGreaterThan(200);
   } finally { await touch.dispose(); }
 });
 
 test("touch reading survives a scroll reported after history page merge", async ({ page }) => {
   const pages = await mockHistoryPages(page);
-  const { scroller, settle, replaceOnReconnect } = await openChat(page);
+  const { scroller, replaceOnReconnect } = await openChat(page);
   const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `History ${seq}` });
   replaceOnReconnect({ messages: Array.from({ length: 40 }, (_, index) => row(index + 200)),
     next_message_seq: 240, oldest_loaded_seq: 200, has_more_messages: true });
@@ -2856,7 +2933,7 @@ test("touch reading survives a scroll reported after history page merge", async 
     viewport.style.overflowAnchor = "none";
     viewport.scrollTop = 320;
   });
-  await settle();
+  await expect.poll(() => scroller.evaluate((viewport) => viewport.scrollTop)).toBe(320);
   await scroller.getByRole("button", { name: "Load earlier messages" }).evaluate((button) => (button as HTMLButtonElement).click());
   await expect.poll(() => pages.length).toBe(1);
   await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
@@ -2871,10 +2948,11 @@ test("touch reading survives a scroll reported after history page merge", async 
       return before - viewport.scrollTop;
     });
     expect(moved).toBeGreaterThan(100);
+    const height = await scroller.evaluate((viewport) => viewport.scrollHeight);
     await pages[0].fulfill({ json: { messages: Array.from({ length: 15 }, (_, index) => row(index + 185)),
       oldest_loaded_seq: 185, has_more_messages: false } });
     await expect(scroller.getByRole("button", { name: /Load earlier|Loading earlier/ })).toHaveCount(0);
-    await settle();
+    await expect.poll(() => scroller.evaluate((viewport) => viewport.scrollHeight)).toBeGreaterThan(height);
     const readingTop = await touch.evaluate(({ viewport, emit }) => {
       const top = viewport.scrollTop;
       viewport.dispatchEvent(new Event("scroll"));
@@ -2882,8 +2960,7 @@ test("touch reading survives a scroll reported after history page merge", async 
       return top;
     });
     await scrollGate.evaluate((gate) => gate.release());
-    await settle();
-    expect(Math.abs(await scroller.evaluate((viewport) => viewport.scrollTop) - readingTop)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, readingTop);
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
   } finally {
     await scrollGate.evaluate((gate) => gate.release());
@@ -2895,15 +2972,13 @@ test("touch reading survives a scroll reported after history page merge", async 
 for (const destination of ["top", "tail"] as const) {
   test(`touch navigation to the ${destination} takes over a queued replacement window correction`, async ({ page }) => {
     const pages = await mockHistoryPages(page);
-    const { scroller, gap, send, settle, replaceOnReconnect } = await openChat(page);
+    const { scroller, gap, send, replaceOnReconnect } = await openChat(page);
     const row = (seq: number, content = `History ${seq}`): Message => ({ role: "assistant", type: "text", seq, content });
     replaceOnReconnect({ messages: Array.from({ length: 40 }, (_, index) => row(index + 200)),
       next_message_seq: 240, oldest_loaded_seq: 200, has_more_messages: false });
     await expect(scroller.getByText("History 239", { exact: true })).toBeInViewport();
-    await scroller.hover();
-    await page.mouse.wheel(0, -350);
+    await scrollUpWithWheel(page, scroller, 350);
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
-    await settle();
     const readingSeq = await scroller.evaluate((viewport) => {
       const top = viewport.getBoundingClientRect().top;
       const rows = [...viewport.querySelectorAll<HTMLElement>("[data-message-key]")];
@@ -2956,7 +3031,7 @@ for (const destination of ["top", "tail"] as const) {
 
 for (const input of ["cancelled wheel", "stationary thumb"] as const) {
 test(`a ${input} and restored layout range do not offer a jump`, async ({ page }) => {
-  const { scroller, gap, settle } = await openChat(page);
+  const { scroller, gap } = await openChat(page);
   await scroller.evaluate((element) => {
     const spacer = document.createElement("div");
     spacer.dataset.testLayoutSpacer = "";
@@ -2968,7 +3043,7 @@ test(`a ${input} and restored layout range do not offer a jump`, async ({ page }
     element.style.scrollbarGutter = "stable";
     element.scrollTop = element.scrollHeight;
   });
-  await settle();
+  await expect.poll(gap).toBeLessThanOrEqual(2);
   await scroller.evaluate((element, input) => {
     const spacer = element.querySelector<HTMLElement>("[data-test-layout-spacer]")!;
     const changeLayout = (event: Event) => {
@@ -3001,7 +3076,7 @@ test(`a ${input} and restored layout range do not offer a jump`, async ({ page }
     expect(movement.restored).toBe(movement.height);
     expect(movement.before - movement.clamped).toBeGreaterThan(80);
     if (input === "stationary thumb") await expect.poll(gap).toBeGreaterThan(60);
-    await settle();
+    await observeFrames(scroller);
     await expect(page.getByRole("button", { name: "Jump to latest" })).toHaveCount(0);
   } finally {
     if (input === "stationary thumb") await page.mouse.up();
@@ -3011,7 +3086,7 @@ test(`a ${input} and restored layout range do not offer a jump`, async ({ page }
 }
 
 test("output during a native scrollbar drag keeps history parked on release", async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   const thumb = await scroller.evaluate(scrollbarThumb);
   expect(thumb.gutter).toBeGreaterThan(0);
   await page.mouse.move(thumb.x, thumb.y);
@@ -3022,36 +3097,36 @@ test("output during a native scrollbar drag keeps history parked on release", as
     const before = await scroller.evaluate((element) => element.scrollTop);
     await page.mouse.move(thumb.x, thumb.y - 120);
     await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeLessThan(before - 200);
+    const height = await scroller.evaluate((element) => element.scrollHeight);
     send({ type: "assistant_delta", content: output("During thumb drag") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("During thumb drag line 12");
-    await settle();
+    await expect.poll(() => scroller.evaluate((element) => element.scrollHeight)).toBeGreaterThan(height);
   } finally {
     await page.mouse.up();
   }
   const parked = await scroller.evaluate((element) => element.scrollTop);
   send({ type: "assistant_delta", content: output("After thumb drag") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After thumb drag line 12");
-  await settle();
-  expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - parked)).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, parked);
   expect(await gap()).toBeGreaterThan(500);
 });
 
 test("an upward wheel with no scrollable history preserves following as output grows", async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page, 1);
+  const { scroller, gap, send, output } = await openChat(page, 1);
   await expect.poll(gap).toBe(0);
   await scroller.hover();
   await page.mouse.wheel(0, -350);
-  await settle();
+  await observeTail(scroller);
   for (let block = 0; block < 4; block++) {
     send({ type: "assistant_delta", content: output(`Short history ${block}`) });
     await expect(scroller.getByTestId("streaming-text")).toContainText(`Short history ${block} line 12`);
-    await settle();
+    await expect.poll(gap).toBeLessThanOrEqual(2);
   }
   await expect.poll(gap).toBeLessThanOrEqual(2);
 });
 
 test("scrolling inside tool output preserves main chat following", async ({ page }) => {
-  const { scroller, gap, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   send({ type: "tool_result", seq: 41, output: Array.from({ length: 100 }, (_, index) => `Tool line ${index}`).join("\n") });
   const result = scroller.locator(".msg-tool-result");
   await result.locator(".tool-header").click();
@@ -3075,23 +3150,22 @@ test("scrolling inside tool output preserves main chat following", async ({ page
   await expect.poll(gap).toBeLessThanOrEqual(2);
   send({ type: "assistant_delta", content: output("After inner scroll") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("After inner scroll line 12");
-  await settle();
   await expect.poll(gap).toBeLessThanOrEqual(2);
 });
 
 for (const activation of ["mouse", "keyboard"] as const) {
 test(`expanding a saved tool with ${activation} at the bottom preserves reading through new output`, async ({ page }) => {
-  const { scroller, send, settle, output, gap } = await openChat(page);
+  const { scroller, send, output, gap } = await openChat(page);
   send({ type: "tool_result", seq: 41, output: Array.from({ length: 100 }, (_, index) => `Reading line ${index}`).join("\n") });
   const result = scroller.locator(".msg-tool-result");
   const header = result.locator(".tool-header");
-  await expect(header).toBeVisible();
-  await settle();
+  await expect(header).toBeInViewport({ ratio: 1 });
+  await expect.poll(gap).toBeLessThanOrEqual(2);
   const movement = await trackTop(header);
   if (activation === "mouse") await header.click();
   else { await header.focus(); await page.keyboard.press("Enter"); }
   await expect(result.locator(".tool-detail")).toBeVisible();
-  await settle();
+  await observeFrames(scroller);
   expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
   await movement.dispose();
   const position = await scroller.evaluate((element) => element.scrollTop);
@@ -3099,8 +3173,7 @@ test(`expanding a saved tool with ${activation} at the bottom preserves reading 
   await expect(jump).toHaveCount(0);
   send({ type: "assistant_delta", content: output("While reading tool details") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("While reading tool details line 12");
-  await settle();
-  expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - position)).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, position);
   await expect(jump).toBeVisible();
   await scroller.hover({ position: { x: 5, y: 20 } });
   await page.mouse.wheel(0, 100000);
@@ -3112,7 +3185,7 @@ test(`expanding a saved tool with ${activation} at the bottom preserves reading 
 }
 
 test("loading full reply details preserves reading while the response and new output arrive", async ({ page }) => {
-  const { scroller, send, settle, output } = await openChat(page);
+  const { scroller, gap, send, output } = await openChat(page);
   let release!: () => void;
   const body = new Promise<void>((resolve) => { release = resolve; });
   const reference = "/api/sessions/follow-output/messages/41";
@@ -3125,16 +3198,17 @@ test("loading full reply details preserves reading while the response and new ou
     send({ type: "assistant_text", seq: 41, content: "Preview of the saved reply", body_state: "preview", detail_ref: reference });
     const row = scroller.locator('[data-message-key="message:41"]');
     await expect(row).toContainText("Preview of the saved reply");
-    await settle();
+    await expect(row).toBeInViewport({ ratio: 1 });
+    await expect.poll(gap).toBeLessThanOrEqual(2);
     const movement = await trackTop(row);
     await row.getByRole("button", { name: "View full message" }).click();
     await expect(row.getByRole("status")).toHaveText("Loading full message…");
     send({ type: "assistant_delta", content: output("While loading details") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("While loading details line 12");
-    await settle();
+    await observeFrames(scroller);
     release();
     await expect(row).toContainText("Complete reply paragraph 39");
-    await settle();
+    await observeFrames(scroller);
     expect(await movement.evaluate((tracker) => tracker.stop())).toBeLessThanOrEqual(2);
     await movement.dispose();
   } finally { release(); }
@@ -3142,7 +3216,7 @@ test("loading full reply details preserves reading while the response and new ou
 
 test("only readable new text from a helper answer offers a return", async ({ page }) => {
   await mockHelperDetails(page, 6);
-  const { scroller, send, settle } = await openChat(page, 4);
+  const { scroller, send } = await openChat(page, 4);
   send({ type: "tool_result", seq: 5, output: "Tool output to read" });
   send({ type: "subagent", ...helper, seq: 6 });
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
@@ -3158,16 +3232,17 @@ test("only readable new text from a helper answer offers a return", async ({ pag
   await expect(workingAnswer).toContainText("Helper answer starts here.");
   await expect(workingAnswer).toContainText("Another live helper item");
   await expect(workingAnswer).toBeInViewport({ ratio: 1 });
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
 
   await toggle.click();
+  await expect(scroller.locator(".subagent-detail")).toBeVisible();
   const movement = await trackTop(toggle);
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
   send({ type: "assistant_text", seq: 7, runtime_metadata: secondItem, content: "Another live helper item" });
   await expect(workingAnswer).toHaveText(/^Another live helper item.*Helper answer starts here/s);
-  await settle();
+  await observeFrames(scroller);
   await expect(jump).toHaveCount(0);
   send({ type: "assistant_delta", runtime_metadata, content: "The new helper conclusion" });
   await expect(workingAnswer).toContainText("The new helper conclusion");
@@ -3193,7 +3268,7 @@ test("only readable new text from a helper answer offers a return", async ({ pag
 for (const item of ["first", "second"] as const) {
 test(`a helper keeps its selected ${item} item when the first grows and the second is saved`, async ({ page }) => {
   await mockHelperDetails(page, 5);
-  const { scroller, send, settle } = await openChat(page, 4);
+  const { scroller, send } = await openChat(page, 4);
   const first = identity("helper", "first-answer");
   const second = identity("helper", "second-answer");
   send({ type: "subagent", ...helper, seq: 5 });
@@ -3225,13 +3300,12 @@ test(`a helper keeps its selected ${item} item when the first grows and the seco
   expect(await selected()).toBe(phrase);
   send({ type: "assistant_text", seq: 6, runtime_metadata: second, content: "The second helper text" });
   await expect(answer).toHaveText(/^The second helper text.*The first helper text grows\./s);
-  await settle();
-  expect(await selected()).toBe(phrase);
+  await expectSavedSelection(answer, { text: phrase });
 });
 }
 
 test("an expanded Claude helper offers a return for its final summary and keeps it on view switch", async ({ page }) => {
-  const { scroller, send, settle, session } = await openChat(page, 4);
+  const { scroller, send, session } = await openChat(page, 4);
   const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "claude-tool" };
   send({ type: "tool_use", seq: 5, tool: "Task", input: { description: "Read" }, runtime_metadata });
   send({ type: "subagent", task_id: "claude-helper", tool_call_id: "claude-tool", status: "running", name: "Claude helper", description: "Reading" });
@@ -3247,14 +3321,13 @@ test("an expanded Claude helper offers a return for its final summary and keeps 
   await page.locator(".session-item", { hasText: session.name }).click();
   await expect(scroller).toBeVisible();
   await expect(jump).toBeVisible();
-  await settle();
   await jump.click();
   await expect(jump).toHaveCount(0);
 });
 
 test("saving a capped helper item preserves its selected prefix and visible passage", async ({ page }) => {
   await mockHelperDetails(page, 5);
-  const { scroller, send, settle } = await openChat(page, 4);
+  const { scroller, send } = await openChat(page, 4);
   send({ type: "subagent", ...helper, seq: 5 });
   await scroller.getByRole("button", { name: /Helper Reading/ }).click();
   const runtime_metadata = identity("helper", "capped-answer");
@@ -3265,42 +3338,39 @@ test("saving a capped helper item preserves its selected prefix and visible pass
   const selected = await selectLiveWords(answer, /Helper block \d+/);
   send({ type: "assistant_text", seq: 6, runtime_metadata, content });
   await expect(answer).toContainText("Helper block 224");
-  await settle();
-  const saved = await page.evaluate(() => {
-    const selection = window.getSelection()!;
-    return { text: selection.toString(), top: selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect().top : 0 };
-  });
-  expect(saved.text).toBe(selected.text);
-  expect(Math.abs(saved.top - selected.top)).toBeLessThanOrEqual(2);
+  await expectSavedSelection(answer, selected);
   await expect(page.getByRole("button", { name: "Jump to latest", exact: true })).toBeVisible();
 });
 
 test("collapsing a tool clamps the viewport without restoring following", async ({ page }) => {
-  const { scroller, send, settle, output, gap } = await openChat(page);
+  const { scroller, send, output, gap } = await openChat(page);
   send({ type: "tool_result", seq: 41, output: Array.from({ length: 100 }, (_, index) => `Detail line ${index}`).join("\n") });
   const result = scroller.locator(".msg-tool-result");
   const header = result.locator(".tool-header");
-  await expect(header).toBeVisible();
+  await expect(header).toBeInViewport();
+  await expect.poll(gap).toBeLessThanOrEqual(2);
+  const height = () => scroller.evaluate((element) => element.scrollHeight);
+  const initialHeight = await height();
   await header.click();
   await expect(result.locator(".tool-detail")).toBeVisible();
-  await settle();
+  await expect.poll(height).toBeGreaterThan(initialHeight);
   const expandedTop = await scroller.evaluate((element) => element.scrollTop);
   await scroller.hover({ position: { x: 5, y: 20 } });
   await page.mouse.wheel(0, 24);
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(expandedTop + 8);
   await expect.poll(gap).toBeGreaterThan(10);
+  const expandedHeight = await height();
   await header.click();
   await expect(result.locator(".tool-detail")).toHaveCount(0);
-  await settle();
+  await expect.poll(height).toBeLessThan(expandedHeight);
   const collapsedTop = await scroller.evaluate((element) => element.scrollTop);
   send({ type: "assistant_delta", content: output("Output after collapse") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("Output after collapse line 12");
-  await settle();
-  expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - collapsedTop)).toBeLessThanOrEqual(2);
+  await observeScrollPosition(scroller, collapsedTop);
 });
 
 test("a touch tap on bottom text preserves paused reading after collapsing a tool", async ({ page }) => {
-  const { scroller, send, settle, output, gap } = await openChat(page, 1);
+  const { scroller, send, output, gap } = await openChat(page, 1);
   send({ type: "tool_result", seq: 2, output: "Short tool details" });
   const result = scroller.locator(".msg-tool-result");
   const header = result.locator(".tool-header");
@@ -3308,7 +3378,6 @@ test("a touch tap on bottom text preserves paused reading after collapsing a too
   await expect(result.locator(".tool-detail")).toBeVisible();
   await header.click();
   await expect(result.locator(".tool-detail")).toHaveCount(0);
-  await settle();
   await expect.poll(gap).toBeLessThanOrEqual(2);
   const touch = await page.context().newCDPSession(page);
   try {
@@ -3320,15 +3389,14 @@ test("a touch tap on bottom text preserves paused reading after collapsing a too
     const before = await scroller.evaluate((element) => element.scrollTop);
     send({ type: "assistant_delta", content: output("Output after a non-navigating tap").repeat(4) });
     await expect(scroller.getByTestId("streaming-text")).toContainText("Output after a non-navigating tap line 12");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - before)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, before);
   } finally { await touch.detach(); }
 });
 
 test("loading an outside-window question pauses following through new output", async ({ page }) => {
   const question: PendingQuestion = { question_id: "outside", request_id: "request", attempt_id: "attempt",
     body_state: "preview", message_seq: 0, detail_ref: "/api/sessions/follow-output/messages/0", questions: [] };
-  const { scroller, send, settle, output } = await openChat(page, 40, [question]);
+  const { scroller, send, output } = await openChat(page, 40, [question]);
   let release!: () => void;
   const body = new Promise<void>((resolve) => { release = resolve; });
   await mockChatGet(page, "/api/sessions/follow-output/messages/0?view=browser", async (route) => {
@@ -3341,12 +3409,10 @@ test("loading an outside-window question pauses following through new output", a
     const outside = page.getByLabel("Questions outside the history window");
     await outside.getByRole("button", { name: "Load full question" }).click();
     await expect(outside.getByRole("status")).toHaveText("Loading full question…");
-    await settle();
     const before = await scroller.evaluate((element) => element.scrollTop);
     send({ type: "assistant_delta", content: output("While loading outside question") });
     await expect(scroller.getByTestId("streaming-text")).toContainText("While loading outside question line 12");
-    await settle();
-    expect(Math.abs(await scroller.evaluate((element) => element.scrollTop) - before)).toBeLessThanOrEqual(2);
+    await observeScrollPosition(scroller, before);
     release();
     await expect(outside).toContainText("Read the complete question");
   } finally { release(); }

@@ -694,9 +694,14 @@ describe("shared Wiki without a composer switch", () => {
     expect(queue).toHaveTextContent("The running turn reached its steering limit.");
   });
 
-  it.each(["pending", "running"])("labels ordinary input during %s compact as queued", (phase) => {
+  it.each([
+    ["codex", "pending"],
+    ["codex", "running"],
+    ["claude-code", "pending"],
+    ["claude-code", "running"],
+  ] as const)("labels ordinary %s input during %s compact as queued", (backend, phase) => {
     const { input, sendMessage } = setup();
-    act(() => useSessionStore.setState({ sessions: [{ ...session, status: "running", can_steer: true }],
+    act(() => useSessionStore.setState({ sessions: [{ ...session, backend, status: "running", can_steer: true, can_compact: true }],
       dispatchStates: { [session.id]: { generation: "compact-service", revision: 1, paused: false,
         active_request_id: phase === "running" ? "compact-original" : "message-current",
         active_operation: phase === "running" ? "compact" : "message", items: phase === "running" ? [] : [{
@@ -706,7 +711,7 @@ describe("shared Wiki without a composer switch", () => {
     expect(screen.getByText(phase === "running" ? "Compacting native context…" : "Waiting to compact after current work")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Send to running turn" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
-    expect(sendMessage).toHaveBeenCalledWith(session.id, "Continue later", undefined, undefined, expect.any(String), undefined, session.backend);
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith(session.id, "Continue later", undefined, undefined, expect.any(String), undefined, backend);
   });
 
   it.each(["unchanged", "edited", "switched", "returned", "account"])("submits exact compact and protects the %s draft", async (change) => {

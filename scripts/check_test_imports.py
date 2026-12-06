@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,29 +18,32 @@ def case_module(module: str) -> bool:
     )
 
 
-def imports(root: Path) -> dict[str, int]:
+def imports(root: Path, paths: Iterable[Path] | None = None) -> dict[str, int]:
     found = {}
-    for directory in ("server", "tests", "scripts"):
-        for path in sorted((root / directory).rglob("*.py")):
-            relative = path.relative_to(root)
-            package = relative.with_suffix("").parts[:-1]
-            for node in ast.walk(ast.parse(path.read_text(), filename=str(relative))):
-                targets = []
-                if isinstance(node, ast.Import):
-                    targets = [(alias.name, "*") for alias in node.names]
-                elif isinstance(node, ast.ImportFrom):
-                    prefix = list(package[:len(package) - node.level + 1]) if node.level else []
-                    module = ".".join([*prefix, *node.module.split(".")]) if node.module else ".".join(prefix)
-                    for alias in node.names:
-                        # Both `from tests.test_x import helper` and
-                        # `from tests import test_x` create a case dependency.
-                        if case_module(module):
-                            targets.append((module, alias.name))
-                        elif case_module(f"{module}.{alias.name}"):
-                            targets.append((f"{module}.{alias.name}", "*"))
-                for module, name in targets:
+    if paths is None:
+        paths = (path for directory in ("server", "tests", "scripts") for path in (root / directory).rglob("*.py"))
+    for path in sorted(paths):
+        relative = path.relative_to(root)
+        package = relative.with_suffix("").parts[:-1]
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(relative))):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            targets = []
+            if isinstance(node, ast.Import):
+                targets = [(alias.name, "*") for alias in node.names]
+            else:
+                prefix = list(package[:len(package) - node.level + 1]) if node.level else []
+                module = ".".join([*prefix, *node.module.split(".")]) if node.module else ".".join(prefix)
+                for alias in node.names:
+                    # Both `from tests.test_x import helper` and
+                    # `from tests import test_x` create a case dependency.
                     if case_module(module):
-                        found[f"{relative.as_posix()}:{module}:{name}"] = node.lineno
+                        targets.append((module, alias.name))
+                    elif case_module(f"{module}.{alias.name}"):
+                        targets.append((f"{module}.{alias.name}", "*"))
+            for module, name in targets:
+                if case_module(module):
+                    found[f"{relative.as_posix()}:{module}:{name}"] = node.lineno
     return found
 
 

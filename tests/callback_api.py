@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+
+from server.aio import complete_cleanup
 
 
 def _seize_sse_shutdown_latch() -> None:
@@ -98,27 +100,32 @@ class CallbackApi:
     _task: asyncio.Task
     _release: asyncio.Event | None
     _owner: asyncio.Task | None
+    _unexpected_mcp_requests: list[str] = field(default_factory=list)
 
     async def stop(self) -> None:
+        await complete_cleanup(self._stop())
+
+    async def _stop(self) -> None:
         # Latch first, so an SSE stream still open ends and uvicorn's graceful
         # shutdown is not left waiting on it. Clear it once this host is gone,
         # so the next one in the process can serve (see the latch helpers).
         _set_sse_shutdown_latch(True)
         try:
-            self._server.should_exit = True
             try:
+                self._server.should_exit = True
+                # Stop accepting even if Uvicorn's graceful shutdown times out.
+                for listener in self._server.servers:
+                    listener.close()
                 await asyncio.wait_for(self._task, timeout=10.0)
-            except (TimeoutError, asyncio.CancelledError):
-                self._task.cancel()
-            if self._release is None or self._owner is None:
-                return
-            self._release.set()
-            try:
-                await asyncio.wait_for(self._owner, timeout=10.0)
-            except (TimeoutError, asyncio.CancelledError):
-                self._owner.cancel()
+            finally:
+                if self._release is not None and self._owner is not None:
+                    self._release.set()
+                    await asyncio.wait_for(self._owner, timeout=10.0)
         finally:
             _set_sse_shutdown_latch(False)
+        if self._unexpected_mcp_requests:
+            requests = ", ".join(self._unexpected_mcp_requests)
+            raise AssertionError(f"Unexpected MCP HTTP request with mcp=False: {requests}")
 
 
 async def start_callback_api(
@@ -131,14 +138,18 @@ async def start_callback_api(
 ) -> CallbackApi:
     """Serve `routers` plus (by default) every MCP namespace on a free port.
 
+    With `mcp=False`, requests to the MCP mount fail immediately and are reported
+    by `stop()` after closing the listener, even if a client ignores the response.
+
     `overrides` goes to `app.dependency_overrides`, which is how a test points
     the routes at its own objects now that they take the session manager as a
     dependency rather than reading a module global (server/deps.py).
     """
     import uvicorn
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
+    from fastapi.responses import PlainTextResponse
 
-    from server.mcp_http import build_servers, mount_all
+    from server.mcp_http import MOUNT_PREFIX, build_servers, mount_all
 
     _seize_sse_shutdown_latch()
     app = FastAPI(exception_handlers=exception_handlers or {})
@@ -149,8 +160,17 @@ async def start_callback_api(
     # its own event loop and its own server, and a FastMCP session manager runs
     # exactly once per instance (see mcp_http.build_servers).
     servers = build_servers(fresh=True) if mcp else {}
+    unexpected_mcp_requests: list[str] = []
     if mcp:
         mount_all(app, servers)
+    else:
+        @app.middleware("http")
+        async def reject_mcp(request: Request, call_next):
+            path = request.url.path
+            if path == MOUNT_PREFIX or path.startswith(MOUNT_PREFIX + "/"):
+                unexpected_mcp_requests.append(f"{request.method} {path}")
+                return PlainTextResponse("Unexpected MCP HTTP request with mcp=False", status_code=503)
+            return await call_next(request)
 
     config = uvicorn.Config(
         app,
@@ -213,6 +233,7 @@ async def start_callback_api(
             _task=task,
             _release=release,
             _owner=owner,
+            _unexpected_mcp_requests=unexpected_mcp_requests,
         )
     except BaseException as startup_error:
         # No handle has reached the caller yet, so startup owns teardown too.

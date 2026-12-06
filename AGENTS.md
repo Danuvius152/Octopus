@@ -80,8 +80,9 @@ Documentation-only changes need links, index and diff checks.
 Before launching a rerun, apply the
 [verification policy](docs/testing.md#fast-checks-during-development) to the
 existing evidence and remaining coverage. Use the
-[commit procedure](docs/testing.md#full-checks-before-code-commits) to reuse
-passing checks at the hook boundary. Give each check one executor.
+[backend gate procedure](docs/testing.md#completing-the-hermetic-backend-gate) for
+module reruns and the [staged verification procedure](docs/testing.md#verifying-staged-backend-coverage)
+to claim passing backend evidence at commit time. Give each check one executor.
 
 ### Test Coverage
 

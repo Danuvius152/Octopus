@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+pytest.register_assert_rewrite("tests.agy_acp_support")
 pytest_plugins = ["tests.wiki_cost_probe"]
 
 # Pytest fixtures, tempfile calls and subprocesses share this disk-backed

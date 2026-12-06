@@ -8,12 +8,13 @@
 #   ./scripts/setup-hooks.sh
 #
 # What it does, by what you touched:
-# - Python in server/ or tests/  → ruff, mypy, and the full hermetic pytest tier
+# - Python in server/ or tests/  → ruff and mypy
+# - staged backend inputs      → verified hermetic backend module coverage
 # - frontend code, fixtures/config/lock → eslint, typecheck, and vitest
 # - release asset parser or its dependency manifests → frontend checks and pytest
 # - server Python, generator inputs, or generated contracts.ts → OpenAPI drift check
 # - a plan doc or docs/catalog.md → the generated plans index drift check
-# - nothing relevant             → nothing runs
+# - nothing relevant             → no product checks run
 #
 # During implementation, run focused checks under AGENTS.md; a Git code commit
 # requires full verification. `./scripts/check.sh` runs all integration checks,
@@ -30,10 +31,10 @@ pre-commit:
     test-support-imports:
       tags: backend
       glob: &python_inputs
-        - &python_direct "{server,tests,scripts}/*.py"
-        - &python_nested "{server,tests,scripts}/**/*.py"
-        - &python_config "{pyproject.toml,constraints-python.txt,lefthook.yml}"
-        - &python_helpers "scripts/{check,toolchain-env,setup-hooks}.sh"
+        - "{server,tests,scripts}/*.py"
+        - "{server,tests,scripts}/**/*.py"
+        - "{pyproject.toml,constraints-python.txt,lefthook.yml}"
+        - "scripts/{check,toolchain-env,setup-hooks}.sh"
       run: .venv/bin/python scripts/check_test_imports.py
       fail_text: "Move reusable helpers into support modules; do not import new test case modules."
 
@@ -84,16 +85,10 @@ pre-commit:
       run: cd web && bun run test
       fail_text: "Frontend tests failed. Run 'cd web && bun run test' for detail."
 
-    pytest:
+    backend-evidence:
       tags: backend
-      # The hermetic suite also exercises the release parser and its Web dependencies.
-      glob:
-        - *python_direct
-        - *python_nested
-        - *python_config
-        - *python_helpers
-        - "web/{release-entry-assets.mjs,package.json,bun.lock}"
-      run: ./scripts/check.sh --gate pytest ${OCTOPUS_PYTEST_OUTPUT:+--output "$OCTOPUS_PYTEST_OUTPUT"}
+      # The entry point reads the real index, including staged deletions.
+      run: ./scripts/check.sh --staged-backend
       fail_text: "Backend test gate failed. See the output above."
 
     architecture-nag:
@@ -122,7 +117,7 @@ pre-commit:
             git diff --cached --quiet --no-renames --
             ':(glob)server/**/*.py' pyproject.toml constraints-python.txt constraints-wiki.txt lefthook.yml
             scripts/check-contracts.sh scripts/dump-openapi.py scripts/generate-contracts.sh
-            scripts/snapshot-contract-source.py scripts/toolchain-env.sh
+            scripts/snapshot-contract-source.py scripts/staged_source.py scripts/toolchain-env.sh
             web/package.json web/bun.lock web/bunfig.toml web/src/api/contracts.ts
       run: ./scripts/check-contracts.sh --staged
       fail_text: "OpenAPI contract check failed. See the output above."

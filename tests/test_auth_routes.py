@@ -14,7 +14,10 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException, Request
+from fastapi.security import HTTPBearer
 from httpx import ASGITransport, AsyncClient
+from starlette.datastructures import Headers
 
 from server import deps
 from server.agent_manager import AgentManager
@@ -743,34 +746,54 @@ async def test_credential_changes_use_the_highest_priority_presented_source(clie
         assert identity.status_code == (200 if remains_valid else 401)
 
 
-@pytest.mark.parametrize("operation", ["logout", "password"])
-@pytest.mark.parametrize("source", ["header", "query", "cookie"])
-@pytest.mark.parametrize("refusal", ["invalid", "expired", "revoked", "disabled", "mcp", "app"])
-async def test_credential_changes_refuse_bad_selected_credentials_without_fallback(client, operation, source, refusal):
-    c, users, db = client
-    owner = await users.create_user(username="owner", password="password1")
-    peer = await users.create_user(username="peer", password="password1")
-    selected = await users.issue_token(owner["id"])
-    valid = await users.issue_token(peer["id"])
+@pytest.fixture
+async def account_dependency_users(monkeypatch):
+    from server.config import settings
+
+    monkeypatch.setattr(settings, "master_key", "test-master-key")
+    db = Database(":memory:")
+    await db.initialize()
+    try:
+        # The dependency resolves bearers without provisioning account workspaces or passwords.
+        for name in ("owner", "peer"):
+            await db.create_user(
+                user_id=name, username=name, password_hash="unused",
+                created_at="2020-01-01T00:00:00+00:00",
+            )
+        yield UserManager(db)
+    finally:
+        await db.close()
+
+
+async def _credential_to_refuse(users: UserManager, owner_id: str, refusal: str) -> str:
     if refusal == "invalid":
-        selected = "invalid-account-token"
-    elif refusal == "expired":
-        async with db.transaction(write=True) as tx:
+        return "invalid-account-token"
+    if refusal == "mcp":
+        return mint("account-only-refusal", user_id=owner_id)
+    if refusal == "app":
+        return app_scope_token("owned-app")
+
+    selected = await users.issue_token(owner_id)
+    inactive_at = "2000-01-01T00:00:00+00:00"
+    if refusal == "expired":
+        async with users.db.transaction(write=True) as tx:
             await tx.execute(
                 "UPDATE auth_tokens SET expires_at = ? WHERE token_hash = ?",
-                ("2000-01-01T00:00:00+00:00", token_digest(selected)),
+                (inactive_at, token_digest(selected)),
             )
     elif refusal == "revoked":
         await users.revoke_token(selected)
     elif refusal == "disabled":
-        await users.set_disabled(owner["id"], True)
-    elif refusal == "mcp":
-        selected = mint("account-only-refusal", user_id=owner["id"])
-        # This scope is accepted by the runtime-aware identity route.
-        assert (await c.get("/api/auth/identity", headers=_bearer(selected))).status_code == 200
+        # Keep the token unrevoked so this case requires the account availability check.
+        await users.db.update_user_field(owner_id, disabled_at=inactive_at)
     else:
-        selected = app_scope_token("owned-app")
+        raise AssertionError(f"Unknown refusal: {refusal}")
+    return selected
 
+
+def _selected_credential_request(
+    source: str, selected: str, valid: str,
+) -> tuple[dict[str, str], dict[str, str]]:
     headers = {"Cookie": f"octopus_app_token={selected if source == 'cookie' else valid}"}
     params = {}
     if source == "header":
@@ -778,6 +801,47 @@ async def test_credential_changes_refuse_bad_selected_credentials_without_fallba
         params["token"] = valid
     elif source == "query":
         params["token"] = selected
+    return headers, params
+
+
+@pytest.mark.parametrize("source", ["header", "query", "cookie"])
+@pytest.mark.parametrize("refusal", ["invalid", "expired", "revoked", "disabled", "mcp", "app"])
+async def test_account_dependency_refuses_bad_selected_credentials_without_fallback(
+    account_dependency_users, source, refusal,
+):
+    users = account_dependency_users
+    selected = await _credential_to_refuse(users, "owner", refusal)
+    valid = await users.issue_token("peer")
+    headers, params = _selected_credential_request(source, selected, valid)
+    request = Request({"type": "http", "headers": Headers(headers).raw})
+    creds = await HTTPBearer(auto_error=False)(request)
+
+    with pytest.raises(HTTPException) as error:
+        await deps.authenticated_account(request, users, creds, params.get("token"))
+    assert (error.value.status_code, error.value.detail) == (401, "Invalid token")
+
+
+@pytest.mark.parametrize(("operation", "source", "refusal"), [
+    ("logout", "header", "mcp"),
+    ("logout", "query", "invalid"),
+    ("logout", "cookie", "app"),
+    ("password", "header", "app"),
+    ("password", "query", "mcp"),
+    ("password", "cookie", "invalid"),
+])
+async def test_credential_changes_refuse_bad_selected_credentials_without_fallback(client, operation, source, refusal):
+    c, users, _db = client
+    owner = await users.create_user(username="owner", password="password1")
+    peer = await users.create_user(username="peer", password="password1")
+    selected = await _credential_to_refuse(users, owner["id"], refusal)
+    valid = await users.issue_token(peer["id"])
+    if refusal == "mcp":
+        # The same signed scope authenticates on a runtime-aware route.
+        identity = await c.get("/api/auth/identity", headers=_bearer(selected))
+        assert identity.status_code == 200
+        assert identity.json()["user_id"] == owner["id"]
+
+    headers, params = _selected_credential_request(source, selected, valid)
     response = await c.post(
         f"/api/auth/{operation}", headers=headers, params=params,
         json={"current_password": "password1", "new_password": "changed-password"},

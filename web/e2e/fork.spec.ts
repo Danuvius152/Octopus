@@ -100,12 +100,15 @@ test("/rewind picker lists user messages and creates a branch", async ({
 }) => {
   await importParent(request);
   await login(page);
+  await expect(page.locator('.chat-header [title="Connected"]')).toBeVisible();
 
   await page
     .locator(".session-item .session-name", { hasText: "Fork E2E Parent" })
     .first()
     .click();
   await expect(page.locator(".chat-header .crumb-current")).toHaveText("Fork E2E Parent");
+  // The first session snapshot establishes the service identity for rewind reads.
+  await expect(page.locator(".msg-user").first()).toContainText("first question about auth");
 
   // Type the /rewind slash command and submit it to open the picker. The first
   // Enter is captured by the slash-autocomplete menu (it selects the command

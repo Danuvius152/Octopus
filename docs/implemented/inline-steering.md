@@ -157,7 +157,7 @@ the Git anchor captured before the write.
 
 ## Antigravity ACP input groups
 
-The controlled ACP peer in `tests/test_antigravity_acp.py` exercises concurrent
+The controlled ACP peer in `tests/test_antigravity_acp_input.py` exercises concurrent
 prompts with a test profile. The target is scoped to the original connection,
 session and attempt. A written steer awaiting its response keeps the target
 eligible after the opening response. A reservation keeps settlement pending
