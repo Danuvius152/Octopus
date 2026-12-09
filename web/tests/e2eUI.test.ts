@@ -60,11 +60,12 @@ function phases(stdout: string): Phase[] {
 }
 
 it("opens the package UI entry once per selected scope with only that scope's tests", () => {
-  const files = ["app.spec.ts", "connectors.spec.ts", "accounts.spec.ts"];
+  const files = ["local-fonts.spec.ts", "app.spec.ts", "connectors.spec.ts", "accounts.spec.ts"];
   const child = runUI([...files, "--ui-host=127.0.0.1", "--ui-port", "0"], "none", true);
   expect(child.status, child.stderr || child.stdout).toBe(0);
   const opened = phases(child.stdout);
   expect(opened.map(({ scope, projects }) => [scope, projects])).toEqual([
+    ["mock", ["mock"]],
     ["main", ["chromium"]], ["main", ["installation"]], ["accounts", ["installation"]],
   ]);
   for (const phase of opened) {

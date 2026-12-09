@@ -2,6 +2,7 @@
 
 import atexit
 import os
+import secrets
 import shutil
 import signal
 import tempfile
@@ -11,16 +12,29 @@ from pathlib import Path
 
 import pytest
 
+from scripts.check_temp import (
+    RUNTIME_ENV,
+    TMPFS_ENV,
+    disk_cache,
+    filesystem_type,
+    verify_tmpfs_run,
+)
+
 pytest.register_assert_rewrite("tests.agy_acp_support")
 pytest_plugins = ["tests.wiki_cost_probe"]
 
-# Pytest fixtures, tempfile calls and subprocesses share this disk-backed
-# default. Plugins may have already cached Python's system temporary directory.
-if not any(os.environ.get(variable) for variable in ("TMPDIR", "TEMP", "TMP")):
-    _TEST_TEMP_ROOT = Path.home() / ".cache" / "octopus-tests"
+# Apply the runner's private path even if an imported plugin cached tempfile.
+_CHECK_RUNTIME = os.environ.get(RUNTIME_ENV)
+_APPROVED_TMPFS = _CHECK_RUNTIME is not None and _CHECK_RUNTIME == os.environ.get(TMPFS_ENV)
+_TEST_TEMP_ROOT = Path(os.environ.get("TMPDIR") or _CHECK_RUNTIME or tempfile.gettempdir()).resolve()
+if not _CHECK_RUNTIME and (
+    not any(os.environ.get(variable) for variable in ("TMPDIR", "TEMP", "TMP"))
+    or filesystem_type(_TEST_TEMP_ROOT) in {"tmpfs", "ramfs"}
+):
+    _TEST_TEMP_ROOT = disk_cache()
     _TEST_TEMP_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.environ["TMPDIR"] = str(_TEST_TEMP_ROOT)
-    tempfile.tempdir = str(_TEST_TEMP_ROOT)
+os.environ["TMPDIR"] = str(_TEST_TEMP_ROOT)
+tempfile.tempdir = str(_TEST_TEMP_ROOT)
 
 # Override env vars before any module imports Settings, so tests
 # don't pick up values from the user's .env file.
@@ -28,6 +42,90 @@ os.environ["OCTOPUS_AUTH_TOKEN"] = "changeme"
 os.environ["OCTOPUS_DEFAULT_BACKEND"] = "claude-code"
 
 _PROC = Path("/proc")
+_ACCOUNT_ROOT = pytest.StashKey[Path]()
+_ORIGINAL_FAILURE = pytest.StashKey[str]()
+_TEARDOWN_FAILURES = (Exception, pytest.fail.Exception, pytest.skip.Exception)
+
+
+class AccountRetirementError(RuntimeError):
+    pass
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "tmpfs_safe: test has no persistent storage or crash-recovery requirements")
+    config.addinivalue_line("markers", "pure_rules: offline test without temporary installation services")
+    basetemp = config.getoption("basetemp")
+    base = Path(basetemp or os.environ.get("PYTEST_DEBUG_TEMPROOT") or _TEST_TEMP_ROOT).resolve()
+    if _CHECK_RUNTIME:
+        runtime = Path(_CHECK_RUNTIME).resolve()
+        if not base.is_relative_to(runtime) or not _TEST_TEMP_ROOT.is_relative_to(runtime):
+            raise pytest.UsageError(f"Pytest temporary paths must stay inside {runtime}: {base}, {_TEST_TEMP_ROOT}")
+        if basetemp and base == runtime:
+            raise pytest.UsageError(f"--basetemp must be below the private check runtime: {runtime}")
+    filesystems = {filesystem_type(path) for path in {base, _TEST_TEMP_ROOT}}
+    if _APPROVED_TMPFS and filesystems != {"tmpfs"}:
+        raise pytest.UsageError(f"Expected a tmpfs pytest temporary directory: {base}")
+    if _APPROVED_TMPFS:
+        try:
+            verify_tmpfs_run(runtime)
+        except (OSError, ValueError) as error:
+            raise pytest.UsageError(str(error)) from error
+    if not _APPROVED_TMPFS and filesystems & {"tmpfs", "ramfs"}:
+        raise pytest.UsageError(f"Pytest requires disk-backed storage here: {base}")
+
+
+def pytest_collection_finish(session):
+    if _APPROVED_TMPFS:
+        unsafe = [item.nodeid for item in session.items
+                  if not item.get_closest_marker("tmpfs_safe") or item.get_closest_marker("real")]
+        if unsafe:
+            raise pytest.UsageError("Selected tests require disk-backed storage: " + ", ".join(unsafe))
+
+
+def account_open_files(root):
+    for fd in (_PROC / "self" / "fd").iterdir():
+        try:
+            target = fd.readlink()
+        except FileNotFoundError:
+            continue
+        if target.is_relative_to(root):
+            yield target
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item):
+    root = item.stash.get(_ACCOUNT_ROOT, None)
+    try:
+        result = yield
+        if root is not None:
+            if files := sorted(set(account_open_files(root))):
+                raise OSError(f"open files: {', '.join(map(str, files))}")
+            shutil.rmtree(root)
+    except (*_TEARDOWN_FAILURES, BaseExceptionGroup) as error:
+        if root is None:
+            raise
+        if isinstance(error, BaseExceptionGroup):
+            _, interruption = error.split(_TEARDOWN_FAILURES)
+            if interruption is not None:
+                raise
+        detail = f"Could not retire test account directory {root}: {error}"
+        if failure := item.stash.get(_ORIGINAL_FAILURE, None):
+            detail += f"\nOriginal test error:\n{failure}"
+        raise AccountRetirementError(detail) from error
+    return result
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if call.when == "call" and call.excinfo is not None and hasattr(report, "wasxfail"):
+        if not isinstance(call.excinfo.value, pytest.xfail.Exception):
+            item.stash[_ORIGINAL_FAILURE] = str(report.longrepr)
+    if call.excinfo is not None and isinstance(call.excinfo.value, AccountRetirementError):
+        report.outcome = "failed"
+        if hasattr(report, "wasxfail"):
+            del report.wasxfail
+    return report
 
 
 @pytest.fixture
@@ -42,9 +140,41 @@ def short_process_shutdown(monkeypatch):
     shorten_harness_shutdown(monkeypatch)
 
 
+@pytest.fixture(scope="session")
+def _worker_master_key():
+    return secrets.token_urlsafe(32)
+
+
+@pytest.fixture
+def stable_test_master_key(monkeypatch, _worker_master_key):
+    """Use a worker-local key for in-process tests of account behavior."""
+    from server.config import settings
+
+    monkeypatch.setattr(settings, "master_key", _worker_master_key)
+
+
+@pytest.fixture
+def initialize_without_message_prewarm(monkeypatch):
+    """Initialize a database for tests that do not consume message writes or startup timing."""
+    from server.db import sessions
+
+    async def skip_message_prewarm(_transaction):
+        pass
+
+    async def initialize(database):
+        with monkeypatch.context() as patch:
+            patch.setattr(sessions, "prepare_message_insert", skip_message_prewarm)
+            await database.initialize()
+
+    return initialize
+
+
 @pytest.fixture(autouse=True)
-def _harness_installation(monkeypatch):
+def _harness_installation(request, monkeypatch):
     """Each temporary installation has its own one-shot resource owners."""
+    if _is_pure_rule_test(request.node):
+        return
+
     from server.harness import Harness
     from server.harness.registry import _REGISTRY
 
@@ -169,33 +299,25 @@ def _seed_cli_home(source, destination, files):
                 (destination / name).symlink_to(source / name)
 
 
+def _is_pure_rule_test(item):
+    return item.get_closest_marker("pure_rules") is not None and item.get_closest_marker("real") is None
+
+
 @pytest.fixture(autouse=True)
 def _account_state_stays_in_tmp(request, tmp_path_factory, monkeypatch):
-    """No test may write into a real install's state directory.
-
-    Three settings default into `~/.octopus`: `master_key_file`, which
-    `crypto.master_key()` *creates* when it is missing; `users_root`, under
-    which `paths_for(user_id).ensure()` makes an account's directories; and
-    `research_dir`, where a research job writes its scratch cwd and report.
-    All three are reached by ordinary hermetic tests, so a plain `pytest` run
-    left a 0600 key file, a `users/` tree and hundreds of research directories
-    in the state directory of whatever install happened to be deployed on the
-    box — found exactly that way.
-
-    Pointed at a per-session tmp dir for every test. A test that cares about
-    the value still sets its own afterwards; this only decides where the
-    default lands.
-    """
+    """Redirect every test's paths and prepare services for installation tests."""
     from server.config import settings
 
-    root = tmp_path_factory.mktemp("octopus-state")
+    root = Path(tempfile.mkdtemp(prefix="octopus-state-", dir=tmp_path_factory.getbasetemp()))
+    request.node.stash[_ACCOUNT_ROOT] = root
     real = request.node.get_closest_marker("real") is not None
+    pure = _is_pure_rule_test(request.node)
     if not real:
         # Installation and portability also inspect the process's host home.
         host_home = root / "home"
         host_home.mkdir()
         monkeypatch.setenv("HOME", str(host_home))
-    credential_root = Path(settings.codex_home_dir).expanduser()
+    credential_root = Path(settings.codex_home_dir).expanduser() if real else None
     # Installation discovery includes databases, cwd and default provider homes,
     # not only account files. Child processes must inherit the same isolation.
     for name, relative in {
@@ -209,19 +331,24 @@ def _account_state_stays_in_tmp(request, tmp_path_factory, monkeypatch):
         value = str(root / relative)
         monkeypatch.setattr(settings, name, value)
         monkeypatch.setenv("OCTOPUS_" + name.upper(), value)
-    Path(settings.default_working_dir).mkdir()
+    if not pure:
+        Path(settings.default_working_dir).mkdir()
     for variable, default, files in (
         ("CODEX_HOME", ".codex", ("auth.json", "config.toml", "models_cache.json")),
         ("CLAUDE_CONFIG_DIR", ".claude", (".credentials.json", "settings.json", ".claude.json")),
     ):
-        source = Path(os.environ.get(variable) or Path.home() / default).expanduser()
         destination = root / default
-        destination.mkdir()
+        if not pure:
+            destination.mkdir()
         if real:
             # Keep live authentication at its existing owner; isolate all CLI
             # output and exclude the managed installation's ownership marker.
+            source = Path(os.environ.get(variable) or Path.home() / default).expanduser()
             _seed_cli_home(source, destination, files)
         monkeypatch.setenv(variable, str(destination))
+    if pure:
+        yield
+        return
     if real and (request.node.get_closest_marker("real_codex") or request.node.get_closest_marker("codex_bin")):
         # Codex installs its helper aliases under CODEX_HOME and rejects homes
         # below its temporary directory. Keep both under this fixture's owner,
@@ -229,7 +356,7 @@ def _account_state_stays_in_tmp(request, tmp_path_factory, monkeypatch):
         cli_temporary = root / "cli-tmp"
         cli_temporary.mkdir()
         monkeypatch.setenv("TMPDIR", str(cli_temporary))
-    if real and credential_root.is_dir():
+    if credential_root is not None and credential_root.is_dir():
         credentials = Path(settings.codex_home_dir)
         credentials.mkdir()
         for source in credential_root.iterdir():
@@ -260,8 +387,12 @@ def _account_state_stays_in_tmp(request, tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _accounts_start_empty():
+def _accounts_start_empty(request):
     """A test cannot inherit an account service bound to a closed database."""
+    if _is_pure_rule_test(request.node):
+        yield
+        return
+
     from server import deps
 
     deps._user_manager = None
@@ -300,6 +431,11 @@ def _no_cli_left_behind(request):
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+    deadline = time.monotonic() + 2
+    while remaining := _surviving_cli_pids():
+        if time.monotonic() >= deadline:
+            raise OSError(f"Could not confirm test CLI exit: {remaining}")
+        time.sleep(0.02)
 
 
 def pytest_addoption(parser):
@@ -380,6 +516,8 @@ def pytest_runtest_setup(item):
     Codex shares a result across temporary aliases of unchanged auth/config
     files while keeping different credentials separate.
     """
+    if item.get_closest_marker("real") is None:
+        return
     if item.get_closest_marker("knowledge_eval"):
         # The evidence-producing request verifies provider availability itself.
         # A separate CLI probe spends tokens outside that request's ledger and

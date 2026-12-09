@@ -7,7 +7,6 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -209,38 +208,48 @@ asyncio.run(start())
     assert opened.read_text() == "synced"
 
 
-@pytest.mark.parametrize("journal", ["available", "full"])
-def test_fatal_diagnostic_is_redacted_and_a_full_journal_cannot_delay_exit(journal):
-    with tempfile.TemporaryDirectory(prefix="octo-fatal-") as scratch:
-        path = str(Path(scratch) / "journal")
+@pytest.fixture
+def journal_socket(tmp_path):
+    # Use a short kernel address while keeping the socket in pytest's private directory.
+    directory = os.open(tmp_path, os.O_DIRECTORY)
+    try:
+        path = f"/proc/self/fd/{directory}/journal"
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
             receiver.bind(path)
             receiver.settimeout(.5)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as filler:
-                if journal == "full":
-                    for _ in range(10000):
-                        try:
-                            filler.sendto(b"fill", path)
-                        except BlockingIOError:
-                            break
-                    else:
-                        pytest.fail("the journal socket was not held full")
-                program = (
-                    "import sys\nfrom server import service_health as health\n"
-                    "health._JOURNAL_SOCKET=sys.argv[1]\n"
-                    "health.ServiceHealth().fail(OSError('never-log-this-secret'))\n"
-                )
-                result = subprocess.run([sys.executable, "-c", program, path], capture_output=True, timeout=5)
-                assert result.returncode == 70
-                if journal == "available":
-                    record = receiver.recv(4096)
-                    assert b"OCTOPUS_CAUSE=OSError" in record
-                    assert b"exit=70" in record
-                    assert b"never-log-this-secret" not in record
+            yield receiver, path, directory
+    finally:
+        os.close(directory)
+
+
+@pytest.mark.parametrize("journal", ["available", "full"])
+def test_fatal_diagnostic_is_redacted_and_a_full_journal_cannot_delay_exit(journal, journal_socket):
+    receiver, path, directory = journal_socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as filler:
+        if journal == "full":
+            for _ in range(10000):
+                try:
+                    filler.sendto(b"fill", path)
+                except BlockingIOError:
+                    break
+            else:
+                pytest.fail("the journal socket was not held full")
+        program = (
+            "import sys\nfrom server import service_health as health\n"
+            "health._JOURNAL_SOCKET=sys.argv[1]\n"
+            "health.ServiceHealth().fail(OSError('never-log-this-secret'))\n"
+        )
+        result = subprocess.run([sys.executable, "-c", program, path], capture_output=True, timeout=5, pass_fds=(directory,))
+        assert result.returncode == 70
+        if journal == "available":
+            record = receiver.recv(4096)
+            assert b"OCTOPUS_CAUSE=OSError" in record
+            assert b"exit=70" in record
+            assert b"never-log-this-secret" not in record
 
 
 @pytest.mark.parametrize(("retirement", "oversized"), [("failed", False), ("unconfirmed", False), ("failed", True)])
-def test_fatal_retirement_preserves_the_agy_attempt_in_journal(tmp_path, retirement, oversized):
+def test_fatal_retirement_preserves_the_agy_attempt_in_journal(tmp_path, retirement, oversized, journal_socket):
     database = tmp_path / "metrics.sqlite"
     program = r'''
 import asyncio, sys
@@ -279,17 +288,13 @@ async def main():
 
 asyncio.run(main())
 '''
-    with tempfile.TemporaryDirectory(prefix="octo-agy-fatal-") as scratch:
-        journal = str(Path(scratch) / "journal")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
-            receiver.bind(journal)
-            receiver.settimeout(.5)
-            result = subprocess.run(
-                [sys.executable, "-c", program, journal, str(database), retirement, str(oversized)],
-                capture_output=True, text=True, timeout=5,
-            )
-            assert result.returncode == 70, result.stderr
-            record = dict(line.split("=", 1) for line in receiver.recv(4096).decode().splitlines())
+    receiver, journal, directory = journal_socket
+    result = subprocess.run(
+        [sys.executable, "-c", program, journal, str(database), retirement, str(oversized)],
+        capture_output=True, text=True, timeout=5, pass_fds=(directory,),
+    )
+    assert result.returncode == 70, result.stderr
+    record = dict(line.split("=", 1) for line in receiver.recv(4096).decode().splitlines())
     assert "private provider diagnostics" not in json.dumps(record)
     assert json.loads(record["OCTOPUS_AGY_ATTEMPT"]) == {
         "session_id": "original-session", "request_id": "original-request", "attempt_id": "original-attempt",

@@ -150,20 +150,18 @@ mockChatTest("Antigravity form preserves an edited multiline value and loads sav
     return body === undefined ? route.fallback() : route.fulfill({ json: body });
   });
   const sent: Record<string, unknown>[] = [];
-  await page.routeWebSocket(`**/ws?token=${token}`, (socket) => {
-    socket.onMessage((raw) => {
-      const command = JSON.parse(String(raw));
-      expect(command.type).toBe("answer_question");
-      sent.push(command);
-      socket.send(JSON.stringify({ type: "command_receipt", session_id: session.id, operation: command.type,
-        client_command_id: command.client_command_id, accepted: true }));
-      socket.send(JSON.stringify({ type: "question_answer", session_id: session.id, seq: 3,
-        question_id: question.question_id, content: "First\nsecond updated", tool_input: { question_resolution: {
-          version: 1, question_id: question.question_id, request_id: question.request_id, attempt_id: question.attempt_id,
-          disposition: "answered", source: { kind: "account" }, client_command_id: command.client_command_id,
-          form_answer: command.answers,
-        } } }));
-    });
+  await routeMockChatSocket(page, token, () => {}, (command, socket) => {
+    if (command.type !== "answer_question") return false;
+    sent.push(command);
+    socket.send(JSON.stringify({ type: "command_receipt", session_id: session.id, operation: command.type,
+      client_command_id: command.client_command_id, accepted: true }));
+    socket.send(JSON.stringify({ type: "question_answer", session_id: session.id, seq: 3,
+      question_id: question.question_id, content: "First\nsecond updated", tool_input: { question_resolution: {
+        version: 1, question_id: question.question_id, request_id: question.request_id, attempt_id: question.attempt_id,
+        disposition: "answered", source: { kind: "account" }, client_command_id: command.client_command_id,
+        form_answer: command.answers,
+      } } }));
+    return true;
   });
   await page.goto("/");
   await enterAccountCredentials(page, { username: "reader", password: "mock-password" });

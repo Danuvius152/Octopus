@@ -9,10 +9,11 @@
 #
 # What it does, by what you touched:
 # - Python in server/ or tests/  → ruff and mypy
-# - staged backend inputs      → verified hermetic backend module coverage
-# - frontend code, fixtures/config/lock → eslint, typecheck, and vitest
+# - staged backend inputs      → automatic hermetic backend verification
+# - frontend code, fixtures/config/lock → eslint and typecheck
+# - staged Vitest inputs → automatic checks for the affected projects
 # - release asset parser or its dependency manifests → frontend checks and pytest
-# - server Python, generator inputs, or generated contracts.ts → OpenAPI drift check
+# - server package, generator inputs, or generated contracts.ts → OpenAPI drift check
 # - a plan doc or docs/catalog.md → the generated plans index drift check
 # - nothing relevant             → no product checks run
 #
@@ -26,21 +27,16 @@
 rc: '"$(git rev-parse --show-toplevel)/scripts/toolchain-env.sh"'
 
 pre-commit:
-  parallel: true
+  # Suites keep their own worker budgets. Run one hook job at a time.
+  parallel: false
   commands:
-    test-support-imports:
+    ruff:
       tags: backend
-      glob: &python_inputs
+      glob:
         - "{server,tests,scripts}/*.py"
         - "{server,tests,scripts}/**/*.py"
         - "{pyproject.toml,constraints-python.txt,lefthook.yml}"
         - "scripts/{check,toolchain-env,setup-hooks}.sh"
-      run: .venv/bin/python scripts/check_test_imports.py
-      fail_text: "Move reusable helpers into support modules; do not import new test case modules."
-
-    ruff:
-      tags: backend
-      glob: *python_inputs
       run: .venv/bin/ruff check .
       fail_text: "Ruff found problems. Run '.venv/bin/ruff check .' (many are auto-fixable with --fix)."
 
@@ -79,11 +75,11 @@ pre-commit:
       run: cd web && bun run typecheck
       fail_text: "TypeScript errors. Run 'cd web && bun run typecheck' for detail."
 
-    vitest:
+    vitest-evidence:
       tags: frontend
-      glob: *frontend_inputs
-      run: cd web && bun run test
-      fail_text: "Frontend tests failed. Run 'cd web && bun run test' for detail."
+      # Both projects settle against the same active index, including removals.
+      run: ./scripts/check.sh --staged-vitest
+      fail_text: "Vitest project gate failed. See the output above."
 
     backend-evidence:
       tags: backend
@@ -111,13 +107,7 @@ pre-commit:
 
     contracts:
       tags: backend
-      # Git includes the source path of staged renames when rename detection is off.
       skip:
-        - run: >-
-            git diff --cached --quiet --no-renames --
-            ':(glob)server/**/*.py' pyproject.toml constraints-python.txt constraints-wiki.txt lefthook.yml
-            scripts/check-contracts.sh scripts/dump-openapi.py scripts/generate-contracts.sh
-            scripts/snapshot-contract-source.py scripts/staged_source.py scripts/toolchain-env.sh
-            web/package.json web/bun.lock web/bunfig.toml web/src/api/contracts.ts
+        - run: .venv/bin/python -B scripts/contract_inputs.py
       run: ./scripts/check-contracts.sh --staged
       fail_text: "OpenAPI contract check failed. See the output above."

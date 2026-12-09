@@ -15,7 +15,7 @@ from server.users import UserManager
 
 
 @pytest.fixture
-async def bindings(monkeypatch):
+async def bindings(monkeypatch, stable_test_master_key):
     db = Database(":memory:")
     await db.initialize()
     session_manager.sessions.clear()

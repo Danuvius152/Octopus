@@ -4,8 +4,10 @@
 # Usage:
 #   ./scripts/check.sh          # includes the full hermetic backend suite
 #   ./scripts/check.sh --staged-backend  # verify the Git candidate from pre-commit
+#   ./scripts/check.sh --staged-vitest   # verify affected Vitest projects from pre-commit
 #   ./scripts/check.sh --e2e    # also run Playwright (needs signed-in CLIs)
 #   ./scripts/check.sh --release --output <new-directory>  # Codex release matrix
+#   ./scripts/check.sh --ci --output <new-directory>  # offline CI gates with fresh evidence
 #   ./scripts/check.sh --gate ruff --gate docs-index
 #   ./scripts/check.sh --pytest-target tests/test_check_runner.py
 #   ./scripts/check.sh --output <new-directory>  # logs and machine-readable evidence
@@ -35,8 +37,4 @@ ROOT="$PWD"
 # task silent for 60s (server/bg_tasks.py IDLE_AFTER_OUTPUT_TIMEOUT_SECS).
 # Unbuffered output keeps progress visible and the run alive.
 export PYTHONUNBUFFERED=1
-if [[ "${1:-}" == --staged-backend ]]; then
-  shift
-  exec "$ROOT/.venv/bin/python" -B -X pycache_prefix=/dev/null -m scripts.backend_staged "$@"
-fi
 exec "$ROOT/.venv/bin/python" -B -X pycache_prefix=/dev/null -m scripts.check_runner "$@"

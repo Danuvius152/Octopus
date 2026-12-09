@@ -4,6 +4,8 @@ import pytest
 
 from server.harness.codex_output import CodexNativeOutput
 
+pytestmark = pytest.mark.pure_rules
+
 
 def spawn():
     return "item/completed", {"threadId": "root", "turnId": "root-turn", "item": {

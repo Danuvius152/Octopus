@@ -58,11 +58,12 @@ NATIVE_SESSION = "00000000-0000-4000-8000-000000000001"
 
 
 @pytest.fixture
-def acp_peer(tmp_path, monkeypatch):
+def acp_peer(tmp_path, monkeypatch, _hermetic_execution_boundary):
     fixture = Path(__file__).with_name("_fixtures") / "fake_agy.py"
     binary = tmp_path / "agy"
     binary.write_text(f"#!{sys.executable}\n" + fixture.read_text())
     binary.chmod(0o700)
+    _hermetic_execution_boundary.allow_fake_executable(binary)
     monkeypatch.setattr(settings, "antigravity_cli_binary", str(binary))
     work = tmp_path / "work"
     work.mkdir()

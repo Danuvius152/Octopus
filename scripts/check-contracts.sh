@@ -10,29 +10,50 @@ tmp="$(mktemp -d)"
 tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf -- "$tmp"' EXIT
 
-source_root="$tmp/source"
-tree=""
+source_root="$root"
 if [[ "${1:-}" == --staged ]]; then
-  cp -- "$(git rev-parse --git-path index)" "$tmp/index"
-  tree="$(GIT_INDEX_FILE="$tmp/index" git write-tree)"
+  source_root="$tmp/source"
+  .venv/bin/python -B scripts/snapshot-contract-source.py "$source_root"
 fi
-.venv/bin/python scripts/snapshot-contract-source.py "$source_root" "$tree"
 
 contract="web/src/api/contracts.ts"
-if [[ ! -f "$source_root/$contract" || -L "$source_root/$contract" ]]; then
+expected="$source_root/$contract"
+if [[ ! -f "$expected" || -L "$expected" ]]; then
   echo "$contract is missing or is not a regular file. Regenerate it and include it with the schema changes." >&2
   exit 1
 fi
-expected="$tmp/expected.ts"
-cp -- "$source_root/$contract" "$expected"
+manifest="$source_root/web/package.json"
+if [[ ! -f "$manifest" || -L "$manifest" ]]; then
+  echo "web/package.json is missing or is not a regular file." >&2
+  exit 1
+fi
 
-generated="$tmp/contracts.ts"
+command_root="$source_root"
+if [[ "${1:-}" == --staged ]]; then
+  # Keep the old bytes and leave the publication path empty for this run.
+  mv -- "$expected" "$tmp/expected.ts"
+  expected="$tmp/expected.ts"
+else
+  # Isolate the Bun command's publication path while Python reads the working tree.
+  command_root="$tmp/command"
+  mkdir -p "$command_root/scripts" "$command_root/web/src/api"
+  ln -s -- "$root/scripts/generate-contracts.sh" "$command_root/scripts/generate-contracts.sh"
+  for input in package.json bun.lock bunfig.toml; do
+    if [[ -f "$root/web/$input" ]]; then
+      ln -s -- "$root/web/$input" "$command_root/web/$input"
+    fi
+  done
+fi
+
 (
-  cd "$source_root/web"
-  TMPDIR="$tmp" OCTOPUS_CONTRACTS_TOOLCHAIN="$root" OCTOPUS_CONTRACTS_OUTPUT="$generated" bun run generate:contracts
+  cd "$command_root/web"
+  unset OCTOPUS_CONTRACTS_OUTPUT
+  TMPDIR="$tmp" OCTOPUS_CONTRACTS_SOURCE="$source_root" OCTOPUS_CONTRACTS_TOOLCHAIN="$root" \
+    bun run generate:contracts
 )
-if [[ ! -f "$generated" ]]; then
-  echo "generate:contracts did not produce the requested temporary output." >&2
+generated="$command_root/$contract"
+if [[ ! -f "$generated" || -L "$generated" ]]; then
+  echo "generate:contracts did not produce a regular $contract file." >&2
   exit 1
 fi
 

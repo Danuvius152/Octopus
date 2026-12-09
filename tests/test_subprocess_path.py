@@ -6,9 +6,12 @@ prepends the per-user install dirs so the child resolves node."""
 
 import os
 
+import pytest
+
 from server.harness.run import _fallback_path_dirs, augmented_path
 
 
+@pytest.mark.tmpfs_safe
 def test_augmented_path_prepends_extra_then_fallbacks_then_base():
     p = augmented_path(base="/usr/bin:/bin", extra_dir="/opt/foo/bin")
     parts = p.split(os.pathsep)

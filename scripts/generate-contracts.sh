@@ -2,8 +2,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-. "$root/scripts/toolchain-env.sh"
-# Checks generate from a temporary source copy using the checkout's installed tools.
+source_root="${OCTOPUS_CONTRACTS_SOURCE:-$root}"
+. "$source_root/scripts/toolchain-env.sh"
+# Checks supply their source and toolchain separately from the publication path.
 toolchain="${OCTOPUS_CONTRACTS_TOOLCHAIN:-$root}"
 output="${OCTOPUS_CONTRACTS_OUTPUT:-$root/web/src/api/contracts.ts}"
 
@@ -18,9 +19,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 # Run in an empty directory so the FastAPI schema is the generator's only input.
 (
   cd "$tmp"
-  # A caller may supply an isolated Git index snapshot as the source root.
-  OCTOPUS_FORMAL_PYTEST_ROOT="$root" \
-  "$toolchain/.venv/bin/python" "$root/scripts/dump-openapi.py" --typescript |
+  "$toolchain/.venv/bin/python" -B "$source_root/scripts/dump-openapi.py" --typescript |
     "$toolchain/web/node_modules/.bin/openapi-typescript" > contracts.ts
 )
 mv -- "$tmp/contracts.ts" "$output"

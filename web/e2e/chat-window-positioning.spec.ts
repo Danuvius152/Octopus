@@ -1,9 +1,12 @@
-import { expect, browserTest as test } from "./test";
+import { expect } from "./test";
+import { mockChatTest as test, mockSignedOut } from "./mock-chat";
 import { capturePaint } from "./paint-capture";
 import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import type { CDPSession } from "@playwright/test";
 import { deferred } from "../src/test-support/deferred";
+
+test.beforeEach(async ({ page }) => { await mockSignedOut(page); });
 
 const scriptSeconds = async (session: CDPSession) => {
   const { metrics } = await session.send("Performance.getMetrics");
@@ -68,7 +71,7 @@ for (const [count, footerHeight] of [[200, 120], [1000, 900]]) {
     await page.route(/KaTeX_.*\.woff2(?:\?|$)/, async (route) => {
       fontRequested.resolve();
       await releaseAssets.promise;
-      await route.continue();
+      await route.fallback();
     });
     await page.route("**/positioning-late-image.png", async (route) => {
       imageRequested.resolve();

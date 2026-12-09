@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -23,35 +24,43 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal
 
+from . import vitest_project
 from .backend_inputs import (
-    STAGED_FRONTEND_ORIGIN,
+    TEST_IMPORT_BASELINE,
+    BackendInputs,
+    GitCommand,
+    GitIndex,
+    WorktreeInputs,
     backend_environment,
-    case_consumers,
-    checkout_argument,
+    backend_inputs,
     formal_git_environment,
-    input_snapshot,
+    frontend_installation_metadata,
+    git_bytes,
     json_digest,
-    verify_collected_inputs,
+    read_git_index,
+    read_git_inputs,
+    staged_worktree,
+    worktree_git_path,
+    worktree_inputs,
 )
-from .backend_pytest import MODULE_PATTERNS, TestCase, plan_modules, validate_execution
-from .backend_reuse import FORMAT as BACKEND_FORMAT
-from .backend_reuse import (
-    SourcePlan,
-    evidence_bytes,
-    observed_selection,
-    original_backend_artifacts,
-    plan_reuse,
-    verify_artifacts,
-    verify_reuse_sources,
+from .backend_ledger import Failure, Ledger, read_ledger
+from .backend_pytest import (
+    native_cases,
+    native_worker_inputs,
+    phase_timing_paths,
+    validate_execution,
 )
+from .check_temp import RUNTIME_ENV, TMPFS_ENV, CheckTemp, clean_tmp
 from .python_environment import inspect_environment
 
 HERMETIC_PYTEST_SELECTION = "not real and not knowledge_eval and not wiki_perf"
 PYTEST_SELECTION_ENVIRONMENT = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+NATIVE_PYTEST_WORKER_LIMIT = 8
+GATE_PROGRESS_INTERVAL = 30
 OFFLINE_E2E_COUNTS = ("passed", "failed", "flaky", "skipped", "errors")
 CODEX_LIVE_COUNTS = ("passed", "failed", "skipped")
 TARGETED_CHECK_DIR = "OCTOPUS_TARGETED_CHECK_DIR"
@@ -70,7 +79,9 @@ class Gate:
     pytest_context: Literal["required", "diagnostic"] | None = None
     codex_targets: tuple[str, ...] = ()
     pytest_selection: Literal["official", "focused"] | None = None
-    backend_scope: str | None = None
+    tmpfs: Path | None = None
+    native_backend: Literal["loadfile", "worksteal"] | None = None
+    vitest_project: str | None = None
 
 
 class Interrupted(Exception):
@@ -105,44 +116,6 @@ def admit_dispatch(directory: Path | None) -> Iterator[None]:
             yield
 
 
-@contextmanager
-def backend_directory_lock(path: Path, *, writer: bool = False) -> Iterator[int]:
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as error:
-        raise ValueError(f"Cannot open backend evidence directory {path}: {error.strerror}") from error
-    try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX if writer else fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError(f"An active backend run can still publish to {path}") from error
-        except OSError as error:
-            raise ValueError(f"Cannot lock backend evidence directory {path}: {error.strerror}") from error
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
-def backend_evidence_versions(path: Path, descriptor: int, *, publishing: bool = False) -> dict[Path, tuple[int, ...]]:
-    def version(observed: os.stat_result) -> tuple[int, ...]:
-        return (observed.st_dev, observed.st_ino, observed.st_mode, observed.st_size,
-                observed.st_mtime_ns, observed.st_ctime_ns)
-
-    try:
-        current = path.lstat()
-        opened = os.fstat(descriptor)
-        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
-            raise ValueError(f"Backend evidence directory was replaced: {path}")
-        files = {entry: version(entry.lstat()) for entry in path.iterdir()
-                 if entry.suffix in {".json", ".xml", ".log", ".cleanup"}
-                 and (not publishing or entry.name != "results.json")}
-    except OSError as error:
-        raise ValueError(f"Cannot verify backend evidence {error.filename or path}: {error.strerror}") from error
-    # The aggregate's own temporary write updates its directory's times.
-    directory = version(current)[:3] if publishing else version(current)
-    return {path: directory, **files}
-
-
 def now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -155,7 +128,8 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def atomic_json(path: Path, value: Any, *, before_replace: Callable[[], None] | None = None) -> None:
+def atomic_json(path: Path, value: Any, *, before_replace: Callable[[], bool] | None = None,
+                sync_parent: bool = True) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -167,10 +141,11 @@ def atomic_json(path: Path, value: Any, *, before_replace: Callable[[], None] | 
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        if before_replace is not None:
-            before_replace()
+        if before_replace is not None and not before_replace():
+            return
         os.replace(temporary, path)
-        sync_directory(path.parent)
+        if sync_parent:
+            sync_directory(path.parent)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -234,13 +209,7 @@ def environment_identity(root: Path) -> dict[str, Any]:
         result = subprocess.run([path, "--version"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         tools[name] = {"path": path, "resolved_path": str(Path(path).resolve()),
                        "version": result.stdout.strip(), "returncode": result.returncode}
-    bun = shutil.which("bun")
-    packages = None
-    if bun is not None:
-        result = subprocess.run([bun, "pm", "ls", "--all"], cwd=root / "web", text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
-        packages = {"returncode": result.returncode, "installed_tree": result.stdout}
-    return {"python": python, "tools": tools, "frontend_dependencies": packages,
+    return {"python": python, "tools": tools, "frontend_dependencies": frontend_installation_metadata(root),
             "cpu_affinity_count": len(os.sched_getaffinity(0)),
             "variables": {key: os.environ.get(key) for key in (
                 "CI", "LANG", "LC_ALL", "TZ", "PYTHONHASHSEED", "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE",
@@ -275,11 +244,6 @@ def native_counts(path: Path, kind: str) -> dict[str, int]:
     return {key: count(data[field]) for key, field in (
         ("total", "numTotalTests"), ("passed", "numPassedTests"), ("failed", "numFailedTests"),
         ("skipped", "numPendingTests"), ("todo", "numTodoTests"))}
-
-
-def file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def release_counts(values: dict[str, Any], fields: tuple[str, ...]) -> dict[str, int]:
@@ -323,6 +287,14 @@ class GateChildren:
         self.previous: int | None = None
         self.handlers: dict[int, Any] = {}
         self.retirement_confirmed = False
+        self.scratch: CheckTemp | None = None
+        self.caller: int | None = None
+
+    def check_caller(self) -> None:
+        if self.caller is not None and select.select([self.caller], [], [], 0)[0]:
+            self.pending = self.pending or signal.SIGTERM
+        if self.pending:
+            raise Interrupted(self.pending)
 
     def interrupt(self, signum, frame):
         self.pending = self.pending or signum
@@ -351,8 +323,7 @@ class GateChildren:
             raise
 
     def spawn(self, argv, **kwargs):
-        if self.pending:
-            raise Interrupted(self.pending)
+        self.check_caller()
         # Defer cancellation until Popen has assigned the owned child handle.
         self.retirement_confirmed = False
         self.process = subprocess.Popen(argv, **kwargs)
@@ -384,19 +355,11 @@ class GateChildren:
 
     def wait(self, process: subprocess.Popen) -> int:
         while True:
+            self.check_caller()
             try:
                 return process.wait(timeout=0.1)
             except subprocess.TimeoutExpired:
                 self.reap_exited_orphans()
-
-    def run_until_retired(self, argv: list[str], **kwargs: Any) -> int:
-        try:
-            return self.wait(self.spawn(argv, **kwargs))
-        finally:
-            # The caller may need the checkout through retirement and may
-            # still have to remove it before honoring a pending cancellation.
-            self.deferred = True
-            self.retire()
 
     def retire(self):
         active = not self.deferred
@@ -438,14 +401,25 @@ class GateChildren:
             for sig, previous in self.handlers.items():
                 signal.signal(sig, previous)
 
+    def release_scratch(self):
+        scratch, self.scratch = self.scratch, None
+        if scratch is None:
+            return
+        scratch.close(retired=self.retirement_confirmed)
+        if not self.retirement_confirmed:
+            print(f"Retained check temporary directory pending backend retirement: {scratch.path}", file=sys.stderr)
+
     def __exit__(self, kind, error, traceback):
         self.deferred = True
         try:
-            self.retire()
-        except BaseException:
-            # Keep adoption enabled if retirement could not be confirmed.
-            self.previous = None
-            raise
+            try:
+                self.retire()
+            except BaseException:
+                # Keep adoption enabled if retirement could not be confirmed.
+                self.previous = None
+                raise
+            finally:
+                self.release_scratch()
         finally:
             self.restore()
         if self.pending:
@@ -467,6 +441,8 @@ def selection_environment() -> dict[str, str | None]:
 
 def selection_error(gate: Gate, environment: dict[str, str | None]) -> str | None:
     inherited = [key for key in PYTEST_SELECTION_ENVIRONMENT if environment[key]]
+    if gate.tmpfs is not None and inherited:
+        return f"Unset {', '.join(inherited)} before selecting tests for tmpfs"
     if gate.pytest_selection == "focused" and gate.pytest_context == "required":
         inherited = [key for key in inherited if key != "PYTEST_ADDOPTS"]
     elif gate.pytest_selection != "official":
@@ -478,7 +454,7 @@ def selection_error(gate: Gate, environment: dict[str, str | None]) -> str | Non
 
 def run_gate(
     gate: Gate, output: Path | None, row: dict[str, Any], save_progress: Callable[[], None] | None = None,
-    *, collect_backend: bool = False, module_cases: list[TestCase] | None = None,
+    *, caller: int | None = None,
 ) -> None:
     argv = list(gate.argv)
     report = None
@@ -492,7 +468,14 @@ def run_gate(
             argv += ["--reporter=default", "--reporter=json", f"--outputFile={report}"]
             evidence = output / f"{gate.id}-diagnostics"
             row["diagnostics"] = str(evidence)
-            environment = {**os.environ, "OCTOPUS_VITEST_EVIDENCE_DIR": str(evidence)}
+            environment = dict(os.environ) if gate.vitest_project is None else vitest_project.environment()
+            if gate.vitest_project == "tooling":
+                # The outer gate owns cancellation. Tooling fixture runners
+                # do not share the outer command's Playwright reservation.
+                environment.pop(TARGETED_CHECK_DIR, None)
+            environment["OCTOPUS_VITEST_EVIDENCE_DIR"] = str(evidence)
+            if gate.vitest_project:
+                argv.insert(len(gate.argv), "--no-color")
         elif gate.report == "offline-e2e":
             evidence = output / gate.id
             report = evidence / "result.json"
@@ -504,14 +487,13 @@ def run_gate(
     elif gate.report == "vitest" and "OCTOPUS_VITEST_EVIDENCE_DIR" in os.environ:
         environment = dict(os.environ)
         del environment["OCTOPUS_VITEST_EVIDENCE_DIR"]
-    if collect_backend or module_cases is not None:
+    if gate.native_backend:
         # Keep the checkout ahead of any editable installation and prevent a
         # previous candidate's timestamp-based cache from executing old code.
         assert output is not None
         worker_imports = gate.cwd / "scripts/pytest_worker"
         environment = {**formal_git_environment(), "PYTHONPATH": os.pathsep.join(map(str, (worker_imports, gate.cwd))),
-                       "OCTOPUS_FORMAL_PYTEST_ROOT": str(gate.cwd),
-                       "PYTHONPYCACHEPREFIX": str(output / ".backend-bytecode")}
+                       "OCTOPUS_FORMAL_PYTEST_ROOT": str(gate.cwd)}
         environment.pop("PYTHONDONTWRITEBYTECODE", None)
     if output is not None and gate.pytest_context:
         context = output / f"{gate.id}-execution.json"
@@ -521,7 +503,7 @@ def run_gate(
         else:
             python, entry = str(gate.cwd / ".venv/bin/python"), argv
         launcher = Path(__file__).resolve().with_name("pytest_diagnostics.py")
-        observation = ["--observe-selection"] if collect_backend or module_cases is not None else []
+        observation = ["--native-backend"] if gate.native_backend else []
         argv = [python, str(launcher), str(context), *observation, *entry]
     row.update(argv=argv, cwd=str(gate.cwd), scope=gate.scope, started_at=now(), returncode=None,
                status="incomplete", counts=None, evidence_error=None, execution_error=None,
@@ -534,6 +516,7 @@ def run_gate(
         row["scope"] += f"; inherited PYTEST_ADDOPTS={additional}"
     started = time.monotonic()
     owner = GateChildren()
+    owner.caller = caller
     directory = targeted_directory()
     try:
         error = selection_error(gate, row["selection_environment"])
@@ -541,6 +524,19 @@ def run_gate(
             row.update(status="failed", evidence_error=error, report=None)
             return
         with owner:
+            owner.scratch = scratch = CheckTemp(gate.tmpfs)
+            row["temporary_directory"] = str(scratch.path)
+            environment = dict(os.environ if environment is None else environment)
+            environment.update(TMPDIR=str(scratch.path), TEMP=str(scratch.path), TMP=str(scratch.path))
+            if gate.native_backend:
+                environment["PYTHONPYCACHEPREFIX"] = str(scratch.path / "bytecode")
+            environment.pop(RUNTIME_ENV, None)
+            environment.pop(TMPFS_ENV, None)
+            if gate.report == "pytest":
+                environment[RUNTIME_ENV] = str(scratch.path)
+                environment["PYTEST_DEBUG_TEMPROOT"] = str(scratch.path)
+                if gate.tmpfs is not None:
+                    environment[TMPFS_ENV] = str(scratch.path)
             if output is None:
                 try:
                     with admit_dispatch(directory):
@@ -568,7 +564,9 @@ def run_gate(
                         return
                     with process.stdout, selectors.DefaultSelector() as selector:
                         selector.register(process.stdout, selectors.EVENT_READ)
+                        last_progress = time.monotonic()
                         while True:
+                            owner.check_caller()
                             if selector.select(timeout=0.1):
                                 chunk = os.read(process.stdout.fileno(), 64 * 1024)
                                 if not chunk:
@@ -577,48 +575,36 @@ def run_gate(
                                 if not gate.quiet:
                                     write_all(sys.stdout.buffer, chunk)
                                     sys.stdout.buffer.flush()
+                                    last_progress = time.monotonic()
                             if process.poll() is not None:
                                 # A descendant may still hold stdout after the
                                 # original child exits. Retire it, then drain.
                                 owner.retire()
                             else:
                                 owner.reap_exited_orphans()
+                                elapsed = time.monotonic()
+                                if elapsed - last_progress >= GATE_PROGRESS_INTERVAL:
+                                    print(f"  {gate.name} still running ({elapsed - started:.0f}s), log {log}", flush=True)
+                                    last_progress = elapsed
                     row["returncode"] = owner.wait(process)
                     stream.flush()
                     os.fsync(stream.fileno())
-            if module_cases is not None:
-                assert report is not None and context is not None
-                try:
-                    diagnostics = context.read_bytes()
-                    with report.open("rb") as stream:
-                        junit = stream.read()
-                        os.fsync(stream.fileno())
-                    execution = json.loads(diagnostics)
-                    row["workers_started"] = execution["workers_started"]
-                    row["counts"], row["junit_counts"], row["teardown_failed"] = validate_execution(
-                        module_cases, execution, row["returncode"], junit,
-                    )
-                    row["artifacts_sha256"] = {
-                        str(context): hashlib.sha256(diagnostics).hexdigest(),
-                        str(report): hashlib.sha256(junit).hexdigest(),
-                        str(log): file_sha256(log),
-                    }
-                    for worker in execution["workers"].values():
-                        row["artifacts_sha256"].update(worker["cleanup_artifacts_sha256"])
-                except (ValueError, KeyError, TypeError, AttributeError, IndexError, ET.ParseError) as error:
-                    row["evidence_error"] = str(error)
         row["retired"] = True
         row["status"] = "passed" if row["returncode"] == 0 else "failed"
-        if report is not None and module_cases is None:
+        if report is not None and not gate.native_backend:
             try:
                 if gate.report in ("offline-e2e", "codex-live"):
                     suite = gate.id.removeprefix("codex-live-")
                     details = json.loads(report.read_text())
                     if gate.report == "offline-e2e":
                         partitions = row["partitions"] = details["partitions"]
+                        plan = json.loads(report.with_name("run.json").read_text())["partitions"]
+                        complete_plan = details["state"] == "complete" and plan == [
+                            [part["project"], part["scope"]] for part in partitions
+                        ]
                         counts = [release_counts(partition["counts"], OFFLINE_E2E_COUNTS)
                                   for partition in partitions if partition["counts"] is not None]
-                        complete_counts = bool(partitions) and len(counts) == len(partitions)
+                        complete_counts = complete_plan and bool(partitions) and len(counts) == len(partitions)
                         if complete_counts:
                             row["counts"] = {key: sum(item[key] for item in counts) for key in OFFLINE_E2E_COUNTS}
                         confirmed = complete_counts and all(
@@ -653,6 +639,10 @@ def run_gate(
                         row["evidence_error"] = "Native report contains failed tests after a zero exit"
                     elif row["returncode"] == 0 and gate.id == "supervisor" and not totals["passed"]:
                         row["evidence_error"] = "Supervisor report contains no passing tests"
+                    if gate.vitest_project and row["evidence_error"] is None:
+                        vitest_project.project_evidence(
+                            report, Path(row["diagnostics"]) / "run.json", gate.vitest_project, row,
+                        )
                     if context is not None and gate.pytest_context == "required":
                         context_data = json.loads(context.read_text())
                         row["execution"] = context_data
@@ -681,354 +671,581 @@ def backend_command(gate: Gate, *targets: str) -> tuple[str, ...]:
     return (*gate.argv, "-c", "pyproject.toml", *targets, "-m", HERMETIC_PYTEST_SELECTION, "-q")
 
 
-def backend_collection_gate(gate: Gate) -> tuple[Gate, dict[str, Any]]:
-    planner = replace(gate, id="pytest-collection", argv=backend_command(gate, "tests/", "-n", "0", "--collect-only"),
-                      report=None, quiet=True)
-    return planner, {
-        "argv": [checkout_argument(gate.cwd, arg) for arg in planner.argv], "targets": ["tests/"],
-        "marker": HERMETIC_PYTEST_SELECTION, "workers_started": 0, "distribution": "no", "worker_limit": None,
-    }
-
-
-def backend_module_gate(gate: Gate, scope: str, cases: list[TestCase]) -> tuple[Gate, dict[str, Any]]:
-    from xdist.plugin import pytest_xdist_auto_num_workers
-
-    targets = sorted({case.file for case in cases})
-    limit = min(len(targets), 8) if len(targets) > 1 else None
-    count = 0
-    if limit is not None:
-        config = SimpleNamespace(option=SimpleNamespace(numprocesses="auto"))
-        count = min(pytest_xdist_auto_num_workers(config), limit)
-    workers = ("-n", "0") if limit is None else (
-        "-n", "auto", "--maxprocesses", str(limit), "--dist=loadfile", "--max-worker-restart=0",
-    )
-    argv = backend_command(gate, *targets, *workers)
-    command = {
-        "argv": [checkout_argument(gate.cwd, arg) for arg in argv], "targets": targets,
-        "marker": HERMETIC_PYTEST_SELECTION, "workers_started": count,
-        "distribution": "loadfile" if count else "no", "worker_limit": limit,
-    }
-    return replace(gate, id=f"pytest-{scope}", argv=argv, scope=scope), command
-
-
-def verify_artifact_digests(artifacts: dict[str, str], owner: str) -> None:
+def run_native_backend(
+    gate: Gate, output: Path, row: dict[str, Any], snapshot: BackendInputs, save: Callable[[], None],
+    targets: tuple[str, ...], caller: int | None,
+) -> tuple[set[str], dict[str, list[str]]] | None:
+    full = targets == ("tests/",)
+    limit = NATIVE_PYTEST_WORKER_LIMIT if full else min(len(targets), NATIVE_PYTEST_WORKER_LIMIT)
+    argv = backend_command(gate, *targets, "-n", "auto", "--maxprocesses", str(limit),
+                           f"--dist={gate.native_backend}", "--max-worker-restart=0")
+    run_gate(replace(gate, argv=argv, quiet=True), output, row, save, caller=caller)
+    if row["evidence_error"] or row["execution_error"]:
+        return None
     try:
-        verify_artifacts(artifacts)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"{owner}: {error}") from error
-
-
-def completed_backend_records(
-    row: dict[str, Any], candidate: dict[str, Any], *, include_reused: bool = True,
-) -> list[dict[str, Any]]:
-    plan, plan_sha256 = Path(row["plan"]), row["plan_sha256"]
-    modules = [module for module in row["modules"]
-               if module["status"] in ("passed", "failed") and "record" in module
-               and (include_reused or module["action"] == "run")]
-    try:
-        raw_plan = evidence_bytes(plan, plan_sha256)
-        verify_artifact_digests(json.loads(raw_plan)["artifacts_sha256"], "Pytest collection")
-    except (OSError, ValueError) as error:
-        for module in modules:
-            module.update(status="failed", evidence_error=str(error))
-        raise ValueError(str(error)) from error
-
-    completed = []
-    source_plans = {plan: (plan_sha256, candidate)}
-    errors = []
-    for module in modules:
+        if row.get("retired") is not True:
+            raise ValueError("Native pytest retirement was not confirmed")
+        execution = Path(row["execution_context"])
+        junit = Path(row["report"])
+        execution_bytes = execution.read_bytes()
+        junit_bytes = junit.read_bytes()
+        diagnostics = json.loads(execution_bytes)
+        row["failed_nodes"] = sorted({failure["nodeid"] for failure in diagnostics["failures"] if failure["nodeid"]}
+                                     | diagnostics["raw_teardown_failures"].keys())
+        cases = native_cases(diagnostics, allow_empty=not full)
+        requested = diagnostics["workers_requested"]
+        selection = {
+            "targets": list(targets), "marker": HERMETIC_PYTEST_SELECTION,
+            "distribution": gate.native_backend if requested else "no",
+            "workers_started": min(requested, limit), "worker_limit": limit,
+        }
+        for key, value in selection.items():
+            if diagnostics[key] != value:
+                raise ValueError(f"Actual pytest {key} disagrees with the requested selection: {execution}")
+        if diagnostics["keyword"]:
+            raise ValueError(f"Unexpected pytest keyword selection: {execution}")
+        row["counts"], _, teardown_failed = validate_execution(
+            cases, diagnostics, row["returncode"], junit_bytes, allow_empty=not full,
+        )
+        timing, _ = phase_timing_paths(execution)
         try:
-            record_path = Path(module["record"])
-            record = json.loads(evidence_bytes(record_path, module["record_sha256"]))
-            owner_plan = record_path.with_name("pytest-plan.json") if module["action"] == "reuse" else plan
-            if owner_plan not in source_plans:
-                source = json.loads(evidence_bytes(owner_plan, record["plan_sha256"]))
-                verify_artifact_digests(source["artifacts_sha256"], "Original pytest collection")
-                source_plans[owner_plan] = record["plan_sha256"], source["inputs"]
-            owner_sha, owner_candidate = source_plans[owner_plan]
-            if (record["format_version"] != BACKEND_FORMAT or record["state"] != "complete" or record["id"] != module["id"]
-                or record["plan"] != str(owner_plan) or record["plan_sha256"] != owner_sha
-                or record["inputs_before"] != owner_candidate or record["inputs_after"] != owner_candidate
-                or record["retired"] is not True or record["teardown_failed"]):
-                raise ValueError(f"Pytest completion record does not match its candidate: {record_path}")
-            verify_artifact_digests(record["artifacts_sha256"], f"Pytest module {module['id']}")
-            completed.append(record)
-        except (OSError, ValueError) as error:
-            module.update(status="failed", evidence_error=str(error))
-            errors.append(str(error))
-    if errors:
-        raise ValueError("\n".join(errors))
-    return completed
-
-
-def note_backend_record(module: dict[str, Any], path: Path, expected: dict[str, Any]) -> None:
-    raw = path.read_bytes()
-    if json.loads(raw) != expected:
-        raise ValueError(f"Pytest completion record changed during publication: {path}")
-    module.update(record=str(path), record_sha256=hashlib.sha256(raw).hexdigest())
-
-
-def run_backend(
-    gate: Gate, output: Path, row: dict[str, Any], candidate: dict[str, Any],
-    capture: Callable[[], dict[str, Any]], save: Callable[[], None],
-    *, reuse_from: tuple[Path, ...] = (), plan_only: bool = False,
-    run_quick_checks: Callable[[dict[str, Any]], None],
-) -> None:
-    assert gate.backend_scope is not None
-    scopes = tuple(MODULE_PATTERNS) if gate.backend_scope == "full" else (gate.backend_scope,)
-    modules: list[dict[str, Any]] = [{"id": scope, "status": "not-run", "action": "run"} for scope in scopes]
-    row.update(modules=modules, selection_environment=selection_environment(), returncode=None, counts=None,
-               status="incomplete", started_at=now(), report=None, log=None, evidence_error=None)
-    directory = targeted_directory()
-    started = time.monotonic()
-    active = None
-    pending_record = None
-    try:
-        error = selection_error(gate, row["selection_environment"])
-        if error:
-            raise ValueError(error)
-        collection = row["collection"] = {"id": "pytest-collection", "status": "not-run"}
-        planner, collection_command = backend_collection_gate(gate)
-        if capture() != candidate:
-            raise ValueError("Verification inputs changed before native pytest collection")
-        run_gate(planner, output, collection, save, collect_backend=True)
-        row["returncode"] = collection["returncode"]
-        if collection["returncode"] != 0 or not collection.get("retired"):
-            raise ValueError(f"Native full pytest collection failed (exit {collection['returncode']})")
-        collection_path = Path(collection["execution_context"])
-        collection_raw = collection_path.read_bytes()
-        collected = json.loads(collection_raw)
-        observed_selection(collected, collection_command, collection_path)
-        plan = plan_modules(collected, collection["returncode"])
-        if capture() != candidate:
-            raise ValueError("Verification inputs changed during native pytest collection")
-        verify_collected_inputs(candidate["backend"], collected)
-        plan_path = output / "pytest-plan.json"
-        plan_artifacts = {
-            str(collection_path): hashlib.sha256(collection_raw).hexdigest(),
-            collection["log"]: file_sha256(Path(collection["log"])),
-        }
-        work = {scope: backend_module_gate(gate, scope, cases) for scope, cases in plan.items()}
-        current_plan = {
-            "format_version": BACKEND_FORMAT, "inputs": candidate, "collection": collection,
-            "authenticator": candidate["backend"]["authenticator"], "collection_command": collection_command,
-            "commands": {scope: command for scope, (_, command) in work.items()},
-            "checkout_plugins": collected["checkout_plugins"],
-            "unverified_plugins": collected["unverified_plugins"],
-            "artifacts_sha256": plan_artifacts,
-            "modules": {scope: [case.nodeid for case in cases] for scope, cases in plan.items()},
-        }
-        atomic_json(plan_path, current_plan)
-        plan_sha256 = file_sha256(plan_path)
-        row.update(plan=str(plan_path), plan_sha256=plan_sha256, planned_cases=sum(map(len, plan.values())))
-        decisions = plan_reuse(current_plan, reuse_from, scopes)
-        for module in modules:
-            module.update(decisions[module["id"]])
-        row["cross_candidate_reuse"] = any(module.get("cross_candidate") for module in modules)
-        save()
-        if plan_only:
-            if row["cross_candidate_reuse"]:
-                row["quick_checks"] = {
-                    name: {"status": "not-run", "reason": "required before cross-candidate certification"}
-                    for name in ("python-syntax", "mypy")
-                }
-            for module in modules:
-                print(f"  {module['id']}: {module['action']} — {module['reason']}", flush=True)
-            row.update(status="planned", returncode=0,
-                       remaining=[module["id"] for module in modules if module["action"] == "run"])
-            return
-        if row["cross_candidate_reuse"]:
-            run_quick_checks(row)
-        for module in modules:
-            scope = module["id"]
-            stop_if_requested(directory)
-            cases = plan[scope]
-            if module["action"] == "reuse":
-                module.update(status="passed", returncode=0, selected_cases=len(cases))
-                print(f"\n── pytest module {scope} (reuse {module['record']})", flush=True)
-                save()
-                continue
-            execution, command = work[scope]
-            active = module
-            before = capture()
-            if before != candidate:
-                raise ValueError(f"Verification inputs changed before pytest module {scope}")
-            print(f"\n── pytest module {scope} ({len(cases)} cases)", flush=True)
-            module.update(status="running", selected_cases=len(cases))
-            save()
-            result: dict[str, Any] = {"id": scope}
-            try:
-                run_gate(execution, output, result, module_cases=cases)
-            finally:
-                module.update(result)
-            after = capture()
-            if after != candidate:
-                raise ValueError(f"Verification inputs changed during pytest module {scope}")
-            error = result["evidence_error"] or result["execution_error"]
-            if error:
-                raise ValueError(f"Cannot certify pytest module {scope}: {error}")
-            if not result.get("retired") or result["teardown_failed"]:
-                raise ValueError(f"Cannot certify pytest module {scope}: test resource retirement unconfirmed")
-            context = Path(result["execution_context"])
-            observed_selection(json.loads(context.read_bytes()), command, context)
-            completed_backend_records(row, candidate)
-            verify_artifact_digests(result["artifacts_sha256"], f"Pytest module {scope}")
-            record_path = output / f"pytest-{scope}-result.json"
-            record = {
-                **result, "format_version": BACKEND_FORMAT, "state": "complete", "plan": str(plan_path), "plan_sha256": plan_sha256,
-                "inputs_before": before, "inputs_after": after,
-            }
-            with admit_dispatch(directory):
-                pending_record = record_path, record
-                atomic_json(record_path, record)
-                note_backend_record(module, record_path, record)
-            pending_record = None
-            active = None
-            save()
-
-        # Read the completion records, which remain valid independently of the
-        # aggregate result if the parent is stopped or killed.
-        completed = completed_backend_records(row, candidate)
-        if len(completed) != len(modules):
-            raise ValueError("Missing independently complete pytest module evidence")
-        sync_directory(output)
-        keys = ("total", "passed", "failed", "errors", "skipped")
-        row["counts"] = {key: sum(record["counts"][key] for record in completed) for key in keys}
-        row["returncode"] = next((record["returncode"] for record in completed if record["returncode"] != 0), 0)
-        if row["cross_candidate_reuse"]:
-            verify_quick_checks(row, candidate)
-        row["status"] = "passed" if row["returncode"] == 0 else "failed"
-    except Interrupted:
-        row.update(status="interrupted", evidence_error="Backend verification interrupted")
-        if active is not None and "record" not in active:
-            if pending_record is None or not pending_record[0].is_file():
-                active.update(status="interrupted")
-            else:
-                # The atomic rename may have happened before the signal.
-                try:
-                    sync_directory(output)
-                    note_backend_record(active, *pending_record)
-                except (OSError, ValueError) as error:
-                    active.update(status="interrupted", evidence_error=str(error))
-        raise
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+            timing_complete = json.loads(timing.read_text()).get("complete") is True
+        except (OSError, ValueError, AttributeError):
+            timing_complete = False
+        if not timing_complete:
+            row["cache_warning"] = f"Pytest phase timing is incomplete: {timing}"
+        events = execution.with_name(f"{execution.stem}-worker-events.jsonl")
+        with events.open("rb") as stream:
+            event_bytes = stream.read()
+            os.fsync(stream.fileno())
+        if event_bytes and not event_bytes.endswith(b"\n"):
+            raise ValueError("Native pytest worker diagnostics ended with an incomplete row")
+        plugins = native_worker_inputs(diagnostics, [json.loads(line) for line in event_bytes.splitlines()])
+        files = {case.file for case in cases}
+        if missing := (files | plugins).difference(snapshot.files):
+            raise ValueError(f"Cannot verify collected pytest input identities: {', '.join(sorted(missing))}")
+        if not full and not files.issubset(targets):
+            raise ValueError("Pytest collected files outside the requested incremental selection")
+        if plugins.intersection(files).difference(snapshot.imported | snapshot.dependencies):
+            raise ValueError("Move pytest plugins out of independently reusable test files")
+        if teardown_failed:
+            raise ValueError("Native pytest recorded an unexpected teardown exception")
+        failed: dict[str, list[str]] = {}
+        for failure in diagnostics["failures"]:
+            if failure["phase"] != "call" or not failure["assertion"]:
+                return None  # An unexpected test or setup error cannot certify partial coverage.
+            node = failure["nodeid"]
+            failed.setdefault(node.partition("::")[0], []).append(node)
+        return files, failed
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ET.ParseError) as error:
         row.update(status="failed", evidence_error=str(error))
-        if active is not None and "record" not in active:
-            active.update(status="failed", evidence_error=active.get("evidence_error") or str(error))
-        if isinstance(error, (OSError, subprocess.SubprocessError)):
-            raise
-    finally:
-        if row["status"] != "planned":
-            row["remaining"] = [module["id"] for module in modules if module["status"] != "passed"]
-        for module in modules:
-            if module["status"] == "not-run" and row["evidence_error"]:
-                module["reason"] = row["evidence_error"]
-        row.update(finished_at=now(), duration_seconds=time.monotonic() - started)
+        return None
 
 
-def candidate_check(
-    gate: Gate, output: Path, row: dict[str, Any], candidate: dict[str, Any],
-    capture: Callable[[], dict[str, Any]], save: Callable[[], None],
-) -> None:
-    if capture() != candidate:
-        raise ValueError(f"Verification inputs changed before {gate.id}")
-    run_gate(gate, output, row, save)
-    if capture() != candidate:
-        raise ValueError(f"Verification inputs changed during {gate.id}")
-    if row["status"] == "passed" and row.get("retired") is True and row["returncode"] == 0:
-        row["candidate_sha256"] = json_digest(candidate)
-        row["artifacts_sha256"] = {row["log"]: file_sha256(Path(row["log"]))}
+def check_git_caller(caller: int | None) -> None:
+    if caller is not None and select.select([caller], [], [], 0)[0]:
+        raise Interrupted(signal.SIGTERM)
 
 
-def verify_quick_checks(row: dict[str, Any], candidate: dict[str, Any]) -> None:
-    checks = row["quick_checks"]
-    for name in ("python-syntax", "mypy"):
-        check = checks.get(name, {})
-        artifacts = check.get("artifacts_sha256", {})
-        if (check.get("candidate_sha256") != json_digest(candidate) or check.get("returncode") != 0
-            or check.get("status") != "passed" or check.get("retired") is not True
-            or not check.get("log") or set(artifacts) != {check["log"]}):
-            raise ValueError(f"Current candidate lacks passing {name} evidence (exit {check.get('returncode')})")
-        verify_artifact_digests(artifacts, f"Current candidate {name}")
+def run_filtered_git(
+    caller: int | None, root: Path, *args: str, input_bytes: bytes | None = None, env: dict[str, str] | None = None,
+) -> bytes:
+    """Run Git commands that can execute worktree filters under hook retirement."""
+    argv = ["git", *args]
+    owner = GateChildren()
+    owner.caller = caller
+    with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output, owner:
+        if input_bytes is not None:
+            source.write(input_bytes)
+            source.seek(0)
+        with admit_dispatch(targeted_directory()):
+            process = owner.spawn(argv, cwd=root, env=env, stdin=source, stdout=output)
+        status = owner.wait(process)
+        if status:
+            raise subprocess.CalledProcessError(status, argv)
+        output.seek(0)
+        return output.read()
 
 
 @contextmanager
-def verified_backend_pass(root: Path, directory: Path, authenticator: str) -> Iterator[SourcePlan]:
-    """Recheck a published full backend pass without launching pytest."""
-    report_path = directory / "results.json"
-    with ExitStack() as locks:
-        descriptor = locks.enter_context(backend_directory_lock(directory))
-        versions = {directory: (descriptor, backend_evidence_versions(directory, descriptor))}
-        report = json.loads(evidence_bytes(report_path))
-        rows = [row for row in report["gates"] if row["id"] == "pytest"]
-        if (report["format_version"] != 1 or report["state"] != "complete"
-            or report["inputs_changed"] is not False or report["evidence_errors"]
-            or report["inputs_before"] != report["inputs_after"] or len(rows) != 1):
-            raise ValueError(f"No complete full backend gate for fixed inputs in {report_path}")
-        row = rows[0]
-        if row["status"] != "passed" or row["returncode"] != 0 or row["evidence_error"] or row["remaining"]:
-            raise ValueError(f"Full backend gate did not pass in {report_path}")
-        modules = row["modules"]
-        if tuple(module["id"] for module in modules) != tuple(MODULE_PATTERNS):
-            raise ValueError(f"Missing or unexpected backend modules in {report_path}")
-        candidate = report["inputs_before"]
-        plan = SourcePlan.read(directory, authenticator)
-        if (row["plan"] != str(plan.path) or row["plan_sha256"] != plan.sha256
-            or row["collection"] != plan.data["collection"] or plan.data["inputs"] != candidate):
-            raise ValueError(f"Full backend aggregate disagrees with its native plan: {report_path}")
-        if issues := candidate["backend"]["issues"] + plan.data["unverified_plugins"]:
-            raise ValueError(f"Cannot verify backend inputs in {plan.path}: {', '.join(issues)}")
-        options = (commit_gates(root, e2e=False), release_gates(root, supervisor=False))
-        gates = [gate for group in options for gate in group if gate.backend_scope == "full"]
-        gate = next((gate for gate in gates if backend_collection_gate(gate)[1] == plan.data["collection_command"]), None)
-        if gate is None:
-            raise ValueError(f"Native collection command does not match the full backend gate: {plan.path}")
+def ledger_lock(path: Path, caller: int | None) -> Iterator[None]:
+    with path.open("a") as lock:
+        while True:
+            check_git_caller(caller)
+            stop_if_requested(targeted_directory())
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.1)
+        yield
+
+
+def formal_inputs(root: Path, distribution: str) -> str:
+    python = inspect_environment(sys.executable)
+    python["packages"] = {name: row["version"] for name, row in python["packages"].items()}
+    environment = backend_environment(root, {"python": python, "cpu_affinity_count": len(os.sched_getaffinity(0))})
+    return json_digest([distribution, environment])
+
+
+def input_receipt(inputs: WorktreeInputs, env_key: str) -> dict[str, Any]:
+    return {"head": inputs.git.head, "dirty": bool(inputs.git.staged or inputs.git.unstaged or inputs.git.untracked),
+            "inputs_sha256": json_digest(inputs.files), "env_sha256": env_key}
+
+
+def same_formal_inputs(
+    before: BackendInputs, after: BackendInputs, env_changed: bool, row: dict[str, Any], report: dict[str, Any],
+    *, staged_changes: set[str] | None = None,
+) -> bool:
+    paths = before.changed_paths(after)
+    if staged_changes is not None:
+        paths.update(staged_changes)
+    return record_input_changes(paths, before.git.head != after.git.head or env_changed, row, report)
+
+
+def record_input_changes(paths: set[str], changed: bool, row: dict[str, Any], report: dict[str, Any]) -> bool:
+    changed = bool(paths) or changed
+    report["inputs_changed"] = changed or bool(report["inputs_changed"])
+    if changed:
+        report["changed_paths"] = sorted(paths.union(report.get("changed_paths", ())))
+        reason = "Verification inputs changed during execution"
+        if paths:
+            reason += ": " + ", ".join(sorted(paths))
+        row.update(status="failed", evidence_error=reason)
+        if reason not in report["evidence_errors"]:
+            report["evidence_errors"].append(reason)
+    return not changed
+
+
+@dataclass(frozen=True)
+class BackendCompletion:
+    confirm_inputs: Callable[[], bool]
+    ledger: tuple[Path, Ledger] | None = None
+
+
+def run_local_backend(
+    gate: Gate, output: Path, row: dict[str, Any], report: dict[str, Any], save: Callable[[], None], *,
+    fresh: bool, staged: ExitStack | None, caller: int | None,
+) -> BackendCompletion | None:
+    from .check_test_imports import check as check_test_imports
+
+    root = gate.cwd
+    assert gate.native_backend is not None
+    distribution = gate.native_backend
+    row.update(evidence_error=None, execution_error=None)
+    git_dir = worktree_git_path(root, "octopus-check")
+    git_dir.mkdir(mode=0o700, exist_ok=True)
+    run_filtered: GitCommand = partial(run_filtered_git, caller) if staged is not None else git_bytes
+
+    def check_active() -> None:
+        check_git_caller(caller)
+        stop_if_requested(targeted_directory())
+
+    with ExitStack() as local:
+        # The hook keeps its lock through the final report and ledger
+        # replacements. Standalone runs settle this gate before the next.
+        (staged if staged is not None else local).enter_context(ledger_lock(git_dir / "backend.lock", caller))
+        path = git_dir / "backend.json"
+        ledger = None
+        if fresh:
+            path.unlink(missing_ok=True)
+        else:
+            ledger = read_ledger(path)
+        before = backend_inputs(root, output=output, run_filtered=run_filtered)
+        if staged is not None:
+            if not before.git.has_staged_backend(root, before.dependencies):
+                def confirm_skip() -> bool:
+                    check_active()
+                    current = read_git_index(root)
+                    check_active()
+                    return record_input_changes(before.git.index_changes(current), before.git.head != current.head, row, report)
+
+                row.update(status="passed", action="skip", reason="no staged backend inputs")
+                return BackendCompletion(confirm_skip)
+            if mismatches := before.staged_differences(root, run_filtered):
+                raise ValueError("Stage or check out these backend input differences: " + ", ".join(sorted(mismatches)))
         if error := selection_error(gate, selection_environment()):
-            raise ValueError(error)
+            row.update(status="failed", evidence_error=error)
+            return None
+        env_key = formal_inputs(root, distribution)
+        if report["inputs_before"] is None:
+            report["inputs_before"] = input_receipt(before, env_key)
 
-        reused = any(module["action"] == "reuse" for module in modules)
-        directories = tuple(Path(source["directory"]) for source in modules[0]["sources"]) if reused else ()
-        if reused:
-            for path in directories:
-                if path in versions or not path.is_absolute():
-                    raise ValueError(f"Unexpected backend evidence source {path} in {report_path}")
-                descriptor = locks.enter_context(backend_directory_lock(path))
-                versions[path] = descriptor, backend_evidence_versions(path, descriptor)
-            verify_reuse_sources(row, directories)
+        def confirm_inputs() -> bool:
+            check_active()
+            try:
+                initial_worktree = staged_worktree(root, before.git, before.dependencies, output) if staged is not None else None
+                # Local runs must finish the environment subprocess before
+                # the last worktree snapshot.
+                context_changed = initial_worktree is None and formal_inputs(root, distribution) != env_key
+                after = backend_inputs(root, output=output, run_filtered=run_filtered)
+                changed_paths: set[str] = set()
+                if initial_worktree is not None:
+                    changed_paths = before.git.index_changes(after.git)
+                    if not changed_paths and before.git.head == after.git.head and before.files == after.files:
+                        changed_paths.update(after.staged_differences(root, run_filtered))
+                    context_changed = formal_inputs(root, distribution) != env_key
+                    # All commands that can run filters have retired. Close
+                    # the verification window with read-only Git and stat.
+                    settled_worktree = staged_worktree(root, after.git, after.dependencies, output)
+                    current = read_git_index(root)
+                    changed_paths.update(before.git.index_changes(current))
+                    changed_paths.update(initial_worktree.changed_paths(settled_worktree))
+                    context_changed |= before.git.head != current.head or (
+                        initial_worktree.config_sha256 != settled_worktree.config_sha256
+                    )
+                unchanged = same_formal_inputs(before, after, context_changed, row, report, staged_changes=changed_paths)
+            except OSError as error:
+                raise ValueError(f"Cannot confirm backend inputs: {error}") from error
+            check_active()
+            return unchanged
 
-        cross_candidate = False
-        for module in modules:
-            name = module["id"]
-            if plan.data["commands"][name] != backend_module_gate(gate, name, plan.cases[name])[1]:
-                raise ValueError(f"Backend command for {name} changed since {plan.path}")
-            if module["status"] != "passed":
-                raise ValueError(f"Backend module {name} did not pass in {report_path}")
-            record_path = Path(module["record"])
-            if module["action"] == "run":
-                expected_path = directory / f"pytest-{name}-result.json"
-                record, digest = plan.read_module(name)
-                if record_path != expected_path or digest != module["record_sha256"]:
-                    raise ValueError(f"Backend module {name} disagrees with its original record: {expected_path}")
-            elif module["action"] == "reuse":
-                record = json.loads(evidence_bytes(record_path, module["record_sha256"]))
-                cross_candidate |= record["inputs_before"] != candidate
+        targets: tuple[str, ...] = ("tests/",)
+        reason = "fresh backend gate" if fresh else "no usable backend ledger"
+        if ledger is not None:
+            if ledger.shared_key != before.shared_key(ledger.files, env_key):
+                reason = "shared backend inputs changed"
+                ledger = None
             else:
-                raise ValueError(f"Unknown action for backend module {name} in {report_path}")
-            if record["returncode"] != 0:
-                raise ValueError(f"Original backend module {name} did not pass: {record_path}")
-        if cross_candidate:
-            verify_quick_checks(row, candidate)
-        yield plan
-        for path, (descriptor, before) in versions.items():
-            after = backend_evidence_versions(path, descriptor)
-            for artifact in sorted(before.keys() | after.keys(), key=lambda name: (name == path, name)):
-                if before.get(artifact) != after.get(artifact):
-                    raise ValueError(f"Backend evidence changed during claim: {artifact}")
+                reason, targets = ledger.pending(root, before)
+
+        if not targets:
+            assert ledger is not None
+            row.update(status="passed", action="reuse", reason=reason, executed_files=0, reused_files=len(ledger.files))
+            if staged is not None:
+                return BackendCompletion(confirm_inputs)
+            confirm_inputs()
+            return None
+
+        def dispatch(selected: tuple[str, ...], attempt: Gate) -> tuple[set[str], dict[str, list[str]]] | None:
+            full = selected == ("tests/",)
+            row.update(action="run" if full else "supplement", reason=reason)
+            # Invalidate the affected records before any controller can start.
+            if full:
+                path.unlink(missing_ok=True)
+            else:
+                assert ledger is not None
+                for name in selected:
+                    ledger.passed.pop(name, None)
+                atomic_json(path, ledger.as_json(), sync_parent=False)
+            names = (name for name in before.files if name.endswith(".py")
+                     and name.partition("/")[0] in {"server", "tests", "scripts"}) if full else iter(selected)
+            issues = check_test_imports(root, root / TEST_IMPORT_BASELINE, paths=(root / name for name in names))
+            if issues:
+                raise ValueError("New test-case imports:\n" + "\n".join(issues))
+            check_active()
+            return run_native_backend(attempt, output, row, before, save, selected, caller)
+
+        outcome = dispatch(targets, gate)
+        if outcome is not None and targets != ("tests/",) and outcome[0] != set(targets):
+            reason = "an incremental file no longer has selected tests"
+            check_active()
+            targets = ("tests/",)
+            outcome = dispatch(targets, replace(gate, id="pytest-rebuild"))
+        if outcome is None:
+            if staged is not None:
+                return BackendCompletion(confirm_inputs)
+            confirm_inputs()
+            return None
+        observed, failed = outcome
+        row.update(executed_files=len(observed), reused_files=len(ledger.passed) if ledger and targets != ("tests/",) else 0)
+        if targets == ("tests/",):
+            updated = Ledger(before.git.head, before.shared_key(observed, env_key), observed)
+        else:
+            assert ledger is not None
+            updated = ledger
+        retests = {}
+        for name in sorted(observed):
+            key = before.files[name]
+            if name in failed:
+                updated.failed[name] = Failure(key, failed[name], row["report"])
+                continue
+            previous = ledger.failed.get(name) if ledger is not None else None
+            if previous is not None and previous.key == key:
+                retests[name] = vars(previous)
+            updated.failed.pop(name, None)
+            updated.passed[name] = key
+        updated.head = before.git.head
+        try:
+            if retests:
+                retest_report = output / "pytest-retests.json"
+                atomic_json(retest_report, retests)
+                row.update(retest_passed_files=sorted(retests), retest_report=str(retest_report))
+        except OSError as error:
+            row["cache_warning"] = f"Could not save backend retest details: {error}"
+
+        if staged is not None:
+            return BackendCompletion(confirm_inputs, None if row.get("cache_warning") else (path, updated))
+        if row.get("cache_warning"):
+            confirm_inputs()
+        else:
+            try:
+                save()
+                atomic_json(path, updated.as_json(), before_replace=confirm_inputs, sync_parent=False)
+            except OSError as error:
+                row["cache_warning"] = f"Could not publish backend ledger: {error}"
+                confirm_inputs()
+        return None
+
+
+@dataclass
+class VitestCompletion:
+    gate: Gate
+    row: dict[str, Any]
+    inputs: WorktreeInputs
+    env_key: str
+    ledger: Path | None
+    cached: dict[str, Any] | None = None
+
+
+def vitest_uses_path(root: Path, output: Path, project: str, name: str) -> bool:
+    return vitest_project.uses_path(project, name) and not (root / name).is_relative_to(output)
+
+
+def prepare_vitest_projects(
+    root: Path, output: Path, gates: list[Gate], rows: list[dict[str, Any]], locks: ExitStack,
+    *, cold: bool, index: GitIndex | None, caller: int | None,
+) -> dict[str, VitestCompletion]:
+    selected = []
+    for gate, row in zip(gates, rows, strict=True):
+        project = gate.vitest_project
+        if project is None:
+            continue
+        uses_path = partial(vitest_uses_path, root, output, project)
+        try:
+            if index is not None and not index.has_staged_inputs(root, set(), uses_path):
+                row.update(status="passed", action="skip", reason=f"no staged {project} inputs")
+                continue
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            row.update(status="failed", evidence_error=str(error))
+            continue
+        selected.append((gate, row, project, uses_path))
+    if not selected:
+        return {}
+    ledger_dir = None
+    if not cold:
+        ledger_dir = worktree_git_path(root, "octopus-check")
+        ledger_dir.mkdir(mode=0o700, exist_ok=True)
+        # Take locks in the same order for every combined entry point.
+        for project in sorted(item[2] for item in selected):
+            locks.enter_context(ledger_lock(ledger_dir / f"vitest-{project}.lock", caller))
+    run_filtered: GitCommand = partial(run_filtered_git, caller) if index is not None else git_bytes
+    git = read_git_inputs(root, run_filtered, vitest_project.IGNORED_PATHS)
+    prepared = {}
+    for gate, row, project, uses_path in selected:
+        try:
+            env_key = vitest_project.environment_key(root, project, gate.argv)
+            inputs = worktree_inputs(root, git, output, uses_path, run_filtered)
+            row["inputs"] = input_receipt(inputs, env_key)
+            if index is not None:
+                differences = index.index_changes(git) | inputs.staged_differences(root, run_filtered, include_ignored=True)
+                if differences or index.head != git.head:
+                    paths = ", ".join(sorted(differences))
+                    raise ValueError(f"Stage or check out these Vitest input differences: {paths}")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            row.update(status="failed", evidence_error=str(error))
+            continue
+        ledger = ledger_dir / f"vitest-{project}.json" if ledger_dir is not None else None
+        prepared[gate.id] = VitestCompletion(gate, row, inputs, env_key, ledger)
+    return prepared
+
+
+def confirm_vitest_inputs(
+    root: Path, output: Path, report: dict[str, Any], completed: list[VitestCompletion], caller: int | None,
+    *, index: GitIndex | None = None,
+) -> bool:
+    check_git_caller(caller)
+    stop_if_requested(targeted_directory())
+    run_filtered: GitCommand = partial(run_filtered_git, caller) if index is not None else git_bytes
+    scopes = [item.inputs.uses_path for item in completed]
+
+    def uses_path(name: str) -> bool:
+        return any(scope(name) for scope in scopes)
+
+    initial = None
+    dependencies = set().union(*(item.inputs.dependencies for item in completed))
+    if index is not None and completed:
+        initial = staged_worktree(root, index, dependencies, output, uses_path, vitest_project.IGNORED_PATHS)
+    valid = True
+
+    def unconfirmed(item: VitestCompletion, error: Exception) -> None:
+        nonlocal valid
+        reason = f"Cannot confirm Vitest inputs: {error}"
+        item.row.update(status="failed", evidence_error=reason)
+        report["evidence_errors"].append(reason)
+        valid = False
+
+    # Finish environment observation before the final source observation.
+    observed = []
+    for item in completed:
+        assert item.gate.vitest_project is not None
+        try:
+            observed.append((item, vitest_project.environment_key(root, item.gate.vitest_project, item.gate.argv)))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            unconfirmed(item, error)
+    if observed:
+        git = read_git_inputs(root, run_filtered, vitest_project.IGNORED_PATHS)
+        for item, env_key in observed:
+            try:
+                after = worktree_inputs(root, git, output, item.inputs.uses_path, run_filtered)
+                paths = item.inputs.changed_paths(after)
+                if index is not None and not paths:
+                    paths = after.staged_differences(root, run_filtered, include_ignored=True)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                unconfirmed(item, error)
+                continue
+            changed = item.inputs.git.head != git.head or item.env_key != env_key
+            valid = record_input_changes(paths, changed, item.row, report) and valid
+    if index is not None:
+        paths = set()
+        config_changed = False
+        if initial is not None:
+            settled = staged_worktree(root, index, dependencies, output, uses_path, vitest_project.IGNORED_PATHS)
+            paths.update(initial.changed_paths(settled))
+            config_changed = initial.config_sha256 != settled.config_sha256
+        current = read_git_index(root)
+        paths.update(index.index_changes(current))
+        if paths or config_changed or index.head != current.head:
+            for row in report["gates"]:
+                record_input_changes(paths, True, row, report)
+            valid = False
+    check_git_caller(caller)
+    stop_if_requested(targeted_directory())
+    return valid
+
+
+def run_vitest_project(
+    completion: VitestCompletion, output: Path, save: Callable[[], None], *, fresh: bool, caller: int | None,
+) -> None:
+    gate, row, ledger = completion.gate, completion.row, completion.ledger
+    project = gate.vitest_project
+    assert project is not None
+    if ledger is None:
+        row.update(action="run", reason="release or CI cold run", reused_files=0)
+        run_gate(replace(gate, quiet=True), output, row, save, caller=caller)
+        return
+    key = json_digest([row["inputs"]["inputs_sha256"], completion.env_key])
+    previous = None if fresh else vitest_project.read_pass(ledger, key)
+    if previous is not None:
+        row.update(status="passed", action="reuse", reason=f"{project} project inputs unchanged",
+                   executed_files=0, reused_files=previous["files"], counts=previous["counts"])
+        return
+    # Any failure or interruption after dispatch leaves no pass.
+    ledger.unlink(missing_ok=True)
+    row.update(action="run", reason="fresh project gate" if fresh else "no matching project pass", reused_files=0)
+    check_git_caller(caller)
+    run_gate(gate, output, row, save, caller=caller)
+    if row["status"] == "passed":
+        completion.cached = {"version": 1, "key": key, "files": row["executed_files"], "counts": row["counts"]}
+
+
+def formal_summary(report: dict[str, Any]) -> dict[str, Any]:
+    before = report["inputs_before"] or {}
+    if "source" in before:
+        before = {"inputs_sha256": json_digest(before["source"]), "env_sha256": json_digest(before["environment"])}
+    rows = []
+    for row in report["gates"]:
+        summary = {key: row[key] for key in ("id", "status", "returncode", "duration_seconds", "counts",
+                   "action", "reason", "log", "report", "execution_context", "executed_files", "reused_files",
+                   "retest_report", "cache_warning", "inputs", "diagnostics") if key in row}
+        for field in ("failed_nodes", "retest_passed_files"):
+            if field in row:
+                values = row[field]
+                summary[field] = values[:20]
+                if len(values) > 20:
+                    summary[field + "_count"] = len(values)
+        if reason := row.get("evidence_error") or row.get("execution_error"):
+            summary["reason"] = reason
+        rows.append(summary)
+    result = {"format_version": 2, "state": report["state"], "success": report["success"],
+              "exit_code": report["exit_code"], **before, "inputs_changed": report["inputs_changed"],
+              "evidence_errors": report["evidence_errors"], "gates": rows}
+    if report.get("changed_paths"):
+        result["changed_paths"] = report["changed_paths"]
+    return result
+
+
+def save_staged_result(output: Path, report: dict[str, Any], completion: BackendCompletion, caller: int | None) -> int:
+    row, = report["gates"]
+    target = output / "results.json"
+    confirmed = False
+
+    def confirm() -> bool:
+        nonlocal confirmed
+        try:
+            confirmed = completion.confirm_inputs()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            row.update(status="failed", evidence_error=str(error))
+            confirmed = False
+        return confirmed
+
+    def save_confirmed() -> bool:
+        summary = formal_summary(report)
+        summary["inputs_changed"] = False
+        try:
+            atomic_json(target, summary, before_replace=confirm)
+        except OSError as error:
+            # A mandatory receipt error also prevents ledger publication.
+            raise ValueError(str(error)) from error
+        check_git_caller(caller)
+        stop_if_requested(targeted_directory())
+        return confirmed
+
+    if completion.ledger is None:
+        save_confirmed()
+    else:
+        path, updated = completion.ledger
+        try:
+            # Prepare both replacements, then check inputs once just before
+            # publishing the receipt. Publish the ledger only if it succeeded.
+            atomic_json(path, updated.as_json(), before_replace=save_confirmed, sync_parent=False)
+        except OSError as error:
+            row["cache_warning"] = f"Could not publish backend ledger: {error}"
+            save_confirmed()
+    if not confirmed:
+        report.update(success=False, exit_code=1)
+        atomic_json(target, formal_summary(report))
+    return int(report["exit_code"])
+
+
+def save_vitest_result(
+    root: Path, output: Path, report: dict[str, Any], completed: list[VitestCompletion], index: GitIndex | None,
+    caller: int | None,
+) -> int:
+    target = output / "results.json"
+    confirmed = False
+
+    def confirm() -> bool:
+        nonlocal confirmed
+        try:
+            confirmed = confirm_vitest_inputs(root, output, report, completed, caller, index=index)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            report["evidence_errors"].append(str(error))
+            for row in report["gates"]:
+                row.update(status="failed", evidence_error=str(error))
+        return confirmed
+
+    report["inputs_changed"] = bool(report["inputs_changed"])
+    atomic_json(target, formal_summary(report), before_replace=confirm)
+    if not confirmed:
+        report.update(success=False, exit_code=1)
+        atomic_json(target, formal_summary(report))
+        return 1
+    for item in completed:
+        check_git_caller(caller)
+        stop_if_requested(targeted_directory())
+        if item.cached is not None:
+            assert item.ledger is not None
+            try:
+                atomic_json(item.ledger, item.cached, sync_parent=False)
+            except OSError as error:
+                item.row["cache_warning"] = f"Could not publish Vitest project pass: {error}"
+    return int(report["exit_code"])
 
 
 def run_checks(
     root: Path, gates: list[Gate], output: Path | None = None, *,
-    reuse_from: tuple[Path, ...] = (), plan_only: bool = False,
+    cold: bool = False, fresh: bool = False, staged: bool = False, caller: int | None = None,
 ) -> int:
     if len({gate.id for gate in gates}) != len(gates) or any(not re.fullmatch(r"[a-z0-9-]+", gate.id) for gate in gates):
         raise ValueError("Gate identifiers must be unique safe filenames")
@@ -1037,17 +1254,19 @@ def run_checks(
     if output is None and any(gate.report in ("offline-e2e", "codex-live") for gate in gates):
         raise ValueError("Release checks require an evidence directory")
     source_files = tuple(file for gate in gates for file in gate.source_files)
-    has_backend = any(gate.backend_scope for gate in gates)
-    if output is None and has_backend:
+    formal = next((gate for gate in gates if gate.native_backend), None)
+    projects = [gate for gate in gates if gate.vitest_project]
+    staged_vitest = staged and bool(projects)
+    compact = formal is not None or bool(projects)
+    if output is None and compact:
         output = Path(tempfile.mkdtemp(prefix="octopus-check-")).resolve()
     elif output is not None:
         output = output.resolve()
-        if output in reuse_from:
-            raise ValueError("The current output cannot also be a reuse source")
         if output.is_relative_to(root.resolve()) and (root / ".git").exists():
             if subprocess.run(["git", "check-ignore", "-q", str(output)], cwd=root).returncode:
                 raise ValueError("Evidence must be outside the checkout or in a Git-ignored directory")
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
+
     report: dict[str, Any] = {"format_version": 1, "state": "incomplete", "success": False, "started_at": now(),
               "finished_at": None, "inputs_before": None, "inputs_after": None, "inputs_changed": None,
               "gates": [{"id": gate.id, "name": gate.name, "scope": gate.scope, "status": "not-run"} for gate in gates],
@@ -1055,252 +1274,146 @@ def run_checks(
 
     def save() -> None:
         if output is not None:
-            atomic_json(output / "results.json", report)
+            atomic_json(output / "results.json", formal_summary(report) if compact else report)
 
     def interrupt(signum, frame):
         raise Interrupted(signum)
 
     handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     directory = targeted_directory()
-    dependency_inputs: dict[str, Any] | None = None
-    dependencies: dict[str, list[str]] = {}
-    dependency_issue: str | None = None
-    projected_frontend = os.environ.pop(STAGED_FRONTEND_ORIGIN, None)
-    original_artifacts = frozenset(
-        artifact for source in reuse_from if source.is_relative_to(root)
-        for artifact in original_backend_artifacts(source)
-    )
-
-    def current_inputs() -> dict[str, Any]:
-        nonlocal dependency_inputs, dependencies, dependency_issue
-        inputs = capture_inputs(root, source_files)
-        if has_backend:
-            snapshot = inputs["backend"] = input_snapshot(root, output=output, original_artifacts=original_artifacts)
-            if snapshot["files"] != dependency_inputs:
-                dependency_inputs = snapshot["files"]
-                dependency_issue = None
-                try:
-                    dependencies = case_consumers(root, dependency_inputs)
-                except (OSError, SyntaxError, ValueError) as error:
-                    dependencies = {}
-                    dependency_issue = f"Cannot verify test-case imports: {error}"
-            snapshot["case_consumers"] = dependencies
-            if dependency_issue is not None:
-                snapshot["issues"].append(dependency_issue)
-            try:
-                snapshot["environment"] = backend_environment(
-                    root, inputs["environment"], frontend_origin=Path(projected_frontend) if projected_frontend else None,
-                )
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                snapshot["issues"].append(f"Backend environment cannot be verified: {error}")
-        return inputs
-
-    quick: dict[str, Any] = {}
-
-    def quick_check(gate: Gate, row: dict[str, Any]) -> None:
-        assert output is not None
-        quick[gate.id] = row
-        candidate_check(gate, output, row, report["inputs_before"], current_inputs, save)
-
-    def ensure_quick_checks(row: dict[str, Any]) -> None:
-        row["quick_checks"] = quick
-        syntax = Gate("python-syntax", "backend Python syntax",
-                      (str(root / ".venv/bin/python"), "-B", "-X", "pycache_prefix=/dev/null", "-c",
-                       "from pathlib import Path; from scripts.backend_inputs import check_syntax, input_snapshot; "
-                       "root = Path.cwd(); check_syntax(root, input_snapshot(root))"),
-                      root, "current backend Python inputs", quiet=True)
-        quick_check(syntax, {"id": syntax.id})
-        if "mypy" not in quick:
-            quick_check(candidate_mypy_gate(root), {"id": "mypy"})
+    fixed: tuple[BackendInputs, str] | None = None
+    distribution = formal.native_backend if formal else None
 
     def capture_final_inputs() -> None:
-        if report["inputs_before"] is not None:
-            report["inputs_after"] = current_inputs()
-            report["inputs_changed"] = report["inputs_before"] != report["inputs_after"]
-            if report["inputs_changed"]:
+        if fixed is not None:
+            assert formal is not None and output is not None and distribution is not None
+            initial, env_key = fixed
+            current = backend_inputs(root, output=output, all_gates=len(gates) > 1)
+            row = next(item for item in report["gates"] if item["id"] == formal.id)
+            same_formal_inputs(initial, current, formal_inputs(root, distribution) != env_key, row, report)
+        elif not formal and report["inputs_before"] is not None:
+            report["inputs_after"] = capture_inputs(root, source_files)
+            changed = report["inputs_before"] != report["inputs_after"]
+            report["inputs_changed"] = changed or bool(report["inputs_changed"])
+            if changed:
                 report["evidence_errors"].append("Verification inputs changed during execution")
 
-    output_descriptor: int | None = None
+    state = "incomplete"
+    completion: BackendCompletion | None = None
+    vitest_index: GitIndex | None = None
+    vitest_runs: dict[str, VitestCompletion] = {}
+    settlement_locks = ExitStack()
 
-    def reject_backend_evidence(row: dict[str, Any], message: str) -> None:
-        row.update(status="failed", evidence_error=message,
-                   remaining=[module["id"] for module in row["modules"] if module["status"] != "passed"])
-
-    def reject_reused_modules(row: dict[str, Any], message: str) -> None:
-        for module in row["modules"]:
-            if module["action"] == "reuse" and module["status"] == "passed":
-                module.update(status="failed", reason="reuse source verification failed", evidence_error=message)
-
-    def backend_publication_failure(row: dict[str, Any], candidate: dict[str, Any], error: ValueError) -> ValueError:
-        message = str(error)
-        # Source and aggregate failures do not settle the evidence for
-        # independently completed modules in this invocation.
+    def finish(final_state: str, failure: int = 1) -> int:
+        success = (final_state == "complete" and not report["evidence_errors"]
+                   and all(row["status"] == "passed" and not row.get("evidence_error") for row in report["gates"]))
+        exit_code = 0 if success else failure
+        report.update(state=final_state, success=success, finished_at=now(), exit_code=exit_code)
         try:
-            completed_backend_records(row, candidate, include_reused=False)
-        except ValueError as local_error:
-            if str(local_error) != message:
-                message = f"{message}\n{local_error}"
-        reject_backend_evidence(row, message)
-        return ValueError(message)
-
-    def verify_backend_publication(row: dict[str, Any], source_locks: ExitStack) -> Callable[[], None] | None:
-        candidate = report["inputs_before"]
-        passed = row["status"] == "passed"
-        if not passed or report["inputs_changed"] is not False:
-            completed_backend_records(row, candidate)
-            if passed:
-                raise ValueError("Final verification inputs do not confirm the backend candidate")
-            return None
-        assert output is not None and output_descriptor is not None
-
-        reused = any(module["action"] == "reuse" for module in row["modules"])
-        directories: dict[Path, int] = {}
-        try:
-            # The final source scan and aggregate write share the same lock
-            # held by each source runner for its publication lifetime.
-            if reused:
-                directories = {path: source_locks.enter_context(backend_directory_lock(path)) for path in reuse_from}
-            versions = {path: backend_evidence_versions(path, descriptor) for path, descriptor in directories.items()}
-        except ValueError as error:
-            reject_reused_modules(row, str(error))
-            raise backend_publication_failure(row, candidate, error) from error
-        directories[output] = output_descriptor
-
-        try:
-            versions[output] = backend_evidence_versions(output, output_descriptor, publishing=True)
-            completed_backend_records(row, candidate)
-            if row.get("cross_candidate_reuse"):
-                verify_quick_checks(row, candidate)
-            if reused:
-                verify_reuse_sources(row, reuse_from)
-        except ValueError as error:
-            raise backend_publication_failure(row, candidate, error) from error
-
-        def verify_versions() -> None:
-            for path, descriptor in directories.items():
-                try:
-                    before = versions[path]
-                    after = backend_evidence_versions(path, descriptor, publishing=path == output)
-                    for artifact in sorted(before.keys() | after.keys()):
-                        if before.get(artifact) != after.get(artifact):
-                            raise ValueError(f"Backend evidence changed before publication: {artifact}")
-                except ValueError as error:
-                    if path != output:
-                        reject_reused_modules(row, str(error))
-                    raise backend_publication_failure(row, candidate, error) from error
-
-        return verify_versions
-
-    def publish_result(state: str, failure: int, source_locks: ExitStack) -> int:
-        checks: list[Callable[[], None]] = []
-        # A later gate can invalidate earlier pytest artifacts. Check even on
-        # interruption, after the active gate has retired.
-        for row in report["gates"]:
-            if "plan" not in row:
-                continue
-            try:
-                if verify_versions := verify_backend_publication(row, source_locks):
-                    checks.append(verify_versions)
-            except ValueError as error:
-                message = str(error)
-                if row["status"] != "interrupted":
-                    row.update(status="failed", evidence_error=message)
-                if message not in report["evidence_errors"]:
-                    report["evidence_errors"].append(message)
-            if row["status"] != "planned":
-                row["remaining"] = [module["id"] for module in row["modules"] if module["status"] != "passed"]
-        success = (state == "complete" and not report["evidence_errors"]
-                   and all(row["status"] == "passed" and not row["evidence_error"] for row in report["gates"]))
-        planned = (state == "planned" and not report["evidence_errors"]
-                   and all(row["status"] == "planned" for row in report["gates"]))
-        code = 0 if success or planned else failure
-        report.update(state=state, success=success, finished_at=now(), exit_code=code)
-
-        def verify_before_replace() -> None:
-            for verify in checks:
-                verify()
-
-        try:
-            if success and checks:
+            if final_state == "complete" and completion is not None:
                 assert output is not None
-                try:
-                    atomic_json(output / "results.json", report, before_replace=verify_before_replace)
-                except ValueError as error:
-                    report["evidence_errors"].append(str(error))
-                    report.update(success=False, exit_code=failure)
-                    save()
-                    return failure
-            else:
-                save()
-        except OSError as error:
+                return save_staged_result(output, report, completion, caller)
+            if final_state == "complete" and projects:
+                assert output is not None
+                return save_vitest_result(root, output, report, list(vitest_runs.values()), vitest_index, caller)
+            save()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Cannot save verification evidence: {error}", file=sys.stderr)
             return failure
-        return code
+        return exit_code
 
-    def finish(state: str, failure: int) -> int:
-        with ExitStack() as source_locks:
-            return publish_result(state, failure, source_locks)
-
-    writer = ExitStack()
     try:
-        state = "incomplete"
         try:
-            if has_backend:
-                assert output is not None
-                output_descriptor = writer.enter_context(backend_directory_lock(output, writer=True))
             save()
             stop_if_requested(directory)
+            if staged_vitest:
+                vitest_index = read_git_index(root)
             if output is not None:
-                report["inputs_before"] = current_inputs()
+                if distribution is not None and (cold or len(gates) > 1):
+                    initial = backend_inputs(root, output=output, all_gates=len(gates) > 1)
+                    env_key = formal_inputs(root, distribution)
+                    fixed = (initial, env_key)
+                    report["inputs_before"] = input_receipt(initial, env_key)
+                elif not formal and len(projects) != len(gates):
+                    report["inputs_before"] = capture_inputs(root, source_files)
+                if projects:
+                    vitest_runs = prepare_vitest_projects(
+                        root, output, gates, report["gates"], settlement_locks,
+                        cold=cold, index=vitest_index, caller=caller,
+                    )
                 save()
             for gate, row in zip(gates, report["gates"], strict=True):
                 stop_if_requested(directory)
                 print(f"\n── {gate.name}", flush=True)
                 try:
-                    if gate.backend_scope:
+                    if gate.native_backend:
                         assert output is not None
-                        run_backend(gate, output, row, report["inputs_before"], current_inputs, save,
-                                    reuse_from=reuse_from, plan_only=plan_only, run_quick_checks=ensure_quick_checks)
-                    elif gate.id == "mypy" and has_backend and reuse_from:
-                        if "mypy" in quick:
-                            row.update(quick["mypy"])
+                        if cold:
+                            assert fixed is not None
+                            row.update(action="run", reason="release or CI cold run")
+                            outcome = run_native_backend(gate, output, row, fixed[0], save, ("tests/",), None)
+                            if outcome is not None:
+                                row.update(executed_files=len(outcome[0]), reused_files=0)
                         else:
-                            quick_check(replace(gate, argv=candidate_mypy_gate(root).argv), row)
+                            completion = run_local_backend(
+                                gate, output, row, report, save, fresh=fresh,
+                                staged=settlement_locks if staged else None, caller=caller,
+                            )
+                    elif gate.vitest_project:
+                        assert output is not None
+                        if project_run := vitest_runs.get(gate.id):
+                            run_vitest_project(project_run, output, save, fresh=fresh, caller=caller)
                     else:
-                        run_gate(gate, output, row, save)
-                except OSError as error:
-                    row["evidence_error"] = str(error)
+                        run_gate(replace(gate, quiet=True) if cold and gate.report != "codex-live" else gate, output, row, save)
+                except Interrupted:
+                    row["status"] = "interrupted"
                     raise
+                except OSError as error:
+                    if row["status"] == "incomplete":
+                        row["evidence_error"] = str(error)
+                        raise
+                    row.update(status="failed", evidence_error=str(error))
+                except (SyntaxError, ValueError, subprocess.SubprocessError) as error:
+                    row.update(status="failed", evidence_error=str(error))
                 save()
             stop_if_requested(directory)
+            check_git_caller(caller)
             capture_final_inputs()
-            state = "planned" if plan_only else "complete"
+            state = "complete"
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report["evidence_errors"].append(str(error))
             print(f"Verification incomplete: {error}", file=sys.stderr)
-        stop_if_requested(directory)
-        exit_code = finish(state, 1)
+        exit_code = finish(state)
     except Interrupted as error:
         for sig in handlers:
             signal.signal(sig, signal.SIG_IGN)
-        if any("plan" in row for row in report["gates"]):
-            try:
-                capture_final_inputs()
-            except (OSError, ValueError, subprocess.SubprocessError) as input_error:
-                report["evidence_errors"].append(str(input_error))
+        for row in report["gates"]:
+            if row["status"] == "incomplete" or staged and (completion is not None or staged_vitest):
+                row["status"] = "interrupted"
         exit_code = finish("interrupted", 128 + error.signum)
     finally:
+        settlement_locks.close()
         for sig, previous in handlers.items():
             signal.signal(sig, previous)
-        if has_backend and output is not None:
-            shutil.rmtree(output / ".backend-bytecode", ignore_errors=True)
-        writer.close()
+
     print("\n── summary", flush=True)
     for row in report["gates"]:
         code = row.get("returncode")
         exit_detail = f" (exit {code})" if code not in (None, 0) else ""
-        evidence_detail = f" — {row['evidence_error']}" if row.get("evidence_error") else ""
-        print(f"  {row['status']}  {row['name']}{exit_detail}{evidence_detail}")
+        detail = row.get("evidence_error") or row.get("reason")
+        counts = ""
+        if "executed_files" in row:
+            counts = f"  {row['executed_files']} files run, {row['reused_files']} reused"
+        elif compact and (totals := row.get("counts")):
+            counts = "  " + ", ".join(f"{number} {label}" for label, number in totals.items() if label != "exit_code")
+        print(f"  {row['status']}  {row['name']}{exit_detail}{counts}" + (f" — {detail}" if detail else ""))
+        if compact and row["status"] == "failed" and row.get("log"):
+            print(f"    Log: {row['log']}")
+        if row.get("retest_report"):
+            print(f"    ⚠ FLAKY: {len(row['retest_passed_files'])} previously failing files passed on retest. "
+                  f"Original failures: {row['retest_report']}")
+        if row.get("cache_warning"):
+            print(f"    {row['cache_warning']}", file=sys.stderr)
     for evidence_error in report["evidence_errors"]:
         print(f"  evidence error: {evidence_error}", file=sys.stderr)
     if output is not None:
@@ -1308,33 +1421,50 @@ def run_checks(
     return exit_code
 
 
+def run_staged_checks(root: Path, gates: list[Gate], output: Path | None) -> int:
+    from .backend_staged import detach_hook_runner, git_caller
+
+    caller = git_caller()
+    try:
+        if caller is not None and (status := detach_hook_runner()) is not None:
+            return status
+        return run_checks(root, gates, output, staged=True, caller=caller)
+    finally:
+        if caller is not None:
+            os.close(caller)
+
+
 def mypy_gate(root: Path) -> Gate:
     return Gate("mypy", "backend types (mypy)", (str(root / ".venv/bin/mypy"),),
                 root, "configured mypy selection")
 
 
-def candidate_mypy_gate(root: Path) -> Gate:
-    gate = mypy_gate(root)
-    return replace(gate, argv=(*gate.argv, "--no-incremental", "--cache-dir", "/dev/null"))
+def test_import_gate(root: Path) -> Gate:
+    return Gate("test-imports", "test support imports",
+                (str(root / ".venv/bin/python"), "scripts/check_test_imports.py"), root, "test import baseline")
 
 
-def commit_gates(root: Path, e2e: bool) -> list[Gate]:
+def commit_gates(root: Path, e2e: bool, *, cold_typecheck: bool = False) -> list[Gate]:
     python = str(root / ".venv/bin/python")
     backend = f"tests/; {HERMETIC_PYTEST_SELECTION}"
+    typecheck = "typecheck:cold" if cold_typecheck else "typecheck"
     gates = [
         Gate("python-pins", "Python dependency pins", (python, "scripts/python_environment.py", "check", "--extra", "test", "--extra", "dev"), root, "runtime + test + dev", quiet=True),
         Gate("hook", "commit hook installed", (str(root / "scripts/setup-hooks.sh"), "--check"), root, "pre-commit installation"),
         Gate("ruff", "backend lint (ruff)", (str(root / ".venv/bin/ruff"), "check", "."), root, "repository Python"),
-        Gate("test-imports", "test support imports", (python, "scripts/check_test_imports.py"), root, "test import baseline"),
         mypy_gate(root),
-        Gate("pytest", "backend unit (full hermetic selection)", (str(root / ".venv/bin/pytest"),),
-             root, backend, "pytest", pytest_context="required", pytest_selection="official", backend_scope="full"),
+        Gate("pytest", "backend unit (full hermetic selection)", (python, "-m", "pytest"),
+             root, backend, "pytest", pytest_context="required", pytest_selection="official", native_backend="loadfile"),
         Gate("eslint", "frontend lint (eslint)", ("bun", "run", "lint"), root / "web", "ESLint configuration"),
-        Gate("vitest", "frontend unit (vitest)", ("bun", "run", "test"), root / "web", "Vitest configuration", "vitest"),
-        Gate("tsc", "typecheck (tsc -b)", ("bun", "run", "typecheck"), root / "web", "app, node and E2E TypeScript projects"),
+        *(Gate(f"vitest-{project}", f"Vitest {project} project", ("bun", "run", f"test:{project}", "--config", "vite.config.ts"),
+                root / "web", f"complete {project} project", "vitest", vitest_project=project)
+          for project in vitest_project.PROJECTS),
+        Gate("tsc", typecheck, ("bun", "run", typecheck), root / "web", "app, node and E2E TypeScript projects"),
         Gate("contracts", "generated contracts in sync", (str(root / "scripts/check-contracts.sh"),), root, "OpenAPI TypeScript contracts"),
         Gate("docs-index", "docs indexes in sync", (python, "scripts/gen-docs-index.py", "--check"), root, "contract and plan indexes"),
     ]
+    if cold_typecheck:
+        gates.insert(3, test_import_gate(root))
     if e2e:
         gates.append(Gate("e2e", "e2e (playwright)", ("bun", "run", "test:e2e"), root / "web", "offline and live browser selection"))
     return gates
@@ -1343,10 +1473,7 @@ def commit_gates(root: Path, e2e: bool) -> list[Gate]:
 def release_gates(root: Path, *, supervisor: bool, codex_full: bool = False,
                   codex_targets: tuple[str, ...] = ()) -> list[Gate]:
     python = str(root / ".venv/bin/python")
-    gates = [
-        replace(gate, argv=(python, "-m", "pytest")) if gate.backend_scope else gate
-        for gate in commit_gates(root, e2e=False)
-    ]
+    gates = commit_gates(root, e2e=False, cold_typecheck=True)
     if supervisor:
         gates.append(Gate("supervisor", "isolated systemd supervisor", (
             python, "-m", "pytest", "-c", "pyproject.toml", "-n", "0",
@@ -1398,18 +1525,19 @@ def pytest_source_files(targets: tuple[str, ...], inputs: Iterable[str] = ()) ->
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
-    available = commit_gates(root, e2e=True)
+    available = [*commit_gates(root, e2e=True), test_import_gate(root)]
     release_available = release_gates(root, supervisor=True, codex_full=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--e2e", action="store_true", help="add Playwright to the full commit checks")
-    parser.add_argument("--release", action="store_true", help="run commit gates, offline E2E and Codex browser smoke")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--release", action="store_true", help="run commit gates, offline E2E and Codex browser smoke")
+    mode.add_argument("--ci", action="store_true", help="run offline commit checks with cold test gates")
     parser.add_argument("--supervisor", action="store_true", help="include isolated supervisor checks with --release")
-    parser.add_argument("--gate", action="append", choices=sorted({gate.id for gate in available + release_available}),
+    parser.add_argument("--gate", action="append", choices=sorted({"vitest", *(gate.id for gate in available + release_available)}),
                         help="run only named gates (repeat to select additional gates)")
-    parser.add_argument("--scope", choices=tuple(MODULE_PATTERNS), help="run one formal hermetic pytest module")
-    parser.add_argument("--reuse-from", action="append", type=Path, default=[], metavar="DIR",
-                        help="use independently completed backend evidence from an explicit directory (repeatable)")
-    parser.add_argument("--plan", action="store_true", help="collect and show backend execution and reuse decisions")
+    mode.add_argument("--staged-backend", action="store_true", help="verify the active Git index from pre-commit")
+    mode.add_argument("--staged-vitest", action="store_true", help="verify staged inputs for the affected Vitest projects")
+    mode.add_argument("--fresh", action="store_true", help="run the selected full test gates and replace their local passes")
     parser.add_argument("--pytest-target", action="append", metavar="FILE_OR_NODE_ID",
                         type=lambda target: pytest_target(root, target),
                         help="run focused hermetic pytest (serial by default, repeat to select more tests)")
@@ -1420,23 +1548,40 @@ def main() -> int:
                        help="include a live Codex capability target (repeat for multiple targets)")
     parser.add_argument("--pytest-workers", type=int, metavar="COUNT",
                         help="set the xdist worker count for a targeted release diagnostic run")
+    parser.add_argument("--pytest-dist", choices=("loadfile", "worksteal"),
+                        help="select native xdist scheduling for a formal backend or parallel release diagnostic run")
     parser.add_argument("--pytest-input", action="append", metavar="FILE", default=[],
                         type=lambda filename: pytest_input(root, filename),
                         help="fingerprint an additional focused pytest input file (repeat for helpers and data)")
     parser.add_argument("--output", type=Path, help="new evidence directory outside the checkout or Git-ignored")
+    parser.add_argument("--tmpfs", type=Path, metavar="DIR",
+                        help="run opted-in focused pytest cases on this tmpfs")
+    parser.add_argument("--clean-tmp", nargs="?", const="", metavar="RUN",
+                        help="list expired runs or remove a named run after confirming its processes are gone")
     args = parser.parse_args()
-    if args.scope and (args.gate or args.pytest_target or args.e2e or args.supervisor
-                       or args.codex_live_full or args.codex_live_target):
-        parser.error("--scope selects a single backend module")
-    if args.plan and (args.e2e or args.supervisor or args.pytest_target or args.codex_live_full
-                      or args.codex_live_target or set(args.gate or ()) - {"pytest"}):
-        parser.error("--plan selects only the formal backend gate")
-    if args.plan and not args.scope:
-        args.gate = ["pytest"]
+    if args.gate and "vitest" in args.gate:
+        args.gate = [name for name in args.gate if name != "vitest"] + [f"vitest-{project}" for project in vitest_project.PROJECTS]
+    if args.clean_tmp is not None:
+        if any(value for name, value in vars(args).items() if name not in {"clean_tmp", "tmpfs"}):
+            parser.error("--clean-tmp is a standalone maintenance command")
+        try:
+            clean_tmp(args.clean_tmp, args.tmpfs)
+        except (OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+    if args.tmpfs is not None and (not args.pytest_target or args.gate or args.release or args.e2e):
+        parser.error("--tmpfs requires a focused pytest selection")
     if args.supervisor and not args.release:
         parser.error("--supervisor requires --release")
     if args.release and (args.e2e or not args.output):
         parser.error("--release requires --output and supplies its own browser selection")
+    if args.ci and (not args.output or args.e2e or args.pytest_target):
+        parser.error("--ci requires --output and runs only full offline gates")
+    if args.staged_backend and (args.e2e or args.gate or args.pytest_target or args.pytest_dist):
+        parser.error("--staged-backend selects only the backend gate")
+    if args.staged_vitest and (args.e2e or args.gate or args.pytest_target or args.pytest_dist):
+        parser.error("--staged-vitest selects only affected Vitest projects")
     if args.codex_live_full or args.codex_live_target:
         if not args.release or args.pytest_target or (args.gate and "codex-live-pytest" not in args.gate):
             parser.error("Codex live options require a release selection that includes codex-live-pytest")
@@ -1447,16 +1592,22 @@ def main() -> int:
             codex_full=args.codex_live_full or ("codex-live-pytest" in (args.gate or ()) and not codex_targets),
             codex_targets=codex_targets,
         )
+    elif args.ci:
+        available = [gate for gate in commit_gates(root, e2e=False, cold_typecheck=True) if gate.id != "hook"]
     if set(args.gate or ()).difference(gate.id for gate in available):
         parser.error("Choose gates from the selected commit or release check set")
     if args.pytest_input and not args.pytest_target:
         parser.error("--pytest-input requires --pytest-target")
     if args.pytest_workers is not None and (not args.release or not args.pytest_target or args.pytest_workers < 0):
         parser.error("--pytest-workers requires --release, --pytest-target and a nonnegative count")
-    if args.scope:
-        backend = next(gate for gate in available if gate.backend_scope)
-        gates = [replace(backend, id=f"pytest-{args.scope}", name=f"backend unit ({args.scope})",
-                         scope=args.scope, backend_scope=args.scope)]
+    if args.staged_backend:
+        gates = [gate for gate in available if gate.id == "pytest"]
+        if args.output is None and (path := os.environ.get("OCTOPUS_PYTEST_OUTPUT")):
+            args.output = Path(path)
+    elif args.staged_vitest:
+        gates = [gate for gate in available if gate.vitest_project]
+        if args.output is None and (path := os.environ.get("OCTOPUS_VITEST_OUTPUT")):
+            args.output = Path(path)
     elif args.gate or args.pytest_target:
         if args.e2e:
             parser.error("--e2e adds Playwright to the full suite. Use --gate e2e for a selected run")
@@ -1468,7 +1619,7 @@ def main() -> int:
             command = ((str(root / ".venv/bin/python"), "-m", "pytest") if args.release
                        else (str(root / ".venv/bin/pytest"),))
             workers = ("-n", str(args.pytest_workers or 0)) if args.release else ()
-            distribution = ("--dist=loadfile", "--max-worker-restart=0") if args.pytest_workers else ()
+            distribution = (f"--dist={args.pytest_dist or 'loadfile'}", "--max-worker-restart=0") if args.pytest_workers else ()
             config = ("-c", "pyproject.toml") if args.release else ()
             gates.append(Gate(
                 "pytest-focused", "backend unit (focused hermetic selection)",
@@ -1477,19 +1628,25 @@ def main() -> int:
                 source_files=pytest_source_files(targets, args.pytest_input),
                 pytest_context="required" if args.release else "diagnostic",
                 pytest_selection="focused",
+                tmpfs=args.tmpfs,
             ))
-    elif args.release:
+    elif args.release or args.ci:
         gates = available
     else:
         gates = commit_gates(root, e2e=args.e2e)
         if not args.e2e:
             print("skipped: e2e — run ./scripts/check.sh --e2e (needs signed-in CLIs)", flush=True)
-    if args.reuse_from and not any(gate.backend_scope for gate in gates):
-        parser.error("--reuse-from requires the formal backend gate or a backend --scope")
+    if args.fresh and (args.pytest_target or not any(gate.native_backend or gate.vitest_project for gate in gates)):
+        parser.error("--fresh requires a formal local test gate")
+    if args.pytest_dist and not (args.pytest_workers or any(gate.native_backend for gate in gates)):
+        parser.error("--pytest-dist requires a formal backend gate or a parallel --pytest-target diagnostic")
+    if args.pytest_dist:
+        gates = [replace(gate, native_backend=args.pytest_dist) if gate.native_backend else gate for gate in gates]
     try:
-        if args.plan or args.reuse_from:
-            sources = tuple(dict.fromkeys(path.resolve() for path in args.reuse_from))
-            return run_checks(root, gates, args.output, reuse_from=sources, plan_only=args.plan)
+        if args.staged_backend or args.staged_vitest:
+            return run_staged_checks(root, gates, args.output)
+        if args.release or args.ci or args.fresh:
+            return run_checks(root, gates, args.output, cold=args.release or args.ci, fresh=args.fresh)
         return run_checks(root, gates, args.output)
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)

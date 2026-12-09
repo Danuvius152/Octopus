@@ -6,8 +6,9 @@ import sys
 
 def main() -> int:
     evidence, entry, *args = sys.argv[1:]
-    observe_selection = entry == "--observe-selection"
-    if observe_selection:
+    os.environ.pop("OCTOPUS_PYTEST_WORKER_EVENTS", None)
+    native_backend = entry == "--native-backend"
+    if native_backend:
         entry, *args = args
     module_entry = entry == "-m"
     if not sys.flags.safe_path:
@@ -22,11 +23,14 @@ def main() -> int:
     from types import ModuleType
 
     scripts = Path(__file__).parent.resolve()
-    if observe_selection:
+    if native_backend:
         # xdist copies this search path to local workers. The directory
         # exposes only the worker plugin, preserving the selected entry's imports.
         sys.path.append(str(scripts / "pytest_worker"))
-        os.environ["OCTOPUS_PYTEST_WORKER_EVIDENCE"] = str(Path(evidence).resolve())
+        path = Path(evidence).resolve()
+        events = path.with_name(f"{path.stem}-worker-events.jsonl")
+        events.touch(mode=0o600, exist_ok=False)
+        os.environ["OCTOPUS_PYTEST_WORKER_EVENTS"] = str(events)
         args = ["-p", "octopus_pytest_worker", *args]
     sys.argv[:] = [entry, *args]
 
@@ -35,7 +39,7 @@ def main() -> int:
     package.__path__ = [str(scripts)]
     sys.modules[package.__name__] = package
     plugin = import_module(f"{package.__name__}.pytest_evidence")
-    return int(plugin.run_diagnostic_pytest(Path(evidence), args, observe_selection=observe_selection))
+    return int(plugin.run_diagnostic_pytest(Path(evidence), args, native_backend=native_backend))
 
 
 if __name__ == "__main__":

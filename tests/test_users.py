@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import aiosqlite
 import anyio.to_thread
@@ -34,9 +35,9 @@ from server.users import (
 
 
 @pytest.fixture
-async def users():
+async def users(stable_test_master_key, initialize_without_message_prewarm):
     db = Database(":memory:")
-    await db.initialize()
+    await initialize_without_message_prewarm(db)
     try:
         yield UserManager(db), db
     finally:
@@ -741,6 +742,8 @@ class TestDataKeys:
 
     @pytest.mark.asyncio
     async def test_two_users_do_not_share_a_key(self, users):
+        from server.config import settings
+
         mgr, _db = users
         a = await mgr.create_user(username="archer", password="password1")
         b = await mgr.create_user(username="vera", password="password2")
@@ -751,6 +754,7 @@ class TestDataKeys:
         sealed = encrypt("archer's api key", mgr.data_key(a))
         with pytest.raises(ValueError):
             decrypt(sealed, mgr.data_key(b))
+        assert not Path(settings.master_key_file).exists()
 
     @pytest.mark.asyncio
     async def test_an_invited_account_gets_one_too(self, users):

@@ -1,5 +1,6 @@
 """Verification evidence must describe the execution that actually happened."""
 
+import fcntl
 import json
 import os
 import shlex
@@ -7,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +17,8 @@ from unittest.mock import Mock
 import pytest
 
 from scripts import check_runner as runner
+from scripts import check_temp
+from tests import conftest as pytest_config
 
 
 @pytest.fixture
@@ -26,6 +30,160 @@ def gate(root, identifier, program, *, report=None):
     return runner.Gate(identifier, identifier, (sys.executable, "-c", program), root, "isolated regression", report)
 
 
+def test_quiet_gate_shows_progress_without_streaming_the_child_log(tmp_path, monkeypatch, capsys, fixed_inputs):
+    monkeypatch.setattr(runner, "GATE_PROGRESS_INTERVAL", 0.02)
+    check = replace(gate(tmp_path, "quiet", "import time; print('raw detail', flush=True); time.sleep(0.25)"), quiet=True)
+    output = tmp_path / "quiet evidence"
+
+    assert runner.run_checks(tmp_path, [check], output) == 0
+
+    terminal = capsys.readouterr().out
+    assert "still running" in terminal and "raw detail" not in terminal
+    assert (output / "quiet.log").read_text() == "raw detail\n"
+
+
+def test_clean_tmp_only_removes_a_confirmed_expired_private_run(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    base = tmp_path / "cache/octopus-tests/check-tmp"
+    base.mkdir(mode=0o700, parents=True)
+    expired, live, active_link = (base / f"run-{key * 32}" for key in "abc")
+    for path in (expired, live):
+        path.mkdir(mode=0o700)
+        (path / ".lease").touch(mode=0o600)
+        then = time.time() - 2 * 24 * 60 * 60
+        os.utime(path / ".lease", (then, then))
+    outsider = tmp_path / "preserve-me"
+    outsider.mkdir()
+    active_link.symlink_to(outsider, target_is_directory=True)
+    env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path / "cache"))
+
+    def clean(*args):
+        return subprocess.run(["./scripts/check.sh", "--clean-tmp", *args], cwd=root, env=env,
+                              capture_output=True, text=True, timeout=15)
+
+    base_fd = os.open(base / ".lease", os.O_RDWR | os.O_CREAT, 0o600)
+    live_fd = os.open(live / ".lease", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(base_fd, fcntl.LOCK_SH)
+        fcntl.flock(live_fd, fcntl.LOCK_EX)
+        blocked = clean(expired.name)
+        assert blocked.returncode != 0 and "Temporary storage is in use" in blocked.stderr
+        assert expired.exists()
+        fcntl.flock(base_fd, fcntl.LOCK_UN)
+        listed = clean()
+        assert listed.returncode == 0 and listed.stdout.splitlines() == [str(expired)]
+        assert expired.exists()
+        assert clean(expired.name).returncode == 0
+        assert not expired.exists()
+        assert live.exists() and outsider.is_dir() and active_link.is_symlink()
+    finally:
+        os.close(live_fd)
+        os.close(base_fd)
+
+
+def test_staged_temp_cleanup_requires_removing_registered_worktree_first(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    cache = tmp_path / "cache"
+    base = cache / "octopus-tests/check-tmp"
+    base.mkdir(mode=0o700, parents=True)
+    unregistered, registered = (base / f"staged-{key * 32}" for key in "ab")
+    for path in (unregistered, registered):
+        path.mkdir(mode=0o700)
+        (path / ".lease").touch(mode=0o600)
+        then = time.time() - 2 * 24 * 60 * 60
+        os.utime(path / ".lease", (then, then))
+        (path / "index").touch()
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
+    checkout = registered / "source"
+    subprocess.run(["git", "worktree", "add", "--detach", str(checkout)], cwd=repo, check=True)
+
+    def clean(path):
+        return subprocess.run(["./scripts/check.sh", "--clean-tmp", path.name], cwd=root,
+                              env={**os.environ, "XDG_CACHE_HOME": str(cache)}, capture_output=True, text=True, timeout=15)
+
+    assert clean(unregistered).returncode == 0
+    assert not unregistered.exists()
+    blocked = clean(registered)
+    assert blocked.returncode != 0 and "Remove the registered Git worktree" in blocked.stderr
+    assert checkout.exists()
+    subprocess.run(["git", "worktree", "remove", str(checkout)], cwd=repo, check=True)
+    assert clean(registered).returncode == 0
+    assert not registered.exists()
+
+
+@pytest.mark.parametrize(("node", "passed", "message"), [
+    ("tests/test_subprocess_path.py::test_augmented_path_prepends_extra_then_fallbacks_then_base", True, ""),
+    ("tests/test_account_file_durability.py", False, "Selected tests require disk-backed storage"),
+])
+def test_focused_tmpfs_requires_opted_in_tests_and_retires_runtime(tmp_path, node, passed, message):
+    root = Path(__file__).resolve().parents[1]
+    shm = Path("/dev/shm")
+    if not shm.is_dir() or shutil.disk_usage(shm).free < 128 * 1024**2:
+        pytest.skip("needs an available tmpfs with 128 MiB free")
+    output = tmp_path / "evidence"
+    result = subprocess.run(
+        ["./scripts/check.sh", "--tmpfs", str(shm), "--pytest-target", node, "--output", str(output)],
+        cwd=root, capture_output=True, text=True, timeout=45,
+    )
+    assert (result.returncode == 0) == passed, result.stdout + result.stderr
+    assert message in result.stdout + result.stderr
+    [gate] = json.loads((output / "results.json").read_text())["gates"]
+    runtime = Path(gate["temporary_directory"])
+    assert runtime.is_relative_to(shm) and not runtime.exists()
+
+
+@pytest.mark.parametrize(("mode", "diagnostic"), [
+    ("shared", "Expected a private check run on tmpfs"),
+    ("low-capacity", "Need at least 128 MiB free on tmpfs"),
+    ("escape", "Pytest temporary paths must stay inside"),
+    ("replace-run", "--basetemp must be below the private check runtime"),
+    ("no-lease", "Expected an active check lease for tmpfs"),
+])
+@pytest.mark.pure_rules
+def test_direct_pytest_validates_the_tmpfs_run_and_actual_basetemp(tmp_path, monkeypatch, mode, diagnostic):
+    runtime = tmp_path / f"octopus-check-{os.getuid()}" / ("run-" + "a" * 32)
+    runtime.parent.mkdir(mode=0o700)
+    runtime.mkdir(mode=0o700)
+    if mode == "shared":
+        runtime = tmp_path
+    if mode == "escape":
+        base = tmp_path / "outside-run"
+    elif mode == "replace-run":
+        base = runtime
+    else:
+        base = runtime / "pytest"
+    monkeypatch.setattr(pytest_config, "_CHECK_RUNTIME", str(runtime))
+    monkeypatch.setattr(pytest_config, "_TEST_TEMP_ROOT", runtime)
+    monkeypatch.setattr(pytest_config, "_APPROVED_TMPFS", True)
+    monkeypatch.setattr(pytest_config, "filesystem_type", lambda _: "tmpfs")
+    monkeypatch.setattr(check_temp, "filesystem_type", lambda _: "tmpfs")
+    capacity = 0 if mode == "low-capacity" else check_temp.MIN_TMPFS_BYTES
+    monkeypatch.setattr(check_temp.shutil, "disk_usage", lambda _: Mock(free=capacity))
+    config = Mock()
+    config.getoption.return_value = str(base)
+    with pytest.raises(pytest.UsageError, match=diagnostic):
+        pytest_config.pytest_configure(config)
+
+
+def test_direct_pytest_rejects_the_shared_tmpfs_mount_during_startup():
+    root = Path(__file__).resolve().parents[1]
+    shm = Path("/dev/shm")
+    if not shm.is_dir() or shutil.disk_usage(shm).free < 128 * 1024**2:
+        pytest.skip("needs an available tmpfs with 128 MiB free")
+    with tempfile.TemporaryDirectory(dir=shm) as temporary:
+        env = {**os.environ, "OCTOPUS_CHECK_RUNTIME": str(shm), "OCTOPUS_TEST_TMPFS": str(shm), "TMPDIR": temporary}
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "--basetemp", str(Path(temporary) / "pytest"),
+             "tests/test_subprocess_path.py::test_augmented_path_prepends_extra_then_fallbacks_then_base"],
+            cwd=root, env=env, capture_output=True, text=True, timeout=20,
+        )
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert "Expected a private check run on tmpfs" in result.stderr
+
+
 @pytest.mark.parametrize(("arguments", "include_e2e"), [((), False), (("--e2e",), True)])
 def test_cli_default_runs_the_commit_gate_set(monkeypatch, arguments, include_e2e):
     execute = Mock(return_value=0)
@@ -34,6 +192,7 @@ def test_cli_default_runs_the_commit_gate_set(monkeypatch, arguments, include_e2
     assert runner.main() == 0
     root, gates, output = execute.call_args.args
     assert gates == runner.commit_gates(root, e2e=include_e2e)
+    assert next(gate for gate in gates if gate.id == "tsc").argv == ("bun", "run", "typecheck")
     assert any(gate.id == "e2e" for gate in gates) == include_e2e
     assert output is None
 
@@ -68,6 +227,7 @@ def test_cli_release_runs_the_selected_codex_scope(monkeypatch, tmp_path, live):
     }[live]
     assert output == tmp_path
     if live != "full-gate":
+        assert next(gate for gate in gates if gate.id == "tsc").argv == ("bun", "run", "typecheck:cold")
         assert next(gate for gate in gates if gate.id == "pytest").pytest_context == "required"
         assert {"supervisor", "offline-e2e"} <= {gate.id for gate in gates}
     if live != "smoke":
@@ -174,7 +334,7 @@ def test_edit(value):
     python.chmod(0o700)
     project_scripts = Path(runner.__file__).parent
     scripts = root / "scripts"
-    for filename in ("check_runner.py", "pytest_diagnostics.py", "pytest_evidence.py", "backend_inputs.py", "backend_reuse.py",
+    for filename in ("check_runner.py", "check_temp.py", "pytest_diagnostics.py", "pytest_evidence.py", "backend_inputs.py", "backend_ledger.py", "vitest_project.py",
                      "backend_pytest.py", "staged_source.py", "python_environment.py", "pytest_worker/octopus_pytest_worker.py"):
         destination = scripts / filename
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -241,13 +401,18 @@ from pathlib import Path
 out = Path(os.environ["OCTOPUS_E2E_EVIDENCE_DIR"])
 out.mkdir()
 partitions = [
-    {"status": "failed", "returncode": 1, "counts": {"passed": 3, "failed": 1, "flaky": 0, "skipped": 0, "errors": 0}},
-    {"status": "passed", "returncode": 0, "counts": {"passed": 2, "failed": 0, "flaky": 0, "skipped": 0, "errors": 0}}
+    {"project": "chromium", "scope": "main", "status": "failed", "returncode": 1,
+     "counts": {"passed": 3, "failed": 1, "flaky": 0, "skipped": 0, "errors": 0}},
+    {"project": "installation", "scope": "main", "status": "passed", "returncode": 0,
+     "counts": {"passed": 2, "failed": 0, "flaky": 0, "skipped": 0, "errors": 0}},
 ]
 '''
     if missing_partition:
-        failed_offline += 'partitions.append({"status": "failed", "returncode": 1, "counts": None})\n'
-    failed_offline += '(out / "result.json").write_text(json.dumps({"passed": False, "partitions": partitions}))\n'
+        failed_offline += 'partitions.append({"project": "installation", "scope": "accounts", "status": "failed", "returncode": 1, "counts": None})\n'
+    failed_offline += '''
+(out / "run.json").write_text(json.dumps({"partitions": [[p["project"], p["scope"]] for p in partitions]}))
+(out / "result.json").write_text(json.dumps({"state": "complete", "passed": False, "partitions": partitions}))
+'''
     passing_live = '''import json, sys
 from pathlib import Path
 out = Path(sys.argv[-1])
@@ -333,8 +498,11 @@ from pathlib import Path
 out = Path(os.environ["OCTOPUS_E2E_EVIDENCE_DIR"])
 out.mkdir()
 counts = {[first_counts, second_counts]!r}
-partitions = [{{"status": "passed", "returncode": 0, "counts": item}} for item in counts]
-(out / "result.json").write_text(json.dumps({{"passed": True, "partitions": partitions}}))
+plan = [["chromium", "main"], ["installation", "main"]]
+partitions = [{{"project": project, "scope": scope, "status": "passed", "returncode": 0, "counts": item}}
+              for (project, scope), item in zip(plan, counts, strict=True)]
+(out / "run.json").write_text(json.dumps({{"partitions": plan}}))
+(out / "result.json").write_text(json.dumps({{"state": "complete", "passed": True, "partitions": partitions}}))
 '''
     output = tmp_path / "evidence"
     assert runner.run_checks(tmp_path, [gate(tmp_path, "offline-e2e", child, report="offline-e2e")], output) == 1
@@ -342,6 +510,30 @@ partitions = [{{"status": "passed", "returncode": 0, "counts": item}} for item i
     assert offline["status"] == "failed" and offline["returncode"] == 0 and offline["evidence_error"]
     assert [part["counts"] for part in offline["partitions"]] == [first_counts, second_counts]
     assert offline["counts"] == expected_totals
+
+
+@pytest.mark.parametrize("keep_all", [False, True])
+def test_release_confirms_the_collected_partition_plan(tmp_path, fixed_inputs, keep_all):
+    plan = [["chromium", "main"], ["installation", "main"]]
+    completed = [
+        {"project": project, "scope": scope, "status": "passed", "returncode": 0,
+         "counts": {"passed": 1, "skipped": 0, "failed": 0, "flaky": 0, "errors": 0}}
+        for project, scope in (plan if keep_all else plan[:1])
+    ]
+    child = f'''import json, os
+from pathlib import Path
+out = Path(os.environ["OCTOPUS_E2E_EVIDENCE_DIR"])
+out.mkdir()
+(out / "run.json").write_text(json.dumps({{"partitions": {plan!r}}}))
+(out / "result.json").write_text(json.dumps({{"state": "complete", "passed": True, "partitions": {completed!r}}}))
+'''
+    output = tmp_path / "evidence"
+    assert runner.run_checks(tmp_path, [gate(tmp_path, "offline-e2e", child, report="offline-e2e")], output) == int(not keep_all)
+    [offline] = json.loads((output / "results.json").read_text())["gates"]
+    assert offline["returncode"] == 0
+    assert offline["status"] == ("passed" if keep_all else "failed")
+    assert offline["counts"] == ({"passed": 2, "skipped": 0, "failed": 0, "flaky": 0, "errors": 0} if keep_all else None)
+    assert offline["partitions"] == completed
 
 
 @pytest.mark.parametrize("skip_all", [False, True])
@@ -748,16 +940,17 @@ def test_changed_inputs_make_otherwise_passing_evidence_unusable(tmp_path, monke
 
 
 @pytest.mark.parametrize("parent_exits", [False, True], ids=["live-parent", "exited-parent"])
-def test_cancellation_stops_descendants_and_does_not_start_remaining_gate(tmp_path, parent_exits):
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_cancellation_stops_descendants_and_does_not_start_remaining_gate(tmp_path, parent_exits, signum):
     root = Path(__file__).resolve().parents[1]
     output, ready, later = (tmp_path / name for name in ("evidence", "ready", "later"))
     retiring = tmp_path / "retiring"
     descendant = (
-        "import os, signal, time\n"
+        "import os, signal, tempfile, time\n"
         "from pathlib import Path\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         f"ready = Path({str(ready)!r})\n"
-        "ready.with_suffix('.tmp').write_text(str(os.getpid()))\n"
+        "ready.with_suffix('.tmp').write_text(f'{os.getpid()}\\n{tempfile.gettempdir()}')\n"
         "ready.with_suffix('.tmp').replace(ready)\n"
         "time.sleep(60)\n"
     )
@@ -766,7 +959,7 @@ def test_cancellation_stops_descendants_and_does_not_start_remaining_gate(tmp_pa
     child = (
         "import subprocess, sys, time\n"
         "from pathlib import Path\n"
-        f"subprocess.Popen([sys.executable, '-c', {descendant!r}])\n"
+        f"subprocess.Popen([sys.executable, '-c', {descendant!r}], start_new_session=True)\n"
         f"while not Path({str(ready)!r}).exists():\n"
         "    time.sleep(0.01)\n"
         + ("" if parent_exits else "time.sleep(60)\n")
@@ -775,6 +968,7 @@ def test_cancellation_stops_descendants_and_does_not_start_remaining_gate(tmp_pa
     program = f"""
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from scripts import check_runner as r
 
@@ -785,7 +979,7 @@ if {parent_exits!r}:
 
     def wait_for_cancellation(owner):
         # retire has deferred signal handling here. Hold its first reaping
-        # check until the real handler records the observer's SIGTERM.
+        # check until the real handler records the observer's signal.
         if not retiring.exists():
             retiring.touch()
             deadline = time.monotonic() + 10
@@ -794,6 +988,8 @@ if {parent_exits!r}:
         return fully_reaped(owner)
 
     r.GateChildren.fully_reaped = wait_for_cancellation
+
+r.GateChildren = partial(r.GateChildren, term_grace=0.25)
 
 root = Path({str(tmp_path)!r})
 gates = [
@@ -808,7 +1004,10 @@ sys.exit(r.run_checks(root, gates, Path({str(output)!r})))
         while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
-        child_pid = int(ready.read_text())
+        pid, directory = ready.read_text().splitlines()
+        child_pid = int(pid)
+        runtime = Path(directory)
+        assert runtime.is_dir()
         if parent_exits:
             while not retiring.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -816,10 +1015,11 @@ sys.exit(r.run_checks(root, gates, Path({str(output)!r})))
             status = Path(f"/proc/{child_pid}/status")
             expected_parent = f"\nPPid:\t{process.pid}\n"
             assert expected_parent in status.read_text(), "runner has not adopted the gate descendant"
-        process.send_signal(signal.SIGTERM)
+        process.send_signal(signum)
         process.communicate(timeout=10)
-        assert process.returncode == 128 + signal.SIGTERM
+        assert process.returncode == 128 + signum
         assert not Path(f"/proc/{child_pid}").exists(), "gate descendant was not reaped"
+        assert not runtime.exists(), f"gate runtime was not removed: {runtime}"
         report = json.loads((output / "results.json").read_text())
         assert report["state"] == "interrupted" and not report["success"]
         assert report["gates"][0]["status"] == "interrupted" and not later.exists()
@@ -829,7 +1029,7 @@ sys.exit(r.run_checks(root, gates, Path({str(output)!r})))
             process.communicate(timeout=10)
         if ready.exists():
             try:
-                os.kill(int(ready.read_text()), signal.SIGKILL)
+                os.kill(int(ready.read_text().splitlines()[0]), signal.SIGKILL)
             except ProcessLookupError:
                 pass
 
@@ -839,26 +1039,29 @@ sys.exit(r.run_checks(root, gates, Path({str(output)!r})))
 def test_parent_exit_retires_session_descendant_and_restores_subreaper(tmp_path, original, save_evidence):
     root = Path(__file__).resolve().parents[1]
     ready = tmp_path / "ready"
-    descendant = ("import os,time; from pathlib import Path; "
-                  f"Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(60)")
+    descendant = ("import os,tempfile,time; from pathlib import Path; "
+                  f"Path({str(ready)!r}).write_text(str(os.getpid())+'\\n'+tempfile.gettempdir()); time.sleep(60)")
     child = ("import subprocess,sys,time; from pathlib import Path; "
              f"subprocess.Popen([sys.executable,'-c',{descendant!r}],start_new_session=True)\n"
              f"while not Path({str(ready)!r}).exists(): time.sleep(.01)\n"
-             "sys.exit(7)")
+             f"sys.exit({7 if original else 0})")
     output = f"Path({str(tmp_path / 'evidence')!r})" if save_evidence else "None"
     program = (
         "import json,sys; from pathlib import Path; from scripts import check_runner as r; "
         f"r.subreaper({original}); r.capture_inputs=lambda *_: {{}}; "
         f"g=r.Gate('child','child',(sys.executable,'-c',{child!r}),Path({str(tmp_path)!r}),'test'); "
         f"code=r.run_checks(Path({str(tmp_path)!r}),[g],{output}); "
-        f"assert code==1; assert r.subreaper()=={original}; assert not r.children()"
+        f"assert code=={original}; assert r.subreaper()=={original}; assert not r.children()"
     )
     result = subprocess.run([sys.executable, "-c", program], cwd=root, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert not Path(f"/proc/{int(ready.read_text())}").exists()
+    pid, directory = ready.read_text().splitlines()
+    assert not Path(f"/proc/{pid}").exists()
+    assert not Path(directory).exists()
     if save_evidence:
         row = json.loads((tmp_path / "evidence/results.json").read_text())["gates"][0]
-        assert row["returncode"] == 7 and row["status"] == "failed"
+        assert row["returncode"] == (7 if original else 0)
+        assert row["status"] == ("failed" if original else "passed")
 
 
 @pytest.mark.parametrize("save_evidence", [False, True])
@@ -904,8 +1107,9 @@ def test_repeated_cancel_retires_generation_spawned_during_term(tmp_path):
              f"Path({str(ready)!r}).touch()\n"
              "time.sleep(60)")
     program = (
-        "import sys; from pathlib import Path; from scripts import check_runner as r; "
+        "import sys; from functools import partial; from pathlib import Path; from scripts import check_runner as r; "
         "r.capture_inputs=lambda *_: {}; "
+        "r.GateChildren=partial(r.GateChildren,term_grace=2); "
         f"g=[r.Gate('child','child',(sys.executable,'-c',{child!r}),Path({str(tmp_path)!r}),'test'),"
         f"r.Gate('later','later',(sys.executable,'-c',\"open({str(later)!r},'w').close()\"),Path({str(tmp_path)!r}),'test')]; "
         f"sys.exit(r.run_checks(Path({str(tmp_path)!r}),g,Path({str(output)!r})))"

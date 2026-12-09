@@ -562,11 +562,17 @@ def run(args, *, max_bytes: int | None = None) -> int:
         if not result["selected_login_unchanged"]:
             result["passed"] = False
             result["errors"].append("Selected login/configuration changed during acceptance")
-        (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        report = output / "result.json"
+        report.write_text(json.dumps(result, indent=2) + "\n")
         if proxy is not None:
             print(traffic_line("run", result["network"]["bytes_from_client"],
                                result["network"]["bytes_from_upstream"]), flush=True)
-        print(json.dumps(result, indent=2), flush=True)
+        outcome = "passed" if result["passed"] else "failed"
+        summary = ", ".join(
+            f"{name} {counts['passed']} passed/{counts['failed']} failed/{counts['skipped']} skipped"
+            for name, counts in result["suites"].items()
+        )
+        print(f"Codex live {outcome}{f' ({summary})' if summary else ''}. Evidence: {report}", flush=True)
     return 0 if result["passed"] else 1
 
 

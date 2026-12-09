@@ -21,8 +21,8 @@ def staged_tree(root: Path, index_copy: Path) -> str:
     ).decode().strip()
 
 
-def tree_entries(root: Path, tree: str) -> Iterator[tuple[str, bytes, bytes]]:
-    entries = subprocess.check_output(["git", "ls-tree", "-rz", tree], cwd=root).split(b"\0")
+def tree_entries(root: Path, tree: str, paths: tuple[str, ...] = ()) -> Iterator[tuple[str, bytes, bytes]]:
+    entries = subprocess.check_output(["git", "ls-tree", "-rz", tree, "--", *paths], cwd=root).split(b"\0")
     # Use Git blobs directly, independently of checkout and archive filters.
     with subprocess.Popen(["git", "cat-file", "--batch"], cwd=root, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as reader:
@@ -46,28 +46,3 @@ def tree_entries(root: Path, tree: str) -> Iterator[tuple[str, bytes, bytes]]:
             reader.stdout.close()
         if reader.wait() != 0:
             raise ValueError(f"Cannot read Git tree {tree}")
-
-
-def normalize_linux_root(path: str) -> str:
-    """Collapse repeated leading slashes without resolving path components."""
-    return "/" + path.lstrip("/") if path.startswith("//") else path
-
-
-def relocate_link(root: Path, destination: Path, link: str) -> str:
-    path = normalize_linux_root(link)
-    return f"{destination}/{path.removeprefix(f'{root}/')}" if path.startswith(f"{root}/") else link
-
-
-def copy_commit_tree(root: Path, destination: Path, tree: str, *, relocate_links: bool = False) -> None:
-    for name, mode, content in tree_entries(root, tree):
-        target = destination / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if mode == b"160000":
-            target.mkdir()
-        elif mode == b"120000":
-            link = os.fsdecode(content)
-            target.symlink_to(relocate_link(root, destination, link) if relocate_links else link)
-        else:
-            target.write_bytes(content)
-            if mode == b"100755":
-                target.chmod(target.stat().st_mode | 0o100)

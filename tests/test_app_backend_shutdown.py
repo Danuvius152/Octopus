@@ -77,6 +77,9 @@ async def test_successful_install_survives_cancelling_pending_output_reader(tmp_
         finally:
             reader_finished.set()
 
+    # The reader only exits on cancellation. Keep cancellation and joining
+    # observable without waiting for the production output drain budget.
+    monkeypatch.setattr(app_backends, "_TASK_DRAIN_SECONDS", 0.1)
     monkeypatch.setattr(supervisor, "_pump", delayed_reader)
     assert await supervisor.install("test-app", str(tmp_path))
     assert reader_started.is_set() and reader_finished.is_set()

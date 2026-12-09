@@ -1,22 +1,10 @@
 import type { Route } from "@playwright/test";
 import { browserTest, expect, type Page, type WebSocketRoute } from "./test";
-import { OFFLINE_VITE_HMR_PATH } from "./vite-hmr";
 
-export const mockChatTest = browserTest.extend<{ _mockTraffic: void }>({
-  _mockTraffic: [async ({ context, baseURL, _offlineNetwork }, use) => {
+export const mockChatTest = browserTest.extend<{ _mockScope: void }>({
+  _mockScope: [async ({ _offlineNetwork }, use) => {
     void _offlineNetwork;
-    if (process.env.OCTOPUS_E2E_MODE !== "offline" || !baseURL) throw new Error("Mock chat requires offline E2E");
-    const devServer = new URL(baseURL);
-    await context.route((url) => url.pathname === "/api" || url.pathname.startsWith("/api/"), async (route) => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      expect.soft(false, `Unexpected mock HTTP request: ${request.method()} ${path}`).toBe(true);
-      await route.abort("blockedbyclient");
-    });
-    await context.routeWebSocket((url) => url.origin !== socketOrigin(devServer) || url.pathname !== OFFLINE_VITE_HMR_PATH, async (socket) => {
-      expect.soft(false, `Unexpected mock WebSocket: ${new URL(socket.url()).pathname}`).toBe(true);
-      await socket.close({ code: 1008 });
-    });
+    if (process.env.OCTOPUS_E2E_SCOPE !== "mock") throw new Error("Mock chat requires the mock project");
     await use();
   }, { auto: true }],
 });
@@ -39,6 +27,10 @@ export function mockChatHttp(page: Page, matches: (url: URL) => boolean, handler
 export function mockChatGet(page: Page, path: string, handler: (route: Route) => Promise<void>) {
   return mockChatHttp(page, (url) => url.pathname + url.search === path, (route) =>
     route.request().method() === "GET" ? handler(route) : route.fallback());
+}
+
+export function mockSignedOut(page: Page) {
+  return mockChatGet(page, "/api/auth/state", (route) => route.fulfill({ json: { accounts_exist: true } }));
 }
 
 export function isEmptyChatCollection(path: string, sessionIds: readonly string[]): boolean {

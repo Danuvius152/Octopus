@@ -381,7 +381,7 @@ initial。定位、校正和揭示共用同一份几何判断。用实际尾行�
 
 呈现回归覆盖冷暖暂停首屏、小数尾部、缩放和字体、原生横向滚动条及交权后读位、超高静态
 Footer、揭示前转存为持久行、首次可见后立刻上翻，以及超时后浏览正文并跳到最新。
-[暖切换](../../web/e2e/chat-presentation.spec.ts)
+[暖切换](../../web/e2e/chat-presentation-mock.spec.ts)
 [输出跟随](../../web/e2e/chat-follow-output.spec.ts)
 [归档后继首屏](../../web/e2e/archive-feedback.spec.ts)
 

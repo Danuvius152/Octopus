@@ -2,11 +2,27 @@
 
 import os
 import re
+import shutil
 import socket
 import subprocess
 from pathlib import Path
 
 import httpx
+
+_CLI_NAMES = {"claude", "codex", "agy"}
+_HARNESS = Path(__file__).resolve().parents[1] / "server/harness"
+_AGY_LAUNCH_CHECK = str(_HARNESS / "_agy_mcp_config.py")
+_CODEX_TEXT_WORKER = str(_HARNESS / "codex_text.py")
+_CLI_VIOLATION = "Hermetic test attempted a real model CLI; replace its execution boundary or mark the test real"
+
+
+def _executable_path(command, cwd, env):
+    directory = Path(os.fsdecode(cwd)) if cwd is not None else Path.cwd()
+    if os.path.dirname(command):
+        return (directory / command).resolve()
+    search = os.pathsep.join(str(directory / path) for path in os.get_exec_path(env))
+    found = shutil.which(command, path=search)
+    return Path(found).resolve() if found else None
 
 
 class Guard(list):
@@ -21,6 +37,8 @@ class Guard(list):
 
 
 def install(monkeypatch):
+    from server.config import settings
+
     violations = Guard()
     spawn = subprocess.Popen.__init__
     connect = socket.socket.connect
@@ -33,13 +51,28 @@ def install(monkeypatch):
         raise AssertionError(message)
 
     def guarded_spawn(self, args, *positional, **kwargs):
-        command = os.fsdecode(args) if isinstance(args, (str, bytes)) else os.fsdecode(args[0])
+        argv = [os.fsdecode(args)] if isinstance(args, (str, bytes, os.PathLike)) else list(map(os.fsdecode, args))
+        command = argv[0]
         executable = os.fsdecode(kwargs.get("executable") or command)
         shell = kwargs.get("shell") or os.path.basename(executable) in {"sh", "bash", "zsh"}
-        script = " ".join(os.fsdecode(part) for part in args) if shell and not isinstance(args, (str, bytes)) else command
-        is_cli = os.path.basename(executable) in {"claude", "codex"} or (shell and re.search(r"(?:^|[/\s])(?:claude|codex)(?:[\s\x00]|$)", script))
-        if is_cli and Path(executable).resolve() not in violations.fake_executables:
-            forbidden("Hermetic test attempted a real model CLI; replace its execution boundary or mark the test real")
+        configured = {settings.codex_app_server_binary, os.path.expanduser(settings.antigravity_cli_binary)}
+        names = _CLI_NAMES | {name for name in configured if not os.path.dirname(name)}
+        agy_mount_launch = len(argv) > 3 and argv[2] == _AGY_LAUNCH_CHECK and "--" in argv[4:-1]
+        codex_text_launch = len(argv) > 6 and argv[2] == _CODEX_TEXT_WORKER and argv[5] == "--codex"
+        if agy_mount_launch:
+            # The native settings check invokes the mount helper with the selected CLI after --.
+            executable = argv[argv.index("--", 4) + 1]
+        elif codex_text_launch:
+            executable = argv[6]
+        is_cli = agy_mount_launch or codex_text_launch or os.path.basename(executable) in names
+        paths = {name for name in configured if os.path.dirname(name)}
+        if shell and any(re.search(r"(?:^|[/\s'\"])" + re.escape(name) + r"(?:[\s'\"\x00]|$)", " ".join(argv))
+                         for name in names | paths):
+            forbidden(_CLI_VIOLATION)
+        if is_cli or paths:
+            resolved = _executable_path(executable, kwargs.get("cwd"), kwargs.get("env"))
+            if (is_cli or any(resolved == Path(path).resolve() for path in paths)) and resolved not in violations.fake_executables:
+                forbidden(_CLI_VIOLATION)
         return spawn(self, args, *positional, **kwargs)
 
     def checked(method, self, address):

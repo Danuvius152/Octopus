@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import hashlib
 import json
@@ -25,6 +26,7 @@ from .check_runner import (
     exclusive_lock,
     stop_if_requested,
     sync_directory,
+    targeted_directory,
 )
 
 PLAYWRIGHT_OWNER = "targeted-playwright-owner.json"
@@ -121,8 +123,10 @@ def playwright_cache() -> Path:
 
 
 def playwright_runtime(cache: Path, directory: Path) -> Path:
-    name = hashlib.sha256(os.fsencode(directory)).hexdigest()[:32]
-    return cache / f"e2e-targeted-{name}"
+    digest = hashlib.sha256(os.fsencode(directory)).digest()[:8]
+    name = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    # Full Chromium appends its own socket name under TMPDIR.
+    return cache / f"e-{name}"
 
 
 def playwright_owner(cache: Path) -> Path | None:
@@ -161,20 +165,22 @@ def clean_playwright(directory: Path) -> None:
     except FileNotFoundError:
         return
     cache = playwright_cache()
-    expected = playwright_runtime(cache, directory)
-    if recorded != str(expected):
+    legacy_name = hashlib.sha256(os.fsencode(directory)).hexdigest()[:32]
+    legacy = cache / f"e2e-targeted-{legacy_name}"
+    if recorded not in (str(playwright_runtime(cache, directory)), str(legacy)):
         raise ValueError("Invalid targeted Playwright runtime reference")
+    runtime = Path(recorded)
 
     def pending() -> bool:
         # Both resources can only disappear once this run has proved exit.
-        return os.path.lexists(expected) or playwright_owner(cache) == directory
+        return os.path.lexists(runtime) or playwright_owner(cache) == directory
 
     if not pending():
         return
     try:
         with exclusive_lock(cache / PLAYWRIGHT_LOCK, blocking=False):
             try:
-                shutil.rmtree(expected)
+                shutil.rmtree(runtime)
             except FileNotFoundError:
                 pass
             if playwright_owner(cache) == directory:
@@ -204,7 +210,8 @@ def serve_playwright(cwd: Path, argv: list[str]) -> None:
         os.chdir(cwd)
         # Keep the lease in the actual foreground service through exec.
         os.set_inheritable(lease.fileno(), True)
-        os.execvp(argv[0], argv)
+        with admit_dispatch(targeted_directory()):
+            os.execvp(argv[0], argv)
 
 
 def main() -> int:

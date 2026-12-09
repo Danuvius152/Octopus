@@ -64,12 +64,14 @@ def namespace_examples():
 _EXAMPLES = namespace_examples()
 
 
+@pytest.mark.pure_rules
 @pytest.mark.parametrize("markup,real_comment", [(markup, real) for _, markup, real in _EXAMPLES], ids=[name for name, _, _ in _EXAMPLES])
 def test_comment_projection_respects_foreign_namespaces_and_html_integration_points(markup, real_comment):
     parsed = format.parse("# Body\n\n" + markup.replace("@comment@", _COMMENT) + "\n")
     assert portable_metadata.from_document(parsed) == ({"title": "Portable title"} if real_comment else {})
 
 
+@pytest.mark.pure_rules
 @pytest.mark.parametrize("markup,real_comment", [
     ("<svg>\n\n<title/>@comment@</title>\n\n</svg>", True),
     ("<svg>\n\n*text* <title/>@comment@</title>\n\n</svg>", False),

@@ -16,6 +16,8 @@ from server.jsonl_parser import (
 )
 from server.models import MessageContent, MessageRole
 
+pytestmark = pytest.mark.pure_rules
+
 
 def _make_line(type_: str, role: str, content, session_id: str = "sess-1", **extra):
     data = {

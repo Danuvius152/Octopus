@@ -1,5 +1,8 @@
-import { expect, browserTest as test } from "./test";
+import { expect } from "./test";
+import { mockChatTest as test, mockSignedOut } from "./mock-chat";
 import { capturePaint } from "./paint-capture";
+
+test.beforeEach(async ({ page }) => { await mockSignedOut(page); });
 
 test("a failed warm-up releases capture and preserves the original failure", async ({ page }, info) => {
   const failure = new Error("Warm-up failed");

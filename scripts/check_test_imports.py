@@ -47,8 +47,9 @@ def imports(root: Path, paths: Iterable[Path] | None = None) -> dict[str, int]:
     return found
 
 
-def check(root: Path = ROOT, baseline: Path = BASELINE, *, prune: bool = False) -> list[str]:
-    current = imports(root)
+def check(root: Path = ROOT, baseline: Path = BASELINE, *, prune: bool = False,
+          paths: Iterable[Path] | None = None) -> list[str]:
+    current = imports(root, paths)
     allowed = set(json.loads(baseline.read_text()))
     if prune:
         # This command can only shrink exceptions, never bless a new import.

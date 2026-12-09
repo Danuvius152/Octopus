@@ -1,7 +1,8 @@
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { collectExecutionPlan, executionPlan, playwrightArgs } from "../e2e/execution-plan";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -32,6 +33,7 @@ const path = require("node:path");
 const args = process.argv.slice(2);
 if (args.includes("--list")) {
   fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify({ errors: [], suites: [{ specs: [
+    { file: "local-fonts.spec.ts", tests: [{ projectName: "mock" }] },
     { file: "app.spec.ts", tests: [{ projectName: "chromium" }] },
     { file: "connectors.spec.ts", tests: [{ projectName: "installation" }] },
     { file: "accounts.spec.ts", tests: [{ projectName: "installation" }] }
@@ -40,8 +42,12 @@ if (args.includes("--list")) {
   const failed = args.includes("--project=chromium");
   const startupFailure = failed && !${cleanupError};
   const scope = process.env.OCTOPUS_E2E_SCOPE;
-  const audit = path.join(process.env.OCTOPUS_E2E_AUDIT_DIR, scope + ".jsonl");
-  fs.writeFileSync(audit, '{"kind":"guard_installed"}\\n{"kind":"offline_ready"}\\n');
+  if (scope === "mock") {
+    if (process.env.OCTOPUS_E2E_AUDIT_DIR) throw new Error("The mock project must not have a backend audit");
+  } else {
+    const audit = path.join(process.env.OCTOPUS_E2E_AUDIT_DIR, scope + ".jsonl");
+    fs.writeFileSync(audit, '{"kind":"guard_installed"}\\n{"kind":"offline_ready"}\\n');
+  }
   fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify({
     config: { workers: 2, metadata: startupFailure ? {} : { actualWorkers: 1 } },
     errors: startupFailure ? [{ message: "Service startup failed" }] : [], stats: {
@@ -58,13 +64,12 @@ import { mock } from "bun:test";
 import * as fs from "node:fs";
 import path from "node:path";
 const remove = fs.rmSync;
-let failed = false;
+let retired = 0;
 mock.module("node:fs", () => ({
   ...fs,
   rmSync(directory, options) {
     remove(directory, options);
-    if (!failed && path.basename(directory).startsWith("e2e-runtime-")) {
-      failed = true;
+    if (path.basename(directory).startsWith("e2e-runtime-") && ++retired === 2) {
       throw new Error("Injected cleanup failure");
     }
   },
@@ -79,8 +84,10 @@ mock.module("node:fs", () => ({
     expect(child.status, child.stderr || child.stdout).toBe(1);
     const result = JSON.parse(readFileSync(path.join(destination, "result.json"), "utf8"));
     expect(result.passed).toBe(false);
+    expect(result.state).toBe("complete");
     expect(result.partitions.map(({ project, scope, status, returncode, workers }: Record<string, unknown>) =>
       [project, scope, status, returncode, workers])).toEqual([
+      ["mock", "mock", "passed", 0, 1],
       ["chromium", "main", "failed", cleanupError ? 7 : 0, cleanupError ? 1 : null],
       ["installation", "main", "passed", 0, 1],
       ["installation", "accounts", "passed", 0, 1],
@@ -91,8 +98,10 @@ mock.module("node:fs", () => ({
         passed: native.stats.expected, failed: native.stats.unexpected, flaky: native.stats.flaky,
         skipped: native.stats.skipped, errors: native.errors.length,
       });
-      expect((phase.argv as string[]).filter((arg) => arg.startsWith("--trace="))).toEqual(trace);
-      expect(phase.argv).toContain("--forbid-only");
+      const command: string[] = JSON.parse(readFileSync(path.join(path.dirname(phase.report), "argv.json"), "utf8"));
+      expect(command.filter((arg) => arg.startsWith("--trace="))).toEqual(trace);
+      expect(command).toContain("--forbid-only");
+      expect(phase).not.toHaveProperty("argv");
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 10_000);
@@ -122,6 +131,94 @@ test("case omitted by focus", () => { throw new Error("This case must not be sil
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 10_000);
 
+it("retains completed partition evidence when the runner is stopped during the next partition", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "octopus-e2e-stop-"));
+  const destination = path.join(root, "evidence");
+  const active = path.join(root, "installation-started");
+  symlinkSync(path.resolve("node_modules"), path.join(root, "node_modules"));
+  writeFileSync(path.join(root, "playwright.config.cjs"), `module.exports = { projects: [
+    { name: "chromium", testMatch: "**/app.spec.cjs" },
+    { name: "installation", testMatch: "**/connectors.spec.cjs" },
+  ] };`);
+  const audit = `
+const { test } = require("@playwright/test");
+const { writeFileSync } = require("node:fs");
+const path = require("node:path");
+function recordAudit() {
+  writeFileSync(path.join(process.env.OCTOPUS_E2E_AUDIT_DIR, "main.jsonl"),
+    '{"kind":"guard_installed"}\\n{"kind":"offline_ready"}\\n');
+}`;
+  writeFileSync(path.join(root, "app.spec.cjs"), audit + 'test("first", () => recordAudit());');
+  writeFileSync(path.join(root, "connectors.spec.cjs"), audit + `
+test("second", async () => {
+  recordAudit();
+  writeFileSync(process.env.ACTIVE_PHASE, "");
+  await new Promise(resolve => setTimeout(resolve, 5000));
+});`);
+  const child = spawn("bun", [path.resolve("e2e/run.ts"), "offline"], {
+    cwd: root, env: { ...process.env, OCTOPUS_E2E_EVIDENCE_DIR: destination, ACTIVE_PHASE: active }, stdio: "ignore",
+  });
+  const closed = once(child, "close");
+  try {
+    await vi.waitFor(() => expect(existsSync(active)).toBe(true), { timeout: 8000 });
+    child.kill("SIGTERM");
+    expect(await closed).toEqual([143, null]);
+    const result = JSON.parse(readFileSync(path.join(destination, "result.json"), "utf8"));
+    expect(result).toMatchObject({ state: "interrupted", passed: false, partitions: [
+      { project: "chromium", status: "passed", counts: { passed: 1 } },
+      { project: "installation", status: "interrupted" },
+    ] });
+  } finally {
+    child.kill();
+    await closed;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it("settles a partition that exits normally while the runner is stopping", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "octopus-e2e-stop-at-exit-"));
+  const destination = path.join(root, "evidence");
+  try {
+    const bin = path.join(root, "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, "playwright"), `#!/usr/bin/env node
+const { writeFileSync } = require("node:fs");
+const path = require("node:path");
+const report = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE;
+if (process.argv.includes("--list")) {
+  writeFileSync(report, JSON.stringify({ errors: [], suites: [{ specs: [
+    { file: "app.spec.ts", tests: [{ projectName: "chromium" }] },
+    { file: "connectors.spec.ts", tests: [{ projectName: "installation" }] },
+  ] }] }));
+} else if (process.argv.includes("--project=chromium")) {
+  const audit = path.join(process.env.OCTOPUS_E2E_AUDIT_DIR, "main.jsonl");
+  writeFileSync(audit, '{"kind":"guard_installed"}\\n{"kind":"offline_ready"}\\n');
+  writeFileSync(report, JSON.stringify({
+    config: { metadata: { actualWorkers: 1 } }, errors: [],
+    stats: { expected: 1, unexpected: 0, flaky: 0, skipped: 0 },
+  }));
+  process.on("SIGINT", () => process.exit(0));
+  process.kill(process.ppid, "SIGTERM");
+  setTimeout(() => process.exit(0), 250);
+} else {
+  throw new Error("A stop must prevent starting another partition");
+}
+`, { mode: 0o700 });
+    const child = spawnSync("bun", [path.resolve("e2e/run.ts"), "offline"], {
+      cwd: root, env: { ...process.env, OCTOPUS_E2E_EVIDENCE_DIR: destination }, encoding: "utf8", timeout: 6000,
+    });
+    expect(child.status, child.stderr || child.stdout).toBe(143);
+    expect(child.stdout).toContain("Offline execution audit:");
+    const result = JSON.parse(readFileSync(path.join(destination, "result.json"), "utf8"));
+    expect(result).toMatchObject({ state: "interrupted", passed: false, partitions: [
+      { project: "chromium", status: "passed", returncode: 0, counts: { passed: 1 } },
+      { project: "installation", status: "not-run", counts: null },
+    ] });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 let root: string;
 let environment: NodeJS.ProcessEnv;
 let config: string;
@@ -139,25 +236,28 @@ beforeAll(() => {
   }
   return () => rmSync(root, { recursive: true, force: true });
 });
-for (const [label, selection, expected] of [
-["installation only", [...files, "--project=installation"], ["installation"]],
-["chromium only", [...files, "--project", "chromium"], ["chromium"]],
-["default", files, ["chromium", "installation"]],
-["variadic", [...files, "--project", "chromium", "installation"], ["chromium", "installation"]],
-["repeated options", [...files, "--project=chromium", "--project=installation"], ["chromium", "installation"]],
-["wildcard", [...files, "--project=*"], ["chromium", "installation"]],
-["partial wildcard", [...files, "--project=INSTALL*"], ["installation"]],
-["inline before files", ["--project=installation", ...files], ["installation"]],
-] as const) it(`intersects ${label} with each real configuration partition`, () => {
-  expect(collectExecutionPlan([config, ...selection], environment)).toEqual(expected.map(project => ({
-    project, scope: "main", args: [config, ...files, ...(project === "installation" ? ["--workers=1"] : [])],
-  })));
-}, 15_000);
+it.each([
+  ["no project flag", [...files], files],
+  ["inline flag before files", ["--project=installation", ...files], files],
+  ["variadic flag after files", [...files, "--project", "chromium", "installation"], files],
+  ["repeated flags", [...files, "--project=chromium", "--project=installation"], files],
+  ["wildcard", [...files, "--project=*"], files],
+  ["positional-only separator", ["--project=chromium", "--", "--project=installation"], ["--", "--project=installation"]],
+] as const)("forwards shared flags after Playwright resolves %s", (_label, args, remaining) => {
+  const selected = [{ project: "chromium", file: "app.spec.ts" }, { project: "installation", file: "connectors.spec.ts" }];
+  expect(executionPlan([...args], selected)).toEqual([
+    { project: "chromium", scope: "main", args: remaining },
+    { project: "installation", scope: "main", args: playwrightArgs([...remaining], ["--workers=1"]) },
+  ]);
+});
 
-it("preserves native unknown-project, unmatched-pattern and empty file selection failures", () => {
-  for (const args of [["--project=unknown"], ["--project=chromium", "--project=unknown"], ["--project=unknown*"], ["no-such-file.spec.ts"]]) {
-    expect(() => collectExecutionPlan([config, ...args], environment)).toThrow(/Project|No tests found/);
-  }
+it("uses native project, file and empty selection boundaries", () => {
+  expect(collectExecutionPlan([config, "--project=INSTALL*", ...files], environment)).toEqual({
+    configFile: config.slice("--config=".length),
+    partitions: [{ project: "installation", scope: "main", args: [config, ...files, "--workers=1"] }],
+  });
+  expect(() => collectExecutionPlan([config, "--project=chromium", "--project=unknown"], environment)).toThrow(/Project/);
+  expect(() => collectExecutionPlan([config, "no-such-file.spec.ts"], environment)).toThrow(/No tests found/);
 }, 15_000);
 
 it("reuses ordinary and exclusive services across repeats; only first-account stories restart", () => {
@@ -180,10 +280,11 @@ it("prepares account services only when the actual file/grep selection includes 
     const env = { ...process.env, OCTOPUS_E2E_MODE: "offline", OCTOPUS_E2E_AUDIT_DIR: root, TMPDIR: root };
     const reportFile = path.join(root, "execution.json");
     writeFileSync(reportFile, "execution report must survive internal collection");
-    const plan = collectExecutionPlan(["app.spec.ts", "accounts.spec.ts", "connectors.spec.ts"],
+    const { partitions: plan } = collectExecutionPlan(["local-fonts.spec.ts", "app.spec.ts", "accounts.spec.ts", "connectors.spec.ts"],
       { ...env, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile });
     expect(readFileSync(reportFile, "utf8")).toBe("execution report must survive internal collection");
     expect(plan.map(({ project, scope }) => [project, scope])).toEqual([
+      ["mock", "mock"],
       ["chromium", "main"], ["installation", "main"], ["installation", "accounts"],
     ]);
     for (const partition of plan) {
@@ -198,6 +299,6 @@ it("prepares account services only when the actual file/grep selection includes 
       expect(collected.every(({ file }) => /accounts\.spec\.ts$/.test(file) === (partition.scope === "accounts"))).toBe(true);
     }
     expect(collectExecutionPlan(["app.spec.ts", "accounts.spec.ts", "--grep=rejects empty credentials"], env)
-      .map(({ scope }) => scope)).toEqual(["main"]);
+      .partitions.map(({ scope }) => scope)).toEqual(["main"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 20_000);

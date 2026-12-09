@@ -1,6 +1,7 @@
 """Run the real targeted entry points under the candidate's retirement owner."""
 
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -35,7 +36,8 @@ def check_fixture(tmp_path):
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy2(SOURCE / "scripts/check.sh", scripts)
-    for module in ("backend_pytest.py", "backend_inputs.py", "backend_reuse.py", "check_runner.py", "python_environment.py"):
+    for module in ("backend_pytest.py", "backend_inputs.py", "backend_ledger.py", "check_runner.py", "check_temp.py",
+                   "check_test_imports.py", "python_environment.py"):
         shutil.copy2(SOURCE / "scripts" / module, scripts)
     venv_bin = root / ".venv/bin"
     venv_bin.mkdir(parents=True)
@@ -112,6 +114,66 @@ def test_toolchain_initialization_keeps_retirement_pending_until_orphan_is_reape
 def install_command(path, body):
     path.write_text(f"#!{sys.executable}\n{body}")
     path.chmod(0o700)
+
+
+@pytest.mark.parametrize("outcome", ["pass", "fail", signal.SIGINT, signal.SIGTERM, "unconfirmed"])
+def test_real_check_owns_runtime_until_child_retirement(tmp_path, check_fixture, outcome):
+    root, scripts, env = check_fixture
+    (scripts / "toolchain-env.sh").touch()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty",
+                    "-qm", "fixture"], cwd=root, check=True)
+    ready = tmp_path / "ready"
+    descendant = (
+        "import os,tempfile,time; from pathlib import Path; "
+        f"p=Path({str(ready)!r}); q=p.with_suffix('.tmp'); "
+        "q.write_text(str(os.getpid())+'\\n'+tempfile.gettempdir()); q.replace(p); time.sleep(60)"
+    )
+    install_command(root / ".venv/bin/ruff", f"""
+import subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, "-c", {descendant!r}], start_new_session=True)
+while not Path({str(ready)!r}).exists():
+    time.sleep(.01)
+{"time.sleep(60)" if isinstance(outcome, signal.Signals) else ""}
+raise SystemExit({7 if outcome == "fail" else 0})
+""")
+    if outcome == "unconfirmed":
+        entry = scripts / "check_runner.py"
+        body, main_call = entry.read_text().rsplit('if __name__ == "__main__":', 1)
+        entry.write_text(body + """
+_retire = GateChildren.retire
+def refuse_confirmation(owner):
+    _retire(owner)
+    owner.retirement_confirmed = False
+    raise OSError("injected unconfirmed gate retirement")
+GateChildren.retire = refuse_confirmation
+if __name__ == "__main__":""" + main_call)
+    output = tmp_path / "evidence"
+    env["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+    with subprocess.Popen(["./scripts/check.sh", "--gate", "ruff", "--output", str(output)],
+                          cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        pid = None
+        try:
+            eventually(lambda: ready.exists() or process.poll() is not None)
+            assert ready.exists(), process.communicate(timeout=10)[0]
+            pid, directory = ready.read_text().splitlines()
+            if isinstance(outcome, signal.Signals):
+                process.send_signal(outcome)
+            diagnostic = process.communicate(timeout=15)[0].decode()
+            expected = 128 + outcome if isinstance(outcome, signal.Signals) else int(outcome != "pass")
+            assert process.returncode == expected, diagnostic
+            assert not proc_exists(pid)
+            assert Path(directory).exists() == (outcome == "unconfirmed")
+            report = json.loads((output / "results.json").read_text())
+            assert report["success"] == (outcome == "pass")
+            if outcome == "unconfirmed":
+                assert "injected unconfirmed gate retirement" in diagnostic and directory in diagnostic
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+            if pid is not None and proc_exists(pid):
+                os.kill(int(pid), signal.SIGKILL)
 
 
 @pytest.mark.parametrize("phase", ["inputs-before", "gate", "dispatch", "inputs-after", "complete"])
@@ -589,6 +651,19 @@ def test_status_keeps_exit_proof_readable_when_cleanup_cannot_validate_reference
     status = subprocess.run([*CLI, "status", str(state)], cwd=root, env=env, capture_output=True, check=True)
     assert json.loads(status.stdout)["returncode"] == 0
     assert root.is_dir() and reference.is_file()
+
+
+def test_cleanup_retires_an_existing_long_playwright_runtime(tmp_path, isolated_playwright):
+    root, env, _, cache = isolated_playwright
+    state = tmp_path / "run"
+    subprocess.run([*CLI, "run", str(state), "--", sys.executable, "-c", "pass"], cwd=root, env=env, check=True)
+    legacy = cache / f"e2e-targeted-{hashlib.sha256(os.fsencode(state)).hexdigest()[:32]}"
+    legacy.mkdir(parents=True)
+    (state / "playwright-runtime.json").write_text(json.dumps(str(legacy)))
+    owner = cache / "targeted-playwright-owner.json"
+    owner.write_text(json.dumps(str(state)))
+    subprocess.run([*CLI, "cleanup", str(state)], cwd=root, env=env, check=True)
+    assert not legacy.exists() and not owner.exists()
 
 
 def test_stop_before_control_directory_is_ready_can_be_retried(tmp_path, check_fixture):

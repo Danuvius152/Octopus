@@ -169,7 +169,7 @@ A→B→A。同样，行 render 数、Markdown 解析次数和实际绘制时间
 | 旧内容不能提前露出，旧帧不能夺回位置。 | [定位回归](../../web/src/components/ChatView.positioning.test.tsx)控制同 key、同高度的新旧提交和 A→B→A。[呈现回归](../../web/src/components/ChatView.presentation.test.tsx)检查超时出口、接触、焦点与恢复许可。 |
 | 展开、收起、内层滚动或触摸后仍能读原处，主动回底后能继续跟随。 | [跟随浏览器回归](../../web/e2e/chat-follow-output.spec.ts)检查实际滚动轨迹，并核对子任务与根正文从实时转为已保存后的可见位置。 |
 | 同一工作补保存字段后仍展开，旧详情退出，不同工作互不继承。 | [卡片连续性回归](../../web/src/components/MessageBubble.continuity.test.tsx)检查实际 DOM 与展开状态。 |
-| 会话首次露出时看得到末段，前插后仍看得见原行。 | [暖切换](../../web/e2e/chat-presentation.spec.ts)、[窗口替换](../../web/e2e/chat-window-positioning.spec.ts)及[历史分页](../../web/e2e/history-pagination.spec.ts)检查首屏、超高 Footer、晚到资源与实际偏移。 |
+| 会话首次露出时看得到末段，前插后仍看得见原行。 | [暖切换](../../web/e2e/chat-presentation-mock.spec.ts)、[窗口替换](../../web/e2e/chat-window-positioning.spec.ts)及[历史分页](../../web/e2e/history-pagination.spec.ts)检查首屏、超高 Footer、晚到资源与实际偏移。 |
 | 继续编辑或产生根流增量时，没有变化的正文保持原样。 | [Markdown 回归](../../web/src/components/MessageBubble.rendering.test.tsx)核解析次数，[行渲染回归](../../web/src/components/ChatView.rendering.test.tsx)要求 12 条已挂载历史行在非空草稿编辑和后续根文本增量下额外渲染为零，持久新消息仍出现。 |
 | 归档效果仍生效，后来选择的页面保留。 | [归档浏览器回归](../../web/e2e/archive-feedback.spec.ts)覆盖同次打开、切到 Monitor 和离开再回原会话，并核对归档写入次数。 |
 

@@ -9,8 +9,13 @@ if (mode !== "offline" && mode !== "real") {
   throw new Error("Run E2E through bun run test:e2e:fast or test:e2e:llm (explicit execution mode required)");
 }
 const offline = mode === "offline";
+const scope = process.env.OCTOPUS_E2E_SCOPE;
+if (scope && scope !== "main" && scope !== "accounts" && scope !== "mock") throw new Error("Unknown E2E state scope");
+const mock = scope === "mock";
+if (mock && !offline) throw new Error("The mock project requires offline E2E");
 const auditDir = process.env.OCTOPUS_E2E_AUDIT_DIR;
-if (offline && !auditDir) throw new Error("Offline E2E requires a fresh runner audit directory");
+if (offline && !mock && !auditDir) throw new Error("Offline E2E requires a fresh runner audit directory");
+const sharedVite = offline && scope === "main" && process.env.OCTOPUS_E2E_SHARED_VITE === "1";
 const backendApp = offline ? "tests.e2e_backend:app" : "server.main:app";
 const backendLoop = offline ? " --loop asyncio" : "";
 const leasedService = "cd .. && .venv/bin/python -m scripts.targeted_check serve-playwright";
@@ -47,8 +52,6 @@ export const E2E_STATE_DIR = path.join(os.tmpdir(), "octopus-e2e-state");
 // First-account stories alone need an empty installation. The runner selects
 // this service pair only for an actually collected accounts story, one fresh
 // pair per story repetition. Other phases start only the main service pair.
-const scope = process.env.OCTOPUS_E2E_SCOPE;
-if (scope && scope !== "main" && scope !== "accounts") throw new Error("Unknown E2E state scope");
 export const E2E_ACCOUNTS_PORT = 8766;
 export const E2E_ACCOUNTS_WEB_PORT = 5175;
 export const E2E_ACCOUNTS_STATE_DIR = path.join(
@@ -69,14 +72,23 @@ if (scope === "accounts") mkdirSync(E2E_ACCOUNTS_STATE_DIR, { recursive: true })
 const accountSpecs = ["**/accounts*.spec.ts"];
 const installationSpecs = ["connectors", "accounts*", "agents", "pins", "agent-form-lifetime", "agent-collaboration", "resource-isolation", "wiki-job-cards"]
   .map((name) => `**/${name}.spec.ts`);
+const mockSpecs = [
+  "chat-follow-output", "chat-presentation-mock", "chat-window-positioning", "context-meter",
+  "delegation-card-width", "foreground-escape", "history-pagination", "local-fonts",
+  "message-details", "message-spacing", "native-items", "native-output", "paint-capture",
+  "paused-dispatch-mock", "pdf-preview-mock", "question-interaction", "queued-compaction",
+  "recoverable-input", "session-read-sharing", "vite-filesystem",
+].map((name) => `**/${name}.spec.ts`);
 
 export default defineConfig({
   testDir: "./e2e",
   // Select the bucket together with its execution mode. Real mode retains the
   // product entrypoint; neither mode can reuse the other's existing servers.
   ...(offline ? { grepInvert: /@llm/ } : { grep: /@llm/ }),
-  globalSetup: "./e2e/global-setup.ts",
-  globalTeardown: "./e2e/global-teardown.ts",
+  ...(!mock && {
+    globalSetup: "./e2e/global-setup.ts",
+    globalTeardown: "./e2e/global-teardown.ts",
+  }),
   timeout: 30_000,
   retries: 0,
   // Every spec drives ONE shared backend (a single uvicorn with an in-memory
@@ -104,9 +116,14 @@ export default defineConfig({
     ...(offline ? { trace: "off", screenshot: "only-on-failure" } : {}),
   },
   projects: [
-    {
+    ...(offline && (!scope || mock) ? [{
+      name: "mock",
+      testMatch: mockSpecs,
+      use: { browserName: "chromium" as const },
+    }] : []),
+    ...(!mock ? [{
       name: "chromium",
-      testIgnore: installationSpecs,
+      testIgnore: [...installationSpecs, ...mockSpecs],
       use: { browserName: "chromium" as const },
     },
     {
@@ -115,9 +132,14 @@ export default defineConfig({
       ...(scope === "main" ? { testIgnore: accountSpecs } : {}),
       workers: 1,
       use: { browserName: "chromium" as const },
-    },
+    }] : []),
   ].filter((project) => !process.env.OCTOPUS_E2E_UI_PROJECT || project.name === process.env.OCTOPUS_E2E_UI_PROJECT),
-  webServer: [ ...(scope === "accounts" ? [] : [
+  webServer: mock ? [{
+    command: `${leasedService} web -- bun dev --port 5174`,
+    port: 5174,
+    reuseExistingServer: false,
+    timeout: 10_000,
+  }] : [ ...(scope === "accounts" ? [] : [
     {
       command:
         `${leasedService} . -- .venv/bin/uvicorn ${backendApp}${backendLoop} --host 127.0.0.1 --port 8765`,
@@ -163,7 +185,7 @@ export default defineConfig({
         OCTOPUS_RESEARCH_DIR: path.join(E2E_STATE_DIR, "research"),
       },
     },
-    {
+    ...(!sharedVite ? [{
       command: `${leasedService} web -- bun dev --port 5174`,
       port: 5174,
       reuseExistingServer: false,
@@ -172,7 +194,7 @@ export default defineConfig({
         ...process.env,
         OCTOPUS_API_PORT: "8765",
       },
-    },
+    }] : []),
   ]), ...(scope !== "accounts" ? [] : [
     {
       command:

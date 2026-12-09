@@ -16,8 +16,6 @@ from statistics import median
 
 import pytest
 
-from server.wiki import format, storage
-
 NOISE_RULE = {
     'pairing': 'Adjacent uninstrumented baseline pairs: seven warm, three cold; no candidate data chooses tolerance.',
     'relative_floor': .20, 'absolute_floor_ms': .5, 'noise_multiplier': 3,
@@ -40,6 +38,8 @@ def source_fingerprint():
 
 @pytest.fixture(scope="session")
 def cost_report(pytestconfig, tmp_path_factory):
+    from server.wiki import storage
+
     assert not pytestconfig.getoption('numprocesses', default=0), 'Cost measurements require one serial executor'
     measured_root = Path(storage.__file__).resolve().parents[2]
     assert measured_root == Path(__file__).resolve().parents[1], "Tests and measured server must use the same snapshot"
@@ -76,6 +76,8 @@ def cost_report(pytestconfig, tmp_path_factory):
 
 @contextmanager
 def work_counts(roots, *, memory=False):
+    from server.wiki import format, storage
+
     counts = Counter(connections=0, sql_statements=0, vm_steps=0, file_reads=0,
                      file_bytes=0, file_stats=0, inventories=0, markdown_parses=0, parsed_characters=0,
                      sqlite_rows=0, sqlite_text_bytes=0, sqlite_blob_bytes=0)

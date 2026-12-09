@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import inspect
 import json
 import os
 import sys
@@ -87,16 +85,16 @@ class PhaseTiming:
 
 
 class DiagnosticPlugin:
-    def __init__(self, path: Path, observe_selection: bool, timing: PhaseTiming) -> None:
+    def __init__(self, path: Path, timing: PhaseTiming, *, native_backend: bool) -> None:
         self.path = path
-        self.observe_selection = observe_selection
         self.timing = timing
+        self.native_backend = native_backend
         self.execution: ExecutionEvidence | None = None
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_cmdline_main(self, config: pytest.Config) -> Generator[None, int, int]:
         evidence = self.execution = ExecutionEvidence(
-            self.path, config, config.option, observe_selection=self.observe_selection,
+            self.path, config, config.option, native_backend=self.native_backend,
         )
         config.pluginmanager.register(evidence)
         if evidence.plugins is not None:
@@ -130,33 +128,16 @@ class DiagnosticPlugin:
                 evidence.record_exception(error, phase="collection")
             raise
 
-    @pytest.hookimpl(wrapper=True, optionalhook=True)
-    def pytest_xdist_getremotemodule(self) -> Generator[None, Any, Any]:
-        module = yield
-        if not self.observe_selection:
-            return module
-        from xdist import remote
-
-        # Extend the pinned xdist entry at its call site, after all worker
-        # main hooks and cleanup have returned. Keep xdist's native bootstrap.
-        call = "    config.hook.pytest_cmdline_main(config=config)\n"
-        before, boundary, after = inspect.getsource(remote).rpartition(call)
-        if module is not remote or not boundary or after.strip():
-            raise ValueError("Cannot confirm cleanup with this pytest-xdist worker entry")
-        return before + (
-            "    from octopus_pytest_worker import run_worker_main\n"
-            "    run_worker_main(config, workerinput['workerid'], interactor)\n"
-        )
-
-
-def run_diagnostic_pytest(path: Path, args: list[str], *, observe_selection: bool = False) -> int:
+def run_diagnostic_pytest(
+    path: Path, args: list[str], *, native_backend: bool = False,
+) -> int:
     # Early plugin imports can fail before a plugin loaded through -p can observe them.
     timing = PhaseTiming(path)
-    plugin = DiagnosticPlugin(path, observe_selection, timing)
+    plugin = DiagnosticPlugin(path, timing, native_backend=native_backend)
     status = None
     try:
         status = pytest.main(args, plugins=[plugin])
-        if observe_selection and plugin.execution is not None:
+        if native_backend and plugin.execution is not None:
             plugin.execution.finish_execution()
         return status
     finally:
@@ -214,13 +195,13 @@ def failure_details(report: pytest.TestReport | pytest.CollectReport) -> dict[st
 
 
 class ExecutionEvidence:
-    def __init__(self, path: Path, config: pytest.Config, options: Namespace, *, observe_selection: bool = False) -> None:
+    def __init__(self, path: Path, config: pytest.Config, options: Namespace, *, native_backend: bool = False) -> None:
         self.path = path
         self.config = config
         self.options = options
-        self.observe_selection = observe_selection
+        self.native_backend = native_backend
         self.session_finish = SessionFinish()
-        self.plugins = PluginInputs(config) if observe_selection else None
+        self.plugins = PluginInputs(config) if native_backend else None
         self.worker_processes: dict[str, Popen[bytes] | None] = {}
         # Pytest reports explicit exits through one interrupt hook without a phase.
         self.exit_phase = "startup"
@@ -235,10 +216,10 @@ class ExecutionEvidence:
             "failures": [],
             "exit_code": None,
         }
-        if self.observe_selection:
+        if self.native_backend:
             self.data.update(
-                collections={}, collected_items=[], collection_skips=[], workers={}, phases={}, pytest_main_completed=False,
-                session_finish_completed=False,
+                collections={}, collection_skips=[], workers={}, phases={}, pytest_main_completed=False,
+                session_finish_completed=False, collection_workers=[], raw_teardown_failures={},
             )
 
     def observe_selection_hook(self, name: str, args: Mapping[str, object]) -> None:
@@ -246,14 +227,11 @@ class ExecutionEvidence:
             session = cast("pytest.Session", args["session"])
             ids = [item.nodeid for item in session.items]
             self.data["collections"]["serial"] = ids
-            if self.options.collectonly:
-                self.data["collected_items"] = [
-                    {"file": item.path.relative_to(self.config.rootpath).as_posix(), "nodeid": item.nodeid}
-                    for item in session.items
-                ]
         elif name == "pytest_xdist_node_collection_finished":
             node = cast("WorkerController", args["node"])
-            self.data["collections"][node.gateway.id] = args["ids"]
+            self.data["collection_workers"].append(node.gateway.id)
+            if not self.data["collections"]:
+                self.data["collections"][node.gateway.id] = args["ids"]
         elif name == "pytest_configure_node":
             node = cast("WorkerController", args["node"])
             # Local xdist uses execnet's Popen2IOMaster. The protocol status
@@ -266,7 +244,7 @@ class ExecutionEvidence:
             output = getattr(node, "workeroutput", {})
             self.data["workers"][node.gateway.id] = {
                 "exit_code": output.get("exitstatus"),
-                "loop_completed": output.get("octopus_runtest_loop_completed", False),
+                "stopped": bool(output.get("shouldstop") or output.get("shouldfail")),
             }
         elif name == "pytest_collectreport":
             collection_report = cast("pytest.CollectReport", args["report"])
@@ -285,25 +263,17 @@ class ExecutionEvidence:
                     "duration_seconds": report.duration,
                     "teardown_error": getattr(report, "octopus_teardown_error", None),
                 })
+                if self.native_backend and (error := getattr(report, "octopus_teardown_exception", None)):
+                    self.data["raw_teardown_failures"][report.nodeid] = error
 
     def finish_execution(self) -> None:
         # xdist has completed its teardown_nodes call by the time main returns.
+        if self.native_backend:
+            print(f"Pytest execution evidence: {self.path}", flush=True)
         for worker, process in self.worker_processes.items():
             completion = self.data["workers"][worker]
             completion["process_returncode"] = process.poll() if process is not None else None
-            completion["cleanup_confirmed"] = False
-            if process is not None and completion["process_returncode"] == 0:
-                receipt = self.path.with_name(f"{self.path.name}.{worker}.cleanup")
-                try:
-                    cleanup = receipt.read_bytes()
-                    native = json.loads(cleanup)
-                    if native["pid"] != process.pid or native["exit_code"] != completion.get("exit_code"):
-                        continue
-                    completion["plugins"] = native["plugins"]
-                except (OSError, ValueError, KeyError, TypeError):
-                    continue
-                completion["cleanup_confirmed"] = True
-                completion["cleanup_artifacts_sha256"] = {str(receipt): hashlib.sha256(cleanup).hexdigest()}
+            completion["pid"] = process.pid if process is not None else None
         self.data["pytest_main_completed"] = True
         self.data["session_finish_completed"] = self.session_finish.completed
         if self.plugins is not None:
@@ -340,14 +310,14 @@ class ExecutionEvidence:
         self.config.add_cleanup(patches.undo)
 
     def observe_hook(self, name: str, _impls: Sequence[HookImpl], args: Mapping[str, object]) -> None:
-        if self.observe_selection:
+        if self.native_backend:
             self.observe_selection_hook(name, args)
         if name in ("pytest_runtest_logreport", "pytest_collectreport"):
             self.record_report(cast("pytest.TestReport | pytest.CollectReport", args["report"]))
         elif name == "pytest_internalerror":
             self.record_internal_error(cast("ExceptionRepr", args["excrepr"]),
                                        cast("pytest.ExceptionInfo[BaseException]", args["excinfo"]))
-        elif name == "pytest_sessionstart":
+        elif name == "pytest_sessionstart" and not self.native_backend:
             self.observe_worker_reports()
         elif name == "pytest_collection":
             self.exit_phase = "collection"
@@ -355,7 +325,7 @@ class ExecutionEvidence:
             self.exit_phase = "internal"
         elif name == "pytest_keyboard_interrupt":
             error = cast("pytest.ExceptionInfo[BaseException]", args["excinfo"]).value
-            if self.observe_selection or isinstance(error, pytest.exit.Exception) and error.returncode:
+            if self.native_backend or isinstance(error, pytest.exit.Exception) and error.returncode:
                 self.record_exception(error, phase=self.exit_phase)
         elif name == "pytest_testnodeready":
             self.data["workers_started"] += 1
@@ -372,6 +342,8 @@ class ExecutionEvidence:
                    **failure_details(report)}
         if isinstance(report, pytest.TestReport):
             failure.update(phase=report.when, duration_seconds=report.duration)
+            if self.native_backend and report.when == "call":
+                failure["assertion"] = getattr(report, "octopus_test_assertion", False)
             if failure["worker"] is None and hasattr(report, "node"):
                 failure["worker"] = report.node.gateway.id
         self.record_failure(failure)
@@ -381,7 +353,8 @@ class ExecutionEvidence:
         if isinstance(value, AssertionError):
             frame = excinfo.traceback[-1].frame
             # The original worker error was recorded before xdist wrapped it for pytest.
-            if frame.f_globals.get("__name__") == "xdist.dsession" and frame.code.name == "worker_internal_error":
+            if (not self.native_backend and frame.f_globals.get("__name__") == "xdist.dsession"
+                and frame.code.name == "worker_internal_error"):
                 return
         self.record_failure({
             "nodeid": None, "phase": "internal", "worker": None,

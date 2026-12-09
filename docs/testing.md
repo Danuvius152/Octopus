@@ -82,7 +82,8 @@ Get feedback on each change promptly with the smallest relevant test set:
   Python files and check types regularly with `.venv/bin/mypy`.
 - **Frontend:** `cd web && bun run test <affected-test-files>`; use
   `bun run typecheck` when TypeScript or shared interfaces change. This invokes
-  `tsc -b --force`; the solution-level `tsc --noEmit` checks zero source files.
+  incremental `tsc -b` for the app, tooling and E2E projects. The cold gate runs
+  the same projects with `--force`.
 - **Integration changes:** add the specific offline API/browser regression
   needed to exercise the changed boundary. Run live tests when the question
   needs the installed CLI or provider, using this installation's selection.
@@ -153,9 +154,9 @@ apply. Link the original evidence in the task's acceptance record.
 Before scheduling a rerun, record the evidence that carries forward, the changed
 inputs or concrete failure hypothesis, and the checks needed to close the
 remaining coverage gap. Reproduce and repair failures at their pytest node IDs.
-Then run the affected formal modules and cover the actual consumers of changed
-inputs. Use the complete scope when a shared change reaches every module or the
-affected consumers are unknown. Record the reason before launching the suite.
+Then run the formal gate for the affected consumers. The local backend gate
+selects missing file coverage and reruns the full selection when shared or
+unmapped inputs change. Record the reason before launching other suites.
 
 Keep the first failed run and write every rerun to a new evidence directory.
 When a failure appears under parallel execution, record the first run's
@@ -177,7 +178,10 @@ separate from the repeat result.
 
 Use `./scripts/check.sh --output <new-directory>` for the full commit check set.
 Add `--e2e` to include Playwright. For scoped reruns, repeat `--gate <id>` to
-run only the named checks. `--gate pytest` runs the full hermetic backend suite.
+run only the named checks. `--gate pytest` verifies the full hermetic backend
+selection using the local worktree ledger.
+Use `--gate vitest-frontend` or `--gate vitest-tooling` to verify a complete
+Vitest project. `--gate vitest` selects both projects.
 Use `--pytest-target <file-or-node-id>` for serial hermetic pytest on explicit
 Python test files or node IDs under `tests/`. Repeat the option for multiple
 targets and add `--gate` options for any other checks needed. The runner records
@@ -192,51 +196,81 @@ the evidence.
 
 ### Completing the hermetic backend gate
 
-`--gate pytest` collects the full hermetic selection once and assigns every
-parameterized node ID to exactly one module. The required modules are `wiki`,
-`native-agy`, `native-codex`, `native-claude`, `extensions` and `core`.
-A backend pass requires complete passing evidence for all six from the
-current or an applicable earlier execution. The gate checks native collection,
-execution results, resource retirement and consistent inputs. A passing
-node or a partial module run covers its stated scope.
+Run `./scripts/check.sh --gate pytest` for formal offline backend coverage.
+Each worktree has a private ledger under its Git directory. The gate reuses
+passing files for the current inputs and sends any missing or changed test
+files directly to one native pytest controller. A full hit starts no pytest.
+Use `--gate pytest --fresh` to clear local coverage and run the full selection.
+Use `--pytest-target` for focused diagnostics. Those results are separate from
+formal file coverage. Release and CI run the cold selection using reports
+from the current invocation.
 
-Run one formal module with `./scripts/check.sh --scope <module> --output <new-directory>`.
-After a repair, run the full scope with an explicit source directory for each
-earlier execution to consider:
+Production sources, shared fixtures, configuration, dependencies and
+cross-directory backend inputs invalidate the full selection. So do test
+modules referenced by the historical case-import baseline or absent from the
+current offline selection. The import check inspects changed independent test
+files before supplementing coverage. File additions, deletions, renames, a
+file losing its last selected case, and switching cleanly to a revision with
+different backend inputs rebuild the selection. The entry rejects
+`PYTEST_ADDOPTS`, `PYTEST_PLUGINS` and `PYTEST_DISABLE_PLUGIN_AUTOLOAD` when any
+has a nonempty value. Formal pytest binds an empty dotenv before import.
+Tests can still supply their own settings and dotenv files.
 
-```sh
-./scripts/check.sh --gate pytest --reuse-from "$previous" --output "$current"
-```
-
-Use `--plan` to collect and preview the execution or reuse decision for each
-selected module. The full gate executes modules with failed, missing or
-inapplicable evidence. For reuse it checks the original native reports and
-cleanup receipts, the current collection, the commands and worker mode, and
-applicable inputs and environment. An applicable failure among the selected
-sources requires that module to run again. A pass assembled across candidates
-also requires current Python syntax, mypy and native collection evidence.
-
-Input changes include additions, deletions, both paths of a move, and changes
-to file contents, modes or supported symlink targets. The affected set includes
-the changed inputs' consumers. Shared fixture setup or cleanup, collection
-plugins, dependency and toolchain changes, and changes to the gate or evidence
-format can invalidate multiple modules. Unmapped inputs expand the check to all
-six. The same rules cover staged inputs for commit verification. [Backend input rules](../scripts/backend_inputs.py)
+The gate revokes pending passes before pytest starts. Publication requires
+complete native results, successful teardown and process retirement, cleanup
+of temporary storage, and matching inputs at the end. An ordinary assertion
+failure can leave coverage for the other completed files. A pass on unchanged
+inputs after a failure reports `⚠ FLAKY` and links the original nodes and
+report. Reproduce concurrency failures under their original conditions.
+[Backend input rules](../scripts/backend_inputs.py)
 
 Vite's dependency optimizer and TypeScript build information write to
 `web/.cache/` in each checkout so the installed frontend dependencies keep
 the same identity throughout the combined gate. The accounts browser project
 keeps its own optimizer cache within that directory.
 
+### Completing the Vitest project gates
+
+Frontend and tooling use the projects defined in `web/vite.config.ts`. The
+formal local gates reuse complete project passes from the worktree's Git
+directory. The input fingerprint covers project source, shared configuration,
+installed dependencies, effective runtime settings and the command selection.
+`--fresh` runs the selected projects and replaces their local passes.
+Release and CI run the projects cold and leave the local ledger untouched.
+
+Pre-commit binds both projects to the same active index, including staged
+removals and renames. It runs or reuses the affected projects and verifies the
+index again after they finish. If a project has different checkout bytes or an
+extra source file that could participate in the run, the hook lists the paths
+and fails. Browser tooling includes the application client script, shared test
+fixtures, Playwright runner and config, and the resources loaded by native
+Playwright collection. The two shared fixtures imported by component tests
+also invalidate the frontend project.
+[Project input rules](../scripts/vitest_project.py)
+
+Vitest removes a stale pass before it starts a local execution. Publication
+requires a successful exit, a matching native JSON report and public run-end
+report for the complete project, successful shutdown and matching inputs.
+When a command selects both projects, it captures both inputs before execution
+and verifies them together before saving the final result and new passes.
+File and suite failures and unhandled worker errors are in the run-end report.
+The reporter turns Vitest coordinator shutdown diagnostics into a failed exit.
+The gate log preserves test output and native diagnostics.
+The outer verification owner handles cancellation and process retirement.
+Tooling's child fixtures start without its targeted Playwright reservation.
+
 ### Reading execution evidence
 
 Use a new output directory outside the worktree, preferably in the task's
 account-workspace directory, or use a Git-ignored path inside the worktree.
-Without `--output`, the formal backend gate creates a temporary evidence
-directory and other checks use terminal output. The
-[runner](../scripts/check_runner.py) owns the command table and records actual
-argv, cwd, selection scope, exit code, duration and a combined stdout/stderr log
-per gate. Ordinary failures do not suppress later selected checks.
+Without `--output`, the formal backend and Vitest gates create a temporary
+evidence directory. A run with only other checks uses terminal output. The
+[runner](../scripts/check_runner.py) records the outcome and input
+fingerprints in `results.json`. Formal backend rows include executed and
+reused file counts, the run or reuse reason, and paths to the log and native
+reports when pytest ran. Use the native execution JSON for the actual
+selection, workers, full failure details and the distribution mode. Ordinary
+failures leave later selected checks eligible to run.
 
 For pytest runs with an execution diagnostics file, the controller writes
 setup, call and teardown reports to `<gate>-execution-timing.jsonl`. Each row
@@ -245,32 +279,36 @@ duration and Unix start and finish timestamps in seconds. Serial reports use
 a null worker. The adjacent `<gate>-execution-timing.json` records the pytest
 exit code, row count and stream closure. A timing I/O failure leaves the row
 count unknown. The `complete` flag establishes
-that the timing stream finished successfully. Use the runner result and
-execution evidence to verify that the expected tests ran and workers retired.
+that the timing stream finished successfully. Incomplete timing leaves this
+run's new local coverage pending and preserves the verdict from the native
+reports. Use the runner result and execution evidence to verify that the
+expected tests ran and workers retired.
 
 `results.json` starts as `incomplete`, updates atomically after each gate and
 becomes `complete` only after execution and final input capture. A complete,
 fixed-input run with `success=true` and a zero runner exit establishes that
-every listed gate passed. For delivery, account for each required gate ID and
-scope using the recorded evidence. In a complete run with
-`inputs_changed=false` and no run-level evidence errors, reuse a gate with
-`status=passed`, `returncode=0` and `evidence_error=null` whose inputs still
-apply and whose artifacts are intact. Use the follow-up rules below for a
-failed test gate and preserve its original outcome.
+every listed gate passed. Account for each required gate ID and scope in the
+delivery evidence. Reuse a completed passing gate whose inputs still apply
+and whose required artifacts are intact. Each rerun keeps the original
+evidence directory.
 
 Each sequential gate requires Linux subreaper support, default
 `SIGCHLD` handling and no preexisting children of the runner. Ignoring/reaping
 child signals externally can lose the true exit status and is rejected before
 spawn. On success, failure or cancellation, the
 runner terminates and reaps that gate's remaining descendants, including orphans
-and inner sessions, before completing it. Cancellation remains pending through
+and inner sessions, before removing the private gate directory and completing
+the gate. Logs and native reports use a separate evidence directory. An account
+test retires its directory after fixture teardown and reports failed teardown
+or removal alongside the original test error, including on expected failures.
+Cancellation remains pending through
 cleanup, leaves `interrupted` and suppresses later gates. The original subreaper
 setting is restored after confirmed retirement; unconfirmed retirement fails
 the run. An abruptly killed run remains incomplete. The runner adds no process
 group: an outer BG owner retains its original group, but that alone cannot reap
 inner groups after the runner is killed. Log short writes, flush/fsync failures
-and result-write failures fail the runner. No previous evidence is overwritten
-or automatically reused.
+and result-write failures fail the runner. A final ledger write failure
+leaves that coverage uncached and preserves the verified outcome of the run.
 
 ### Retiring a candidate's checks
 
@@ -335,29 +373,21 @@ gate. Missing or invalid test reports leave counts unknown and fail evidence
 generation. Gate exit codes and failed reports remain available in the evidence.
 
 Focused pytest under `check.sh --pytest-target` with `--output` records failure
-details as the controller receives them. For direct Vitest evidence, run this
-command from `web/` with an unused absolute evidence directory and a separate
-JSON report path:
+details as the controller receives them. For direct Vitest diagnostics, use an
+unused absolute evidence directory and a separate JSON report path from `web/`.
+The public reporter writes `run.json` when the run ends, and the native JSON
+report contains the individual test results.
 
 ```sh
-OCTOPUS_VITEST_EVIDENCE_DIR="$events" bun run test --reporter=default --reporter=json --outputFile="$report"
+OCTOPUS_VITEST_EVIDENCE_DIR="$diagnostics" bun run test:frontend --reporter=default --reporter=json --outputFile="$report"
 ```
 
 For direct Playwright, set `OCTOPUS_E2E_EVIDENCE_DIR` to a new directory before
-running `bun run test:e2e:fast`. Keep the immediate diagnostics with the native
-logs, selection and reports.
-An error record can identify a case to rerun while leaving its final outcome
-and the completion of neighboring cases unknown.
-
-Input records include HEAD, tracked and non-ignored untracked source contents,
-the focused pytest inputs above, file modes and symlink targets, configuration
-hashes, Python's actual installed packages, the installed frontend dependency
-tree and tool versions. Treat focused runs with undeclared ignored dependencies
-as observations of that run. Only named non-secret environment selectors are
-included. Changed before/after inputs make the run unusable as passing evidence.
-Keep inputs fixed throughout execution. Matching endpoint hashes cannot detect
-an intermediate edit that was later reverted, and package versions establish
-the inventory, with relevance and reuse determined by the policy above.
+running `bun run test:e2e:fast`. The direct reports diagnose execution.
+Use the formal release gate for fixed-input evidence. Its outer check takes
+the initial and final fingerprints. Keep source, installed tools and any
+extra inputs fixed, and record extra inputs with the candidate. Matching
+endpoint hashes cannot detect an intervening edit that was reverted.
 The full hermetic, supervisor and live Codex pytest gates refuse to start when
 `PYTEST_ADDOPTS`, `PYTEST_PLUGINS` or `PYTEST_DISABLE_PLUGIN_AUTOLOAD` is set
 to a nonempty value. The same applies to direct invocations of the live pytest
@@ -437,9 +467,16 @@ selected [scopes](../web/playwright.config.ts), one exact project per child:
 
 | Phase | Preparation and ownership |
 | --- | --- |
-| Ordinary `chromium` | Parallel workers; one backend/Vite pair for all repeats. |
-| Main `installation` | One worker and one reused service pair for global connector configuration, memory guards and the Wiki worker. Connector teardown checks restoration of the initially empty configuration; pin order remains account-local. |
+| `mock` | One Vite server and browser-level offline guard. No account setup or backend audit. |
+| Ordinary `chromium` | Parallel workers and one isolated backend for all repeats. |
+| Main `installation` | One worker and its own backend for global connector configuration, memory guards and the Wiki worker. Connector teardown checks restoration of the initially empty configuration. Pin order remains account-local. |
 | Empty accounts installation | Only selected first-account stories; a fresh accounts pair per batch repetition, without ordinary services. |
+
+When both main projects run headless in the repository's offline config,
+they share the runner's Vite server. Each native phase starts its own backend,
+provisions an account and settles its audit. The runner retires Vite at the end
+of the main phases. Single phases, native UI, debug and custom configurations
+use the services declared by their Playwright configuration.
 
 `test:e2e:ui` retains native UI/host/port options, opening each selected phase
 once and exposing only its project/scope. Internal collection stays headless;
@@ -454,6 +491,9 @@ stops services and removes its own runtime. Account cleanup errors still fail;
 residual cache directories do not. Local environment setup belongs to
 [the WSL guide](local-wsl.md#离线目录与浏览器).
 
+Targeted runs keep the Playwright runtime and partition temp names short
+under the same cache because full Chromium appends a local socket name.
+
 ## Full checks before code commits
 
 Run the check set defined in [`scripts/check.sh`](../scripts/check.sh) once on
@@ -467,7 +507,8 @@ only those commands for that commit with
 `LEFTHOOK_EXCLUDE=<comma-separated-command-names> git commit ...`.
 Take names from [`lefthook.yml`](../lefthook.yml) and record their evidence in
 the existing acceptance record. Leave uncovered commands enabled and complete
-all required gates. Use the backend claim procedure below for pytest.
+all required gates. Leave `backend-evidence` enabled to check coverage
+against Git’s active index.
 
 Install Git hooks with `./scripts/setup-hooks.sh`; `--check` verifies installation
 without changing it. Hooks source `scripts/toolchain-env.sh` so noninteractive Git
@@ -485,76 +526,24 @@ pointing to the actual service interpreter. Rebuilding dependencies belongs to
 
 ### Verifying staged backend coverage
 
-The `backend-evidence` pre-commit command calls `./scripts/check.sh --staged-backend`.
-It reads the index offered by Git, including for partial commits. Source,
-test resources, configuration, deletions and both paths of a move count when
-they affect the backend. A guide counts when it supplies the selected dotenv
-or a backend symlink target. Other guide edits can pass without a backend
-check. Top-level `web/e2e/*.spec.ts` files belong to Playwright. Their edits
-keep otherwise applicable backend evidence valid. Put backend resources in
-shared fixtures so their changes trigger backend verification. The backend
-still tracks shared browser tooling, other files under `web/e2e`, and browser
-specs reached by backend resource or dotenv symlinks. Native backend collection
-rejects Playwright specs registered as pytest plugins. The index controls tracked
-settings, including staged deletions.
-Staged evidence binds Git blob contents, the executable bit and symlink targets.
-The environment proof covers the resolved Python and frontend installations.
-Tracked entries in those directories remain staged inputs. Local settings
-have a separate input identity. For a local dotenv link, the hook resolves
-the chain with the index controlling every Git-managed entry. A staged
-deletion leaves that configuration absent even if a local copy remains.
-The verification checkout makes the configuration available at the selected
-dotenv path. It links to staged or installed destinations and copies purely
-local values at the selected path. Local link-chain entries keep a separate
-identity and are rechecked before the commit. A selection that resolves inside
-the verified installation uses the prepared file and identifies links there by
-their installation paths. When an installation or external link points back
-to a Git-managed configuration, resolve from the first Git-managed entry
-using the index and bind the selected file in both execution and verification.
-Claims preserve the resolved external target as part
-of the settings identity. Ordinary source and test paths still need evidence
-matching the index, even if selected as dotenv. The dotenv selector and
-backend snapshot share the source rules for ignored files.
+The `backend-evidence` pre-commit command checks the active Git index and
+uses the same ledger as `--gate pytest`. Stage the backend inputs before
+committing. A fully covered index starts no pytest, and gaps run
+automatically. The hook checks both paths of a rename and reports relevant
+partial staging, untracked inputs, merge conflicts and index changes through
+finalization. It includes intermediate symlinks from the worktree and active
+index and compares transformed files with Git's checkout bytes. The hook
+owns conversion processes through retirement. It checks the index, relevant
+working-tree files, and effective conversion rules through the end of those
+processes before publishing the final receipt and any new coverage.
+Unrelated unstaged edits are allowed. Lefthook leaves unstaged hunks
+visible so the backend check can compare them with the index.
 
-When relevant working-tree contents differ, the hook runs the staged source
-in an isolated checkout, where repository links resolve to staged targets.
-If Git owns paths under `web/node_modules`, the snapshot takes those paths
-from the index, honors staged deletions, and copies the remaining installed
-files so that package imports resolve inside the snapshot. The environment
-proof binds the copied contents and the resolved installation they came from.
-The current index determines whether a path is a file or directory.
-An installed frontend file marked with `git add -N` stays part of the installation
-until its contents enter the index.
-On cancellation the hook waits for the runner and its descendants to retire
-before removing the checkout. If retirement remains unconfirmed, it retains
-the checkout and reports its location. Both execution and claim verify the
-six module records and their pytest plugin identities. After checkout removal
-the hook rechecks the environment, actual index and local settings while
-the evidence stays locked. [Hook regression tests](../tests/test_check_hooks.py)
-
-When the formal gate already passed for the staged inputs, pass its complete
-evidence directory to the hook:
-
-```sh
-OCTOPUS_PYTEST_CLAIM="$current" LEFTHOOK_EXCLUDE=pytest git commit
-```
-
-The hook rechecks the recorded plan, all required modules and original
-artifacts, any required candidate quick checks, and applicability to the index
-and environment. A successful claim starts zero pytest processes. Missing
-evidence or a mismatch blocks the commit and reports the affected path or
-reason. Include `pytest` with any other excluded command names when those
-commands also have valid evidence. Apply local wrappers for the backend hook
-to `backend-evidence` and use the staged entry point.
-
-Set `OCTOPUS_PYTEST_OUTPUT` to a new directory to choose where a hook execution
-writes its evidence. The shared gate reads `pyproject.toml`, groups parallel
-tests by file, disables worker restart and caps pytest-xdist at eight workers.
-It records `PYTEST_XDIST_AUTO_NUM_WORKERS` when set. Focused development and
-live-provider pytest use serial execution by default.
-
-**All required correctness checks must pass before committing**, applying the
-evidence-reuse rules above. Release adds the installation-specific checks below.
+Set `OCTOPUS_PYTEST_OUTPUT` to a new path to retain evidence at a chosen
+location. The native gate uses pytest-xdist with at most eight workers,
+defaults to `loadfile`, and disables automatic worker restart. It observes
+Git cancellation through process and temporary-storage retirement.
+[Hook regression tests](../tests/test_check_hooks.py)
 
 ## Release and documentation checks
 
@@ -584,22 +573,27 @@ live pytest evidence includes the selected files and their ancestor
 `conftest.py` inputs, including Git-ignored source. The optional
 `knowledge_eval` and `wiki_perf` tiers remain separate.
 
-The release report lists all selected stages from startup, with pending work
-marked `not-run`. A test failure leaves the run nonzero and allows the remaining
-independent stages to run. The offline browser runner records each selected
-partition's command, effective worker count when Playwright reports it, native
-JSON, events and offline audit. Offline Playwright runs save screenshots on
+The release report lists all selected stages from startup. A test failure
+keeps the run nonzero and allows independent stages to run. For offline E2E,
+`run.json` records the partitions from native collection. The runner updates the
+compact `result.json` at partition boundaries and on handled interruptions.
+On a handled stop, the runner settles any normally exited partition with its
+native report and audit before recording the interruption. The release gate
+publishes totals only when every planned partition has valid counts in the
+completed report. Consult each partition
+directory for the exact command, native JSON, events and offline audit.
+The reporter flushes unexpected outcomes and errors as they occur and batches
+the other events until the end. Offline Playwright runs save screenshots on
 failure and leave trace recording off by default. The five ordinary
 [chat presentation cases](../web/e2e/chat-presentation.spec.ts) retain traces
 on failure because a first-reveal timing failure can disappear on replay.
 The dedicated chat performance run uses its compositor captures. To diagnose
 an untraced failure, select its spec or case and pass `--trace=on` to the
 runner with a fresh evidence directory. Playwright rejects focused `.only`
-tests during collection and partition execution. Stage totals require valid
-counts from every partition. Selected live Codex gates
-run independently and retain their own native reports, raw logs and network
-audits. While their output is redirected, they print elapsed time every 15
-seconds. Use separate output
+tests during collection and partition execution. Selected live Codex gates
+retain their own native reports, raw logs and network audits. The launcher
+prints elapsed time every 15 seconds and ends with counts and the report path.
+Use separate output
 directories for follow-up executions and link them to the first run in the
 acceptance record.
 
@@ -624,8 +618,9 @@ root; use the PATH setup in [local-wsl.md](local-wsl.md#本机测试).
 | Wiki performance (opt-in) | `.venv/bin/pytest tests/ --run-wiki-perf -m wiki_perf -v -s` | Large-dataset projection and grant-lookup cost measurements. Outside default full checks and release gates; small correctness and query-boundary checks remain in the hermetic tier. |
 | Live Codex pytest | `.venv/bin/python scripts/codex_live.py --suite pytest --output "$CODEX_EVIDENCE_DIR"` | Full live Codex selection through the explicitly selected existing login; excludes device authentication and optional evaluation/performance tiers. Set `CODEX_HOME` and a new evidence directory using [the common acceptance entry](local-wsl.md#live-凭据与网络). |
 | Supervisor integration | `.venv/bin/pytest tests/ --run-real -m "real and supervisor" -v` | Isolated systemd user units: installation ownership, environment/token handling, process retirement and managed restart. No provider CLI or production-service mutation. |
-| Frontend unit | `cd web && bun run test` | Tooling tests in `web/tests/` use Node. The other Vitest tests use jsdom and the DOM setup. Both projects keep Vitest's native file matching and share one invocation and evidence reporter. |
-| Offline browser E2E | `cd web && bun run test:e2e:fast` | Real browser plus isolated backend: login/accounts, sessions, input recovery, sidebar/pins, attachments, Wiki cards and page readiness. Uses a test-only harness and verifies an offline execution audit; actual provider behavior needs the live tier. |
+| Frontend unit | `./scripts/check.sh --gate vitest-frontend` | Native frontend project with jsdom and DOM setup. Use `bun run test:frontend` in `web/` for a focused diagnostic. |
+| Tooling unit | `./scripts/check.sh --gate vitest-tooling` | Native Node project for `web/tests/`. Use `bun run test:tooling` in `web/` for a focused diagnostic. |
+| Offline browser E2E | `cd web && bun run test:e2e:fast` | Isolated Playwright mock and backend integration projects. Covers login/accounts, sessions, input recovery, sidebar/pins, attachments, Wiki cards and page readiness. Backend projects use the test harness and verify an offline audit. |
 | Codex browser E2E | `.venv/bin/python scripts/codex_live.py --suite browser --output "$CODEX_EVIDENCE_DIR"` | Real default Codex creation, complete streamed response, Monitor, original-receipt deduplication and precise native resume after reload/reopen. Uses the same isolated credential, network and evidence checks as pytest; the default `--suite all` runs both serially. |
 
 ## Topic regression entry points

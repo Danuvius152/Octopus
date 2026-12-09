@@ -44,9 +44,9 @@ def test_different_inputs_produce_different_ciphertexts():
 
 
 @pytest.fixture
-async def db():
+async def db(initialize_without_message_prewarm):
     d = Database(":memory:")
-    await d.initialize()
+    await initialize_without_message_prewarm(d)
     yield d
     await d.close()
 

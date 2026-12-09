@@ -142,12 +142,18 @@ async def test_the_session_manager_drains_its_turns_when_the_db_closes(tmp_path,
 
 @pytest.mark.asyncio
 async def test_shutdown_keeps_database_open_until_terminal_writer_finishes(tmp_path, monkeypatch):
-    # Both registered close hooks must use a short budget for the blocked writer.
+    # Bound both retirement waits while the test owns the blocked writer.
     monkeypatch.setattr("server.sessions.ownership._BACKEND_RETIRE_TIMEOUT", .05)
     db = Database(str(tmp_path / "shutdown.db"))
     await db.initialize()
     await create_account(db, extra_roots=[tmp_path])
     manager = SessionManager()
+    drain_turns = manager.drain_turns
+
+    async def bounded_drain(timeout=0.03):
+        return await drain_turns(timeout=timeout)
+
+    monkeypatch.setattr(manager, "drain_turns", bounded_drain)
     await manager.initialize(db)
     agent = await db.get_system_agent()
     session = await manager.create_session(agent["id"], "Shutdown", str(tmp_path), backend="codex")
@@ -162,17 +168,16 @@ async def test_shutdown_keeps_database_open_until_terminal_writer_finishes(tmp_p
     monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     entered, release = asyncio.Event(), asyncio.Event()
     record = db.record_terminal
+    committed_requests = []
 
     async def blocked_record(**kwargs):
         entered.set()
         await release.wait()
-        return await record(**kwargs)
-
-    async def bounded_drain():
-        await manager.drain_turns(timeout=.03)
+        result = await record(**kwargs)
+        committed_requests.append(kwargs["request_id"])
+        return result
 
     monkeypatch.setattr(db, "record_terminal", blocked_record)
-    db._close_hooks[-1] = bounded_drain
     receipt = await manager.start_message(session.id, "finish once")
     waiting = asyncio.create_task(receipt.wait())
     late = None
@@ -192,10 +197,11 @@ async def test_shutdown_keeps_database_open_until_terminal_writer_finishes(tmp_p
         assert len(starts) == 1
         await db.close()
         assert db._closed and completion.recording_state == "committed"
+        assert committed_requests == [receipt.request_id]
     finally:
         release.set()
         await asyncio.gather(waiting, *([late] if late is not None else []), return_exceptions=True)
-        await manager.drain_turns()
+        await drain_turns()
         await db.close()
 
 

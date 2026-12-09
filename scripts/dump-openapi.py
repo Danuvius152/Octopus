@@ -13,14 +13,39 @@ just walks the registered routes.
 
 import argparse
 import json
+import runpy
 import sys
+from collections.abc import Sequence
+from importlib.machinery import ModuleSpec, SourceFileLoader, SourcelessFileLoader
 from pathlib import Path
+from types import CodeType
 from typing import Any, get_args
 
-# Allow `from server import ...` whether we're invoked from repo root,
-# from web/, or anywhere else.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+source = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(source))
+CheckoutImports = runpy.run_path(str(source / "scripts/pytest_worker/sitecustomize.py"))["CheckoutImports"]
 
+
+class SchemaSourceLoader(SourceFileLoader):
+    def get_code(self, fullname: str) -> CodeType:
+        return self.source_to_code(self.get_data(self.path), self.path)
+
+
+class SchemaImports(CheckoutImports):
+    def find_spec(self, fullname: str, path: Sequence[str] | None = None, target: object = None) -> ModuleSpec | None:
+        spec = super().find_spec(fullname, path, target)
+        if spec is None:
+            return None
+        if isinstance(spec.loader, SourcelessFileLoader):
+            raise ModuleNotFoundError(f"No source for {fullname!r} in {self.root}", name=fullname)
+        if isinstance(spec.loader, SourceFileLoader):
+            spec.loader = SchemaSourceLoader(spec.loader.name, spec.loader.path)
+        return spec
+
+
+# Use the checkout's current source even if an older .pyc appears up to date.
+# Installed dependencies continue to use their normal loaders and caches.
+sys.meta_path.insert(0, SchemaImports(source))
 from server.main import app  # noqa: E402
 from server.models import RuntimeMessageKind  # noqa: E402
 

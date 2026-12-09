@@ -1,3 +1,5 @@
+import pytest
+
 from server.models import (
     CreateSessionRequest,
     MessageContent,
@@ -5,6 +7,8 @@ from server.models import (
     SessionInfo,
     SessionStatus,
 )
+
+pytestmark = pytest.mark.pure_rules
 
 
 def test_create_session_request_defaults():

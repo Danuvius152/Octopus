@@ -24,13 +24,13 @@ from tests.oauth_provider import patch_provider
 
 
 @pytest.fixture
-async def client(monkeypatch):
+async def client(monkeypatch, stable_test_master_key, initialize_without_message_prewarm):
     from server import oauth_login
 
     oauth = oauth_login.OAuthLoginManager()
     monkeypatch.setattr(oauth_login, "oauth_login_manager", oauth)
     db = Database(":memory:")
-    await db.initialize()
+    await initialize_without_message_prewarm(db)
     _, bearer = await create_account(db)
     await session_manager.initialize(db)
     creds_router.set_db(db)

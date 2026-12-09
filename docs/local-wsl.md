@@ -207,9 +207,20 @@ workspace，测试数据库、账户、服务安装资源和 CLI 输出仍须与
 ### 离线目录与浏览器
 
 WSL 的 `/tmp` 是容量有限的 tmpfs。后端 pytest、浏览器入口和 Codex 实机验收
-默认使用 `~/.cache/octopus-tests/` 存放临时运行数据。pytest 沿用自身的会话
-编号和保留机制。直接调用 pytest 时，可用 `TMPDIR`、`TEMP` 或 `TMP` 指定临时
-目录，也可用 `--basetemp` 指定 pytest 的 fixture 目录。
+默认使用 `~/.cache/octopus-tests/` 存放临时运行数据。普通检查在
+`check-tmp/run-<uuid>` 下为各 gate 建立私有目录，后代进程全部退出后回收。
+直接调用 pytest 时，`TMPDIR`、`TEMP`、`TMP` 和 `--basetemp` 仍可选择磁盘路径。
+测试账户目录在每个用例完成 teardown 后回收。定向离线 pytest 可以加
+`--tmpfs /dev/shm`，要求至少 128 MiB 空闲空间，且每个选中用例都标有
+`tmpfs_safe`。持久性、崩溃恢复和磁盘同步用例使用磁盘。
+
+强杀或宕机后，`./scripts/check.sh --clean-tmp` 列出至少 24 小时且锁空闲的遗留
+运行目录。这两个条件仅用于筛选。确认指定运行的进程全部退出后，可用
+`./scripts/check.sh --clean-tmp run-<uuid>` 删除它。检查运行期间维护命令会拒绝清理。
+查询或回收显式 tmpfs 的目录时使用同一个 `--tmpfs` 路径。对遗留的 `staged-<uuid>`，
+先从原仓库核对 `git worktree list --porcelain`。如果对应 `source` 已注册，确认进程
+退出后用 `git worktree remove --force <source>` 注销，再执行
+`./scripts/check.sh --clean-tmp staged-<uuid>`。没有注册时可直接使用维护命令。
 
 其他需要磁盘空间的检查可在同一缓存下创建独立运行根。手动运行真实 Codex 时，
 将 CLI home 和 `TMPDIR` 放在同根下的平行目录。运行根须在受管安装及账户工作区之外。

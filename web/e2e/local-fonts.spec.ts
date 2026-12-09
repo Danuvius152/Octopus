@@ -1,4 +1,7 @@
-import { expect, browserTest as test } from "./test";
+import { expect } from "./test";
+import { mockChatTest as test, mockSignedOut } from "./mock-chat";
+
+test.beforeEach(async ({ page }) => { await mockSignedOut(page); });
 
 test("English and Chinese fonts load locally without Google Fonts", async ({ page }) => {
   const remoteFonts: string[] = [];
@@ -9,8 +12,6 @@ test("English and Chinese fonts load locally without Google Fonts", async ({ pag
     }
     if (request.resourceType() === "font") fontRequests.push(request.url());
   });
-  // The regression must never download the external fonts it detects.
-  await page.route(/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) => route.abort());
   await page.goto("/");
   const faces = await page.evaluate(async () => {
     const samples = [
@@ -38,7 +39,7 @@ test("English and Chinese fonts load locally without Google Fonts", async ({ pag
   expect(fontRequests.every((url) => new URL(url).origin === origin)).toBe(true);
 });
 
-test("offline contexts block remote fonts and other external assets", async ({ page }) => {
+test("offline contexts block remote fonts and other external assets", async ({ page, expectedBlockedHttp }) => {
   const failures: { url: string; error: string | undefined }[] = [];
   page.on("requestfailed", (request) => {
     failures.push({ url: request.url(), error: request.failure()?.errorText });
@@ -50,6 +51,7 @@ test("offline contexts block remote fonts and other external assets", async ({ p
     "https://example.invalid/offline-test-must-not-download.png",
     "https://example.invalid/offline-test-must-not-download.js",
   ];
+  for (const url of urls) expectedBlockedHttp.add(url);
   await page.evaluate(async (targets) => {
     await Promise.all(targets.map((url) => fetch(url).catch(() => undefined)));
   }, urls);

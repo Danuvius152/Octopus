@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-export interface Partition { project: string; scope: "main" | "accounts"; args: string[] }
+export interface Partition { project: string; scope: "mock" | "main" | "accounts"; args: string[] }
 interface CollectionEvidence { directory: string; reporter: string }
 interface Selection { project: string; file: string }
 interface Suite {
@@ -48,7 +48,8 @@ export function uiModeArgs(args: string[]): { collectionArgs: string[]; interact
 /** Ask Playwright to resolve its own single/multi/wildcard project selection
  * and file/grep filters. Unknown projects and empty selections still fail in
  * Playwright. No second project selector is added to this authoritative read. */
-export function collectExecutionPlan(args: string[], environment: NodeJS.ProcessEnv, evidence?: CollectionEvidence): Partition[] {
+export function collectExecutionPlan(args: string[], environment: NodeJS.ProcessEnv, evidence?: CollectionEvidence)
+  : { partitions: Partition[]; configFile?: string } {
   const { collectionArgs } = uiModeArgs(args);
   const evidenceDir = evidence?.directory;
   const command = ["./node_modules/.bin/playwright", "test", ...playwrightArgs(collectionArgs, ["--list", "--reporter=json"])];
@@ -59,7 +60,7 @@ export function collectExecutionPlan(args: string[], environment: NodeJS.Process
   let child;
   try {
     if (evidenceDir) {
-      writeFileSync(path.join(evidenceDir, "argv.json"), JSON.stringify(command) + "\n", { mode: 0o600, flush: true });
+      writeFileSync(path.join(evidenceDir, "argv.json"), JSON.stringify(command) + "\n", { mode: 0o600 });
     }
     // Also retain CLI/config errors emitted before Playwright loads reporters.
     if (stdout && stderr) {
@@ -81,13 +82,15 @@ export function collectExecutionPlan(args: string[], environment: NodeJS.Process
   }
   if (child.error) throw child.error;
   const reportText = nativeReport ? (existsSync(nativeReport) ? readFileSync(nativeReport, "utf8") : "") : child.stdout;
-  const report = reportText ? JSON.parse(reportText) as { suites: Suite[]; errors: { message?: string; value?: string }[] } : undefined;
+  const report = reportText ? JSON.parse(reportText) as {
+    config?: { configFile?: string }; suites: Suite[]; errors: { message?: string; value?: string }[];
+  } : undefined;
   if (child.status !== 0 || !report || report.errors.length) {
     const errors = report?.errors.map((error) => error.message ?? error.value).filter(Boolean).join("\n");
     throw new Error(errors || (stderr ? readFileSync(stderr, "utf8") : child.stderr)
       || (stdout && readFileSync(stdout, "utf8")) || "Playwright collection failed");
   }
-  return executionPlan(args, collectedTests(report.suites));
+  return { partitions: executionPlan(args, collectedTests(report.suites)), configFile: report.config?.configFile };
 }
 
 /** Reuse services across repeats. Only first-account stories need an empty
@@ -119,9 +122,10 @@ export function executionPlan(args: string[], selected: Selection[]): Partition[
   }
   if (!Number.isInteger(repeats) || repeats < 1) throw new Error("--repeat-each must be a positive integer");
   const projects = new Set(selected.map((test) => test.project));
-  if ([...projects].some((project) => !["chromium", "installation"].includes(project))) throw new Error("Project has no E2E isolation partition");
+  if ([...projects].some((project) => !["mock", "chromium", "installation"].includes(project))) throw new Error("Project has no E2E isolation partition");
   const accountStory = (file: string) => /(?:^|\/)accounts[^/]*\.spec\.ts$/.test(file);
   return [
+    ...(projects.has("mock") ? [{ project: "mock", scope: "mock" as const, args: selectedArgs }] : []),
     ...(projects.has("chromium") ? [{ project: "chromium", scope: "main" as const, args: selectedArgs }] : []),
     ...(selected.some((test) => test.project === "installation" && !accountStory(test.file))
       ? [{ project: "installation", scope: "main" as const, args: playwrightArgs(exclusiveArgs, ["--workers=1"]) }] : []),

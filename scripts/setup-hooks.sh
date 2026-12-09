@@ -30,10 +30,11 @@ lefthook install
 test -x "$(git rev-parse --git-path hooks/pre-commit)"
 
 echo "Hooks installed. From now on, commits will run:"
-echo "  - eslint + typecheck (tsc -b --force) + vitest   (when web TS changes)"
-echo "  - ruff + mypy + full hermetic pytest + architecture advice   (when Python changes)"
-echo "  - test support import check (when Python changes, including scripts/)"
-echo "  - OpenAPI drift check        (when server Python, generator inputs, or contracts.ts change)"
+echo "  - eslint + typecheck (tsc -b)   (for selected frontend inputs)"
+echo "  - Vitest with automatic worktree coverage reuse   (for staged project inputs)"
+echo "  - ruff + mypy + architecture advice   (for selected Python inputs)"
+echo "  - hermetic pytest with automatic worktree coverage reuse   (for staged backend inputs)"
+echo "  - OpenAPI drift check        (when server package, generator inputs, or contracts.ts change)"
 echo "  - docs index check         (when contracts, plans or their index change)"
 echo
 echo "During implementation, run focused checks; code commits require full checks (AGENTS.md)."

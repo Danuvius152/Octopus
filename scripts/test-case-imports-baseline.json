@@ -212,7 +212,6 @@
   "tests/test_source_return_owner_failure.py:tests.test_delegation_work:work_runtime",
   "tests/test_source_return_owner_failure.py:tests.test_research_manager:_fake_report",
   "tests/test_source_return_owner_failure.py:tests.test_submission_recovery:runtime",
-  "tests/test_storage_publication.py:tests.test_service_runtime:installation_settings",
   "tests/test_subagents.py:tests.test_question_lifecycle:*",
   "tests/test_submission_refusals.py:tests.test_submission_recovery:runtime",
   "tests/test_tool_policy_support.py:tests.test_agent_credential_bindings:_create_credential",

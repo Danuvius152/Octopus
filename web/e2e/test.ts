@@ -1,24 +1,68 @@
-import { test as base } from "@playwright/test";
+import { expect, test as base, type Request } from "@playwright/test";
 import { cleanupAccount, createTestAccount } from "./account-resources";
 import { PROVISIONING_ACCOUNT, setCurrentAccount, type TestAccount } from "./current-account";
+import { OFFLINE_VITE_HMR_PATH } from "./vite-hmr";
 
-export { expect } from "@playwright/test";
+export { expect };
 export type { APIRequestContext, Page, WebSocketRoute } from "@playwright/test";
 
 // Offline pages and popups use local servers or explicit mocked responses.
 // A new external asset must not silently turn the UI suite into a download job.
-export const browserTest = base.extend<{ _offlineNetwork: void }>({
-  _offlineNetwork: [async ({ context }, use) => {
+export const browserTest = base.extend<{ expectedBlockedHttp: Set<string>; _offlineNetwork: void }>({
+  expectedBlockedHttp: async ({ context: _context }, provide) => { await provide(new Set()); },
+  _offlineNetwork: [async ({ context, baseURL, expectedBlockedHttp }, use) => {
     const offline = process.env.OCTOPUS_E2E_MODE === "offline";
     const pattern = /^https?:\/\//;
-    if (offline) await context.route(pattern, (route) => {
-      const host = new URL(route.request().url()).hostname;
-      return host === "localhost" || host === "127.0.0.1" || host === "[::1]"
-        ? route.fallback()
-        : route.abort("blockedbyclient");
-    });
+    const mock = process.env.OCTOPUS_E2E_SCOPE === "mock";
+    if (mock) {
+      if (!offline || !baseURL) throw new Error("The mock project requires an offline Vite origin");
+      const { origin } = new URL(baseURL);
+      const viteRequests = new WeakSet<Request>();
+      context.on("response", (response) => {
+        // Vite serves real files in this scope and returns an error for a
+        // missing resource. Responses from explicitly mocked routes may fail.
+        const request = response.request();
+        if (viteRequests.has(request) && response.status() >= 400) {
+          const { pathname } = new URL(request.url());
+          expect.soft(false, `Unexpected mock HTTP resource: ${pathname} (HTTP ${response.status()})`).toBe(true);
+        }
+      });
+      await context.route(pattern, async (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        const type = request.resourceType();
+        const backendPath = /^\/(?:api|apps|health|ws)(?:\/|$)/.test(url.pathname);
+        // Vite's editor middleware handles its mount before static files.
+        const viteEditor = /^\/__open-in-editor(?:[/.]|$)/i.test(url.pathname);
+        // PDF.js fetches local fonts, maps and WASM. Other programmatic
+        // requests in mock specs require an explicit response.
+        const asset = (type !== "fetch" && type !== "xhr") || url.pathname.startsWith("/assets/pdfjs-");
+        if (url.origin === origin && request.method() === "GET" && !backendPath && !viteEditor && asset) {
+          viteRequests.add(request);
+          await route.fallback();
+          return;
+        }
+        if (!expectedBlockedHttp.delete(url.href)) {
+          expect.soft(false, `Unexpected mock HTTP request: ${request.method()} ${url.origin}${url.pathname}`).toBe(true);
+        }
+        await route.abort("blockedbyclient");
+      });
+      const socketOrigin = origin.replace(/^http/, "ws");
+      await context.routeWebSocket((url) => url.origin !== socketOrigin || url.pathname !== OFFLINE_VITE_HMR_PATH, async (socket) => {
+        expect.soft(false, `Unexpected mock WebSocket: ${new URL(socket.url()).pathname}`).toBe(true);
+        await socket.close({ code: 1008 });
+      });
+    } else if (offline) {
+      await context.route(pattern, (route) => {
+        const host = new URL(route.request().url()).hostname;
+        return host === "localhost" || host === "127.0.0.1" || host === "[::1]"
+          ? route.fallback()
+          : route.abort("blockedbyclient");
+      });
+    }
     await use();
-    if (offline) await context.unroute(pattern);
+    // Keep the mock guard active until Playwright closes the context.
+    if (offline && !mock) await context.unroute(pattern);
   }, { auto: true }],
 });
 

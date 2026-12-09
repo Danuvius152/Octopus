@@ -596,7 +596,7 @@ def test_report_requires_actual_passes_without_skips_or_hidden_failures(tmp_path
     "late_audit_error", "no_network", "command_failed", "summary_output_closed",
 ])
 @pytest.mark.usefixtures("clean_pytest_selection")
-def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path, monkeypatch, failure):
+def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path, monkeypatch, capsys, failure):
     source = tmp_path / "source"
     source.mkdir()
     (source / "auth.json").write_text("stand-in-login")
@@ -648,6 +648,11 @@ def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path,
             codex_live.run(args)
     else:
         assert codex_live.run(args) == (0 if passed else 1)
+        terminal = capsys.readouterr().out
+        outcome = "passed" if passed else "failed"
+        assert f"Codex live {outcome}" in terminal
+        assert str(tmp_path / "evidence/result.json") in terminal
+        assert '"execution"' not in terminal and str(source) not in terminal
     result = json.loads((tmp_path / "evidence/result.json").read_text())
     assert result["passed"] is passed
     assert result["selected_login_unchanged"] is (failure != "source_changed")

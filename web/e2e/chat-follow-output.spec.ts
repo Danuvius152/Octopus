@@ -1305,7 +1305,7 @@ test(`saving a formula keeps the selected literal characters and their offset: $
   const fontsMayFinish = new Promise<void>((resolve) => { releaseFonts = resolve; });
   await page.route(/KaTeX_.*\.woff2$/, async (route) => {
     await fontsMayFinish;
-    await route.continue();
+    await route.fallback();
   });
   const { scroller, gap, send } = await openChat(page);
   const source = `Keep $${expression}$ beside the original line`;
@@ -1363,7 +1363,7 @@ test("a later reply offers return while the selected formula is waiting for font
   const fontsMayFinish = new Promise<void>((resolve) => { releaseFonts = resolve; });
   await page.route(/KaTeX_.*\.woff2$/, async (route) => {
     await fontsMayFinish;
-    await route.continue();
+    await route.fallback();
   });
   const { scroller, gap, send } = await openChat(page);
   const source = "Keep $x+y$ beside the original line";

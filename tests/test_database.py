@@ -1,5 +1,8 @@
 """Tests for SQLite persistence layer."""
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from server.database import Database
@@ -21,6 +24,20 @@ async def test_initialize_creates_tables(db):
     tables = {row[0] for row in await cursor.fetchall()}
     assert "sessions" in tables
     assert "messages" in tables
+
+
+async def test_first_message_commits_without_prewarm(tmp_path, initialize_without_message_prewarm):
+    path = tmp_path / "messages.sqlite"
+    db = Database(str(path))
+    try:
+        await initialize_without_message_prewarm(db)
+        await db.save_session("s1", "Session 1", str(tmp_path), "2025-01-01T00:00:00+00:00")
+        await db.append_message("s1", 0, "user", "text", "first message")
+        assert [row["content"] for row in await db.load_messages("s1")] == ["first message"]
+        with closing(sqlite3.connect(path)) as reader:
+            assert reader.execute("SELECT session_id, seq, role FROM messages").fetchall() == [("s1", 0, "user")]
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio

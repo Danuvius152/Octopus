@@ -1,38 +1,18 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { FrameLocator, Locator } from "@playwright/test";
+import type { FrameLocator } from "@playwright/test";
 
-import type { FileViewerMetadata, ImportSessionRequest } from "../src/api";
+import type { ImportSessionRequest } from "../src/api";
 import { editExtraRoots } from "./account-resources";
 import { accountToken, openAsCurrentAccount } from "./current-account";
-import { mockChatGet, mockChatTest } from "./mock-chat";
+import { expectPdf, pdfFixtureBytes as document, pdfFixtureName as filename, pdfWithPages, pdfWithScan, pdfWithStamp } from "./pdf-fixtures";
 import { expect, test, type APIRequestContext, type Page } from "./test";
 
 const API = "http://localhost:8765/api";
 const headers = { get Authorization() { return `Bearer ${accountToken()}`; } };
-const document = readFileSync(new URL("../../tests/fixtures/viewer.pdf", import.meta.url));
-const filename = "指南 %.pdf";
 
 test.use({ channel: "chromium" });
-
-async function openPdfRenderer(page: Page, bytes: Buffer) {
-  const session = "pdf-renderer";
-  const files = `/api/sessions/${session}/files`;
-  const meta: FileViewerMetadata = {
-    source: "workspace", path: filename, absolute_path: `/fixture/${filename}`,
-    canonical_path_id: "pdf-file", canonical_directory: { path: "/fixture", path_id: "pdf-directory" },
-    kind: "pdf", mime_type: "application/pdf", size: bytes.length,
-  };
-  const metadataQuery = new URLSearchParams({ path: filename });
-  const contentQuery = new URLSearchParams({
-    path: filename, viewer: "1", source: meta.source, canonical_path_id: meta.canonical_path_id, preview: "true",
-  });
-  await mockChatGet(page, `${files}/meta?${metadataQuery}`, (route) => route.fulfill({ json: meta }));
-  await mockChatGet(page, `${files}?${contentQuery}`, (route) => route.fulfill({ body: bytes, contentType: meta.mime_type }));
-  await page.goto(`/e2e/fixtures/pdf-viewer.html?${new URLSearchParams({ session, path: filename })}`);
-  return page.getByRole("dialog");
-}
 
 const withoutNativePdf = test.extend({
   context: async ({ playwright }, provideContext) => {
@@ -49,76 +29,8 @@ const withoutNativePdf = test.extend({
   },
 });
 
-function pdfWithPages(...labels: string[]) {
-  return pdfWithRotation(labels, 0);
-}
-
-function pdfWithRotation(labels: string[], rotation: number) {
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    `<< /Type /Pages /Count ${labels.length} /Kids [${labels.map((_, index) => `${4 + index * 2} 0 R`).join(" ")}] >>`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ];
-  for (const [index, label] of labels.entries()) {
-    const stream = label ? `BT /F1 22 Tf 45 180 Td (${label}) Tj ET\n` : "";
-    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] /Rotate ${rotation} /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + index * 2} 0 R >>`);
-    objects.push(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}endstream`);
-  }
-  return pdfFromObjects(objects);
-}
-
-function pdfFromObjects(objects: string[]) {
-  let pdf = "%PDF-1.4\n";
-  const offsets: string[] = [];
-  for (const [index, object] of objects.entries()) {
-    offsets.push(`${String(Buffer.byteLength(pdf)).padStart(10, "0")} 00000 n \n`);
-    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
-  }
-  return Buffer.from(`${pdf}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join("")}` +
-    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${Buffer.byteLength(pdf)}\n%%EOF\n`);
-}
-
-const drawScan = "q 320 0 0 240 0 0 cm /Scan Do Q\n";
-
-function scanImage(damaged = false) {
-  const image = damaged ? "/Filter /DCTDecode /Length 12 >>\nstream\ninvalid JPEG"
-    : "/Filter /ASCIIHexDecode /Length 7 >>\nstream\n00FF00>";
-  const dimensions = damaged ? "/Width 300 /Height 300" : "/Width 1 /Height 1";
-  return `<< /Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /BitsPerComponent 8 ${dimensions} ${image}\nendstream`;
-}
-
-function pdfWithScan({ damaged = false } = {}) {
-  const content = drawScan + "0 0 1 rg 24 24 32 32 re f\nBT /F1 22 Tf 45 180 Td (Visible page text) Tj ET\n";
-  return pdfFromObjects([
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] /Resources << /XObject << /Scan 5 0 R >> /Font << /F1 6 0 R >> >> /Contents 4 0 R >>",
-    `<< /Length ${content.length} >>\nstream\n${content}endstream`,
-    scanImage(damaged),
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ]);
-}
-
-function pdfWithStamp() {
-  return pdfFromObjects([
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] /Resources << >> /Annots [4 0 R] >>",
-    "<< /Type /Annot /Subtype /Stamp /Rect [0 0 320 240] /F 4 /AP << /N 5 0 R >> >>",
-    `<< /Type /XObject /Subtype /Form /BBox [0 0 320 240] /Resources << /XObject << /Scan 6 0 R >> >> /Length ${drawScan.length} >>\nstream\n${drawScan}endstream`,
-    scanImage(),
-  ]);
-}
-
 const isPdfPreviewRead = (url: URL) => url.pathname.endsWith("/files") &&
   url.searchParams.get("path") === filename && url.searchParams.get("preview") === "true";
-
-async function expectPdf(dialog: Locator, text = "PDF preview ready") {
-  const reader = dialog.getByTitle("PDF preview").contentFrame();
-  await expect(reader.getByText(text, { exact: true })).toBeVisible();
-  await expect(reader.locator("canvas")).toBeVisible();
-  return reader;
-}
 
 function failPdfCanvasDraw(frame: FrameLocator, pageNumber: number) {
   return frame.locator("body").evaluate((_, failedPage) => {
@@ -575,23 +487,6 @@ test("a valid PDF stamp is rendered before its page activates", async ({ page, r
   }, { fromMarkdown: true, bytes: pdfWithStamp() });
 });
 
-mockChatTest("PDF rendering remains available if the browser cannot start its worker", async ({ page }) => {
-  await page.addInitScript(() => {
-    const NativeWorker = window.Worker;
-    window.Worker = class extends NativeWorker {
-      constructor(url: string | URL, options?: WorkerOptions) {
-        if (String(url).includes("pdf.worker")) {
-          window.document.documentElement.dataset.pdfWorkerBlocked = "true";
-          throw new DOMException("PDF worker unavailable", "SecurityError");
-        }
-        super(url, options);
-      }
-    };
-  });
-  await expectPdf(await openPdfRenderer(page, document));
-  await expect(page.locator("html")).toHaveAttribute("data-pdf-worker-blocked", "true");
-});
-
 withoutNativePdf("a valid blank PDF page activates after rendering", async ({ page, request }) => {
   await withPdf(page, request, async () => {
     const reader = page.getByRole("dialog");
@@ -603,40 +498,6 @@ withoutNativePdf("a valid blank PDF page activates after rendering", async ({ pa
       [...node.getContext("2d")!.getImageData(node.width / 2, node.height / 2, 1, 1).data]);
     expect(pixel).toEqual([255, 255, 255, 255]);
   }, { fromMarkdown: true, bytes: pdfWithPages("") });
-});
-
-mockChatTest("dragging over rotated PDF text selects the drawn words", async ({ page }) => {
-  const label = "Rotated PDF text";
-  const pdf = await expectPdf(await openPdfRenderer(page, pdfWithRotation([label], 90)), label);
-  expect(page.workers().some((worker) => worker.url().includes("pdf.worker"))).toBe(true);
-  const canvas = pdf.locator("canvas");
-  const bounds = (await canvas.boundingBox())!;
-  const ink = await canvas.evaluate((node: HTMLCanvasElement) => {
-    const { width, height } = node;
-    const { data } = node.getContext("2d")!.getImageData(0, 0, width, height);
-    let left = width;
-    let right = 0;
-    let top = height;
-    let bottom = 0;
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        if (data[(y * width + x) * 4] < 128) {
-          left = Math.min(left, x);
-          right = Math.max(right, x);
-          top = Math.min(top, y);
-          bottom = Math.max(bottom, y);
-        }
-      }
-    }
-    return { x: (left + right) / (2 * width), top: top / height, bottom: bottom / height };
-  });
-  expect(ink.bottom).toBeGreaterThan(ink.top);
-  const x = bounds.x + ink.x * bounds.width;
-  await page.mouse.move(x, bounds.y + ink.top * bounds.height - 2);
-  await page.mouse.down();
-  await page.mouse.move(x, bounds.y + (ink.top + 0.9 * (ink.bottom - ink.top)) * bounds.height, { steps: 14 });
-  await page.mouse.up();
-  await expect.poll(() => canvas.evaluate((node) => node.ownerDocument.getSelection()?.toString())).toMatch(/^Rotated PDF/);
 });
 
 test("PDF controls support Tab and Shift+Tab through the dialog", async ({ page, request }) => {

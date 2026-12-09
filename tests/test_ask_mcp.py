@@ -248,7 +248,7 @@ async def test_native_settings_preparation_does_not_block_other_sessions(served_
 @pytest.mark.parametrize("change", [
     "config", "state_link", "mount_missing", "none", "migration_missing", "migration_lost", "migration_missing_in_mount",
 ])
-async def test_native_settings_rechecked_before_mount(tmp_path, monkeypatch, change):
+async def test_native_settings_rechecked_before_mount(tmp_path, monkeypatch, change, _hermetic_execution_boundary):
     home = tmp_path / "home"
     config = home / ".gemini" / "config"
     config.mkdir(parents=True)
@@ -284,9 +284,12 @@ else:
     wrapper.chmod(0o700)
     private = AntigravityAskSettings(str(wrapper), McpServerEntry("ask", url="http://127.0.0.1/mcp/ask/mcp"), 300)
     started = tmp_path / "command-started"
-    command = f"from pathlib import Path; Path({str(started)!r}).touch()"
+    command = tmp_path / "mounted-command"
+    command.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(started)!r}).touch()\n")
+    command.chmod(0o700)
+    _hermetic_execution_boundary.allow_fake_executable(command)
     profile = process_profile(get_harness("codex").profile, build_turn_argv=lambda ctx: (
-        [sys.executable, "-c", command], {"cwd": ctx.working_dir, "private_settings": private},
+        [str(command)], {"cwd": ctx.working_dir, "private_settings": private},
     ))
 
     async def authorize():

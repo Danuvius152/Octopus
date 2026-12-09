@@ -6,16 +6,19 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "typecheck": "tsc -b --force",
+    "typecheck": "tsc -b",
+    "typecheck:cold": "tsc -b --force",
     "lint": "eslint .",
     "generate:contracts": "bash ../scripts/generate-contracts.sh",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:frontend": "vitest run --project=frontend",
+    "test:tooling": "vitest run --project=tooling",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "test:e2e": "bun run test:e2e:fast && bun run test:e2e:llm",
     "test:e2e:fast": "bun e2e/run.ts offline --grep-invert @llm",
-    "test:e2e:chat-performance": "OCTOPUS_E2E_CHAT_PERFORMANCE=1 bun run test:e2e:fast chat-presentation.spec.ts --grep 'warm presentation'",
+    "test:e2e:chat-performance": "OCTOPUS_E2E_CHAT_PERFORMANCE=1 bun run test:e2e:fast chat-presentation-mock.spec.ts --grep 'warm presentation'",
     "test:e2e:llm": "bun e2e/run.ts real --grep @llm --workers=1",
     "test:e2e:ui": "bun e2e/run.ts offline --ui"
   },
@@ -69,6 +72,7 @@
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.1.1",
     "@vitest/coverage-v8": "4.1.12",
+    "@vitest/runner": "4.1.12",
     "eslint": "^9.39.1",
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.4.24",
@@ -82,7 +86,6 @@
     "vitest": "4.1.12"
   },
   "patchedDependencies": {
-    "vitest@4.1.12": "patches/vitest@4.1.12.patch",
     "pdfjs-dist@6.5.438": "patches/pdfjs-dist@6.5.438.patch"
   }
 }

@@ -923,7 +923,9 @@ identities without creating a second execution authority.
 | --- | --- |
 | Exact current marker, empty initialization and incompatible-format refusal | `server/db/schema.py`, `server/wiki/schema.py`, `tests/test_database_format.py` |
 | Full retained catalog, constraints and typed facts | `server/storage_verification.py`, `server/wiki/storage_verification.py` |
-| Raw session bindings, Agent field checks and account transfer scope | `tests/test_storage_publication.py`, `tests/test_application_portability.py` |
+| Raw session bindings and Agent field checks | `tests/test_storage_publication.py` |
+| Account transfer scope and service path ownership | `tests/test_storage_publication_account_transfer.py`, `tests/test_storage_publication_service_paths.py`, `tests/test_application_portability.py` |
+| Saved runtime evidence, history lookups and projection recovery | `tests/test_storage_publication_runtime_records.py`, `tests/test_storage_publication_history_reads.py`, `tests/test_storage_publication_history_projection.py` |
 | Current messages, native evidence and committed outcome references | `tests/test_native_input_evidence.py`, `tests/test_session_results.py` |
 | Archived projections and range reads | `tests/test_archive_reads.py`, `server/db/sessions.py` |
 | Collection, exclusions and restoration | `server/portability.py`, `server/db/portability.py`, `server/wiki/portability.py` |

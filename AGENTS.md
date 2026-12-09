@@ -79,10 +79,15 @@ Documentation-only changes need links, index and diff checks.
 
 Before launching a rerun, apply the
 [verification policy](docs/testing.md#fast-checks-during-development) to the
-existing evidence and remaining coverage. Use the
-[backend gate procedure](docs/testing.md#completing-the-hermetic-backend-gate) for
-module reruns and the [staged verification procedure](docs/testing.md#verifying-staged-backend-coverage)
-to claim passing backend evidence at commit time. Give each check one executor.
+existing evidence and remaining coverage. Give each check one executor.
+Use [`--gate pytest`](docs/testing.md#completing-the-hermetic-backend-gate) for
+formal offline backend coverage. The [pre-commit backend check](docs/testing.md#verifying-staged-backend-coverage)
+uses the same worktree ledger and compares backend inputs with the active Git
+index.
+
+Use native selection and reports at test entry points. Give input verification
+one owner and reuse preparation when the consumers' isolation is equivalent.
+Measure the remaining cost before introducing another cache or evidence protocol.
 
 ### Test Coverage
 

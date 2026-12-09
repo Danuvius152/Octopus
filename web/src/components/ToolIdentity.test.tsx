@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { MessageBubble } from "./MessageBubble";
 import { useSessionStore, type BgTask, type Message, type SubagentRun } from "../stores/sessionStore";
@@ -169,7 +169,7 @@ it.each(["reference", "standalone", "live"])("shares the original result and def
   expect(await screen.findByTitle("Cancel this background task")).toBeVisible();
   expect(screen.getByText("Saved settlement")).toBeVisible();
   expect(screen.getByText("Could not read summary")).toBeVisible();
-  expect(screen.queryByText("Could not refresh background task details.")).toBeNull();
+  await waitFor(() => expect(screen.queryByText("Could not refresh background task details.")).toBeNull());
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === `${ref}?view=browser`)).toHaveLength(1);
   expect(useSessionStore.getState().oldestSeq.parent).toBe(variant === "live" ? 1 : seq);
 });

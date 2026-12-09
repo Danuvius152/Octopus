@@ -1,8 +1,7 @@
-"""Capture backend inputs and decide which modules consume a changed path."""
+"""Identify the actual inputs to the formal backend check."""
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import os
@@ -11,48 +10,416 @@ import site
 import stat
 import subprocess
 import sysconfig
-from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from tempfile import TemporaryDirectory
+from typing import Any, Protocol
 from urllib.request import getproxies
 
-from .backend_pytest import test_owner
-from .staged_source import normalize_linux_root
-
-AUTHENTICATOR = (
-    "scripts/backend_inputs.py", "scripts/backend_pytest.py", "scripts/backend_reuse.py",
-    "scripts/backend_staged.py", "scripts/staged_source.py", "lefthook.yml",
-    "scripts/check_runner.py", "scripts/check.sh", "scripts/toolchain-env.sh",
-    "scripts/pytest_diagnostics.py", "scripts/pytest_evidence.py",
-    "scripts/pytest_worker/octopus_pytest_worker.py", "scripts/pytest_worker/sitecustomize.py", "scripts/python_environment.py",
-    "scripts/check_test_imports.py",
-    "scripts/git-test-template/hooks/.gitkeep", "scripts/git-test-template/info/exclude",
-)
 FRONTEND_INSTALLATION = Path("web/node_modules")
-STAGED_FRONTEND_ORIGIN = "OCTOPUS_STAGED_FRONTEND_ORIGIN"
-INSTALLED_DEPENDENCY_ROOTS = (".venv", FRONTEND_INSTALLATION.as_posix())
-IGNORED_INPUT_ROOTS = (
-    "server", "scripts", "tests", "deploy", "web/dist", "web/src", "web/public", "web/e2e", "web/tests",
-)
-IGNORED_PYTHON_INPUTS = (
-    ":(glob)**/*.py", ":(exclude,glob)**/.venv/**", ":(exclude,glob)**/node_modules/**",
-)
-ROOT_CONFIGS = (
-    ".env", ".env.example", ".gitignore", "pyproject.toml", "constraints-python.txt", "constraints-wiki.txt",
-    "setup.cfg", "tox.ini", "mypy.ini", ".mypy.ini", "pytest.ini", ".pytest.ini", "lefthook.yml",
-    "conftest.py", "sitecustomize.py", "usercustomize.py",
-)
-PRIVATE_INPUTS = {
-    # The ACP child/compaction/message readers, driver and model probes use
-    # this codec. Core also launches the driver and exercises its bad envelope
-    # retirement path. Module initialization is shared by profile registration.
-    "server/harness/_agy_acp_codec.py": frozenset({"native-agy", "core"}),
-}
-SHARED_ROOTS = ("server", "tests", "scripts", "deploy", "web", "docs")
-REBUILDABLE = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+CROSS_DIRECTORY_INPUTS = frozenset({
+    "web/bun.lock", "web/package.json", "web/bunfig.toml", "web/release-entry-assets.mjs",
+    "web/src/lib/agyAnswerOutcomeReplay.json", "web/src/lib/browserProjectionReplay.json",
+    "web/src/lib/recordingReplay.json", "web/src/lib/researchEvidenceFixtures.json",
+    "web/src/lib/steeringReplay.json", "web/src/lib/typedImportReplyReplay.json",
+    "web/src/lib/versionedReplyReplay.json", "web/src/lib/wsProducerFixtures.json",
+})
+FRONTEND_ONLY_FILES = frozenset({
+    "web/eslint.config.js", "web/index.html", "web/pdfjs-assets.ts", "web/playwright.config.ts",
+    "web/tsconfig.app.json", "web/tsconfig.e2e.json", "web/tsconfig.json", "web/tsconfig.node.json",
+    "web/vite.config.ts",
+})
+IGNORED_INPUTS = ("conftest.py", "server", "scripts", "tests", "deploy", "docs/reference", "web/dist")
+GENERATED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+TEST_IMPORT_BASELINE = "scripts/test-case-imports-baseline.json"
+BACKEND_IGNORED_PATHS = (*IGNORED_INPUTS, *sorted(CROSS_DIRECTORY_INPUTS))
+
+
+def backend_uses_path(name: str) -> bool:
+    path = PurePosixPath(name)
+    if name in CROSS_DIRECTORY_INPUTS or path.name == ".gitattributes":
+        return True
+    if path.suffix in {".py", ".pyi"} or path.is_relative_to("docs/reference"):
+        return True
+    if path.parts[0] == "web":
+        return name not in FRONTEND_ONLY_FILES and not any(path.is_relative_to(f"web/{directory}") for directory in (
+            "src", "e2e", "tests", "public",
+        )) and path.suffix != ".md"
+    if path.suffix == ".md" and (len(path.parts) == 1 or path.is_relative_to("docs")):
+        return False
+    return not personal_dotenv(name)
+
+
+def git_bytes(root: Path, *args: str, input_bytes: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
+    return subprocess.check_output(["git", *args], cwd=root, input=input_bytes, env=env)
+
+
+class GitCommand(Protocol):
+    def __call__(
+        self, root: Path, /, *args: str, input_bytes: bytes | None = None, env: dict[str, str] | None = None,
+    ) -> bytes: ...
+
+
+def git_names(raw: bytes) -> set[str]:
+    return {os.fsdecode(item) for item in raw.split(b"\0") if item}
+
+
+def worktree_git_path(root: Path, name: str) -> Path:
+    raw = git_bytes(root, "rev-parse", "--path-format=absolute", "--git-path", name)
+    return Path(os.fsdecode(raw.removesuffix(b"\n")))
+
+
+@dataclass(frozen=True)
+class GitIndex:
+    head: str
+    entries: dict[str, tuple[str, str, str]]
+    staged: set[str]
+    conflicts: set[str]
+
+    def has_staged_backend(self, root: Path, dependencies: set[str]) -> bool:
+        return self.has_staged_inputs(root, dependencies, backend_uses_path)
+
+    def has_staged_inputs(self, root: Path, dependencies: set[str], uses_path: Callable[[str], bool]) -> bool:
+        if self.conflicts:
+            raise ValueError("Unmerged index paths: " + ", ".join(sorted(self.conflicts)))
+        if any(uses_path(name) or name in dependencies for name in self.staged):
+            return True
+        if not self.staged:
+            return False
+
+        # A worktree link may point away from a staged fixture. Read the
+        # index links when the known paths would otherwise allow a skip.
+        @cache
+        def read_index_link(path: Path) -> str | None:
+            entry = self.entries.get(path.relative_to(root).as_posix())
+            if entry is not None and entry[1] == "120000":
+                return os.fsdecode(git_bytes(root, "cat-file", "blob", entry[2]))
+            return None
+
+        for name, (_, mode, _) in self.entries.items():
+            if mode == "120000" and uses_path(name):
+                target, links = link_dependencies(root, root / name, read_index_link)
+                if self.staged.intersection(links) or target.relative_to(root).as_posix() in self.staged:
+                    return True
+        return False
+
+    def index_changes(self, after: GitIndex) -> set[str]:
+        changed = {name for name in self.entries.keys() | after.entries.keys()
+                   if self.entries.get(name) != after.entries.get(name)}
+        return changed | (self.staged ^ after.staged) | after.conflicts
+
+
+@dataclass(frozen=True)
+class GitInputs(GitIndex):
+    unstaged: set[str]
+    untracked: set[str]
+    ignored: set[str]
+
+
+def read_git_index(root: Path) -> GitIndex:
+    head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root, capture_output=True, check=False)
+    if head.returncode not in (0, 1):
+        raise ValueError("Cannot read the Git HEAD")
+    entries = {}
+    conflicts = set()
+    for record in git_bytes(root, "ls-files", "-v", "--stage", "-z").split(b"\0")[:-1]:
+        metadata, raw_name = record.split(b"\t", 1)
+        flag, mode, oid, stage = metadata.decode("ascii").split()
+        name = os.fsdecode(raw_name)
+        if stage == "0":
+            entries[name] = (flag, mode, oid)
+        else:
+            conflicts.add(name)
+    staged = git_names(git_bytes(root, "diff", "--cached", "--no-ext-diff", "--name-only", "--no-renames",
+                                 "--ita-invisible-in-index", "-z", "--"))
+    return GitIndex(head.stdout.decode("ascii").strip(), entries, staged, conflicts)
+
+
+def read_git_inputs(
+    root: Path, run_filtered: GitCommand, ignored_paths: tuple[str, ...] | None = None,
+) -> GitInputs:
+    index = read_git_index(root)
+    unstaged = git_names(run_filtered(root, "diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", "--"))
+    # A staged deletion can leave an ignored file behind on disk.
+    unstaged.update(name for name in index.staged.difference(index.entries) if os.path.lexists(root / name))
+    untracked, ignored = read_worktree_paths(root, ignored_paths)
+    return GitInputs(index.head, index.entries, index.staged, index.conflicts, unstaged, untracked, ignored)
+
+
+def read_worktree_paths(root: Path, ignored_paths: tuple[str, ...] | None = None) -> tuple[set[str], set[str]]:
+    untracked = git_names(git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z", "--",
+                                    ":(exclude,literal).venv", f":(exclude,literal){FRONTEND_INSTALLATION}"))
+    ignored = git_names(git_bytes(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
+                                  *(BACKEND_IGNORED_PATHS if ignored_paths is None else ignored_paths)))
+    if ignored_paths is None:
+        ignored = {name for name in ignored if GENERATED_DIRS.isdisjoint(PurePosixPath(name).parts)
+                   and ("test-results" not in PurePosixPath(name).parts or name.endswith(".py"))}
+    return untracked, ignored
+
+
+def conversion_attributes(root: Path, names: set[str], *, cached: bool = False) -> dict[str, list[bytes]]:
+    if not names:
+        return {}
+    options = ("--cached",) if cached else ()
+    raw = git_bytes(root, "check-attr", *options, "-z", "--stdin", "text", "crlf", "eol", "filter", "ident",
+                    "working-tree-encoding", input_bytes=b"".join(os.fsencode(path) + b"\0" for path in sorted(names)))
+    fields = iter(raw.split(b"\0")[:-1])
+    attributes: dict[str, list[bytes]] = {}
+    for name, _, value in zip(fields, fields, fields, strict=True):
+        attributes.setdefault(os.fsdecode(name), []).append(value)
+    return attributes
+
+
+def converted_paths(root: Path, tracked: set[str], *, cached: bool = False) -> set[str]:
+    autocrlf = subprocess.run(["git", "config", "--get", "core.autocrlf"],
+                              cwd=root, capture_output=True, check=False)
+    if autocrlf.returncode not in (0, 1):
+        raise ValueError("Cannot read Git's newline configuration")
+    if autocrlf.stdout.strip().lower() not in (b"", b"false", b"no", b"off", b"0"):
+        return tracked
+    return {name for name, values in conversion_attributes(root, tracked, cached=cached).items()
+            if any(value not in (b"unspecified", b"unset") for value in values)}
+
+
+def filtered_index_blobs(root: Path, names: set[str], algorithm: str, run_filtered: GitCommand) -> dict[str, str]:
+    if not names:
+        return {}
+    # Ask Git to use checkout conversions from the active index's attributes.
+    # Export only inputs with conversion rules, including binary filters.
+    tree = git_bytes(root, "write-tree").decode("ascii").strip()
+    with TemporaryDirectory(prefix="octopus-converted-inputs-") as directory:
+        run_filtered(root, "checkout-index", f"--prefix={directory}/", "--stdin", "-z",
+                     input_bytes=b"".join(os.fsencode(name) + b"\0" for name in sorted(names)),
+                     env={**os.environ, "GIT_ATTR_SOURCE": tree})
+        blobs = {}
+        for name in names:
+            identity = worktree_blob(Path(directory) / name, algorithm)
+            if identity is None:
+                raise ValueError(f"Cannot read staged checkout bytes: {name}")
+            blobs[name] = identity[1]
+        return blobs
+
+
+def worktree_blob(path: Path, algorithm: str) -> tuple[str, str] | None:
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    digest = hashlib.new(algorithm, usedforsecurity=False)
+    if stat.S_ISLNK(info.st_mode):
+        data = os.fsencode(os.readlink(path))
+        digest.update(f"blob {len(data)}\0".encode() + data)
+        return "120000", digest.hexdigest()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected a regular backend input or symlink: {path}")
+    digest.update(f"blob {info.st_size}\0".encode())
+    with path.open("rb") as stream:
+        while chunk := stream.read(128 * 1024):
+            digest.update(chunk)
+    return "100755" if info.st_mode & stat.S_IXUSR else "100644", digest.hexdigest()
+
+
+def link_dependencies(root: Path, path: Path, read_link: Callable[[Path], str | None]) -> tuple[Path, dict[str, str]]:
+    links: dict[str, str] = {}
+
+    def record(parent: Path, parts: tuple[str, ...], active: frozenset[Path]) -> Path:
+        for part in parts:
+            if part == "..":
+                if parent == root:
+                    raise ValueError(f"Backend input symlink leaves the checkout: {path}")
+                parent = parent.parent
+                continue
+            parent /= part
+            if (value := read_link(parent)) is not None:
+                if parent in active:
+                    raise ValueError(f"Backend input symlink loops: {path}")
+                followed = active | {parent}
+                reference = Path(value)
+                links[parent.relative_to(root).as_posix()] = value
+                if reference.is_absolute():
+                    if not reference.is_relative_to(root):
+                        raise ValueError(f"Backend input symlink leaves the checkout: {path}")
+                    parent = record(root, reference.relative_to(root).parts, followed)
+                else:
+                    parent = record(parent.parent, reference.parts, followed)
+        return parent
+
+    return record(root, path.relative_to(root).parts, frozenset()), links
+
+
+def worktree_links(root: Path, path: Path) -> tuple[Path, dict[str, str]]:
+    try:
+        target = path.resolve(strict=True)
+    except RuntimeError as error:
+        raise ValueError(f"Backend input symlink loops: {path}") from error
+    if not target.is_relative_to(root):
+        raise ValueError(f"Backend input symlink points outside the checkout: {path}")
+
+    # Path.resolve supplies the destination. Record the links it traverses
+    # so changes to those paths are also visible to Git's index checks.
+    observed, links = link_dependencies(root, path, lambda entry: os.readlink(entry) if entry.is_symlink() else None)
+    if observed != target:
+        raise ValueError(f"Backend input symlink changed while reading it: {path}")
+    return target, links
+
+
+@dataclass(frozen=True)
+class WorktreeInputs:
+    git: GitInputs
+    files: dict[str, str]
+    dependencies: set[str]
+    uses_path: Callable[[str], bool]
+
+    def staged_differences(self, root: Path, run_filtered: GitCommand, *, include_ignored: bool = False) -> set[str]:
+        changes = self.git.unstaged | self.git.untracked
+        if include_ignored:
+            changes |= self.git.ignored
+        mismatches = {name for name in changes if self.uses_path(name) or name in self.dependencies}
+        if mismatches:
+            return mismatches
+        entries = self.git.entries
+        tracked = (self.files.keys() | self.dependencies).intersection(entries)
+        regular = {name for name in tracked if entries[name][1] in {"100644", "100755"}}
+        transformed = converted_paths(root, regular, cached=True)
+        checked = transformed | self.dependencies.intersection(tracked)
+        if not checked:
+            return set()
+        algorithm = object_format(root)
+        converted = filtered_index_blobs(root, transformed, algorithm, run_filtered)
+        return {name for name in checked
+                if worktree_blob(root / name, algorithm) != (entries[name][1], converted.get(name, entries[name][2]))}
+
+    def changed_paths(self, after: WorktreeInputs) -> set[str]:
+        return {name for name in self.files.keys() | after.files.keys() if self.files.get(name) != after.files.get(name)}
+
+
+@dataclass(frozen=True)
+class BackendInputs(WorktreeInputs):
+    imported: set[str]
+
+    def shared_key(self, selected: set[str], env_key: str) -> str:
+        independent = selected - self.imported - self.dependencies
+        return json_digest([env_key, {name: key for name, key in self.files.items() if name not in independent}])
+
+
+def personal_dotenv(name: str) -> bool:
+    return "/" not in name and (name == ".env" or name.startswith(".env.") and name != ".env.example")
+
+
+def object_format(root: Path) -> str:
+    return git_bytes(root, "rev-parse", "--show-object-format").decode("ascii").strip()
+
+
+def relevant_input_paths(
+    root: Path, listed: set[str], output: Path, uses_path: Callable[[str], bool],
+) -> set[str]:
+    return {name for name in listed if uses_path(name) and not (root / name).is_relative_to(output)}
+
+
+@dataclass(frozen=True)
+class StagedWorktree:
+    metadata: dict[str, list[int] | None]
+    attributes: dict[str, tuple[list[bytes], list[bytes]]]
+    config_sha256: str
+
+    def changed_paths(self, after: StagedWorktree) -> set[str]:
+        return {name for name in self.metadata.keys() | after.metadata.keys()
+                if name not in self.metadata or name not in after.metadata
+                or self.metadata[name] != after.metadata[name]
+                or self.attributes.get(name) != after.attributes.get(name)}
+
+
+def staged_worktree(
+    root: Path, index: GitIndex, dependencies: set[str], output: Path,
+    uses_path: Callable[[str], bool] = backend_uses_path, ignored_paths: tuple[str, ...] | None = None,
+) -> StagedWorktree:
+    """Observe Git conversion rules and file versions without running a filter."""
+    untracked, ignored = read_worktree_paths(root, ignored_paths)
+    paths = relevant_input_paths(root, index.entries.keys() | untracked | ignored, output, uses_path) | dependencies
+    regular = {name for name in paths.intersection(index.entries)
+               if index.entries[name][1] in {"100644", "100755"}}
+    cached = conversion_attributes(root, regular, cached=True)
+    current = conversion_attributes(root, regular)
+    attributes = {name: (cached[name], current[name]) for name in regular}
+    config = hashlib.sha256(git_bytes(root, "config", "--null", "--includes", "--list")).hexdigest()
+    metadata: dict[str, list[int] | None] = {}
+    for name in paths:
+        try:
+            metadata[name] = metadata_identity(root / name, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            metadata[name] = None
+    return StagedWorktree(metadata, attributes, config)
+
+
+def worktree_inputs(
+    root: Path, git: GitInputs, output: Path, uses_path: Callable[[str], bool], run_filtered: GitCommand,
+) -> WorktreeInputs:
+    listed = git.entries.keys() | git.untracked | git.ignored
+    relevant = relevant_input_paths(root, listed, output, uses_path)
+    tracked = relevant.intersection(git.entries)
+    transformed = converted_paths(root, tracked)
+    algorithm = object_format(root)
+    file_mode = subprocess.run(["git", "config", "--bool", "--get", "core.filemode"],
+                               cwd=root, capture_output=True, check=False)
+    if file_mode.returncode not in (0, 1):
+        raise ValueError("Cannot read Git's file mode configuration")
+    files = {}
+    dependencies: set[str] = set()
+    for name in sorted(relevant):
+        entry = git.entries.get(name)
+        path = root / name
+        if entry is not None:
+            flag, mode, oid = entry
+            if mode == "160000":
+                raise ValueError(f"Cannot verify a backend input inside a Git submodule: {name}")
+        # Git's index fast path omits content for dirty entries, filters and
+        # entries that Git was explicitly told to leave unchecked.
+        hidden = entry is not None and (flag.islower() or flag == "S")
+        if entry is not None and mode != "120000" and file_mode.stdout == b"false\n":
+            try:
+                executable = bool(path.lstat().st_mode & stat.S_IXUSR)
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # Git reports removed entries as dirty.
+            else:
+                if executable != (mode == "100755"):
+                    git.unstaged.add(name)
+        if entry is None or hidden or mode == "120000" or name in git.unstaged or name in transformed:
+            same = worktree_blob(path, algorithm)
+            if hidden:
+                normalized = same[1] if same else None
+                if same and same[0] == mode and mode != "120000":
+                    normalized = run_filtered(root, "hash-object", f"--path={name}", "--", name).decode().strip()
+                if same is None or same[0] != mode or normalized != oid:
+                    git.unstaged.add(name)
+            if same is None:
+                continue
+            mode, oid = same
+        if mode == "120000":
+            target, links = worktree_links(root, path)
+            dependencies.update(links)
+            relative_target = target.relative_to(root).as_posix()
+            dependencies.add(relative_target)
+            target_identity = worktree_blob(target, algorithm)
+            files[name] = json_digest([mode, oid, links, relative_target, target_identity])
+        else:
+            files[name] = f"{mode}:{oid}"
+    return WorktreeInputs(git, files, dependencies, uses_path)
+
+
+def backend_inputs(root: Path, *, output: Path, all_gates: bool = False, run_filtered: GitCommand = git_bytes) -> BackendInputs:
+    def uses_path(name: str) -> bool:
+        return backend_uses_path(name) or all_gates and not personal_dotenv(name)
+
+    snapshot = worktree_inputs(root, read_git_inputs(root, run_filtered), output, uses_path, run_filtered)
+
+    baseline = root / TEST_IMPORT_BASELINE
+    imports = json.loads(baseline.read_text())
+    if not isinstance(imports, list) or any(not isinstance(item, str) or item.count(":") != 2 for item in imports):
+        raise ValueError(f"Invalid test-case import baseline: {TEST_IMPORT_BASELINE}")
+    imported = {item.split(":")[1].replace(".", "/") + ".py" for item in imports}
+    return BackendInputs(snapshot.git, snapshot.files, snapshot.dependencies, backend_uses_path, imported)
 
 
 def json_digest(value: Any) -> str:
@@ -64,165 +431,6 @@ def file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def file_identity(path: Path, root: Path | None) -> list[Any] | None:
-    try:
-        info = path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    mode = stat.S_IMODE(info.st_mode)
-    if stat.S_ISREG(info.st_mode):
-        return ["file", mode, file_digest(path)]
-    if not stat.S_ISLNK(info.st_mode):
-        raise ValueError("expected a regular file")
-    target = path.resolve(strict=True)
-    if root is not None and not target.is_relative_to(root):
-        raise ValueError("symlink target is outside the checkout")
-    target_info = target.stat()
-    if not stat.S_ISREG(target_info.st_mode):
-        raise ValueError("symlink target is not a regular file")
-    identity = target.relative_to(root) if root is not None else target
-    return ["link", mode, os.readlink(path), str(identity), stat.S_IMODE(target_info.st_mode), file_digest(target)]
-
-
-def git_paths(root: Path, *args: str) -> set[str]:
-    raw = subprocess.check_output(["git", "ls-files", "-z", *args], cwd=root)
-    return {os.fsdecode(path) for path in raw.split(b"\0") if path}
-
-
-def installed_dependency_path(name: str) -> bool:
-    return any(name == base or name.startswith(f"{base}/") for base in INSTALLED_DEPENDENCY_ROOTS)
-
-
-def ignored_source_path(name: str) -> bool:
-    path = PurePosixPath(name)
-    is_python = path.suffix == ".py"
-    return (
-        not installed_dependency_path(name)
-        and REBUILDABLE.isdisjoint(path.parts)
-        and ("test-results" not in path.parts or is_python)
-        and (is_python or any(path.is_relative_to(directory) for directory in IGNORED_INPUT_ROOTS))
-    )
-
-
-@dataclass(frozen=True)
-class FrontendSourcePaths:
-    files: frozenset[Path]
-    directories: frozenset[Path]
-
-
-def frontend_source_paths(root: Path) -> FrontendSourcePaths:
-    mount = FRONTEND_INSTALLATION.as_posix()
-    previous = subprocess.check_output(["git", "ls-tree", "-rz", "--name-only", "HEAD", "--", mount], cwd=root)
-    changes = subprocess.check_output(
-        ["git", "diff", "--cached", "--ita-invisible-in-index", "--no-renames", "--diff-filter=AD",
-         "--name-status", "-z", "HEAD", "--", mount],
-        cwd=root,
-    )
-    staged = {Path(os.fsdecode(name)).relative_to(FRONTEND_INSTALLATION) for name in previous.split(b"\0") if name}
-    deleted = set()
-    fields = iter(changes.split(b"\0")[:-1])
-    for status, name in zip(fields, fields, strict=True):
-        path = Path(os.fsdecode(name)).relative_to(FRONTEND_INSTALLATION)
-        if status == b"D":
-            staged.remove(path)
-            deleted.add(path)
-        else:
-            staged.add(path)
-    directories = frozenset(parent for path in staged for parent in path.parents)
-    # The current tree determines path types. Reserve an old leaf only when
-    # the new tree leaves that path vacant, so stale copies stay out.
-    vacated = {
-        path for path in deleted
-        if path not in directories and staged.isdisjoint(path.parents)
-    }
-    return FrontendSourcePaths(frozenset(staged | vacated), directories)
-
-
-def module_initialization(path: Path) -> str:
-    tree = ast.parse(path.read_bytes(), filename=str(path))
-    # Keep imports, class bodies, signatures and module-level statements in
-    # the shared identity. Only ordinary function bodies are deferred.
-    for statement in tree.body:
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and not statement.decorator_list:
-            statement.body = []
-    return json_digest(ast.dump(tree))
-
-
-def input_snapshot(
-    root: Path, *, output: Path | None = None, original_artifacts: frozenset[Path] = frozenset(),
-) -> dict[str, Any]:
-    # Backend dependencies have their own environment identity. Keep Git-owned
-    # files here even when a staged deletion leaves an ignored copy on disk.
-    frontend = frontend_source_paths(root)
-    untracked = git_paths(root, "--others", "--exclude-standard")
-    paths = git_paths(root, "--cached", "--", f":(exclude,literal){FRONTEND_INSTALLATION.as_posix()}")
-    paths.update(name for name in untracked if not installed_dependency_path(name))
-    paths.update((FRONTEND_INSTALLATION / path).as_posix() for path in frontend.files)
-    # Pytest can collect inside an ignored results directory or register an
-    # ignored checkout module from outside the usual source roots.
-    ignored = git_paths(root, "--others", "--ignored", "--exclude-standard", "--",
-                        *IGNORED_INPUT_ROOTS, *IGNORED_PYTHON_INPUTS)
-    for name in ignored:
-        path = root / name
-        if (ignored_source_path(name)
-            and (output is None or not path.is_relative_to(output))
-            and path not in original_artifacts):
-            paths.add(name)
-    paths.update(ROOT_CONFIGS)
-    files: dict[str, Any] = {}
-    initialization = {}
-    issues = [
-        f"{FRONTEND_INSTALLATION / path}: a staged directory is a symlink in the working tree"
-        for path in sorted(frontend.directories) if (root / FRONTEND_INSTALLATION / path).is_symlink()
-    ]
-    for name in sorted(paths):
-        path = root / name
-        try:
-            if not path.resolve().is_relative_to(root):
-                raise ValueError("path resolves outside the checkout")
-            if (identity := file_identity(path, root)) is not None:
-                files[name] = identity
-                if name in PRIVATE_INPUTS:
-                    initialization[name] = module_initialization(path)
-        except (OSError, ValueError, RuntimeError, SyntaxError) as error:
-            issues.append(f"{name}: {error}")
-    # Settings reads this file at import time even when an autouse fixture
-    # later assigns all of its temporary state directories.
-    try:
-        if (settings := settings_identity(root)) is not None:
-            files["@settings-dotenv"] = settings
-    except (OSError, ValueError, RuntimeError) as error:
-        issues.append(f"settings dotenv ({settings_dotenv(root)}): {error}")
-    missing = set(AUTHENTICATOR).difference(files)
-    if missing:
-        issues.append(f"Missing backend authenticator files: {', '.join(sorted(missing))}")
-    return {"files": files, "initialization": initialization, "issues": issues,
-            "authenticator": authenticator_digest(root, files)}
-
-
-def git_file_identity(identity: list[Any], checkout: Path) -> list[Any]:
-    """Project a checkout file onto the attributes represented in Git."""
-    if identity[0] == "file":
-        return ["file", bool(identity[1] & stat.S_IXUSR), identity[2]]
-    _, _, link, target, mode, digest = identity
-    return ["link", checkout_argument(checkout, normalize_linux_root(link)), target, bool(mode & stat.S_IXUSR), digest]
-
-
-def authenticator_digest(root: Path, files: dict[str, Any]) -> str:
-    return json_digest({
-        name: git_file_identity(files[name], root) if name in files else None for name in AUTHENTICATOR
-    })
-
-
-def verify_collected_inputs(snapshot: dict[str, Any], collection: dict[str, Any]) -> None:
-    browser_plugins = sorted(path for path in collection["checkout_plugins"] if playwright_spec_path(path))
-    if browser_plugins:
-        raise ValueError(f"Browser specs may not supply pytest plugins: {', '.join(browser_plugins)}")
-    paths = {item["file"] for item in collection["collected_items"]} | set(collection["checkout_plugins"])
-    if missing := paths.difference(snapshot["files"]):
-        raise ValueError(f"Cannot verify collected pytest input identities: {', '.join(sorted(missing))}")
-
-
 def checkout_argument(root: Path, value: str) -> str:
     prefix = f"{root}/"
     if value.startswith(prefix):
@@ -230,80 +438,9 @@ def checkout_argument(root: Path, value: str) -> str:
     return "$CHECKOUT" if value == str(root) else value
 
 
-def metadata_identity(path: Path) -> list[int]:
-    observed = path.stat()
+def metadata_identity(path: Path, *, follow_symlinks: bool = True) -> list[int]:
+    observed = path.stat(follow_symlinks=follow_symlinks)
     return [observed.st_dev, observed.st_ino, observed.st_mode, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns]
-
-
-def installed_tree_identity(base: Path) -> str | None:
-    def cannot_scan(error: OSError) -> None:
-        raise error
-
-    if not base.is_dir():
-        return None
-    files: dict[str, Any] = {}
-    for current, subdirectories, names in os.walk(base, onerror=cannot_scan):
-        subdirectories[:] = sorted(set(subdirectories) - {"__pycache__"})
-        for name in subdirectories:
-            path = Path(current) / name
-            if path.is_symlink():
-                target = path.resolve(strict=True)
-                if not target.is_relative_to(base):
-                    raise ValueError(f"Installed dependency directory links outside its inventory: {path}")
-                files[path.relative_to(base).as_posix()] = ["directory link", str(target)]
-        for name in names:
-            path = Path(current) / name
-            value: list[Any] = metadata_identity(path)
-            if path.is_symlink():
-                value = [os.readlink(path), value]
-            files[path.relative_to(base).as_posix()] = value
-    return json_digest(files)
-
-
-def frontend_installation_entries(base: Path, owned: FrontendSourcePaths) -> Iterator[tuple[Path, int]]:
-    """Walk the installation after reserving the paths supplied by Git."""
-    if Path(".") in owned.files or not base.is_dir():
-        return
-    pending = [base]
-    while pending:
-        for entry in pending.pop().iterdir():
-            relative = entry.relative_to(base)
-            if relative in owned.files:
-                continue
-            mode = entry.lstat().st_mode
-            if stat.S_ISDIR(mode):
-                pending.append(entry)
-            if relative not in owned.directories:
-                yield relative, mode
-
-
-def frontend_installation_identity(root: Path, origin: Path | None) -> list[str] | None:
-    base = (root / FRONTEND_INSTALLATION).resolve()
-    owned = frontend_source_paths(root)
-    if not owned.files:
-        digest = installed_tree_identity(base)
-        return [str(base), digest] if digest is not None else None
-    if Path(".") in owned.files:
-        return None
-    # The staged checkout may contain a private copy of these files. Compare
-    # its effective contents and links while retaining the actual install path.
-    entries: dict[str, list[str | int]] = {}
-    identity: list[str | int]
-    for relative, mode in frontend_installation_entries(base, owned):
-        path = base / relative
-        if stat.S_ISDIR(mode):
-            identity = ["directory"]
-        elif stat.S_ISLNK(mode):
-            link = os.readlink(path)
-            if not Path(os.path.abspath(path.parent / link)).is_relative_to(base):
-                raise ValueError(f"Installed frontend link escapes the staged installation: {path}")
-            identity = ["link", checkout_argument(base, link)]
-        elif stat.S_ISREG(mode):
-            identity = ["file", stat.S_IMODE(mode), file_digest(path)]
-        else:
-            raise ValueError(f"Unsupported installed frontend entry: {path}")
-        entries[relative.as_posix()] = identity
-    return [str(origin or base), json_digest(entries)]
 
 
 def python_package_directories() -> set[Path]:
@@ -313,41 +450,22 @@ def python_package_directories() -> set[Path]:
     return directories
 
 
-def installed_python_identity() -> dict[str, str | None]:
-    return {str(base): installed_tree_identity(base) for base in sorted({path.resolve() for path in python_package_directories()})}
-
-
-def settings_dotenv(root: Path) -> Path:
-    path = root / Path(os.environ.get("OCTOPUS_ENV_FILE") or ".env").expanduser()
-    return Path(normalize_linux_root(str(path)))
-
-
-def settings_path_identity(root: Path) -> str:
-    return checkout_argument(root, os.path.abspath(settings_dotenv(root)))
-
-
-def settings_identity(root: Path) -> list[Any] | None:
-    from dotenv import dotenv_values
-
-    dotenv = settings_dotenv(root)
-    if dotenv.is_fifo():
-        raise ValueError(f"Streaming dotenv cannot be fingerprinted: {dotenv}")
-    if not dotenv.is_file():
+def frontend_installation_metadata(root: Path) -> dict[str, Any] | None:
+    base = (root / FRONTEND_INSTALLATION).resolve()
+    if not base.is_dir():
         return None
-    target = dotenv.resolve()
-    identity = file_identity(dotenv, root if target.is_relative_to(root) else None)
-    if identity is not None and identity[0] == "link":
-        for name in INSTALLED_DEPENDENCY_ROOTS:
-            mount = root / name
-            origin = mount.resolve()
-            if dotenv.is_relative_to(mount) and target.is_relative_to(origin):
-                identity[3] = (Path(name) / target.relative_to(origin)).as_posix()
-                link = Path(normalize_linux_root(identity[2]))
-                if link.is_absolute() and link.is_relative_to(origin):
-                    identity[2] = checkout_argument(root, str(mount / link.relative_to(origin)))
-                break
-    # Values can interpolate environment variables with any prefix.
-    return [settings_path_identity(root), identity, json_digest(dotenv_values(dotenv))]
+    info = base.stat()
+    entries: dict[str, list[int] | dict[str, str | list[int] | None]] = {}
+    for entry in base.iterdir():
+        # Vite creates caches in the installation during an ordinary test run.
+        if entry.name in {".vite", ".vite-temp"}:
+            continue
+        if entry.is_symlink():
+            target = entry.resolve()
+            entries[entry.name] = {"link": os.readlink(entry), "metadata": metadata_identity(target) if target.exists() else None}
+        else:
+            entries[entry.name] = metadata_identity(entry)
+    return {"path": str(base), "directory": [info.st_dev, info.st_ino, info.st_mode], "entries": entries}
 
 
 @cache
@@ -367,6 +485,7 @@ def formal_git_environment() -> dict[str, str]:
     # config and template hooks must not affect fresh repositories.
     environment = without_git_context()
     environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull,
+                       OCTOPUS_ENV_FILE=os.devnull,
                        GIT_TEMPLATE_DIR=str(Path(__file__).resolve().with_name("git-test-template")))
     # Git exports its default exec path when invoking a hook. Capture the
     # effective path in standalone runs too, including explicit overrides.
@@ -381,13 +500,11 @@ def git_exec_path() -> str:
 
 
 def backend_environment(
-    root: Path, environment: dict[str, Any], *, frontend_origin: Path | None = None, dotenv_path: Path | None = None,
+    root: Path, environment: dict[str, Any],
 ) -> dict[str, Any]:
     python = environment["python"]
     executable = Path(python["executable"]).resolve(strict=True)
     child_environment = formal_git_environment()
-    if dotenv_path is not None:
-        child_environment["OCTOPUS_ENV_FILE"] = str(dotenv_path)
     configuration = subprocess.run(
         ["git", "config", "--null", "--includes", "--list"], cwd=root, env=child_environment,
         capture_output=True, timeout=10,
@@ -395,13 +512,13 @@ def backend_environment(
     if configuration.returncode:
         raise ValueError("Cannot verify the checkout's effective Git configuration")
     # Raw values may contain credentials. Include their comparable identity only.
-    dotenv = checkout_argument(root, str(dotenv_path)) if dotenv_path is not None else settings_path_identity(root)
     variables = {
-        name: json_digest(dotenv if name == "OCTOPUS_ENV_FILE" else checkout_argument(root, value))
+        name: json_digest(checkout_argument(root, value))
         for name, value in child_environment.items()
-        if name not in {"OCTOPUS_TARGETED_CHECK_DIR", "OCTOPUS_PYTEST_OUTPUT", "OCTOPUS_PYTEST_CLAIM", "OCTOPUS_PYTEST_WORKER_EVIDENCE",
-                        "OCTOPUS_FORMAL_PYTEST_ROOT", STAGED_FRONTEND_ORIGIN,
+        if name not in {"OCTOPUS_TARGETED_CHECK_DIR", "OCTOPUS_PYTEST_OUTPUT", "OCTOPUS_PYTEST_WORKER_EVIDENCE",
+                        "OCTOPUS_PYTEST_WORKER_EVENTS", "OCTOPUS_FORMAL_PYTEST_ROOT",
                         "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "PYTEST_CURRENT_TEST"}
+        and (name.lower() != "octopus_env_file" or name == "OCTOPUS_ENV_FILE")
         and (name.lower().startswith("octopus_") or name.lower().endswith("_proxy")
              or name.startswith(("PYTHON", "PYTEST", "MYPY", "LC_", "XDG_", "LD_", "GIT_"))
              or name in {"PATH", "HOME", "TZ", "LANG", "CI", "TMPDIR", "TEMP", "TMP", "NODE_OPTIONS", "MCP_TIMEOUT"})
@@ -417,11 +534,12 @@ def backend_environment(
         if entry.is_file():
             resolved = entry.resolve(strict=True)
             entrypoints[name] = [str(resolved), file_digest(resolved)]
+    python_install = {str(base): metadata_identity(base) for base in sorted(python_package_directories())
+                      if base.is_dir()}
     return {
         "python": {**python, "executable": [str(executable), file_digest(executable)],
                    "prefix": str(Path(python["prefix"]).resolve())},
-        "entrypoints": entrypoints, "installed_python": installed_python_identity(),
-        "installed_frontend": frontend_installation_identity(root, frontend_origin),
+        "entrypoints": entrypoints, "installed_python": python_install, "installed_frontend": frontend_installation_metadata(root),
         "git_configuration": hashlib.sha256(configuration.stdout).hexdigest(),
         "cpu_affinity_count": environment["cpu_affinity_count"], "variables": variables, "tools": fixture_tools,
         # Settings lowercases keys and uses the last spelling; HTTPX uses
@@ -429,88 +547,3 @@ def backend_environment(
         "settings_precedence": {name.lower(): name for name in variables if name.lower().startswith("octopus_")},
         "proxies": json_digest(getproxies()),
     }
-
-
-def case_consumers(root: Path, files: dict[str, Any]) -> dict[str, list[str]]:
-    from .check_test_imports import imports
-
-    paths = (root / path for path in files if path.partition("/")[0] in {"server", "tests", "scripts"} and path.endswith(".py"))
-    observed = imports(root, paths)
-    dependents: defaultdict[str, set[str]] = defaultdict(set)
-    for entry in observed:
-        consumer, module, _ = entry.rsplit(":", 2)
-        dependents[module.replace(".", "/") + ".py"].add(consumer)
-    return {path: sorted(consumers) for path, consumers in dependents.items()}
-
-
-def direct_consumers(path: str) -> frozenset[str] | None:
-    if path in PRIVATE_INPUTS:
-        return PRIVATE_INPUTS[path]
-    filename = PurePosixPath(path)
-    case = filename.stem.startswith("test_") or filename.stem.endswith("_test")
-    if filename.is_relative_to("tests") and filename.suffix == ".py" and case:
-        try:
-            return frozenset({test_owner(path)})
-        except ValueError:
-            # An ambiguous file which never collected can still be a dependency.
-            return None
-    # Shared includes actual autouse setup/teardown and its registry/profile
-    # and installation dependencies. Unknown inputs have the same reach.
-    return None
-
-
-def consumes(scope: str, path: str, dependents: dict[str, list[str]]) -> bool:
-    unseen = [path]
-    seen = set()
-    while unseen:
-        current = unseen.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        owners = direct_consumers(current)
-        if owners is None or scope in owners:
-            return True
-        unseen.extend(dependents.get(current, ()))
-    return False
-
-
-def playwright_spec_path(path: str) -> bool:
-    filename = PurePosixPath(path)
-    return filename.parent == PurePosixPath("web/e2e") and filename.name.endswith(".spec.ts")
-
-
-def backend_uses_path(path: str) -> bool:
-    filename = PurePosixPath(path)
-    # The hermetic suite consumes protocol fixtures under docs/reference.
-    guide = filename.is_relative_to("docs") and not filename.is_relative_to("docs/reference")
-    return not (path == "AGENTS.md" or (guide and filename.suffix == ".md") or playwright_spec_path(path))
-
-
-def input_changes(
-    scope: str, before: dict[str, Any], after: dict[str, Any], shared: set[str],
-) -> list[str]:
-    previous, current = before["files"], after["files"]
-    changes = []
-    for path in sorted(previous.keys() | current.keys()):
-        if previous.get(path) == current.get(path):
-            continue
-        if path not in shared and not backend_uses_path(path):
-            continue
-        initialization_changed = before["initialization"].get(path) != after["initialization"].get(path)
-        if (not initialization_changed and path not in shared and not consumes(scope, path, before["case_consumers"])
-            and not consumes(scope, path, after["case_consumers"])):
-            continue
-        change = "added" if path not in previous else "deleted" if path not in current else "changed"
-        if initialization_changed:
-            changes.append(f"{change}: {path} (shared module initialization changed)")
-        elif path in ROOT_CONFIGS or path.startswith("@") or PurePosixPath(path).parts[0] in SHARED_ROOTS:
-            changes.append(f"{change}: {path}")
-        else:
-            changes.append(f"{change}: {path} (unmapped input; all modules affected)")
-    return changes
-
-
-def check_syntax(root: Path, snapshot: dict[str, Any]) -> None:
-    for name in snapshot["files"]:
-        if name.endswith(".py") and not name.startswith("@"):
-            compile((root / name).read_bytes(), name, "exec")
