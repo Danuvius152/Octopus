@@ -272,14 +272,19 @@ class WorktreeInputs:
     dependencies: set[str]
     uses_path: Callable[[str], bool]
 
-    def staged_differences(self, root: Path, run_filtered: GitCommand, *, include_ignored: bool = False) -> set[str]:
-        changes = self.git.unstaged | self.git.untracked
-        if include_ignored:
-            changes |= self.git.ignored
-        mismatches = {name for name in changes if self.uses_path(name) or name in self.dependencies}
+    def staged_differences(
+        self, root: Path, run_filtered: GitCommand, *, generated_root: str | None = None,
+    ) -> set[str]:
+        ignored_inputs = self.git.ignored.intersection(self.files.keys() | self.dependencies)
+        if generated_root is not None:
+            ignored_inputs = {name for name in ignored_inputs
+                              if name in self.dependencies or not PurePosixPath(name).is_relative_to(generated_root)}
+        changes = self.git.unstaged | self.git.untracked | ignored_inputs
+        entries = self.git.entries
+        mismatches = self.dependencies.difference(entries)
+        mismatches.update(name for name in changes if self.uses_path(name) or name in self.dependencies)
         if mismatches:
             return mismatches
-        entries = self.git.entries
         tracked = (self.files.keys() | self.dependencies).intersection(entries)
         regular = {name for name in tracked if entries[name][1] in {"100644", "100755"}}
         transformed = converted_paths(root, regular, cached=True)

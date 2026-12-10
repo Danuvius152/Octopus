@@ -583,8 +583,16 @@ async def test_legal_empty_root_answer_never_borrows_progress_or_optional_child_
 
 
 async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_waits(native_runtime, tmp_path, monkeypatch):
+    from server.harness import codex_app_server
+    from server.harness import run as run_module
+    from server.sessions import owner_runtime, runtime_types
+
     manager, database, session, _, _, _ = native_runtime
-    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .3)
+    offset = 0.0
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset, time=time.time)
+    for module in (codex_app_server, run_module, owner_runtime, runtime_types):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
     entered, release = asyncio.Event(), asyncio.Event()
     append = database.append_message
 
@@ -601,7 +609,7 @@ async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_w
     try:
         inject(tmp_path, progress)
         await asyncio.wait_for(entered.wait(), 3)
-        await asyncio.sleep(.35)
+        offset = 11.0
         inject(tmp_path, terminal())
         run = session._run.backend
         await until(lambda: not run.question_admission_open)

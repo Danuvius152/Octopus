@@ -186,6 +186,8 @@ Use `--pytest-target <file-or-node-id>` for serial hermetic pytest on explicit
 Python test files or node IDs under `tests/`. Repeat the option for multiple
 targets and add `--gate` options for any other checks needed. The runner records
 this pytest scope under `pytest-focused` with its own JUnit report.
+The focused row retains its command and evidence error in release runs and
+when other gates are selected alongside it.
 Use `--pytest-input <file>` for each ignored helper or data file the selected
 tests depend on. The path must name a file within the checkout. The runner
 includes these files and the targets' ancestor `conftest.py` paths in the
@@ -530,10 +532,12 @@ The `backend-evidence` pre-commit command checks the active Git index and
 uses the same ledger as `--gate pytest`. Stage the backend inputs before
 committing. A fully covered index starts no pytest, and gaps run
 automatically. The hook checks both paths of a rename and reports relevant
-partial staging, untracked inputs, merge conflicts and index changes through
-finalization. It includes intermediate symlinks from the worktree and active
-index and compares transformed files with Git's checkout bytes. The hook
-owns conversion processes through retirement. It checks the index, relevant
+partial staging, untracked inputs (including ignored fixtures), merge conflicts
+and index changes through finalization. Generated assets in `web/dist` remain
+fingerprinted worktree inputs. A staged input's symlink dependency still has
+to match the index. The hook compares intermediate symlinks and transformed
+files with Git's checkout bytes, and owns conversion processes through
+retirement. It checks the index, relevant
 working-tree files, and effective conversion rules through the end of those
 processes before publishing the final receipt and any new coverage.
 Unrelated unstaged edits are allowed. Lefthook leaves unstaged hunks
@@ -573,9 +577,12 @@ live pytest evidence includes the selected files and their ancestor
 `conftest.py` inputs, including Git-ignored source. The optional
 `knowledge_eval` and `wiki_perf` tiers remain separate.
 
-The release report lists all selected stages from startup. A test failure
-keeps the run nonzero and allows independent stages to run. For offline E2E,
-`run.json` records the partitions from native collection. The runner updates the
+The compact release report lists all selected stages from startup, including
+when a single gate is selected. It records input fingerprints and links to
+the raw reports. Input drift lists the changed source paths when available.
+A test failure keeps the run nonzero and allows independent stages to run.
+For offline E2E, `run.json` records the partitions from native collection.
+The runner updates the
 compact `result.json` at partition boundaries and on handled interruptions.
 On a handled stop, the runner settles any normally exited partition with its
 native report and audit before recording the interruption. The release gate

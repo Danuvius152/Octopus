@@ -607,14 +607,18 @@ def test_in_progress():
     assert (gate["action"], gate["executed_files"], gate["reused_files"]) == ("supplement", 1, 1)
 
 
-@pytest.mark.parametrize("difference", ["hidden", "ignored-deletion", "partial", "intent-to-add", "crlf", "symlink-chain"])
+@pytest.mark.parametrize("difference", [
+    "hidden", "ignored-deletion", "ignored-fixture", "ignored-link-target", "partial", "intent-to-add", "crlf",
+    "symlink-chain",
+])
 def test_real_commit_rejects_related_checkout_differences(pytest_checkout, tmp_path, difference):
     root, env = pytest_checkout
     path = root / "tests/fixture.txt"
     path.write_text("present\n")
     (root / ".gitignore").write_text((root / ".gitignore").read_text() + "\ntests/fixture.txt\n")
     git(root, env, "add", "--", ".gitignore")
-    git(root, env, "add", "-f", "--", "tests/fixture.txt")
+    if difference != "ignored-fixture":
+        git(root, env, "add", "-f", "--", "tests/fixture.txt")
     if difference == "crlf":
         (root / ".gitattributes").write_text("tests/fixture.txt text eol=crlf\n")
         git(root, env, "add", "--", ".gitattributes")
@@ -634,6 +638,21 @@ def test_real_commit_rejects_related_checkout_differences(pytest_checkout, tmp_p
         path.write_text("hidden change\n")
     elif difference == "ignored-deletion":
         git(root, env, "rm", "--cached", "--", "tests/fixture.txt")
+    elif difference == "ignored-fixture":
+        (root / "tests/test_gate.py").write_text(
+            'from pathlib import Path\ndef test_fixture(): assert Path("tests/fixture.txt").read_text() == "present\\n"\n'
+        )
+        git(root, env, "add", "--", "tests/test_gate.py")
+    elif difference == "ignored-link-target":
+        path = root / "test-results/backend-fixture.txt"
+        path.parent.mkdir()
+        path.write_text("present\n")
+        (root / ".git/info/exclude").write_text("test-results/\n")
+        (root / "tests/linked.txt").symlink_to("../test-results/backend-fixture.txt")
+        (root / "tests/test_gate.py").write_text(
+            'from pathlib import Path\ndef test_fixture(): assert Path("tests/linked.txt").read_text() == "present\\n"\n'
+        )
+        git(root, env, "add", "--", "tests/test_gate.py", "tests/linked.txt")
     elif difference == "partial":
         path = root / "tests/test_gate.py"
         path.write_text(path.read_text() + "# unstaged\n")
@@ -668,6 +687,16 @@ def test_real_commit_rejects_related_checkout_differences(pytest_checkout, tmp_p
     [gate] = json.loads((output / "results.json").read_text())["gates"]
     assert path.relative_to(root).as_posix() in gate["reason"]
     assert not (output / "pytest-execution.json").exists()
+    if difference in {"ignored-fixture", "ignored-link-target"}:
+        with (root / ".git/info/exclude").open("a") as exclude:
+            exclude.write("\nweb/dist/\n")
+        dist = root / "web/dist"
+        dist.mkdir(parents=True)
+        (dist / "index.html").write_text("<html></html>\n")
+        git(root, env, "add", "-f", "--", path.relative_to(root).as_posix())
+        result = subprocess.run(command, cwd=root, env={**env, "OCTOPUS_PYTEST_OUTPUT": str(tmp_path / "matching")},
+                                text=True, capture_output=True, timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
     if difference == "crlf":
         assert "backend input differences" in gate["reason"]
         path.unlink()
@@ -1672,8 +1701,8 @@ def pytest_configure(config):
     assert consumer["phase"] == "internal" and "OSError: report consumer failed" in consumer["error"]
 
 
-@pytest.mark.parametrize("release", [False, True], ids=["diagnostic", "release"])
-def test_focused_pytest_reports_an_unwritable_execution_artifact(pytest_checkout, tmp_path, release):
+@pytest.mark.parametrize("mode", ["diagnostic", "release", "release-mixed"])
+def test_focused_pytest_reports_an_unwritable_execution_artifact(pytest_checkout, tmp_path, mode):
     root, env = pytest_checkout
     output = tmp_path / "focused evidence"
     execution = output / "pytest-focused-execution.json"
@@ -1683,14 +1712,22 @@ from pathlib import Path
 def pytest_sessionstart():
     Path({str(execution)!r}).mkdir()
 """)
-    command = ["./scripts/check.sh", "--pytest-target", "tests/test_gate.py::test_pass_only", "--output", str(output)]
+    target = "tests/test_gate.py::test_pass_only"
+    command = ["./scripts/check.sh", "--pytest-target", target, "--output", str(output)]
+    release = mode != "diagnostic"
     if release:
         command.append("--release")
+    if mode == "release-mixed":
+        command.extend(["--gate", "test-imports"])
     result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=15)
 
     assert result.returncode == int(release), result.stdout + result.stderr
-    [gate] = json.loads((output / "results.json").read_text())["gates"]
+    rows = {row["id"]: row for row in json.loads((output / "results.json").read_text())["gates"]}
+    gate = rows["pytest-focused"]
+    if mode == "release-mixed":
+        assert rows["test-imports"]["status"] == "passed"
     assert gate["returncode"] == 0 and gate["counts"]["passed"] == 1
+    assert target in gate["argv"] and "tests/test_gate.py" in gate["source_files"]
     assert bool(gate["evidence_error"]) == release
     assert "Cannot save pytest diagnostic evidence" in (output / "pytest-focused.log").read_text()
 

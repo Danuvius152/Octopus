@@ -171,8 +171,10 @@ def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, 
     files = sorted(git_files.union(map(os.fsencode, (*extra_files, *linked_inputs.values()))))
     if linked_inputs:
         digest.update(json.dumps(linked_inputs, ensure_ascii=True, sort_keys=True).encode() + b"\n")
-    for name in files:
-        path = root / os.fsdecode(name)
+    file_identities = {}
+    for raw_name in files:
+        name = os.fsdecode(raw_name)
+        path = root / name
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -185,7 +187,8 @@ def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, 
             else:
                 raise ValueError(f"Unsupported source entry: {path}")
             identity = [stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), content]
-        digest.update(json.dumps([os.fsdecode(name), identity], ensure_ascii=True).encode() + b"\n")
+        file_identities[name] = (identity, linked_inputs.get(name))
+        digest.update(json.dumps([name, identity], ensure_ascii=True).encode() + b"\n")
     changes = git("status", "--porcelain=v1", "-z").decode(errors="surrogateescape").split("\0")
     config_names = {"pyproject.toml", "constraints-python.txt", "constraints-wiki.txt", "lefthook.yml",
                     "web/package.json", "web/bun.lock", "web/eslint.config.js", "web/vite.config.ts", "web/playwright.config.ts"}
@@ -194,7 +197,8 @@ def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, 
                if (root / os.fsdecode(name)).is_file()}
     return {"head": git("rev-parse", "HEAD").decode().strip(), "dirty": any(changes),
             "changes": [row for row in changes if row], "files": len(files),
-            "working_tree_sha256": digest.hexdigest(), "configuration_sha256": configs}
+            "working_tree_sha256": digest.hexdigest(), "configuration_sha256": configs,
+            "file_identities": file_identities}
 
 
 def environment_identity(root: Path) -> dict[str, Any]:
@@ -218,7 +222,9 @@ def environment_identity(root: Path) -> dict[str, Any]:
 
 
 def capture_inputs(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, Any]:
-    return {"source": source_identity(root, extra_files), "environment": environment_identity(root)}
+    source = source_identity(root, extra_files)
+    file_identities = source.pop("file_identities")
+    return {"source": source, "environment": environment_identity(root), "file_identities": file_identities}
 
 
 def native_counts(path: Path, kind: str) -> dict[str, int]:
@@ -862,7 +868,7 @@ def run_local_backend(
 
                 row.update(status="passed", action="skip", reason="no staged backend inputs")
                 return BackendCompletion(confirm_skip)
-            if mismatches := before.staged_differences(root, run_filtered):
+            if mismatches := before.staged_differences(root, run_filtered, generated_root="web/dist"):
                 raise ValueError("Stage or check out these backend input differences: " + ", ".join(sorted(mismatches)))
         if error := selection_error(gate, selection_environment()):
             row.update(status="failed", evidence_error=error)
@@ -883,7 +889,7 @@ def run_local_backend(
                 if initial_worktree is not None:
                     changed_paths = before.git.index_changes(after.git)
                     if not changed_paths and before.git.head == after.git.head and before.files == after.files:
-                        changed_paths.update(after.staged_differences(root, run_filtered))
+                        changed_paths.update(after.staged_differences(root, run_filtered, generated_root="web/dist"))
                     context_changed = formal_inputs(root, distribution) != env_key
                     # All commands that can run filters have retired. Close
                     # the verification window with read-only Git and stat.
@@ -1038,7 +1044,7 @@ def prepare_vitest_projects(
             inputs = worktree_inputs(root, git, output, uses_path, run_filtered)
             row["inputs"] = input_receipt(inputs, env_key)
             if index is not None:
-                differences = index.index_changes(git) | inputs.staged_differences(root, run_filtered, include_ignored=True)
+                differences = index.index_changes(git) | inputs.staged_differences(root, run_filtered)
                 if differences or index.head != git.head:
                     paths = ", ".join(sorted(differences))
                     raise ValueError(f"Stage or check out these Vitest input differences: {paths}")
@@ -1090,7 +1096,7 @@ def confirm_vitest_inputs(
                 after = worktree_inputs(root, git, output, item.inputs.uses_path, run_filtered)
                 paths = item.inputs.changed_paths(after)
                 if index is not None and not paths:
-                    paths = after.staged_differences(root, run_filtered, include_ignored=True)
+                    paths = after.staged_differences(root, run_filtered)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 unconfirmed(item, error)
                 continue
@@ -1142,9 +1148,15 @@ def run_vitest_project(
 def formal_summary(report: dict[str, Any]) -> dict[str, Any]:
     before = report["inputs_before"] or {}
     if "source" in before:
-        before = {"inputs_sha256": json_digest(before["source"]), "env_sha256": json_digest(before["environment"])}
+        source = before["source"]
+        before = {key: source[key] for key in ("head", "dirty") if key in source} | {
+            "inputs_sha256": json_digest(source), "env_sha256": json_digest(before["environment"]),
+        }
     rows = []
     for row in report["gates"]:
+        if row["id"] == "pytest-focused":
+            rows.append(row)
+            continue
         summary = {key: row[key] for key in ("id", "status", "returncode", "duration_seconds", "counts",
                    "action", "reason", "log", "report", "execution_context", "executed_files", "reused_files",
                    "retest_report", "cache_warning", "inputs", "diagnostics") if key in row}
@@ -1257,8 +1269,10 @@ def run_checks(
     formal = next((gate for gate in gates if gate.native_backend), None)
     projects = [gate for gate in gates if gate.vitest_project]
     staged_vitest = staged and bool(projects)
-    compact = formal is not None or bool(projects)
-    if output is None and compact:
+    compact = cold or formal is not None or bool(projects) or any(
+        gate.report in ("offline-e2e", "codex-live") for gate in gates
+    )
+    if output is None and (formal is not None or projects):
         output = Path(tempfile.mkdtemp(prefix="octopus-check-")).resolve()
     elif output is not None:
         output = output.resolve()
@@ -1283,6 +1297,7 @@ def run_checks(
     directory = targeted_directory()
     fixed: tuple[BackendInputs, str] | None = None
     distribution = formal.native_backend if formal else None
+    initial_files: dict[str, Any] = {}
 
     def capture_final_inputs() -> None:
         if fixed is not None:
@@ -1292,11 +1307,21 @@ def run_checks(
             row = next(item for item in report["gates"] if item["id"] == formal.id)
             same_formal_inputs(initial, current, formal_inputs(root, distribution) != env_key, row, report)
         elif not formal and report["inputs_before"] is not None:
-            report["inputs_after"] = capture_inputs(root, source_files)
-            changed = report["inputs_before"] != report["inputs_after"]
-            report["inputs_changed"] = changed or bool(report["inputs_changed"])
-            if changed:
+            after = capture_inputs(root, source_files)
+            final_files = after.pop("file_identities", {})
+            report["inputs_after"] = after
+            paths = {name for name in initial_files.keys() | final_files.keys()
+                     if initial_files.get(name) != final_files.get(name)}
+            before = report["inputs_before"]
+            source_changed = bool(paths) or before.get("source") != after.get("source")
+            environment_changed = before.get("environment") != after.get("environment")
+            report["inputs_changed"] = source_changed or environment_changed or bool(report["inputs_changed"])
+            if paths:
+                report["changed_paths"] = sorted(paths.union(report.get("changed_paths", ())))
+            if source_changed:
                 report["evidence_errors"].append("Verification inputs changed during execution")
+            if environment_changed:
+                report["evidence_errors"].append("Verification environment changed during execution")
 
     state = "incomplete"
     completion: BackendCompletion | None = None
@@ -1335,7 +1360,9 @@ def run_checks(
                     fixed = (initial, env_key)
                     report["inputs_before"] = input_receipt(initial, env_key)
                 elif not formal and len(projects) != len(gates):
-                    report["inputs_before"] = capture_inputs(root, source_files)
+                    snapshot = capture_inputs(root, source_files)
+                    initial_files = snapshot.pop("file_identities", {})
+                    report["inputs_before"] = snapshot
                 if projects:
                     vitest_runs = prepare_vitest_projects(
                         root, output, gates, report["gates"], settlement_locks,

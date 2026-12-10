@@ -1765,13 +1765,17 @@ async def test_queued_research_passes_original_choices_to_every_leaf(
         assert spawned.count(job["id"]) == (1 if refused else 3)
 
 
+_PUBLISH_CLI_PID = (
+    "import os, pathlib, sys, time; "
+    "path = pathlib.Path(sys.argv[1]); pending = path.with_suffix('.pending'); "
+    "pending.write_text(str(os.getpid())); pending.replace(path); "
+)
+
+
 def _blocking_research_cli(monkeypatch, tmp_path: Path, *, stage: str) -> Path:
     """Install a synthetic provider at the actual subprocess boundary."""
     pid_file = tmp_path / "research-cli.pid"
-    block = (
-        "import os, pathlib, sys, time; "
-        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
-    )
+    block = _PUBLISH_CLI_PID + "time.sleep(60)"
     original = get_harness("claude-code").profile
     profile = replace(
         original,
@@ -2237,16 +2241,12 @@ async def test_research_shutdown_joins_every_parallel_web_cli_retirement(
     rm, mgr, db, monkeypatch, tmp_path, short_process_shutdown
 ):
     original = get_harness("claude-code").profile
-    script = (
-        "import os, pathlib, sys, time; "
-        "pathlib.Path(sys.argv[2]).write_text(str(os.getpid())); "
-        "sys.stdin.read() if sys.argv[1] == 'fast' else time.sleep(60)"
-    )
+    script = _PUBLISH_CLI_PID + "sys.stdin.read() if sys.argv[2] == 'fast' else time.sleep(60)"
 
     def web_argv(context):
         angle = "slow" if "ANGLE: slow\n" in context.prompt else "fast"
         return (
-            [sys.executable, "-c", script, angle, str(tmp_path / f"{angle}.pid")],
+            [sys.executable, "-c", script, str(tmp_path / f"{angle}.pid"), angle],
             {"cwd": context.working_dir},
         )
 

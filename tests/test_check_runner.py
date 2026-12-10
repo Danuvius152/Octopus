@@ -428,15 +428,16 @@ out.mkdir()
         gate(tmp_path, "codex-live-browser", passing_live, report="codex-live"),
     ], output) == 1
     offline, live = json.loads((output / "results.json").read_text())["gates"]
-    assert offline["returncode"] == 0 and offline["status"] == "failed" and offline["evidence_error"]
+    assert offline["returncode"] == 0 and offline["status"] == "failed" and offline["reason"]
     assert offline["counts"] == (None if missing_partition else {
         "passed": 5, "failed": 1, "flaky": 0, "skipped": 0, "errors": 0,
     })
-    assert offline["partitions"][1]["counts"]["passed"] == 2
+    parts = json.loads(Path(offline["report"]).read_text())["partitions"]
+    assert parts[1]["counts"]["passed"] == 2
     assert live["status"] == "passed" and live["counts"]["passed"] == 1
 
 
-@pytest.mark.parametrize("mode", ["matching", "missing", "different", "changed-input"])
+@pytest.mark.parametrize("mode", ["matching", "missing", "different", "changed-input", "changed-environment"])
 def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, monkeypatch, mode):
     root = tmp_path / "checkout"
     root.mkdir()
@@ -453,7 +454,8 @@ def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, mo
     conftest = target.with_name("conftest.py")
     conftest.write_text("# selected fixture context\n")
     subprocess.run(["git", "check-ignore", "-q", filename], cwd=root, check=True)
-    monkeypatch.setattr(runner, "environment_identity", lambda *_: {})
+    environments = iter(({}, {"test-tool": "changed"} if mode == "changed-environment" else {}))
+    monkeypatch.setattr(runner, "environment_identity", lambda *_: next(environments))
     selection = {"scope": "targets", "targets": [filename]}
     details = {
         "passed": True,
@@ -476,10 +478,15 @@ out.mkdir()
     output = tmp_path / "report"
     assert runner.run_checks(root, [replace(live, argv=(sys.executable, "-c", program))], output) == int(mode != "matching")
     report = json.loads((output / "results.json").read_text())
-    assert report["inputs_changed"] == (mode == "changed-input")
+    assert report["inputs_changed"] == mode.startswith("changed-")
+    assert report.get("changed_paths", []) == ([filename] if mode == "changed-input" else [])
+    if mode == "changed-environment":
+        assert report["evidence_errors"] == ["Verification environment changed during execution"]
+    assert {"inputs_before", "inputs_after"}.isdisjoint(report)
+    assert report["head"] and report["inputs_sha256"] and report["env_sha256"]
     [row] = report["gates"]
-    assert row["selection"] == details.get("selection", {}).get("pytest")
-    assert bool(row["evidence_error"]) == (mode in {"missing", "different"})
+    assert json.loads(Path(row["report"]).read_text()) == details
+    assert bool(row.get("reason")) == (mode in {"missing", "different"})
 
 
 @pytest.mark.parametrize(("first_counts", "second_counts", "expected_totals"), [
@@ -507,8 +514,9 @@ partitions = [{{"project": project, "scope": scope, "status": "passed", "returnc
     output = tmp_path / "evidence"
     assert runner.run_checks(tmp_path, [gate(tmp_path, "offline-e2e", child, report="offline-e2e")], output) == 1
     [offline] = json.loads((output / "results.json").read_text())["gates"]
-    assert offline["status"] == "failed" and offline["returncode"] == 0 and offline["evidence_error"]
-    assert [part["counts"] for part in offline["partitions"]] == [first_counts, second_counts]
+    assert offline["status"] == "failed" and offline["returncode"] == 0 and offline["reason"]
+    parts = json.loads(Path(offline["report"]).read_text())["partitions"]
+    assert [part["counts"] for part in parts] == [first_counts, second_counts]
     assert offline["counts"] == expected_totals
 
 
@@ -529,11 +537,14 @@ out.mkdir()
 '''
     output = tmp_path / "evidence"
     assert runner.run_checks(tmp_path, [gate(tmp_path, "offline-e2e", child, report="offline-e2e")], output) == int(not keep_all)
-    [offline] = json.loads((output / "results.json").read_text())["gates"]
+    summary = json.loads((output / "results.json").read_text())
+    assert {"inputs_before", "inputs_after"}.isdisjoint(summary)
+    assert summary["inputs_sha256"] and summary["env_sha256"]
+    [offline] = summary["gates"]
     assert offline["returncode"] == 0
     assert offline["status"] == ("passed" if keep_all else "failed")
     assert offline["counts"] == ({"passed": 2, "skipped": 0, "failed": 0, "flaky": 0, "errors": 0} if keep_all else None)
-    assert offline["partitions"] == completed
+    assert json.loads(Path(offline["report"]).read_text())["partitions"] == completed
 
 
 @pytest.mark.parametrize("skip_all", [False, True])
