@@ -274,7 +274,12 @@ reports when pytest ran. Use the native execution JSON for the actual
 selection, workers, full failure details and the distribution mode. Ordinary
 failures leave later selected checks eligible to run.
 
-For pytest runs with an execution diagnostics file, the controller writes
+For pytest runs with an execution diagnostics file, the controller appends each
+observed failure or worker crash as one JSON line to the adjacent
+`<gate>-execution-failures.jsonl` (recorded as `failure_log` in `results.json`)
+so mid-run and interrupted runs stay readable without rewriting the full
+execution JSON on every failure. It writes `<gate>-execution.json` once on
+completion or fatal termination. The controller also writes
 setup, call and teardown reports to `<gate>-execution-timing.jsonl`. Each row
 identifies the test, file, worker, phase and outcome and gives the pytest
 duration and Unix start and finish timestamps in seconds. Serial reports use
@@ -374,8 +379,9 @@ whether or not a test was assigned. Empty execution also fails the release
 gate. Missing or invalid test reports leave counts unknown and fail evidence
 generation. Gate exit codes and failed reports remain available in the evidence.
 
-Focused pytest under `check.sh --pytest-target` with `--output` records failure
-details as the controller receives them. For direct Vitest diagnostics, use an
+Focused pytest under `check.sh --pytest-target` with `--output` appends failure
+details to `<gate>-execution-failures.jsonl` as the controller receives them
+and writes `<gate>-execution.json` when the run finishes. For direct Vitest diagnostics, use an
 unused absolute evidence directory and a separate JSON report path from `web/`.
 The public reporter writes `run.json` when the run ends, and the native JSON
 report contains the individual test results.
@@ -574,7 +580,10 @@ using existing evidence, select release `--gate` IDs such as `offline-e2e`,
 explicitly with no targets requests the full live pytest capability matrix.
 Each release gate verifies the scope reported by its Codex runner. Focused
 live pytest evidence includes the selected files and their ancestor
-`conftest.py` inputs, including Git-ignored source. The optional
+`conftest.py` inputs, including Git-ignored source and resolved in-checkout
+symlinks, both in standalone runs and in combined release runs alongside the
+formal backend gate; input drift is reported on the affected gate row and in
+the top-level summary. The optional
 `knowledge_eval` and `wiki_perf` tiers remain separate.
 
 The compact release report lists all selected stages from startup, including

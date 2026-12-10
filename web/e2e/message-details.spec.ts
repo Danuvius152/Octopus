@@ -206,6 +206,9 @@ test("saved previews retry full reads and keep an outside-window question answer
   await page.getByRole("button", { name: "Show preview" }).click();
   await expect(page.getByText(preview.content, { exact: true })).toBeVisible();
   expect(bodyReads).toBe(2);
+  await page.getByRole("button", { name: "View full message", exact: true }).click();
+  await expect(page.getByText("Complete answer end.", { exact: true })).toBeVisible();
+  expect(bodyReads).toBe(2);
   await form.getByRole("button", { name: "Load full question" }).click();
   await expect(form.getByText("Choose the original option", { exact: true })).toBeVisible();
   await expect(form.getByText("Automatic expiry paused · waiting for your answer")).toBeVisible();

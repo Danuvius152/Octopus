@@ -15,7 +15,7 @@ import pytest
 from _pytest.config import ConftestImportFailure
 from _pytest.junitxml import bin_xml_escape, mangle_test_address
 
-from .backend_pytest import NODE_ID_PROPERTY, phase_timing_paths
+from .backend_pytest import NODE_ID_PROPERTY, failure_stream_path, phase_timing_paths
 from .check_runner import atomic_json, write_all
 from .pytest_worker.octopus_pytest_worker import PluginInputs, SessionFinish
 
@@ -125,7 +125,10 @@ class DiagnosticPlugin:
                 options = getattr(config, "known_args_namespace", config.option)
                 # The preliminary parser may mistake values for targets before plugins load.
                 evidence = ExecutionEvidence(self.path, config, options)
-                evidence.record_exception(error, phase="collection")
+                try:
+                    evidence.record_exception(error, phase="collection")
+                finally:
+                    evidence.close()
             raise
 
 def run_diagnostic_pytest(
@@ -141,6 +144,8 @@ def run_diagnostic_pytest(
             plugin.execution.finish_execution()
         return status
     finally:
+        if plugin.execution is not None:
+            plugin.execution.close()
         timing.finish(status)
 
 
@@ -197,6 +202,9 @@ def failure_details(report: pytest.TestReport | pytest.CollectReport) -> dict[st
 class ExecutionEvidence:
     def __init__(self, path: Path, config: pytest.Config, options: Namespace, *, native_backend: bool = False) -> None:
         self.path = path
+        self.failure_path = failure_stream_path(path)
+        self.failure_stream: BinaryIO | None = None
+        self.failure_stream_failed = False
         self.config = config
         self.options = options
         self.native_backend = native_backend
@@ -279,8 +287,9 @@ class ExecutionEvidence:
         if self.plugins is not None:
             self.data.update(self.plugins.report())
         if self.session_finish.error is not None:
-            self.record_exception(self.session_finish.error, phase="sessionfinish")
+            self.record_exception(self.session_finish.error, phase="sessionfinish", persist=False)
         self.save()
+        self.close()
 
     def observe_worker_reports(self) -> None:
         # xdist imports this module when it creates its distributed controller.
@@ -331,9 +340,9 @@ class ExecutionEvidence:
             self.data["workers_started"] += 1
         elif name == "pytest_testnodedown" and args["error"] is not None:
             node = cast("WorkerController", args["node"])
-            self.data["worker_crashes"].append({"worker": node.gateway.id,
-                                                "error": diagnostic_text(lambda: str(args["error"]))})
-            self.save()
+            crash = {"worker": node.gateway.id, "error": diagnostic_text(lambda: str(args["error"]))}
+            self.data["worker_crashes"].append(crash)
+            self.append_failure_event({"kind": "worker_crash", **crash})
 
     def record_report(self, report: pytest.TestReport | pytest.CollectReport) -> None:
         if not report.failed:
@@ -361,7 +370,7 @@ class ExecutionEvidence:
             "error": diagnostic_text(lambda: str(excrepr), value), "location": exception_location(value),
         })
 
-    def record_exception(self, error: BaseException, *, phase: str) -> None:
+    def record_exception(self, error: BaseException, *, phase: str, persist: bool = True) -> None:
         if isinstance(error, SystemExit) and (error.code is None or isinstance(error.code, int) and error.code == 0):
             return
         nodeid = None
@@ -376,14 +385,43 @@ class ExecutionEvidence:
             "error": diagnostic_text(lambda: str(pytest.ExceptionInfo.from_exception(error).getrepr()), error),
             "location": location,
         })
+        if persist:
+            self.save()
+
+    def append_failure_event(self, event: dict[str, Any]) -> None:
+        if self.failure_stream_failed:
+            return
+        try:
+            if self.failure_stream is None:
+                self.failure_stream = self.failure_path.open("ab", buffering=0)
+            payload = (json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+            write_all(self.failure_stream, payload)
+        except OSError as error:
+            self.failure_stream_failed = True
+            if stderr := sys.__stderr__:
+                try:
+                    message = f"Cannot save pytest failure stream {self.failure_path}: {error}\n"
+                    os.write(stderr.fileno(), message.encode("utf-8", errors="backslashreplace"))
+                except (OSError, ValueError):
+                    pass
+
+    def close(self) -> None:
+        if self.failure_stream is not None:
+            try:
+                self.failure_stream.close()
+            except OSError:
+                pass
+            self.failure_stream = None
 
     def record_failure(self, failure: dict[str, Any]) -> None:
         self.data["failures"].append(failure)
-        self.save()
+        self.append_failure_event({"kind": "failure", **failure})
 
     def pytest_sessionfinish(self, exitstatus: int) -> None:
         self.data["exit_code"] = int(exitstatus)
-        self.save()
+        if not self.native_backend:
+            self.save()
+            self.close()
 
     def save(self) -> None:
         # xdist normalizes scheduling and worker counts after our early registration.

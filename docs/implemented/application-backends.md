@@ -339,6 +339,14 @@ Octopus does not enforce the script's bind address with an OS sandbox.
 Every `install.sh` and `start.sh` invocation appends to the same
 `<slug>--<app_id>.runtime/logs/backend.log`, alongside supervisor lifecycle messages.
 There is no automatic rotation, capacity limit or capacity-based deletion.
+Each script's output reader opens its append handle on the first decoded text,
+flushes each decoded chunk, and closes the handle when the reader exits, including
+on EOF or cancellation. After a disk I/O error, the next chunk can reopen the
+file. Supervisor lifecycle messages use their own append operations. When
+`install.sh` returns an exit code, the supervisor waits for cleanup to return
+before appending the success or nonzero-exit message. If `install.sh` times out,
+the supervisor appends the timeout diagnosis before starting cleanup, while
+the reader may still hold the handle.
 The supervisor preserves decoded output text, including whitespace and newline
 boundaries, independently of the display tail. UTF-8 decoding is incremental;
 invalid sequences, including an incomplete sequence at EOF, use replacement

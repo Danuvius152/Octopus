@@ -49,7 +49,7 @@ function ToolContextRead({ sessionId, anchor, onContext }: {
     return withContext;
   }, [anchorSeq, anchorKey, origin]);
   const url = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${anchorSeq}/tool-context`;
-  const { body, load, error, publicationScope } = useSavedRead(sessionId, url, parse, true);
+  const { body, load, error, publicationScope } = useSavedRead(sessionId, url, parse, { publish: true });
   useEffect(() => {
     void load();
   }, [load]);

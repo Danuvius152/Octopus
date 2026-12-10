@@ -66,6 +66,10 @@ def git_names(raw: bytes) -> set[str]:
     return {os.fsdecode(item) for item in raw.split(b"\0") if item}
 
 
+def list_worktree_git_files(root: Path) -> set[str]:
+    return git_names(git_bytes(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+
+
 def worktree_git_path(root: Path, name: str) -> Path:
     raw = git_bytes(root, "rev-parse", "--path-format=absolute", "--git-path", name)
     return Path(os.fsdecode(raw.removesuffix(b"\n")))
@@ -359,10 +363,12 @@ def staged_worktree(
 
 
 def worktree_inputs(
-    root: Path, git: GitInputs, output: Path, uses_path: Callable[[str], bool], run_filtered: GitCommand,
+    root: Path, git: GitInputs, output: Path, uses_path: Callable[[str], bool], run_filtered: GitCommand, *,
+    extra_files: tuple[str, ...] = (),
 ) -> WorktreeInputs:
     listed = git.entries.keys() | git.untracked | git.ignored
-    relevant = relevant_input_paths(root, listed, output, uses_path)
+    explicit = {name for name in extra_files if not (root / name).is_relative_to(output)}
+    relevant = relevant_input_paths(root, listed, output, uses_path) | explicit
     tracked = relevant.intersection(git.entries)
     transformed = converted_paths(root, tracked)
     algorithm = object_format(root)
@@ -375,6 +381,13 @@ def worktree_inputs(
     for name in sorted(relevant):
         entry = git.entries.get(name)
         path = root / name
+        if name in explicit:
+            try:
+                resolved = path.resolve()
+            except RuntimeError as error:
+                raise ValueError(f"Backend input symlink loops: {path}") from error
+            if not resolved.is_relative_to(root):
+                raise ValueError(f"Backend input symlink points outside the checkout: {path}")
         if entry is not None:
             flag, mode, oid = entry
             if mode == "160000":
@@ -401,7 +414,7 @@ def worktree_inputs(
             if same is None:
                 continue
             mode, oid = same
-        if mode == "120000":
+        if mode == "120000" or (name in explicit and path.resolve(strict=True) != path):
             target, links = worktree_links(root, path)
             dependencies.update(links)
             relative_target = target.relative_to(root).as_posix()
@@ -413,11 +426,16 @@ def worktree_inputs(
     return WorktreeInputs(git, files, dependencies, uses_path)
 
 
-def backend_inputs(root: Path, *, output: Path, all_gates: bool = False, run_filtered: GitCommand = git_bytes) -> BackendInputs:
+def backend_inputs(
+    root: Path, *, output: Path, all_gates: bool = False, run_filtered: GitCommand = git_bytes,
+    extra_files: tuple[str, ...] = (),
+) -> BackendInputs:
     def uses_path(name: str) -> bool:
         return backend_uses_path(name) or all_gates and not personal_dotenv(name)
 
-    snapshot = worktree_inputs(root, read_git_inputs(root, run_filtered), output, uses_path, run_filtered)
+    snapshot = worktree_inputs(
+        root, read_git_inputs(root, run_filtered), output, uses_path, run_filtered, extra_files=extra_files,
+    )
 
     baseline = root / TEST_IMPORT_BASELINE
     imports = json.loads(baseline.read_text())

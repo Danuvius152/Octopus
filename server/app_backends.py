@@ -24,7 +24,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TextIO
 
 from .aio import await_owned_task, complete_cleanup, drain_cancelled
 from .applications import (
@@ -339,7 +339,9 @@ class BackendSupervisor:
     # -------------------------------------------------------------- logging
 
     def _log(self, st: BackendState, line: str) -> None:
-        self._write_log(st, line + "\n")
+        with contextlib.suppress(OSError):
+            with self._open_log(st) as disk_log:
+                disk_log.write(line + "\n")
         for start in range(0, max(1, len(line)), LOG_FRAGMENT_CHARS):
             fragment = line[start:start + LOG_FRAGMENT_CHARS]
             if start + LOG_FRAGMENT_CHARS < len(line):
@@ -351,23 +353,32 @@ class BackendSupervisor:
             st._log_truncated = True
         st.log.append(fragment)
 
-    def _write_log(self, st: BackendState, text: str) -> None:
+    def _open_log(self, st: BackendState) -> TextIO:
         path = os.path.join(runtime_dir_for(st.app_dir), "logs")
-        try:
-            os.makedirs(path, exist_ok=True)
-            with open(os.path.join(path, "backend.log"), "a", encoding="utf-8") as fh:
-                fh.write(text)
-        except OSError:
-            pass  # a log we can't write must never break the app
+        os.makedirs(path, exist_ok=True)
+        return open(os.path.join(path, "backend.log"), "a", encoding="utf-8")
 
     async def _pump(self, st: BackendState, stream: asyncio.StreamReader, tag: str) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
+        disk_log: TextIO | None = None
         try:
             while True:
                 raw = await stream.read(_LOG_READ_BYTES)
                 text = decoder.decode(raw, final=not raw)
-                self._write_log(st, text)
+                if text:
+                    try:
+                        if disk_log is None:
+                            disk_log = self._open_log(st)
+                        disk_log.write(text)
+                        disk_log.flush()
+                    except OSError:
+                        # Keep displaying output and allow the next chunk to
+                        # recover a disk log after a transient failure.
+                        if disk_log is not None:
+                            with contextlib.suppress(OSError):
+                                disk_log.close()
+                            disk_log = None
                 pending += text
                 while pending:
                     newline = pending.find("\n", 0, LOG_FRAGMENT_CHARS + 1)
@@ -389,6 +400,10 @@ class BackendSupervisor:
             pass  # the backend is being stopped; the pump goes with it
         except Exception:
             logger.debug("%s pump for %s failed", tag, st.app_id, exc_info=True)
+        finally:
+            if disk_log is not None:
+                with contextlib.suppress(OSError):
+                    disk_log.close()
 
     # -------------------------------------------------------------- install
 

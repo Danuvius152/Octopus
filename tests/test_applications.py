@@ -81,7 +81,7 @@ def apps_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def db(tmp_path):
+async def db(tmp_path, stable_test_master_key):
     d = Database(":memory:")
     await d.initialize()
     await create_account(d, extra_roots=[tmp_path])

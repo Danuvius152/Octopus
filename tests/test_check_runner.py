@@ -489,6 +489,110 @@ out.mkdir()
     assert bool(row.get("reason")) == (mode in {"missing", "different"})
 
 
+def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / ".gitignore").write_text(".venv/\ntest-results/\nweb/src/ignored/\n")
+    (root / "scripts").mkdir()
+    (root / "scripts/test-case-imports-baseline.json").write_text("[]\n")
+    (root / "tests").mkdir()
+    (root / "tests/test_ok.py").write_text("def test_ok(): pass\n")
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "baseline"],
+        cwd=root, check=True,
+    )
+    ignored_extra = "web/src/ignored/capability_data.json"
+    extra_path = root / ignored_extra
+    extra_path.parent.mkdir(parents=True)
+    extra_path.write_text('{"v": 1}\n')
+    subprocess.run(["git", "check-ignore", "-q", ignored_extra], cwd=root, check=True)
+    monkeypatch.setattr(runner, "formal_inputs", lambda *_, **__: "fixed-env")
+
+    def fake_native(gate, output, row, snapshot, save, targets, caller):
+        row.update(status="passed", returncode=0, counts={"total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0})
+        return {"tests/test_ok.py"}, {}
+
+    monkeypatch.setattr(runner, "run_native_backend", fake_native)
+    details = {
+        "passed": True,
+        "execution": {"pytest": {"exit_code": 0}},
+        "suites": {"pytest": {"passed": 1, "failed": 0, "skipped": 0, "exit_code": 0}},
+        "selection": {"pytest": {"scope": "targets", "targets": ["tests/test_ok.py"]}},
+    }
+    program = f'''import json, sys
+from pathlib import Path
+out = Path(sys.argv[-1])
+out.mkdir()
+(out / "result.json").write_text(json.dumps({details!r}))
+Path({ignored_extra!r}).write_text('{{"v": 2}}\\n')
+'''
+    formal_gate = runner.Gate(
+        "pytest", "backend", (sys.executable,), root, "backend", "pytest",
+        pytest_context="required", pytest_selection="official", native_backend="loadfile",
+    )
+    live_gate = runner.Gate(
+        "codex-live-pytest", "live", (sys.executable, "-c", program), root, "live", "codex-live",
+        source_files=(ignored_extra,), codex_targets=("tests/test_ok.py",), pytest_selection="official",
+    )
+    output = tmp_path / "combined-report"
+    assert runner.run_checks(root, [formal_gate, live_gate], output, cold=True) == 1
+    report = json.loads((output / "results.json").read_text())
+    assert not report["success"] and report["inputs_changed"]
+    assert report["changed_paths"] == [ignored_extra]
+    assert any(ignored_extra in err for err in report["evidence_errors"])
+    rows = {row["id"]: row for row in report["gates"]}
+    assert rows["pytest"]["status"] == "passed"
+    assert rows["codex-live-pytest"]["status"] == "failed"
+    assert ignored_extra in rows["codex-live-pytest"]["reason"]
+
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}\n")
+    extra_path.unlink()
+    extra_path.symlink_to(outside)
+    output_escape = tmp_path / "escape-report"
+    assert runner.run_checks(root, [formal_gate, live_gate], output_escape, cold=True) == 1
+    escape_report = json.loads((output_escape / "results.json").read_text())
+    assert not escape_report["success"]
+    assert any("outside the checkout" in err for err in escape_report["evidence_errors"])
+
+
+def test_pytest_evidence_appends_failures_incrementally_without_rewriting_full_json(tmp_path, monkeypatch):
+    from scripts import pytest_evidence
+    from scripts.backend_pytest import failure_stream_path
+
+    saves = []
+    original_atomic = pytest_evidence.atomic_json
+
+    def count_saves(path, value, **kwargs):
+        if path.name == "execution.json":
+            saves.append(len(value["failures"]))
+        return original_atomic(path, value, **kwargs)
+
+    monkeypatch.setattr(pytest_evidence, "atomic_json", count_saves)
+    source = tmp_path / "test_multi_fail.py"
+    source.write_text(
+        "def test_one(): assert 1 == 2\n"
+        "def test_two(): assert 3 == 4\n"
+        "def test_three(): assert 5 == 6\n"
+    )
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\n")
+    evidence = tmp_path / "execution.json"
+    status = pytest_evidence.run_diagnostic_pytest(evidence, ["-c", str(config), "-p", "no:asyncio", "-q", str(source)])
+    assert status == 1
+    assert saves == [3], f"Expected a single final summary write, got saves={saves}"
+    stream = failure_stream_path(evidence)
+    streamed = [json.loads(line) for line in stream.read_text().splitlines()]
+    assert [item["nodeid"] for item in streamed] == [
+        f"{source.name}::test_one", f"{source.name}::test_two", f"{source.name}::test_three",
+    ]
+    assert all(item["kind"] == "failure" and item["location"]["file"] for item in streamed)
+    summary = json.loads(evidence.read_text())
+    assert [item["nodeid"] for item in summary["failures"]] == [item["nodeid"] for item in streamed]
+
+
 @pytest.mark.parametrize(("first_counts", "second_counts", "expected_totals"), [
     ({"passed": 2}, {"passed": 1, "failed": 1, "flaky": 0, "skipped": 0, "errors": 0}, None),
     ({"passed": 2, "failed": 0, "flaky": 0, "skipped": 0, "errors": 0},

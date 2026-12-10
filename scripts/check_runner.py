@@ -41,6 +41,7 @@ from .backend_inputs import (
     frontend_installation_metadata,
     git_bytes,
     json_digest,
+    list_worktree_git_files,
     read_git_index,
     read_git_inputs,
     staged_worktree,
@@ -49,6 +50,7 @@ from .backend_inputs import (
 )
 from .backend_ledger import Failure, Ledger, read_ledger
 from .backend_pytest import (
+    failure_stream_path,
     native_cases,
     native_worker_inputs,
     phase_timing_paths,
@@ -152,11 +154,8 @@ def atomic_json(path: Path, value: Any, *, before_replace: Callable[[], bool] | 
 
 
 def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, Any]:
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=root)
-
     digest = hashlib.sha256()
-    git_files = set(git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0")) - {b""}
+    git_files = list_worktree_git_files(root)
     linked_inputs = {}
     for extra_name in extra_files:
         path = root / extra_name
@@ -168,12 +167,11 @@ def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, 
             raise ValueError(f"Focused pytest input resolves outside the checkout: {extra_name}")
         if resolved != path:
             linked_inputs[extra_name] = str(resolved.relative_to(root))
-    files = sorted(git_files.union(map(os.fsencode, (*extra_files, *linked_inputs.values()))))
+    files = sorted(git_files.union(extra_files, linked_inputs.values()))
     if linked_inputs:
         digest.update(json.dumps(linked_inputs, ensure_ascii=True, sort_keys=True).encode() + b"\n")
     file_identities = {}
-    for raw_name in files:
-        name = os.fsdecode(raw_name)
+    for name in files:
         path = root / name
         try:
             info = path.lstat()
@@ -189,13 +187,13 @@ def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, 
             identity = [stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), content]
         file_identities[name] = (identity, linked_inputs.get(name))
         digest.update(json.dumps([name, identity], ensure_ascii=True).encode() + b"\n")
-    changes = git("status", "--porcelain=v1", "-z").decode(errors="surrogateescape").split("\0")
+    changes = git_bytes(root, "status", "--porcelain=v1", "-z").decode(errors="surrogateescape").split("\0")
     config_names = {"pyproject.toml", "constraints-python.txt", "constraints-wiki.txt", "lefthook.yml",
                     "web/package.json", "web/bun.lock", "web/eslint.config.js", "web/vite.config.ts", "web/playwright.config.ts"}
-    configs = {os.fsdecode(name): hashlib.sha256((root / os.fsdecode(name)).read_bytes()).hexdigest()
-               for name in files if os.fsdecode(name) in config_names or os.fsdecode(name).startswith("web/tsconfig")
-               if (root / os.fsdecode(name)).is_file()}
-    return {"head": git("rev-parse", "HEAD").decode().strip(), "dirty": any(changes),
+    configs = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+               for name in files if name in config_names or name.startswith("web/tsconfig")
+               if (root / name).is_file()}
+    return {"head": git_bytes(root, "rev-parse", "HEAD").decode().strip(), "dirty": any(changes),
             "changes": [row for row in changes if row], "files": len(files),
             "working_tree_sha256": digest.hexdigest(), "configuration_sha256": configs,
             "file_identities": file_identities}
@@ -504,6 +502,7 @@ def run_gate(
     if output is not None and gate.pytest_context:
         context = output / f"{gate.id}-execution.json"
         row["execution_context"] = str(context)
+        row["failure_log"] = str(failure_stream_path(context))
         if argv[1:3] == ["-m", "pytest"]:
             python, *entry = argv
         else:
@@ -809,7 +808,7 @@ def same_formal_inputs(
     return record_input_changes(paths, before.git.head != after.git.head or env_changed, row, report)
 
 
-def record_input_changes(paths: set[str], changed: bool, row: dict[str, Any], report: dict[str, Any]) -> bool:
+def record_input_changes(paths: set[str], changed: bool, row: dict[str, Any] | None, report: dict[str, Any]) -> bool:
     changed = bool(paths) or changed
     report["inputs_changed"] = changed or bool(report["inputs_changed"])
     if changed:
@@ -817,7 +816,8 @@ def record_input_changes(paths: set[str], changed: bool, row: dict[str, Any], re
         reason = "Verification inputs changed during execution"
         if paths:
             reason += ": " + ", ".join(sorted(paths))
-        row.update(status="failed", evidence_error=reason)
+        if row is not None:
+            row.update(status="failed", evidence_error=reason)
         if reason not in report["evidence_errors"]:
             report["evidence_errors"].append(reason)
     return not changed
@@ -1158,8 +1158,8 @@ def formal_summary(report: dict[str, Any]) -> dict[str, Any]:
             rows.append(row)
             continue
         summary = {key: row[key] for key in ("id", "status", "returncode", "duration_seconds", "counts",
-                   "action", "reason", "log", "report", "execution_context", "executed_files", "reused_files",
-                   "retest_report", "cache_warning", "inputs", "diagnostics") if key in row}
+                   "action", "reason", "log", "report", "execution_context", "failure_log", "executed_files",
+                   "reused_files", "retest_report", "cache_warning", "inputs", "diagnostics") if key in row}
         for field in ("failed_nodes", "retest_passed_files"):
             if field in row:
                 values = row[field]
@@ -1303,9 +1303,23 @@ def run_checks(
         if fixed is not None:
             assert formal is not None and output is not None and distribution is not None
             initial, env_key = fixed
-            current = backend_inputs(root, output=output, all_gates=len(gates) > 1)
-            row = next(item for item in report["gates"] if item["id"] == formal.id)
-            same_formal_inputs(initial, current, formal_inputs(root, distribution) != env_key, row, report)
+            current = backend_inputs(root, output=output, all_gates=len(gates) > 1, extra_files=source_files)
+            paths = initial.changed_paths(current)
+            changed = initial.git.head != current.git.head or formal_inputs(root, distribution) != env_key
+            if paths or changed:
+                backend_paths = {name for name in paths if initial.uses_path(name)}
+                attributed_paths: set[str] = set()
+                for gate_item, gate_row in zip(gates, report["gates"], strict=True):
+                    if gate_item.id == formal.id and (changed or backend_paths):
+                        record_input_changes(backend_paths, changed, gate_row, report)
+                        attributed_paths.update(backend_paths)
+                    elif gate_item.source_files and (matched := paths.intersection(gate_item.source_files)):
+                        record_input_changes(matched, False, gate_row, report)
+                        attributed_paths.update(matched)
+                if remaining := paths - attributed_paths:
+                    record_input_changes(remaining, changed, None, report)
+            else:
+                record_input_changes(set(), False, None, report)
         elif not formal and report["inputs_before"] is not None:
             after = capture_inputs(root, source_files)
             final_files = after.pop("file_identities", {})
@@ -1355,7 +1369,7 @@ def run_checks(
                 vitest_index = read_git_index(root)
             if output is not None:
                 if distribution is not None and (cold or len(gates) > 1):
-                    initial = backend_inputs(root, output=output, all_gates=len(gates) > 1)
+                    initial = backend_inputs(root, output=output, all_gates=len(gates) > 1, extra_files=source_files)
                     env_key = formal_inputs(root, distribution)
                     fixed = (initial, env_key)
                     report["inputs_before"] = input_receipt(initial, env_key)

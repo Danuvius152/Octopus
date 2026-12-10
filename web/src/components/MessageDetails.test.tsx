@@ -1,8 +1,25 @@
 import { useLayoutEffect, useRef } from "react";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { StateCreator } from "zustand";
 import { MessageDetails } from "./MessageDetails";
 import { useSessionStore, type Message } from "../stores/sessionStore";
+
+const subscriptions = vi.hoisted(() => ({ active: 0 }));
+vi.mock("zustand", async (importOriginal) => {
+  const zustand = await importOriginal<typeof import("zustand")>();
+  return { ...zustand, create: <T,>(initialize: StateCreator<T>) =>
+    zustand.create<T>()((set, get, store) => {
+      const subscribe = store.subscribe;
+      store.subscribe = (listener) => {
+        subscriptions.active++;
+        const unsubscribe = subscribe(listener);
+        return () => { subscriptions.active--; unsubscribe(); };
+      };
+      return initialize(set, get, store);
+    }),
+  };
+});
 
 const preview = (seq: number): Message => ({ role: "assistant", type: "text", seq,
   content: `Preview ${seq}`, body_state: "preview", detail_ref: `/api/sessions/s/messages/${seq}` });
@@ -31,6 +48,82 @@ function Subject({ message, commits, beforeEffects, sessionId = "s" }: {
 beforeEach(() => useSessionStore.setState({ token: "detail-reader", accountGeneration: 1,
   messages: {}, messageWindows: { s: Symbol("original window") } }));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("leaves inline rows unsubscribed and retires their reader when they stop being previews", async () => {
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => new Promise<Response>((resolve) => { finish = resolve; }));
+  vi.stubGlobal("fetch", fetch);
+  const commits: string[] = [];
+  const row = preview(1);
+  const inline = { ...row, body_state: "inline" as const, content: "Inline message" };
+  const before = subscriptions.active;
+  const view = render(<Subject message={inline} commits={commits} />);
+  const body = view.getByText("Inline message");
+  expect(subscriptions.active - before).toBe(0);
+  expect(fetch).toHaveBeenCalledTimes(0);
+
+  view.rerender(<Subject message={row} commits={commits} />);
+  expect(view.getByText("Preview 1")).toBe(body);
+  expect(subscriptions.active - before).toBeGreaterThan(0);
+  expect(fetch).toHaveBeenCalledTimes(0);
+  fireEvent.click(view.getByRole("button", { name: "View full message" }));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const signal = fetch.mock.calls[0][1]!.signal!;
+
+  view.rerender(<Subject message={inline} commits={commits} />);
+  expect(view.getByText("Inline message")).toBe(body);
+  expect(subscriptions.active - before).toBe(0);
+  expect(signal.aborted).toBe(true);
+  await act(async () => { finish(Response.json(complete(1))); });
+  view.rerender(<Subject message={row} commits={commits} />);
+  expect(view.getByText("Preview 1")).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("cancels the first preview read synchronously if its window changes during the opening commit", async () => {
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => new Promise<Response>((resolve) => { finish = resolve; }));
+  vi.stubGlobal("fetch", fetch);
+  const commits: string[] = [];
+  const view = render(<Subject message={complete(1)} commits={commits} />);
+  let opened = false;
+  view.rerender(<Subject message={preview(1)} commits={commits} beforeEffects={(element) => {
+    if (opened) return;
+    opened = true;
+    element.querySelector<HTMLButtonElement>("button")!.click();
+    const signal = fetch.mock.calls[0][1]!.signal!;
+    expect(signal.aborted).toBe(false);
+    useSessionStore.getState().setMessages("s", [complete(100)]);
+    expect(signal.aborted).toBe(true);
+  }} />);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await act(async () => { finish(Response.json(complete(1))); });
+  expect(view.getByText("Preview 1")).toBeVisible();
+  expect(view.queryByRole("status")).not.toBeInTheDocument();
+  expect(view.getByRole("button", { name: "View full message" })).toBeEnabled();
+});
+
+it("keeps the new session's first full read through an unrelated store update during its opening commit", async () => {
+  useSessionStore.setState((state) => ({ messageWindows: { ...state.messageWindows, other: Symbol("other window") } }));
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => new Promise<Response>((resolve) => { finish = resolve; }));
+  vi.stubGlobal("fetch", fetch);
+  const commits: string[] = [];
+  const view = render(<Subject message={preview(1)} commits={commits} />);
+  let opened = false;
+  view.rerender(<Subject sessionId="other" message={{ ...preview(2), detail_ref: "/api/sessions/other/messages/2" }}
+    commits={commits} beforeEffects={(element) => {
+      if (opened) return;
+      opened = true;
+      element.querySelector<HTMLButtonElement>("button")!.click();
+      useSessionStore.setState((state) => ({ sidebarCollapsed: !state.sidebarCollapsed }));
+    }} />);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0][0]).toBe("/api/sessions/other/messages/2?view=browser");
+  expect(fetch.mock.calls[0][1]!.signal!.aborted).toBe(false);
+  await act(async () => { finish(Response.json(complete(2))); });
+  expect(view.getByText("Complete 2")).toBeVisible();
+});
 
 it.each(["success", "failure", "loading"])("hides all of the old resource's %s state on the first new render", async (state) => {
   let finish!: (response: Response) => void;

@@ -24,6 +24,10 @@ def phase_timing_paths(execution: Path) -> tuple[Path, Path]:
     return summary, summary.with_suffix(".jsonl")
 
 
+def failure_stream_path(execution: Path) -> Path:
+    return execution.with_name(f"{execution.stem}-failures.jsonl")
+
+
 def require_same_nodes(expected: set[str], actual: list[str], description: str) -> None:
     duplicates = sorted(nodeid for nodeid, count in Counter(actual).items() if count > 1)
     actual_set = set(actual)
