@@ -513,7 +513,7 @@ def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(t
 
     def fake_native(gate, output, row, snapshot, save, targets, caller):
         row.update(status="passed", returncode=0, counts={"total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0})
-        return {"tests/test_ok.py"}, {}
+        return runner.NativeBackendResult({"tests/test_ok.py"}, {}, can_reuse_files=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     details = {

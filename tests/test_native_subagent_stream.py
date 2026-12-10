@@ -13,6 +13,7 @@ import pytest
 
 from server.harness import get_harness
 from server.harness.codex import CODEX_WEB_LEAF as CODEX
+from server.harness.codex_activity import CodexActivityObserver
 from server.harness.run import HarnessRun
 from server.tool_pairs import pair_tool_records
 from tests.test_native_subagent_retirement import native_runtime as native_runtime
@@ -56,7 +57,7 @@ def native_profile(tmp_path, records, *, stdout_before=(), stdout_after=(), resu
             "cwd": context.working_dir, "env": {**os.environ, "CODEX_HOME": str(home)},
         }
 
-    return replace(CODEX, build_turn_argv=argv)
+    return replace(CODEX, build_turn_argv=argv, activity_observer=CodexActivityObserver)
 
 
 async def collect_native(tmp_path, records, *, on_event=None, bind_tools=True, **options):

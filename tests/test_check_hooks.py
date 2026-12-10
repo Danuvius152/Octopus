@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import inspect
 import json
 import os
@@ -13,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import venv
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,9 +22,14 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from scripts import backend_inputs as backend_environment_inputs
 from scripts import check_runner as runner
 from scripts import vitest_project
-from scripts.backend_inputs import backend_inputs, backend_uses_path
+from scripts.backend_inputs import (
+    backend_inputs,
+    backend_uses_path,
+    formal_backend_environment,
+)
 from scripts.backend_ledger import read_ledger
 from scripts.backend_pytest import (
     TestCase as PytestCase,
@@ -126,9 +133,12 @@ def make_vitest_gates(root: Path, *projects: str) -> list[runner.Gate]:
     ]
 
 
-def backend_check(root: Path, env: dict[str, str], output: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], dict]:
+def backend_check(
+    root: Path, env: dict[str, str], output: Path, *args: str, staged: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], dict]:
+    selection = ("--staged-backend",) if staged else ("--gate", "pytest")
     result = subprocess.run(
-        ["./scripts/check.sh", "--gate", "pytest", "--output", str(output), *args],
+        ["./scripts/check.sh", *selection, "--output", str(output), *args],
         cwd=root, env=env, text=True, capture_output=True, timeout=30,
     )
     [gate] = json.loads((output / "results.json").read_text())["gates"]
@@ -556,7 +566,7 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
     commit_fixture(root, env)
 
     calls: list[tuple[str, ...]] = []
-    outcomes: list[tuple[set[str], dict[str, list[str]]] | None] = []
+    outcomes: list[runner.NativeBackendResult] = []
 
     def fake_native(gate, output, row, snapshot, save, targets, caller):
         calls.append(targets)
@@ -564,7 +574,8 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
                    report=str(output / "pytest.xml"), execution_context=str(output / f"{gate.id}-execution.json"))
         if outcomes:
             return outcomes.pop(0)
-        return ({"tests/test_gate.py", "tests/test_other.py"} if targets == ("tests/",) else set(targets)), {}
+        files = {"tests/test_gate.py", "tests/test_other.py"} if targets == ("tests/",) else set(targets)
+        return runner.NativeBackendResult(files, {}, can_reuse_files=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     gate = make_backend_gate(root)
@@ -607,14 +618,15 @@ def test_backend_ledger_rules_and_invalidation_seams(pytest_checkout, tmp_path, 
 
     # Incremental file losing its last selected test triggers pytest-rebuild.
     (root / "tests/test_gate.py").write_text("import pytest\n@pytest.mark.real\ndef test_live(): pass\n")
-    outcomes.extend([(set(), {}), ({"tests/test_other.py"}, {})])
+    outcomes.extend([runner.NativeBackendResult(set(), {}, can_reuse_files=True),
+                     runner.NativeBackendResult({"tests/test_other.py"}, {}, can_reuse_files=True)])
     assert runner.run_checks(root, [gate], tmp_path / "live-only") == 0
     assert calls[-2:] == [("tests/test_gate.py",), ("tests/",)]
     rebuilt = json.loads((tmp_path / "live-only/results.json").read_text())["gates"][0]
     assert rebuilt["reason"] == "an incremental file no longer has selected tests"
     # Subsequent edit to the unselected live file invalidates shared inputs.
     (root / "tests/test_gate.py").write_text("import pytest\n@pytest.mark.real\ndef test_live(): assert True\n")
-    outcomes.append(({"tests/test_other.py"}, {}))
+    outcomes.append(runner.NativeBackendResult({"tests/test_other.py"}, {}, can_reuse_files=True))
     assert runner.run_checks(root, [gate], tmp_path / "live-edit") == 0
     assert json.loads((tmp_path / "live-edit/results.json").read_text())["gates"][0]["reason"] == "shared backend inputs changed"
 
@@ -749,6 +761,201 @@ def test_native_backend_validation_seams_reject_incomplete_evidence(mutation, ex
         else:
             cases = [PytestCase("tests/test_a.py", nodeid)]
             validate_execution(cases, data, 0, junit)
+
+
+def test_staged_backend_reuses_pass_across_shells(pytest_checkout, tmp_path):
+    root, env = pytest_checkout
+    env.pop("OCTOPUS_MCP_BEARER_BG", None)
+    env.pop("OCTOPUS_VITEST_OUTPUT", None)
+    system_directory = "/usr/local/sbin"
+    env["PATH"] = os.pathsep.join(path for path in env["PATH"].split(os.pathsep) if path != system_directory)
+    source = root / "tests/test_gate.py"
+    source.write_text(
+        "import os\n"
+        "def test_scope():\n"
+        "    assert 'OCTOPUS_MCP_BEARER_BG' not in os.environ\n"
+        "    assert 'OCTOPUS_VITEST_OUTPUT' not in os.environ\n"
+    )
+    git(root, env, "add", "--", "tests/test_gate.py")
+    first, row = backend_check(root, env, tmp_path / "passing-shell")
+    assert first.returncode == 0 and row["executed_files"] == 1, first.stdout + first.stderr
+
+    unused_bin = tmp_path / "other-shell-bin"
+    unused_bin.mkdir()
+    staged_env = {
+        **env,
+        "PATH": os.pathsep.join((str(unused_bin), system_directory, env["PATH"])),
+        "LC_ALL": "C",
+        "LC_CTYPE": "C",
+        "OCTOPUS_MCP_BEARER_BG": "fixture-turn-binding",
+        "OCTOPUS_VITEST_OUTPUT": str(tmp_path / "elsewhere"),
+    }
+    staged, row = backend_check(root, staged_env, tmp_path / "staged-shell", staged=True)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert (row["executed_files"], row["reused_files"]) == (0, 1)
+
+    # The shell variables also stay outside the actual pytest subprocess.
+    cold, row = backend_check(root, staged_env, tmp_path / "changed-shell-cold", "--fresh")
+    assert cold.returncode == 0 and row["executed_files"] == 1, cold.stdout + cold.stderr
+
+
+def test_formal_backend_keeps_selected_python_launch_context(monkeypatch, tmp_path):
+    environment = tmp_path / "fixture-venv"
+    venv.EnvBuilder(symlinks=True).create(environment)
+    (environment / "bin/bun").write_text("#!/bin/sh\nexit 0\n")
+    (environment / "bin/bun").chmod(0o755)
+    system_python = Path(sys.base_prefix) / "bin/python3"
+    venv_python = environment / "bin/python3"
+    assert system_python.samefile(venv_python)
+
+    paths = []
+    fallback = os.get_exec_path()
+    for first, second in ((system_python, venv_python), (venv_python, system_python)):
+        monkeypatch.setenv("PATH", os.pathsep.join(map(str, (first.parent, second.parent, *fallback))))
+        command = ["python3", "-c", "import sys; print(sys.prefix)"]
+        expected = subprocess.check_output(command, text=True)
+        formal = formal_backend_environment()
+        assert subprocess.check_output(command, env=formal, text=True) == expected
+        paths.append(formal["PATH"])
+
+    assert paths[0] != paths[1]
+
+
+def test_formal_backend_fingerprints_python_launch_entry(monkeypatch, tmp_path):
+    environment = tmp_path / "fixture-venv"
+    venv.EnvBuilder(symlinks=True).create(environment)
+    venv_bin = environment / "bin"
+    (venv_bin / "bun").write_text("#!/bin/sh\nexit 0\n")
+    (venv_bin / "bun").chmod(0o755)
+    command = ["python3", "-c", "import sys; print(sys.prefix)"]
+    fallback_prefix = subprocess.check_output(command, env=formal_backend_environment(), text=True).strip()
+    monkeypatch.setenv("PATH", os.pathsep.join((str(venv_bin), *os.get_exec_path())))
+    before = formal_backend_environment()
+    fingerprint = runner.formal_inputs(PROJECT, "loadfile")
+    assert subprocess.check_output(command, env=before, text=True).strip() == str(environment)
+
+    (venv_bin / "python3").unlink()
+
+    after = formal_backend_environment()
+    assert before["PATH"] == after["PATH"]
+    assert subprocess.check_output(command, env=after, text=True).strip() == fallback_prefix
+    assert runner.formal_inputs(PROJECT, "loadfile") != fingerprint
+
+    (venv_bin / "python3").symlink_to("python")
+    original_config = runner.formal_inputs(PROJECT, "loadfile")
+    config = environment / "pyvenv.cfg"
+    config.write_text(config.read_text().replace("include-system-site-packages = false", "include-system-site-packages = true"))
+    assert runner.formal_inputs(PROJECT, "loadfile") != original_config
+
+
+def test_formal_backend_ignores_unlaunchable_cyclic_link(monkeypatch, tmp_path):
+    bun = tmp_path / "bun"
+    bun.write_text("#!/bin/sh\nexit 0\n")
+    bun.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), *os.get_exec_path())))
+    fingerprint = runner.formal_inputs(PROJECT, "loadfile")
+    cyclic = tmp_path / "cyclic"
+    cyclic.symlink_to(cyclic.name)
+    assert runner.formal_inputs(PROJECT, "loadfile") == fingerprint
+
+
+def test_formal_backend_preserves_executable_fallback_order(monkeypatch, tmp_path):
+    directories = [tmp_path / name for name in ("broken", "first", "second")]
+    for directory, script in zip(directories, (
+        f"#!{tmp_path}/missing\n", "#!/bin/sh\nprintf 'first'\n", "#!/bin/sh\nprintf 'second'\n",
+    ), strict=True):
+        directory.mkdir()
+        tool = directory / "node"
+        tool.write_text(script)
+        tool.chmod(0o755)
+
+    broken, first, second = directories
+    system = os.get_exec_path()
+    fingerprints = []
+    for available, other in ((first, second), (second, first)):
+        monkeypatch.setenv("PATH", os.pathsep.join(map(str, (broken, available, other, *system))))
+        expected = subprocess.check_output(["node"], text=True)
+        assert expected == available.name
+        assert subprocess.check_output(["node"], env=formal_backend_environment(), text=True) == expected
+        fingerprints.append(runner.formal_inputs(PROJECT, "loadfile"))
+    assert fingerprints[0] != fingerprints[1]
+
+
+def test_formal_backend_reuses_standard_path_aliases(monkeypatch, tmp_path):
+    directory = tmp_path / "system-sbin"
+    directory.mkdir()
+    tool = directory / "fixture-tool"
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    alias = tmp_path / "sbin"
+    alias.symlink_to(directory, target_is_directory=True)
+    monkeypatch.setattr(backend_environment_inputs, "SYSTEM_PATH", (
+        *backend_environment_inputs.SYSTEM_PATH, str(directory), str(alias),
+    ))
+    base = os.get_exec_path()
+    monkeypatch.setenv("PATH", os.pathsep.join((*base, str(directory), str(alias))))
+    before = runner.formal_inputs(PROJECT, "loadfile")
+    monkeypatch.setenv("PATH", os.pathsep.join((*base, str(alias), str(directory))))
+    assert runner.formal_inputs(PROJECT, "loadfile") == before
+
+
+def test_staged_backend_reuses_path_order_independent_of_tool_precedence(pytest_checkout, tmp_path):
+    root, env = pytest_checkout
+    system_git = shutil.which("git", path=os.defpath)
+    assert system_git is not None
+    home, bun_dir, node_dir = (tmp_path / name for name in ("home", "bun-bin", "node-bin"))
+    for directory in (home, bun_dir, node_dir):
+        directory.mkdir()
+    for path, output in ((bun_dir / "bun", "0"), (bun_dir / "git", "91"), (node_dir / "node", "0")):
+        path.write_text(f"#!/bin/sh\nexit {output}\n")
+        path.chmod(0o755)
+    (root / "tests/test_gate.py").write_text(
+        "import subprocess\ndef test_git(): subprocess.run(['git', '--version'], check=True)\n"
+    )
+    git(root, env, "add", "--", "tests/test_gate.py")
+
+    git_dir = Path(system_git).parent
+    paths = [(git_dir, bun_dir, node_dir), (node_dir, git_dir, bun_dir)]
+    variants = [
+        {**env, "HOME": str(home), "PATH": os.pathsep.join((*map(str, directories), env["PATH"]))}
+        for directories in paths
+    ]
+    first, row = backend_check(root, variants[0], tmp_path / "original-order")
+    assert first.returncode == 0 and row["executed_files"] == 1, first.stdout + first.stderr
+    for index, variant in enumerate(variants):
+        staged, row = backend_check(root, variant, tmp_path / f"staged-order-{index}", staged=True)
+        assert staged.returncode == 0, staged.stdout + staged.stderr
+        assert (row["action"], row["executed_files"], row["reused_files"]) == ("reuse", 0, 1)
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("os._exit(17)", "workers did not finish normally"),
+    ("assert False", "shared backend inputs changed"),
+])
+def test_staged_backend_without_passes_preserves_other_environment_pass(pytest_checkout, tmp_path, failure, reason):
+    root, env = pytest_checkout
+    (root / "tests/test_gate.py").write_text(
+        "import os\n"
+        "def test_worker():\n"
+        "    if os.environ.get('PYTHONHASHSEED') == '41':\n"
+        f"        {failure}\n"
+    )
+    git(root, env, "add", "--", "tests/test_gate.py")
+    original = {**env, "PYTHONHASHSEED": "40"}
+    first, row = backend_check(root, original, tmp_path / "original")
+    assert first.returncode == 0 and row["executed_files"] == 1, first.stdout + first.stderr
+    ledger = root / ".git/octopus-check/backend.json"
+    before = ledger.read_bytes()
+
+    failed, row = backend_check(
+        root, {**env, "PYTHONHASHSEED": "41"}, tmp_path / "other-environment", staged=True,
+    )
+    assert failed.returncode != 0 and row["status"] == "failed"
+    assert reason in row["reason"]
+    assert ledger.read_bytes() == before
+    reused, row = backend_check(root, original, tmp_path / "return-to-original", staged=True)
+    assert reused.returncode == 0, reused.stdout + reused.stderr
+    assert (row["executed_files"], row["reused_files"]) == (0, 1)
 
 
 def test_local_backend_reuses_green_run_and_invalidates_on_shared_conftest(pytest_checkout, tmp_path):
@@ -909,6 +1116,340 @@ def pytest_sessionstart(session):
     assert json.loads((drift_out / "pytest-execution.json").read_text())["distribution"] == "worksteal"
 
 
+@pytest.mark.parametrize("kind", ["assertion", "call", "setup"])
+def test_local_release_revokes_matching_backend_pass_on_confirmed_failure(pytest_checkout, tmp_path, kind):
+    root, env = pytest_checkout
+    fail = tmp_path / "fail"
+    source = root / "tests/test_gate.py"
+    trigger = f"if Path({str(fail)!r}).exists():"
+    if kind == "setup":
+        scenario = f"@pytest.fixture(autouse=True)\ndef setup():\n    {trigger}\n        raise RuntimeError('setup')\n"
+        test = "def test_gate(): pass\n"
+    else:
+        scenario = ""
+        failure = "assert False" if kind == "assertion" else "raise RuntimeError('call')"
+        test = f"def test_gate():\n    {trigger}\n        {failure}\n"
+    source.write_text(f"from pathlib import Path\nimport pytest\n{scenario}{test}")
+    if kind != "assertion":
+        (root / "tests/test_peer.py").write_text("def test_peer(): pass\n")
+    git(root, env, "add", "tests")
+
+    green, _ = backend_check(root, env, tmp_path / "green", "--release")
+    assert green.returncode == 0, green.stdout + green.stderr
+    ledger = root / ".git/octopus-check/backend.json"
+    assert ledger.exists()
+
+    fail.touch()
+    failed, gate = backend_check(root, env, tmp_path / "failed", "--release")
+    assert failed.returncode == 1, failed.stdout + failed.stderr
+    assert gate["failed_nodes"] == ["tests/test_gate.py::test_gate"]
+    execution = json.loads(Path(gate["execution_context"]).read_text())
+    [failure] = execution["failures"]
+    assert failure["phase"] == ("setup" if kind == "setup" else "call")
+    assert failure.get("assertion", False) is (kind == "assertion")
+    label = "error" if kind == "setup" else "failure"
+    assert ET.parse(gate["report"]).find(f".//{label}") is not None
+    assert all(worker["process_returncode"] == 0 for worker in execution["workers"].values())
+    timing = tmp_path / "failed/pytest-execution-timing.json"
+    assert json.loads(timing.read_text())["complete"] is True
+    assert not ledger.exists()
+    assert gate["failed_files"] == ["tests/test_gate.py"]
+
+    fail.unlink()
+    staged, staged_gate = backend_check(root, env, tmp_path / "staged", staged=True)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert staged_gate["action"] == "run" and staged_gate["reused_files"] == 0
+    assert staged_gate["executed_files"] == (1 if kind == "assertion" else 2)
+
+
+@pytest.mark.parametrize("problem", ["crash", "missing-junit", "wrong-junit", "timing"])
+def test_local_release_keeps_backend_pass_when_failure_evidence_is_incomplete(pytest_checkout, tmp_path, problem):
+    root, env = pytest_checkout
+    fault = tmp_path / "fault"
+    (root / "tests/test_gate.py").write_text(f"""
+from pathlib import Path
+import os
+
+def test_gate():
+    if Path({str(fault)!r}).exists():
+        if {problem!r} == 'crash':
+            os._exit(17)
+        assert False
+""")
+    if problem.endswith("junit"):
+        (root / "tests/conftest.py").write_text(f"""
+from pathlib import Path
+
+def pytest_unconfigure(config):
+    if not hasattr(config, 'workerinput') and Path({str(fault)!r}).exists():
+        report = Path(config.option.xmlpath)
+        if {problem!r} == 'missing-junit':
+            report.unlink()
+        else:
+            report.write_text(report.read_text().replace('failures="1"', 'failures="0"'))
+""")
+    if problem == "timing":
+        with (root / "scripts/pytest_worker/sitecustomize.py").open("a") as startup:
+            startup.write(f"""
+open_path = Path.open
+def broken_timing(self, mode='r', *args, **kwargs):
+    if self.name.endswith('-execution-timing.jsonl') and mode == 'xb' and Path({str(fault)!r}).exists():
+        raise OSError('fixture timing stream unavailable')
+    return open_path(self, mode, *args, **kwargs)
+Path.open = broken_timing
+""")
+    git(root, env, "add", "tests", "scripts")
+    green, _ = backend_check(root, env, tmp_path / "green", "--release")
+    assert green.returncode == 0, green.stdout + green.stderr
+    ledger = root / ".git/octopus-check/backend.json"
+    before = ledger.read_bytes()
+
+    fault.touch()
+    failed, gate = backend_check(root, env, tmp_path / "failed", "--release")
+    assert failed.returncode == 1, failed.stdout + failed.stderr
+    assert gate["status"] == "failed"
+    if problem == "timing":
+        assert "Pytest phase timing is incomplete" in gate["cache_warning"]
+        assert gate["failed_nodes"] == ["tests/test_gate.py::test_gate"]
+    else:
+        expected = {"crash": "workers did not finish normally", "missing-junit": "pytest.xml",
+                    "wrong-junit": "Native JUnit suite counts disagree"}
+        assert expected[problem] in gate["reason"], gate
+    assert ledger.read_bytes() == before
+
+    staged, gate = backend_check(root, env, tmp_path / "staged", staged=True)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert (gate["action"], gate["executed_files"], gate["reused_files"]) == ("reuse", 0, 1)
+
+
+@pytest.mark.parametrize("failure", ["assert False", "raise RuntimeError('unexpected call failure')"])
+def test_release_failure_preserves_other_environment_pass_written_before_settlement(
+    pytest_checkout, tmp_path, monkeypatch, failure,
+):
+    root, env = pytest_checkout
+    fail = tmp_path / "fail"
+    (root / "tests/test_gate.py").write_text(f"""
+from pathlib import Path
+
+def test_gate():
+    if Path({str(fail)!r}).exists():
+        {failure}
+""")
+    git(root, env, "add", "tests")
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "1")
+    out = tmp_path / "older-worksteal"
+    ledger = root / ".git/octopus-check/backend.json"
+    fail.touch()
+    formal_inputs = runner.formal_inputs
+    other_ledger = None
+
+    def publish_other_environment(checkout, distribution):
+        nonlocal other_ledger
+        if other_ledger is None and (out / "pytest-execution.json").is_file():
+            fail.unlink()
+            newer, gate = backend_check(root, env, tmp_path / "newer-loadfile", "--release")
+            assert newer.returncode == 0, newer.stdout + newer.stderr
+            assert json.loads(Path(gate["execution_context"]).read_text())["distribution"] == "loadfile"
+            other_ledger = ledger.read_bytes()
+        return formal_inputs(checkout, distribution)
+
+    monkeypatch.setattr(runner, "formal_inputs", publish_other_environment)
+    assert runner.run_checks(root, [make_backend_gate(root, dist="worksteal")], out, cold=True, publish_ledger=True) == 1
+    [gate] = json.loads((out / "results.json").read_text())["gates"]
+    assert gate["failed_files"] == ["tests/test_gate.py"]
+    assert json.loads(Path(gate["execution_context"]).read_text())["distribution"] == "worksteal"
+    assert other_ledger is not None and ledger.read_bytes() == other_ledger
+    staged, gate = backend_check(root, env, tmp_path / "staged", staged=True)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert (gate["action"], gate["executed_files"], gate["reused_files"]) == ("reuse", 0, 1)
+
+
+@pytest.mark.parametrize("change", ["added", "modified", "removed", "frontend-only"])
+def test_combined_release_rechecks_backend_files_after_the_environment_probe(pytest_checkout, tmp_path, monkeypatch, change):
+    root, _ = pytest_checkout
+    fail = tmp_path / "fail"
+    (root / "tests/test_gate.py").write_text(
+        f"from pathlib import Path\ndef test_gate(): assert not Path({str(fail)!r}).exists()\n"
+    )
+    shared = root / "tests/shared-fixture.json"
+    frontend = root / "web/src/fixture.txt"
+    frontend.parent.mkdir()
+    frontend.write_text("initial\n")
+    if change != "added":
+        shared.write_text("1\n")
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "1")
+    backend = make_backend_gate(root)
+    other = runner.Gate("other", "other gate", (str(root / ".venv/bin/python"), "-c", "pass"), root, "fixture")
+    assert runner.run_checks(root, [backend, other], tmp_path / "green", cold=True, publish_ledger=True) == 0
+    ledger = root / ".git/octopus-check/backend.json"
+    before = ledger.read_bytes()
+
+    fail.touch()
+    out = tmp_path / "failed"
+    formal_inputs = runner.formal_inputs
+    injected = False
+
+    def change_after_environment(checkout, distribution):
+        nonlocal injected
+        identity = formal_inputs(checkout, distribution)
+        if not injected and json.loads((out / "results.json").read_text())["state"] == "complete":
+            injected = True
+            if change == "removed":
+                shared.unlink()
+            elif change == "frontend-only":
+                frontend.write_text("changed\n")
+            else:
+                shared.write_text("2\n")
+        return identity
+
+    monkeypatch.setattr(runner, "formal_inputs", change_after_environment)
+    assert runner.run_checks(root, [backend, other], out, cold=True, publish_ledger=True) == 1
+    summary = json.loads((out / "results.json").read_text())
+    assert injected and summary["inputs_changed"] is False
+    assert summary["gates"][0]["failed_files"] == ["tests/test_gate.py"]
+    if change == "frontend-only":
+        assert not ledger.exists()
+    else:
+        assert ledger.read_bytes() == before
+
+
+def test_combined_release_cannot_use_frontend_symlink_to_certify_backend_plugin(pytest_checkout, tmp_path, monkeypatch):
+    root, _ = pytest_checkout
+    (root / "tests/__init__.py").touch()
+    (root / "tests/conftest.py").write_text("pytest_plugins = ('tests.test_gate',)\n")
+    (root / "tests/test_gate.py").write_text("def test_gate(): pass\n")
+    alias = root / "web/src/fixture-alias.txt"
+    alias.parent.mkdir()
+    alias.symlink_to("../../tests/test_gate.py")
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "1")
+    backend = make_backend_gate(root)
+    other = runner.Gate("other", "other gate", (str(root / ".venv/bin/python"), "-c", "pass"), root, "fixture")
+
+    for label, gates in (("single", [backend]), ("combined", [backend, other])):
+        out = tmp_path / label
+        assert runner.run_checks(root, gates, out, cold=True, publish_ledger=True) == 1
+        gate = json.loads((out / "results.json").read_text())["gates"][0]
+        assert gate["returncode"] == 0
+        assert "Move pytest plugins out of independently reusable test files" in gate["reason"]
+        execution = json.loads(Path(gate["execution_context"]).read_text())
+        assert "tests/test_gate.py" in execution["checkout_plugins"]
+        assert not (root / ".git/octopus-check/backend.json").exists()
+
+
+def test_combined_release_cannot_publish_pytest_pass_for_inputs_it_did_not_run(pytest_checkout, tmp_path, monkeypatch):
+    root, env = pytest_checkout
+    shared = root / "tests/shared-fixture.txt"
+    shared.write_text("accepted\n")
+    (root / "tests/test_gate.py").write_text(
+        "from pathlib import Path\ndef test_gate():\n"
+        "    assert Path('tests/shared-fixture.txt').read_text() == 'accepted\\n'\n"
+    )
+    git(root, env, "add", "tests")
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "1")
+    backend = make_backend_gate(root)
+    other = runner.Gate("other", "other gate", (str(root / ".venv/bin/python"), "-c", "pass"), root, "fixture")
+    out = tmp_path / "combined"
+    execution = out / "pytest-execution.json"
+    capture = runner.backend_inputs
+    environment = runner.formal_inputs
+
+    def edit_after_combined_sample(*args, **kwargs):
+        snapshot = capture(*args, **kwargs)
+        if kwargs.get("all_gates"):
+            shared.write_text("rejected\n")
+        return snapshot
+
+    def restore_for_execution(*args, **kwargs):
+        if not execution.exists():
+            shared.write_text("accepted\n")
+        return environment(*args, **kwargs)
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(runner, "backend_inputs", edit_after_combined_sample)
+        hooks.setattr(runner, "formal_inputs", restore_for_execution)
+        assert runner.run_checks(root, [backend, other], out, cold=True, publish_ledger=True) == 0
+    summary = json.loads((out / "results.json").read_text())
+    assert summary["inputs_changed"] is False and summary["gates"][0]["counts"]["passed"] == 1
+    assert shared.read_text() == "rejected\n"
+
+    git(root, env, "add", "tests/shared-fixture.txt")
+    staged_out = tmp_path / "staged"
+    result = runner.run_checks(root, [backend], staged_out, staged=True)
+    [staged] = json.loads((staged_out / "results.json").read_text())["gates"]
+    assert result == 1 and staged["action"] == "run" and staged["executed_files"] == 1
+    assert staged["failed_nodes"] == ["tests/test_gate.py::test_gate"]
+
+
+def test_late_backend_syntax_error_does_not_block_vitest_settlement(vitest_checkout, tmp_path, monkeypatch):
+    root, _ = vitest_checkout
+    test = root / "tests/test_gate.py"
+    test.write_text("def test_gate(): pass\n")
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/check_runner.py"))
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "1")
+    gates = [make_backend_gate(root), *make_vitest_gates(root, "frontend")]
+    assert runner.run_checks(root, gates, tmp_path / "green", cold=True, publish_ledger=True) == 0
+    ledger_dir = root / ".git/octopus-check"
+    backend = ledger_dir / "backend.json"
+    frontend = ledger_dir / "vitest-frontend.json"
+    before = (backend.stat().st_ino, backend.read_bytes())
+    previous_frontend = frontend.stat().st_ino
+    atomic_json = runner.atomic_json
+    injected = False
+
+    def edit_after_final_summary(path, payload, **options):
+        nonlocal injected
+        saved = atomic_json(path, payload, **options)
+        if path.name == "results.json" and payload["state"] == "complete" and not injected:
+            injected = True
+            test.write_text("def test_gate(\n")
+        return saved
+
+    monkeypatch.setattr(runner, "atomic_json", edit_after_final_summary)
+    out = tmp_path / "combined"
+    assert runner.run_checks(root, gates, out, cold=True, publish_ledger=True) == 0
+    report = json.loads((out / "results.json").read_text())
+    backend_row, vitest_row = report["gates"]
+    assert injected and report["success"] and report["exit_code"] == 0
+    assert backend_row["status"] == vitest_row["status"] == "passed"
+    assert backend_row["cache_warning"].startswith("Could not publish backend ledger:")
+    assert test.name in backend_row["cache_warning"]
+    assert (backend.stat().st_ino, backend.read_bytes()) == before
+    assert frontend.stat().st_ino != previous_frontend
+
+
+def test_release_partial_worksteal_results_replace_loadfile_ledger(pytest_checkout, tmp_path):
+    root, env = pytest_checkout
+    fail = tmp_path / "fail"
+    (root / "tests/test_gate.py").write_text(
+        f"from pathlib import Path\ndef test_gate(): assert not Path({str(fail)!r}).exists()\n"
+    )
+    (root / "tests/test_peer.py").write_text("def test_peer(): pass\n")
+    git(root, env, "add", "tests")
+    green, _ = backend_check(root, env, tmp_path / "green-loadfile", "--release")
+    assert green.returncode == 0, green.stdout + green.stderr
+    ledger = root / ".git/octopus-check/backend.json"
+    before = json.loads(ledger.read_text())
+
+    fail.touch()
+    partial, failed = backend_check(root, env, tmp_path / "partial-worksteal", "--release", "--pytest-dist", "worksteal")
+    assert partial.returncode == 1, partial.stdout + partial.stderr
+    assert json.loads(Path(failed["execution_context"]).read_text())["distribution"] == "worksteal"
+    after = json.loads(ledger.read_text())
+    assert after["shared_key"] != before["shared_key"]
+    assert list(after["passed"]) == ["tests/test_peer.py"]
+    assert after["failed"]["tests/test_gate.py"]["nodes"] == ["tests/test_gate.py::test_gate"]
+
+    fail.unlink()
+    staged, gate = backend_check(root, env, tmp_path / "staged-loadfile", staged=True)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert gate["reason"] == "shared backend inputs changed"
+    assert (gate["action"], gate["executed_files"], gate["reused_files"]) == ("run", 2, 0)
+
+
 def test_local_release_publishes_backend_ledger_for_commit_reuse_while_ci_and_failures_do_not(
     pytest_checkout, tmp_path,
 ):
@@ -949,6 +1490,12 @@ def test_local_release_publishes_backend_ledger_for_commit_reuse_while_ci_and_fa
     [commit_gate] = json.loads((commit_out / "results.json").read_text())["gates"]
     assert commit_gate["action"] == "reuse" and commit_gate["executed_files"] == 0
 
+    before_ci = ledger_path.read_bytes()
+    ci_warm, ci_gate = backend_check(root, env, tmp_path / "ci-warm", "--ci")
+    assert ci_warm.returncode == 0, ci_warm.stdout + ci_warm.stderr
+    assert ci_gate["action"] == "run" and ci_gate["reused_files"] == 0
+    assert ledger_path.read_bytes() == before_ci
+
     # A second --release still runs cold even when the ledger is warm.
     rel2_out = tmp_path / "release-still-cold"
     rel2_res = subprocess.run(
@@ -975,16 +1522,6 @@ def test_local_release_publishes_backend_ledger_for_commit_reuse_while_ci_and_fa
     finally:
         ledger_dir.chmod(0o700)
 
-    # A failing --release with all files failing revokes any prior pass and leaves no ledger.
-    (root / "tests/test_gate.py").write_text("def test_fail(): assert False\n")
-    fail_out = tmp_path / "release-fail"
-    fail_res = subprocess.run(
-        ["./scripts/check.sh", "--release", "--gate", "pytest", "--output", str(fail_out)],
-        cwd=root, env=env, text=True, capture_output=True, timeout=30,
-    )
-    assert fail_res.returncode != 0
-    assert not ledger_path.exists()
-
     # Ordinary assertion failure in one file preserves completed passing files in the local ledger
     # while keeping the failing file pending for local incremental retest (and --release stays failed).
     flake_flag = tmp_path / "pass-now"
@@ -1005,17 +1542,13 @@ def test_local_release_publishes_backend_ledger_for_commit_reuse_while_ci_and_fa
     assert "tests/test_gate.py" not in saved["passed"]
     assert "tests/test_gate.py" in saved["failed"]
 
-    # Local --gate pytest runs only the failing file and records it as retest_passed_files on unchanged inputs.
+    # Staged pytest runs only the failing file and reports the unchanged-input retest.
     flake_flag.write_text("ok\n")
-    retest_out = tmp_path / "local-retest"
-    retest_res = subprocess.run(
-        ["./scripts/check.sh", "--gate", "pytest", "--output", str(retest_out)],
-        cwd=root, env=env, text=True, capture_output=True, timeout=30,
-    )
+    retest_res, retest_gate = backend_check(root, env, tmp_path / "staged-retest", staged=True)
     assert retest_res.returncode == 0, retest_res.stdout + retest_res.stderr
-    [retest_gate] = json.loads((retest_out / "results.json").read_text())["gates"]
     assert retest_gate["executed_files"] == 1 and retest_gate["reused_files"] == 1
     assert retest_gate["retest_passed_files"] == ["tests/test_gate.py"]
+    assert "FLAKY" in retest_res.stdout
     assert ledger_path.is_file()
 
 
@@ -1229,7 +1762,7 @@ def test_staged_finalization_rejects_late_index_and_attribute_changes(pytest_che
             (root / ".git/info/attributes").write_text("tests/fixture.txt text eol=crlf\n")
         row.update(status="passed", returncode=0, counts={"total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0},
                    report=str(output / "pytest.xml"))
-        return {"tests/test_gate.py"}, {}
+        return runner.NativeBackendResult({"tests/test_gate.py"}, {}, can_reuse_files=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
     gate = make_backend_gate(root)
@@ -1733,6 +2266,494 @@ def test_vitest_failure_attribution_stderr_safety_and_pass_revocation(vitest_che
     modules = {Path(m["file"]).name: m for m in diag["modules"]}
     assert modules["file.test.ts"]["errors"][0]["message"] == "file init failed"
     assert modules["suite.test.ts"]["suites"][0]["errors"][0]["message"] == "suite init failed"
+    assert not ledger.exists()
+
+
+def test_vitest_release_revokes_only_confirmed_failed_project(vitest_checkout, tmp_path):
+    root, env = vitest_checkout
+    failure = tmp_path / "fail-tooling"
+    test_file = root / "web/tests/smoke.test.ts"
+    with test_file.open("a") as stream:
+        stream.write(f"""
+import {{ existsSync }} from 'node:fs';
+test('controlled failure', () => expect(existsSync({json.dumps(str(failure))})).toBe(false));
+""")
+    git(root, env, "add", "--", "web")
+
+    def check(name, mode, *args, code=0):
+        output = tmp_path / name
+        result = subprocess.run(
+            ["./scripts/check.sh", mode, *args, "--output", str(output)], cwd=root, env=env,
+            text=True, capture_output=True, timeout=25,
+        )
+        assert result.returncode == code, result.stdout + result.stderr
+        return json.loads((output / "results.json").read_text())["gates"]
+
+    ledger = root / ".git/octopus-check"
+    frontend_ledger = ledger / "vitest-frontend.json"
+    tooling_ledger = ledger / "vitest-tooling.json"
+    warm_frontend, warm_tooling = check("staged-warm", "--staged-vitest")
+    assert [row["executed_files"] for row in (warm_frontend, warm_tooling)] == [1, 1]
+    passes = {path: (path.stat().st_ino, path.read_bytes()) for path in (frontend_ledger, tooling_ledger)}
+
+    failure.touch()
+    ci_frontend, ci_tooling = check("cold-ci", "--ci", "--gate", "vitest", code=1)
+    assert [row["executed_files"] for row in (ci_frontend, ci_tooling)] == [1, 1]
+    assert json.loads(Path(ci_tooling["report"]).read_text())["numFailedTests"] == 1
+    for path, record in passes.items():
+        assert (path.stat().st_ino, path.read_bytes()) == record
+
+    frontend, tooling = check("cold-release", "--release", "--gate", "vitest", code=1)
+    assert [row["executed_files"] for row in (frontend, tooling)] == [1, 1]
+    assert tooling["inputs"] == warm_tooling["inputs"]
+    assert tooling["failed_nodes"][0].endswith("smoke.test.ts::controlled failure")
+    receipt = json.loads((Path(tooling["diagnostics"]) / "run.json").read_text())
+    [module] = receipt["modules"]
+    assert receipt["reason"] == "failed" and module["state"] == "failed"
+    assert receipt["selected"] == [{"project": "tooling", "file": str(test_file)}]
+    assert not tooling_ledger.exists()
+    assert frontend_ledger.stat().st_ino != passes[frontend_ledger][0]
+
+    failure.unlink()
+    frontend, tooling = check("staged-retest", "--staged-vitest")
+    assert (frontend["action"], frontend["executed_files"], frontend["reused_files"]) == ("reuse", 0, 1)
+    assert (tooling["action"], tooling["executed_files"], tooling["reused_files"]) == ("run", 1, 0)
+
+
+COMBINED_RELEASE = ("./scripts/check.sh", "--release", "--gate", "pytest", "--gate", "vitest-tooling", "--output")
+
+
+def combined_release(root, env, output, *, returncode=0):
+    result = subprocess.run([*COMBINED_RELEASE, str(output)], cwd=root, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == returncode, result.stdout + result.stderr
+    return json.loads((output / "results.json").read_text())
+
+
+def staged_tooling_row(root, env, output):
+    staged = subprocess.run(["./scripts/check.sh", "--staged-vitest", "--output", str(output)],
+                            cwd=root, env=env, capture_output=True, text=True, timeout=30)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    return next(row for row in json.loads((output / "results.json").read_text())["gates"]
+                if row["id"] == "vitest-tooling")
+
+
+@pytest.fixture
+def cold_release_failures(vitest_checkout, tmp_path):
+    root, env = vitest_checkout
+    pytest_fail, vitest_fail = (tmp_path / name for name in ("pytest-fail", "vitest-fail"))
+    (root / "tests/test_gate.py").write_text(
+        f"from pathlib import Path\ndef test_gate(): assert not Path({str(pytest_fail)!r}).exists()\n"
+    )
+    smoke = root / "web/tests/smoke.test.ts"
+    with smoke.open("a") as stream:
+        stream.write(f"""
+import {{ existsSync }} from 'node:fs';
+test('controlled failure', () => expect(existsSync({json.dumps(str(vitest_fail))})).toBe(false));
+""")
+    git(root, env, "add", "--", "tests", "web")
+    return root, env, pytest_fail, vitest_fail
+
+
+@pytest.mark.parametrize("phase", ["pytest-pass", "pytest-failure", "vitest-pass", "vitest-failure", "vitest-drift"])
+def test_targeted_stop_orders_combined_cold_release_settlement(cold_release_failures, tmp_path, phase):
+    root, env, pytest_fail, vitest_fail = cold_release_failures
+    shutil.copy2(PROJECT / "scripts/targeted_check.py", root / "scripts/targeted_check.py")
+    output, state, paused, resume = (tmp_path / name for name in ("release", "run", "paused", "resume"))
+    summary = output / "results.json"
+    preload = tmp_path / "preload"
+    preload.mkdir()
+    # Pause only the ledger's final environment probe in the inner runner. The
+    # coordinator and native test workers still use their regular entry points.
+    (preload / "sitecustomize.py").write_text(f"""
+import json, sys, time
+from pathlib import Path
+if "scripts.check_runner" in sys.orig_argv and {str(output)!r} in sys.orig_argv:
+    from scripts import python_environment, vitest_project
+
+    def wait_at_settlement(probe):
+        def wrapped(*args, **kwargs):
+            result = probe(*args, **kwargs)
+            if json.loads(Path({str(summary)!r}).read_text())["state"] == "complete":
+                Path({str(paused)!r}).touch()
+                while not Path({str(resume)!r}).exists():
+                    time.sleep(0.02)
+            return result
+        return wrapped
+
+    if {phase.startswith('pytest-')!r}:
+        python_environment.inspect_environment = wait_at_settlement(python_environment.inspect_environment)
+    else:
+        vitest_project.environment_key = wait_at_settlement(vitest_project.environment_key)
+""")
+    env["PYTHONPATH"] = os.pathsep.join(map(str, (preload, root)))
+    seed_summary = combined_release(root, env, tmp_path / "seed")
+    ledger_dir = root / ".git/octopus-check"
+    backend, tooling = (ledger_dir / name for name in ("backend.json", "vitest-tooling.json"))
+    backend_inode = backend.stat().st_ino
+    tooling_before = (tooling.stat().st_ino, tooling.read_bytes())
+    if phase == "pytest-failure":
+        pytest_fail.touch()
+    if phase != "vitest-pass":
+        vitest_fail.touch()
+    cli = [sys.executable, "-m", "scripts.targeted_check"]
+    process = subprocess.Popen(
+        [*cli, "run", str(state), "--", *COMBINED_RELEASE, str(output)], cwd=root, env=env,
+    )
+    try:
+        deadline = time.monotonic() + 25
+        while not paused.exists():
+            assert process.poll() is None and time.monotonic() < deadline, "did not reach ledger input recheck"
+            time.sleep(0.02)
+
+        before_stop = json.loads(summary.read_text())
+        for key in ("head", "inputs_sha256", "env_sha256"):
+            assert before_stop[key] == seed_summary[key]
+        assert before_stop["gates"][1]["inputs"] == seed_summary["gates"][1]["inputs"]
+        if phase != "vitest-pass":
+            assert before_stop["gates"][1]["failed_nodes"][0].endswith("smoke.test.ts::controlled failure")
+        if phase == "pytest-failure":
+            assert before_stop["gates"][0]["failed_files"] == ["tests/test_gate.py"]
+        backend_at_stop = (backend.stat().st_ino, backend.read_bytes())
+        assert (backend_at_stop[0] == backend_inode) == phase.startswith("pytest-")
+
+        lock_name = "backend.lock" if phase.startswith("pytest-") else "vitest-tooling.lock"
+        with (ledger_dir / lock_name).open("a") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if phase == "vitest-drift":
+            smoke = root / "web/tests/smoke.test.ts"
+            smoke.write_text(smoke.read_text() + "// changed during settlement\n")
+        # Withhold the outer TERM until the inner runner publishes its own
+        # interrupted result. stop must obtain the dispatch lock during review.
+        process.send_signal(signal.SIGSTOP)
+        stopped = os.waitid(os.P_PID, process.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+        assert stopped is not None and stopped.si_code == os.CLD_STOPPED
+        subprocess.run([*cli, "stop", str(state)], cwd=root, env=env, check=True, timeout=5)
+        resume.touch()
+        pid = json.loads((state / "launch.json").read_text())["runner_pid"]
+        deadline = time.monotonic() + 10
+        while Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0] != "Z":
+            assert time.monotonic() < deadline, "inner runner did not exit after stop"
+            time.sleep(0.02)
+        assert json.loads(summary.read_text())["state"] == "interrupted"
+        assert not (state / "retirement.json").exists()
+        assert (tooling.stat().st_ino, tooling.read_bytes()) == tooling_before
+        assert (backend.stat().st_ino, backend.read_bytes()) == backend_at_stop
+        process.send_signal(signal.SIGCONT)
+        assert process.wait(timeout=15) == 128 + signal.SIGTERM
+    finally:
+        resume.touch()
+        if process.poll() is None:
+            process.send_signal(signal.SIGCONT)
+            subprocess.run([*cli, "stop", str(state)], cwd=root, env=env, timeout=5)
+            process.wait(timeout=15)
+
+
+@pytest.mark.parametrize("fault", ["source-drift", "vitest-report"])
+def test_combined_cold_release_uses_run_and_gate_evidence(vitest_checkout, tmp_path, fault):
+    root, env = vitest_checkout
+    fail, omit_report = (tmp_path / name for name in ("fail-pytest", "omit-vitest"))
+    (root / "tests/test_gate.py").write_text(
+        f"from pathlib import Path\ndef test_gate(): assert not Path({str(fail)!r}).exists()\n"
+    )
+    shared = root / "tests/shared.json"
+    shared.write_text("1\n")
+    with (root / "web/vite.config.ts").open("a") as stream:
+        stream.write(f"""
+import {{ existsSync, unlinkSync }} from 'node:fs';
+import {{ join }} from 'node:path';
+const writeReceipt = reporter.onTestRunEnd.bind(reporter);
+reporter.onTestRunEnd = async (...args) => {{
+  await writeReceipt(...args);
+  if (existsSync({json.dumps(str(omit_report))})) {{
+    unlinkSync(join(process.env.OCTOPUS_VITEST_EVIDENCE_DIR, 'run.json'));
+  }}
+}};
+""")
+    git(root, env, "add", "--", "tests", "web")
+    evidence = tmp_path / "release"
+    summary = evidence / "results.json"
+    preload = tmp_path / "preload"
+    preload.mkdir()
+    if fault == "source-drift":
+        # Change only a backend input during the last run-level environment
+        # probe. The subsequent full source sample must see the change.
+        (preload / "sitecustomize.py").write_text(f"""
+import json, sys
+from pathlib import Path
+if "scripts.check_runner" in sys.orig_argv and {str(evidence)!r} in sys.orig_argv:
+    from scripts import python_environment
+    inspect = python_environment.inspect_environment
+
+    def edit_before_final_source_sample(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        receipt = json.loads(Path({str(summary)!r}).read_text())
+        if receipt["state"] == "incomplete" and all(row["status"] in ("passed", "failed") for row in receipt["gates"]):
+            Path({str(shared)!r}).write_text("2\\n")
+        return result
+
+    python_environment.inspect_environment = edit_before_final_source_sample
+""")
+        env["PYTHONPATH"] = os.pathsep.join(map(str, (preload, root)))
+
+    combined_release(root, env, tmp_path / "seed")
+    ledger = root / ".git/octopus-check"
+    backend, tooling = (ledger / name for name in ("backend.json", "vitest-tooling.json"))
+    before = {path: (path.stat().st_ino, path.read_bytes()) for path in (backend, tooling)}
+
+    fail.touch()
+    if fault == "vitest-report":
+        omit_report.touch()
+    receipt = combined_release(root, env, evidence, returncode=1)
+    assert receipt["state"] == "complete" and not receipt["success"]
+    pytest_row, vitest_row = receipt["gates"]
+    assert pytest_row["failed_files"] == ["tests/test_gate.py"]
+    assert ET.parse(pytest_row["report"]).find(".//testcase/failure") is not None
+    assert json.loads(Path(vitest_row["report"]).read_text())["numPassedTests"] == 1
+    run_end = Path(vitest_row["diagnostics"]) / "run.json"
+    assert (tooling.stat().st_ino, tooling.read_bytes()) == before[tooling]
+    if fault == "source-drift":
+        assert shared.read_text() == "2\n"
+        assert receipt["inputs_changed"] and receipt["changed_paths"] == ["tests/shared.json"]
+        assert "tests/shared.json" in receipt["evidence_errors"][0]
+        assert (backend.stat().st_ino, backend.read_bytes()) == before[backend]
+        assert json.loads(run_end.read_text())["reason"] == "passed"
+        shared.write_text("1\n")
+    else:
+        assert receipt["inputs_changed"] is False and receipt["evidence_errors"] == []
+        assert vitest_row["status"] == "failed" and "run.json" in vitest_row["reason"]
+        assert not run_end.exists()
+        assert not backend.exists()
+        omit_report.unlink()
+
+    fail.unlink()
+    staged, row = backend_check(root, env, tmp_path / "staged-pytest", staged=True)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert (row["executed_files"], row["reused_files"]) == ((0, 1) if fault == "source-drift" else (1, 0))
+    tooling_row = staged_tooling_row(root, env, tmp_path / "staged-vitest")
+    assert (tooling_row["executed_files"], tooling_row["reused_files"]) == (0, 1)
+
+
+def test_combined_cold_release_settles_same_inputs_in_commit_order(cold_release_failures, tmp_path):
+    root, env, pytest_fail, vitest_fail = cold_release_failures
+    older_out, paused, resume = (tmp_path / name for name in ("older", "paused", "resume"))
+    older_summary = older_out / "results.json"
+    preload = tmp_path / "preload"
+    preload.mkdir()
+    # Both native runs have returned. Hold the earlier run at its final
+    # observation, where it has yet to acquire either ledger lock.
+    (preload / "sitecustomize.py").write_text(f"""
+import json, sys, time
+from pathlib import Path
+if "scripts.check_runner" in sys.orig_argv and {str(older_out)!r} in sys.orig_argv:
+    from scripts import python_environment
+    inspect = python_environment.inspect_environment
+
+    def pause_after_native_passes(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        receipt = json.loads(Path({str(older_summary)!r}).read_text())
+        if receipt["state"] == "incomplete" and all(row["status"] == "passed" for row in receipt["gates"]):
+            Path({str(paused)!r}).touch()
+            while not Path({str(resume)!r}).exists():
+                time.sleep(0.02)
+        return result
+
+    python_environment.inspect_environment = pause_after_native_passes
+""")
+    env["PYTHONPATH"] = os.pathsep.join(map(str, (preload, root)))
+    combined_release(root, env, tmp_path / "seed")
+    ledger = root / ".git/octopus-check"
+    backend, tooling = (ledger / name for name in ("backend.json", "vitest-tooling.json"))
+    assert backend.is_file() and tooling.is_file()
+
+    older = subprocess.Popen([*COMBINED_RELEASE, str(older_out)], cwd=root, env=env)
+    try:
+        deadline = time.monotonic() + 25
+        while not paused.exists():
+            assert older.poll() is None and time.monotonic() < deadline, "did not reach final input observation"
+            time.sleep(0.02)
+        pytest_pass, vitest_pass = json.loads(older_summary.read_text())["gates"]
+        junit_pass = Path(pytest_pass["report"])
+        vitest_json_pass = Path(vitest_pass["report"])
+        earlier_reports = {path: path.read_bytes() for path in (junit_pass, vitest_json_pass)}
+        assert ET.parse(junit_pass).find(".//failure") is None
+        assert json.loads(vitest_json_pass.read_text())["numPassedTests"] == 2
+
+        pytest_fail.touch()
+        vitest_fail.touch()
+        later = combined_release(root, env, tmp_path / "later", returncode=1)
+        pytest_failed, vitest_failed = later["gates"]
+        junit_fail = Path(pytest_failed["report"])
+        vitest_json_fail = Path(vitest_failed["report"])
+        assert ET.parse(junit_fail).find(".//testcase/failure") is not None
+        assert json.loads(vitest_json_fail.read_text())["numFailedTests"] == 1
+        later_reports = {path: path.read_bytes() for path in (junit_fail, vitest_json_fail)}
+        assert not backend.exists() and not tooling.exists()
+
+        resume.touch()
+        assert older.wait(timeout=30) == 0
+        earlier = json.loads(older_summary.read_text())
+        assert earlier["success"] and not later["inputs_changed"]
+        for key in ("head", "inputs_sha256", "env_sha256"):
+            assert earlier[key] == later[key]
+        assert earlier["gates"][1]["inputs"] == vitest_failed["inputs"]
+        assert backend.is_file() and tooling.is_file()
+        for path, contents in (earlier_reports | later_reports).items():
+            assert path.read_bytes() == contents
+    finally:
+        resume.touch()
+        if older.poll() is None:
+            older.wait(timeout=30)
+
+    staged, row = backend_check(root, env, tmp_path / "staged-pytest", staged=True)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert (row["executed_files"], row["reused_files"]) == (0, 1)
+    tooling_row = staged_tooling_row(root, env, tmp_path / "staged-vitest")
+    assert (tooling_row["executed_files"], tooling_row["reused_files"]) == (0, 1)
+
+
+def test_vitest_release_requires_complete_agreeing_failure_evidence(vitest_checkout, tmp_path):
+    root, env = vitest_checkout
+    env["NODE_ENV"] = "verify-close"
+    web = root / "web"
+    mode = tmp_path / "tooling-mode"
+    marker = json.dumps(str(mode))
+    tests = web / "tests"
+    suite = tests / "suite.test.ts"
+    suite.write_text(f"""
+import {{ existsSync, readFileSync }} from 'node:fs';
+import {{ aroundAll, beforeAll, describe, test }} from 'vitest';
+const fault = existsSync({marker}) ? readFileSync({marker}, 'utf8') : '';
+let markStarted;
+const started = new Promise(resolve => {{ markStarted = resolve; }});
+aroundAll(async runSuite => {{
+  if (fault !== 'pending') {{
+    await runSuite();
+    return;
+  }}
+  void runSuite();
+  await started;
+  throw new Error('suite hook failed with a running case');
+}});
+describe('suite failure', () => {{
+  beforeAll(() => {{
+    if (fault && fault !== 'close' && fault !== 'pending') throw new Error('suite init failed');
+  }});
+  test('suite case', async () => {{
+    if (fault === 'pending') {{
+      markStarted();
+      await new Promise(() => {{}});
+    }}
+  }});
+}});
+""")
+    (tests / "close.ts").write_text(f"""
+import {{ existsSync, readFileSync }} from 'node:fs';
+export default function setup() {{
+  return () => {{
+    if (existsSync({marker}) && readFileSync({marker}, 'utf8') === 'close') throw new Error('close fixture failure');
+  }};
+}}
+""")
+    with (web / "vite.config.ts").open("a") as stream:
+        stream.write(f"""
+import {{ existsSync, readFileSync, unlinkSync, writeFileSync }} from 'node:fs';
+import {{ join }} from 'node:path';
+const writeReceipt = reporter.onTestRunEnd.bind(reporter);
+reporter.onTestRunEnd = async (...args) => {{
+  await writeReceipt(...args);
+  if (args[2] !== 'failed' || !existsSync({marker})) return;
+  const fault = readFileSync({marker}, 'utf8');
+  const path = join(process.env.OCTOPUS_VITEST_EVIDENCE_DIR, 'run.json');
+  if (fault === 'missing') {{
+    unlinkSync(path);
+  }} else if (fault === 'queued' || fault === 'disagreement') {{
+    const report = JSON.parse(readFileSync(path, 'utf8'));
+    report.modules.find(module => module.file.endsWith('/smoke.test.ts')).state =
+      fault === 'queued' ? 'queued' : 'failed';
+    writeFileSync(path, JSON.stringify(report));
+  }}
+}};
+""")
+    git(root, env, "add", "--", "web")
+
+    def check(name, *args, code=0):
+        output = tmp_path / name
+        result = subprocess.run(
+            ["./scripts/check.sh", *args, "--output", str(output)], cwd=root, env=env,
+            text=True, capture_output=True, timeout=25,
+        )
+        assert result.returncode == code, result.stdout + result.stderr
+        return next(row for row in json.loads((output / "results.json").read_text())["gates"]
+                    if row["id"] == "vitest-tooling")
+
+    count = 2
+    ledger = root / ".git/octopus-check/vitest-tooling.json"
+    warm = check("staged-warm", "--staged-vitest")
+    assert warm["status"] == "passed" and warm["executed_files"] == count
+    ledger_inode = ledger.stat().st_ino
+
+    for fault in ("close", "queued", "disagreement", "missing"):
+        mode.write_text(fault)
+        row = check(fault, "--release", "--gate", "vitest-tooling", code=1)
+        assert row["status"] == "failed" and row["inputs"] == warm["inputs"]
+        assert ledger.stat().st_ino == ledger_inode
+        if fault == "close":
+            receipt = json.loads((Path(row["diagnostics"]) / "run.json").read_text())
+            assert receipt["reason"] == "passed"
+            assert "close fixture failure" in Path(row["log"]).read_text()
+        else:
+            assert "Native report unavailable" in row["reason"]
+
+    mode.write_text("pending")
+    row = check("pending", "--release", "--gate", "vitest-tooling", code=1)
+    assert row["status"] == "failed" and row["inputs"] == warm["inputs"]
+    native = json.loads(Path(row["report"]).read_text())
+    [entry] = [item for item in native["testResults"] if item["name"] == str(suite)]
+    assert entry["status"] == "failed" and entry["assertionResults"][0]["status"] == "pending"
+    receipt = json.loads((Path(row["diagnostics"]) / "run.json").read_text())
+    [module] = [item for item in receipt["modules"] if item["state"] == "failed"]
+    assert module["errors"][0]["message"] == "suite hook failed with a running case"
+    assert ledger.stat().st_ino == ledger_inode
+    assert "Native report unavailable" in row["reason"]
+
+    mode.unlink()
+    reuse = check("staged-reuse", "--staged-vitest")
+    assert (reuse["action"], reuse["executed_files"], reuse["reused_files"]) == ("reuse", 0, count)
+
+    mode.write_text("suite")
+    row = check("suite", "--release", "--gate", "vitest-tooling", code=1)
+    assert row["counts"]["failed"] == 0 and row["failed_nodes"] == []
+    native = json.loads(Path(row["report"]).read_text())
+    [entry] = [item for item in native["testResults"] if item["name"] == str(suite)]
+    assert entry["assertionResults"][0]["status"] == "skipped"
+    receipt = json.loads((Path(row["diagnostics"]) / "run.json").read_text())
+    [module] = [item for item in receipt["modules"] if item["state"] == "failed"]
+    assert module["suites"][0]["errors"][0]["message"] == "suite init failed"
+    assert not ledger.exists()
+
+
+def test_staged_vitest_saves_optional_ledger_warning(vitest_checkout, tmp_path, monkeypatch, capfd):
+    root, env = vitest_checkout
+    git(root, env, "add", "--", "web")
+    ledger = root / ".git/octopus-check/vitest-tooling.json"
+    replace = os.replace
+
+    def reject_ledger_replace(source, destination):
+        if destination == ledger:
+            raise OSError("fixture ledger write failure")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", reject_ledger_replace)
+    output = tmp_path / "staged-warning"
+    assert runner.run_checks(root, make_vitest_gates(root, "tooling"), output, staged=True) == 0
+    report = json.loads((output / "results.json").read_text())
+    [row] = report["gates"]
+    assert report["success"] and report["exit_code"] == 0 and report["inputs_changed"] is False
+    assert row["status"] == "passed" and row["executed_files"] == 1
+    assert "fixture ledger write failure" in capfd.readouterr().err
+    assert "fixture ledger write failure" in row["cache_warning"]
     assert not ledger.exists()
 
 

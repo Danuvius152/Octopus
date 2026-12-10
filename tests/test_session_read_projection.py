@@ -12,12 +12,12 @@ from server.sessions import SessionManager
 from tests.accounts import create_account
 
 
-@pytest.mark.parametrize(("suffix", "read_status"), [
-    ("", 200),
-    ("/fork-preview?rewind_to_msg_seq=0", 400),
+@pytest.mark.parametrize(("suffix", "read_status", "reader"), [
+    ("", 200, "message_sequence_state"),
+    ("/fork-preview?rewind_to_msg_seq=0", 400, "read_fork_preview_target"),
 ])
 async def test_delayed_transcript_read_does_not_erase_a_later_confirmed_message(
-    tmp_path, monkeypatch, suffix, read_status,
+    tmp_path, monkeypatch, suffix, read_status, reader,
 ):
     database = Database(str(tmp_path / "read-projection.sqlite3"))
     await database.initialize()
@@ -27,21 +27,21 @@ async def test_delayed_transcript_read_does_not_erase_a_later_confirmed_message(
     agent = await database.get_system_agent()
     session = await manager.create_session(agent["id"], "Read snapshot", str(tmp_path))
     captured, release = asyncio.Event(), asyncio.Event()
-    read_sequence = database.message_sequence_state
+    read = getattr(database, reader)
     held = False
 
-    async def hold_completed_read(session_id):
+    async def hold_completed_read(session_id, *args):
         nonlocal held
-        state = await read_sequence(session_id)
+        result = await read(session_id, *args)
         if session_id == session.id and not held:
             held = True
             captured.set()
             await release.wait()
-        return state
+        return result
 
     # Hold only the delivery of a real, finished SQLite read. A later public
     # question request can commit normally; no query result is fabricated.
-    monkeypatch.setattr(database, "message_sequence_state", hold_completed_read)
+    monkeypatch.setattr(database, reader, hold_completed_read)
     app.dependency_overrides[get_session_manager] = lambda: manager
     loading = None
     try:

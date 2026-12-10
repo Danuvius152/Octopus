@@ -32,6 +32,16 @@ interface IdentityRead {
 let inFlight: IdentityRead | null = null;
 let latestRead: IdentityRead | null = null;
 
+function canCommit(read: IdentityRead): boolean {
+  const current = useSessionStore.getState();
+  // A read sent before the first dispatch snapshot survives its arrival.
+  return latestRead === read &&
+    current.token === read.token &&
+    current.accountGeneration === read.accountGeneration &&
+    (current.dispatchGeneration === read.dispatchGeneration ||
+      (read.dispatchGeneration === null && current.retiredDispatchGenerations.length === 0));
+}
+
 export async function loadIdentity(): Promise<void> {
   const { accountGeneration, token, dispatchGeneration, setIdentity, setToken } = useSessionStore.getState();
   if (!token) return;
@@ -54,21 +64,15 @@ export async function loadIdentity(): Promise<void> {
       const res = await fetch(`${window.location.origin}/api/auth/identity`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const current = useSessionStore.getState();
-      if (
-        latestRead !== read ||
-        current.token !== token ||
-        current.accountGeneration !== accountGeneration ||
-        (dispatchGeneration !== null && current.dispatchGeneration !== dispatchGeneration)
-      ) {
-        return;
-      }
+      if (!canCommit(read)) return;
       if (res.status === 401) {
-        setIdentity(null);
         setToken("");
         return;
       }
-      if (res.ok) setIdentity((await res.json()) as Identity);
+      if (res.ok) {
+        const identity = (await res.json()) as Identity;
+        if (canCommit(read)) setIdentity(identity);
+      }
     } catch {
       // Unreachable server (offline / mid-restart): keep the token, stay put.
     } finally {

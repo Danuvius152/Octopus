@@ -13,6 +13,7 @@ import sysconfig
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
+from graphlib import TopologicalSorter
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any, Protocol
@@ -35,6 +36,8 @@ IGNORED_INPUTS = ("conftest.py", "server", "scripts", "tests", "deploy", "docs/r
 GENERATED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 TEST_IMPORT_BASELINE = "scripts/test-case-imports-baseline.json"
 BACKEND_IGNORED_PATHS = (*IGNORED_INPUTS, *sorted(CROSS_DIRECTORY_INPUTS))
+BACKEND_TOOLS = ("bash", "git", "node", "bun", "lefthook", "python3")
+SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
 
 
 def backend_uses_path(name: str) -> bool:
@@ -273,8 +276,13 @@ def worktree_links(root: Path, path: Path) -> tuple[Path, dict[str, str]]:
 class WorktreeInputs:
     git: GitInputs
     files: dict[str, str]
-    dependencies: set[str]
+    links_by_file: dict[str, set[str]]
     uses_path: Callable[[str], bool]
+    explicit_base_keys: dict[str, str]
+
+    @property
+    def dependencies(self) -> set[str]:
+        return {name for links in self.links_by_file.values() for name in links}
 
     def staged_differences(
         self, root: Path, run_filtered: GitCommand, *, generated_root: str | None = None,
@@ -307,6 +315,14 @@ class WorktreeInputs:
 @dataclass(frozen=True)
 class BackendInputs(WorktreeInputs):
     imported: set[str]
+
+    def for_ledger(self) -> BackendInputs:
+        listed = self.git.entries.keys() | self.git.untracked | self.git.ignored
+        files = {name: self.explicit_base_keys.get(name, key) for name, key in self.files.items()
+                 if name in listed and backend_uses_path(name)}
+        links = {name: paths for name, paths in self.links_by_file.items()
+                 if name in files and name not in self.explicit_base_keys}
+        return BackendInputs(self.git, files, links, backend_uses_path, {}, self.imported)
 
     def shared_key(self, selected: set[str], env_key: str) -> str:
         independent = selected - self.imported - self.dependencies
@@ -376,8 +392,9 @@ def worktree_inputs(
                                cwd=root, capture_output=True, check=False)
     if file_mode.returncode not in (0, 1):
         raise ValueError("Cannot read Git's file mode configuration")
-    files = {}
-    dependencies: set[str] = set()
+    files: dict[str, str] = {}
+    links_by_file: dict[str, set[str]] = {}
+    explicit_base_keys: dict[str, str] = {}
     for name in sorted(relevant):
         entry = git.entries.get(name)
         path = root / name
@@ -416,14 +433,16 @@ def worktree_inputs(
             mode, oid = same
         if mode == "120000" or (name in explicit and path.resolve(strict=True) != path):
             target, links = worktree_links(root, path)
-            dependencies.update(links)
             relative_target = target.relative_to(root).as_posix()
-            dependencies.add(relative_target)
             target_identity = worktree_blob(target, algorithm)
             files[name] = json_digest([mode, oid, links, relative_target, target_identity])
+            links_by_file[name] = {*links, relative_target}
+            if mode != "120000":
+                # Explicit inputs also fingerprint symlinks in parent directories.
+                explicit_base_keys[name] = f"{mode}:{oid}"
         else:
             files[name] = f"{mode}:{oid}"
-    return WorktreeInputs(git, files, dependencies, uses_path)
+    return WorktreeInputs(git, files, links_by_file, uses_path, explicit_base_keys)
 
 
 def backend_inputs(
@@ -442,7 +461,8 @@ def backend_inputs(
     if not isinstance(imports, list) or any(not isinstance(item, str) or item.count(":") != 2 for item in imports):
         raise ValueError(f"Invalid test-case import baseline: {TEST_IMPORT_BASELINE}")
     imported = {item.split(":")[1].replace(".", "/") + ".py" for item in imports}
-    return BackendInputs(snapshot.git, snapshot.files, snapshot.dependencies, backend_uses_path, imported)
+    return BackendInputs(snapshot.git, snapshot.files, snapshot.links_by_file, backend_uses_path,
+                         snapshot.explicit_base_keys, imported)
 
 
 def json_digest(value: Any) -> str:
@@ -503,10 +523,16 @@ def without_git_context() -> dict[str, str]:
             and not name.startswith(("GIT_CONFIG_", "GIT_AUTHOR_", "GIT_COMMITTER_"))}
 
 
-def formal_git_environment() -> dict[str, str]:
-    # Hermetic pytest uses each fixture's repository configuration. Host
-    # config and template hooks must not affect fresh repositories.
+def formal_backend_environment() -> dict[str, str]:
     environment = without_git_context()
+    search = os.get_exec_path(environment)
+    environment["PATH"] = fixture_search_path(search)
+    for name in tuple(environment):
+        if (name.startswith(("LC_", "OCTOPUS_MCP_BEARER_"))
+                or name in {"LANGUAGE", "OCTOPUS_VITEST_OUTPUT", "OCTOPUS_VITEST_EVIDENCE_DIR"}):
+            del environment[name]
+    # Hermetic subprocesses use a UTF-8 locale and each fixture's Git config.
+    environment.update(LANG="C.UTF-8", LC_ALL="C.UTF-8")
     environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull,
                        OCTOPUS_ENV_FILE=os.devnull,
                        GIT_TEMPLATE_DIR=str(Path(__file__).resolve().with_name("git-test-template")))
@@ -515,6 +541,39 @@ def formal_git_environment() -> dict[str, str]:
     if "GIT_EXEC_PATH" not in environment:
         environment["GIT_EXEC_PATH"] = git_exec_path()
     return environment
+
+
+def fixture_search_path(search: list[str]) -> str:
+    # Standard system paths may be aliases. Custom paths keep their launch
+    # spelling because tools such as Python use it to locate their environment.
+    aliases = {entry: str(Path(entry).resolve()) for entry in SYSTEM_PATH}
+    system = tuple(dict.fromkeys(aliases.values()))
+    absolute = (str(Path(entry).absolute()) for entry in search)
+    caller = dict.fromkeys(aliases.get(entry, entry) for entry in absolute)
+    retained = dict.fromkeys(
+        entry for entry in caller if entry in system or any(shutil.which(name, path=entry) for name in BACKEND_TOOLS)
+    ) | dict.fromkeys(system)
+    custom = sorted(retained.keys() - set(system))
+    precedence: dict[str, set[str]] = {directory: set() for directory in (*custom, *system)}
+    previous: dict[str, str] = {}
+    try:
+        for directory in retained:
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if os.access(entry.path, os.F_OK | os.X_OK) and not entry.is_dir():
+                            if earlier := previous.get(entry.name):
+                                precedence[directory].add(earlier)
+                            previous[entry.name] = directory
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+    except PermissionError:
+        # An execute-only directory can participate in lookup without being listable.
+        return os.pathsep.join(retained)
+    # Keep the entire search order for a name. Launch can fall through an
+    # existing executable, for example when its shebang interpreter is absent.
+    ordered = TopologicalSorter({directory: sorted(before) for directory, before in precedence.items()})
+    return os.pathsep.join(ordered.static_order())
 
 
 @cache
@@ -527,7 +586,7 @@ def backend_environment(
 ) -> dict[str, Any]:
     python = environment["python"]
     executable = Path(python["executable"]).resolve(strict=True)
-    child_environment = formal_git_environment()
+    child_environment = formal_backend_environment()
     configuration = subprocess.run(
         ["git", "config", "--null", "--includes", "--list"], cwd=root, env=child_environment,
         capture_output=True, timeout=10,
@@ -546,11 +605,20 @@ def backend_environment(
              or name.startswith(("PYTHON", "PYTEST", "MYPY", "LC_", "XDG_", "LD_", "GIT_"))
              or name in {"PATH", "HOME", "TZ", "LANG", "CI", "TMPDIR", "TEMP", "TMP", "NODE_OPTIONS", "MCP_TIMEOUT"})
     }
-    fixture_tools = {}
-    for name in ("bash", "git", "node", "bun", "lefthook"):
-        if path := shutil.which(name):
-            resolved = Path(path).resolve(strict=True)
-            fixture_tools[name] = [str(resolved), metadata_identity(resolved)]
+    fixture_tools: dict[str, list[dict[str, Any]]] = {name: [] for name in BACKEND_TOOLS}
+    for directory in os.get_exec_path(child_environment):
+        for name in BACKEND_TOOLS:
+            if path := shutil.which(name, path=directory):
+                launch = Path(path)
+                resolved = launch.resolve(strict=True)
+                tool: dict[str, Any] = {
+                    "launch": [path, metadata_identity(launch, follow_symlinks=False)],
+                    "target": [str(resolved), metadata_identity(resolved)],
+                }
+                if name == "python3":
+                    tool["venv"] = {str(config): file_digest(config) for parent in (launch.parent, launch.parent.parent)
+                                    if (config := parent / "pyvenv.cfg").is_file()}
+                fixture_tools[name].append(tool)
     entrypoints = {}
     for name in ("pytest", "mypy"):
         entry = root / ".venv/bin" / name

@@ -42,6 +42,16 @@ available and offers a retry at the same cursor. The final empty state follows
 successful exhaustion. The history completeness check still guards rewind;
 launching it from a specific message opens confirmation for that target.
 
+`GET /api/sessions/{id}/fork-preview` checks parent access and session-wide
+duplicate sequences, then reads the target by session ID and message sequence.
+The internal history decoder supplies the original prompt and private Git
+baseline for preflight. If the target is ineligible, missing or belongs to a
+different role, the same read snapshot validates the full history before
+returning `400`. A malformed stored record takes precedence as
+`409 invalid_runtime_record`. For a valid target, effect classification
+validates the full history in a later read so tool ownership can account for
+records on both sides of the cut. [Fork preview regressions](../../tests/test_fork_preview.py)
+
 `POST /api/sessions/{id}/fork` selects `rewind_to_msg_seq=M`, optional
 `revert_files` and an optional label. The server validates that M exists and is
 a user message, including M=0. The new conversation copies only `seq < M`; the

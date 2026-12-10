@@ -487,14 +487,23 @@ async def test_browser_full_tool_detail_preserves_business_payload_and_unproven_
     assert (await client.get(url)).json() == original
 
 
-async def test_browser_windows_are_byte_bounded_and_page_without_holes(export_runtime):
-    db, _, session, client, _, _ = export_runtime
+@pytest.mark.parametrize("archived", [False, True], ids=["active", "archived"])
+async def test_browser_windows_are_byte_bounded_and_page_without_holes(export_runtime, archived):
+    db, manager, session, client, _, _ = export_runtime
     body = '中\\"\n' * 6_000
     for seq in range(100):
         await db.append_message(session.id, seq, "assistant", "text", body)
-    page = (await client.get(f"/api/sessions/{session.id}?view=browser")).json()
+    if archived:
+        await manager.archive_session(session.id, replace=False)
+    base = f"/api/sessions/{session.id}"
+    full = (await client.get(base)).json()
+    assert full["archived"] is archived
+    assert [row["seq"] for row in full["messages"]] == list(range(100))
+    assert all(row["content"] == body for row in full["messages"])
+    page = (await client.get(base, params={"view": "browser"})).json()
+    assert page["archived"] is archived
     assert wire_size(page["messages"]) <= 2 * 1024 * 1024
-    assert 0 < page["oldest_loaded_seq"] < 99
+    assert 0 < page["oldest_loaded_seq"] == page["messages"][0]["seq"] < 99
     assert page["next_message_seq"] == 100
     collected = page["messages"]
     while page["has_more_messages"]:
@@ -503,7 +512,7 @@ async def test_browser_windows_are_byte_bounded_and_page_without_holes(export_ru
         assert response.status_code == 200
         page = response.json()
         assert wire_size(page["messages"]) <= 2 * 1024 * 1024
-        assert page["oldest_loaded_seq"] < cursor
+        assert page["oldest_loaded_seq"] == page["messages"][0]["seq"] < cursor
         collected = page["messages"] + collected
     assert [row["seq"] for row in collected] == list(range(100))
     assert all(row["body_state"] == "preview" and wire_size(row) <= 64 * 1024 for row in collected)
@@ -697,8 +706,80 @@ async def test_pending_question_keeps_saved_reference_outside_the_browser_window
         await asyncio.wait_for(receipt.wait(), 5)
 
 
-async def test_native_browser_pages_keep_work_matching_and_the_actual_forward_cursor(export_runtime):
-    db, _, session, client, _, _ = export_runtime
+@pytest.mark.parametrize("sample", ["at-byte-limit", "over-byte-limit", "long-steps"])
+async def test_browser_details_serialize_each_native_card_once(export_runtime, monkeypatch, sample):
+    from pydantic import BaseModel
+
+    from server.harness import SubagentUpdate
+    from server.models import NativeDetailPage, SessionDetail, SubagentRun
+
+    db, manager, session, client, _, _ = export_runtime
+    identity = {"request_id": "request", "attempt_id": "attempt", "native": {
+        "thread_id": "child", "turn_id": "child-turn", "root_thread_id": "root", "root_turn_id": "root-turn",
+    }}
+    association = {
+        "task_id": "native-task", "card_id": "original-card", "tool_use_id": "native-use",
+        "tool_call_id": "spawn-call", "native_thread_id": "child", "native_turn_id": "child-turn",
+        "parent_thread_id": "root", "status": "completed",
+    }
+    summary = "中" * 1364 + ("!!!" if sample == "over-byte-limit" else "!!")
+    steps = [f"step {seq}" for seq in range(12)] + ["🪶" * 260] if sample == "long-steps" else ["done"]
+    fields = {**association, "summary": summary, "steps": steps}
+    manager._record_subagent(session, SubagentUpdate(**fields, runtime_metadata=identity))
+    await db.append_message(session.id, 0, "system", "native_subagent", None, tool_input=fields,
+                            runtime_metadata=identity)
+    await db.append_message(session.id, 1, "assistant", "text", "child output", runtime_metadata=identity)
+
+    model_dump = BaseModel.model_dump
+    card_dumps = []
+    nested_dumps = []
+    projected_fields = {SessionDetail: {"messages", "pending_questions", "subagents"},
+                        NativeDetailPage: {"messages", "child"}}
+
+    def observe_dump(model, *args, **kwargs):
+        dumped = model_dump(model, *args, **kwargs)
+        if type(model) is SubagentRun:
+            card_dumps.append((model.task_id, kwargs.get("mode")))
+        if type(model) in projected_fields:
+            nested_dumps.append(set(dumped) & projected_fields[type(model)])
+        return dumped
+
+    monkeypatch.setattr(BaseModel, "model_dump", observe_dump)
+    base = f"/api/sessions/{session.id}"
+    native_url = f"{base}/native-details/0"
+    shown_summary = "中" * 1363 + "…" if sample == "over-byte-limit" else summary
+    shown_steps = steps[1:12] + ["🪶" * 254 + "…"] if sample == "long-steps" else steps
+    serialization = {}
+    for url, key in ((base, "subagents"), (native_url, "child")):
+        card_dumps.clear()
+        nested_dumps.clear()
+        response = await client.get(url, params={"view": "browser"})
+        serialization[key] = (card_dumps.copy(), nested_dumps.copy())
+        assert response.status_code == 200, response.text
+        shown = response.json()[key]
+        original = await client.get(url)
+        assert original.status_code == 200, original.text
+        raw = original.json()[key]
+        if key == "subagents":
+            shown, = shown
+            raw, = raw
+        assert {field: shown[field] for field in association} == association
+        native = shown["runtime_metadata"]["native"]
+        assert {field: native[field] for field in identity["native"]} == identity["native"]
+        assert raw["summary"] == summary and raw["steps"] == steps and "display_truncated" not in raw
+        assert shown == {**raw, "summary": shown_summary, "steps": shown_steps,
+                         "display_truncated": sample != "at-byte-limit"}
+
+    # Count the conversion work separately from the HTTP wire assertions.
+    assert serialization == {
+        "subagents": ([("native-task", "json")], [set()]),
+        "child": ([("native-task", "json")], [set()]),
+    }
+
+
+@pytest.mark.parametrize("archived", [False, True], ids=["active", "archived"])
+async def test_native_browser_pages_keep_work_matching_and_the_actual_forward_cursor(export_runtime, archived):
+    db, manager, session, client, _, _ = export_runtime
     identity = {"request_id": "r", "attempt_id": "a", "native": {
         "thread_id": "child", "turn_id": "child-turn", "root_thread_id": "root", "root_turn_id": "root-turn"}}
     await db.append_message(session.id, 0, "system", "native_subagent", None,
@@ -707,7 +788,13 @@ async def test_native_browser_pages_keep_work_matching_and_the_actual_forward_cu
     body = "中文\\\"\n" * 12_000
     for seq in range(1, 101):
         await db.append_message(session.id, seq, "assistant", "text", body, runtime_metadata=identity)
+    if archived:
+        await manager.archive_session(session.id, replace=False)
     base = f"/api/sessions/{session.id}/native-details/0"
+    original = (await client.get(base, params={"limit": 100})).json()
+    assert original["next_after_seq"] == 100 and not original["has_more"]
+    assert [row["seq"] for row in original["messages"]] == list(range(1, 101))
+    assert all(row["content"] == body for row in original["messages"])
     first = (await client.get(base, params={"view": "browser", "limit": 100})).json()
     assert first["availability"] == "available" and first["has_more"]
     assert wire_size(first["messages"]) <= 2 * 1024 * 1024
@@ -715,6 +802,7 @@ async def test_native_browser_pages_keep_work_matching_and_the_actual_forward_cu
     assert after == first["messages"][-1]["seq"] < 100
     second = (await client.get(base, params={"view": "browser", "after_seq": after, "limit": 100})).json()
     assert [row["seq"] for row in first["messages"] + second["messages"]] == list(range(1, 101))
+    assert second["next_after_seq"] == second["messages"][-1]["seq"] == 100
     assert not second["has_more"]
     full = (await client.get(first["messages"][0]["detail_ref"])).json()
     assert full["content"] == body and full["runtime_metadata"]["native"]["thread_id"] == "child"

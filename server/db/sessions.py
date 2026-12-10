@@ -809,6 +809,27 @@ async def insert_session(tx: Transaction, record: dict[str, Any]) -> None:
 
 
 class SessionsMixin(DatabaseBase):
+    async def read_fork_preview_target(self, session_id: str, seq: int) -> dict[str, Any] | None:
+        """Read the internal target after the session's integrity check."""
+        async with self.transaction(write=False) as tx:
+            if await has_duplicate_message_sequences(tx, session_id):
+                raise DuplicateMessageSequences("duplicate_message_sequences")
+            row = None
+            if 0 <= seq < 2**63:
+                row = await tx.fetch_one(
+                    f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id=? AND seq=?", (session_id, seq),
+                )
+                if row is not None and row[1] == "user":
+                    return (await _read_history_rows(tx, session_id, [row]))[0]
+
+            # Invalid targets never reach classification. Preserve the history
+            # error that can outrank a bad target while this snapshot is open.
+            rows = await tx.fetch_all(
+                f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id = ? ORDER BY seq", (session_id,),
+            )
+            messages = await _read_history_rows(tx, session_id, rows)
+            return next((message for message in messages if message["seq"] == seq), None) if row is not None else None
+
     async def read_message_detail(
         self, session_id: str, user_id: str | None, seq: int, *, tool_context: SavedToolContext | None = None,
     ) -> MessageContent:

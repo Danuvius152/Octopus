@@ -25,7 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .codex_activity import CodexActivityObserver, diagnostic_environment
+from .codex_activity import diagnostic_environment
 from .codex_control import controller_message, turn_message
 from .driver import ArgvDriver
 from .events import ChildToolCall, HarnessCredential, HarnessEvent, SubagentUpdate
@@ -1002,7 +1002,6 @@ CODEX_WEB_LEAF = RuntimeProfile(
     reusable=False,
     can_continue=False,
     build_turn_argv=build_turn_argv,
-    activity_observer=CodexActivityObserver,
     oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
     display_name="Codex",
     # Research exec uses constrained instructions. The ordinary App Server

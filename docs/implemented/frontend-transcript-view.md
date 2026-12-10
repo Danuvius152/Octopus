@@ -61,6 +61,10 @@ provider item ID 的 root/child 保持独立。无身份兼容事件保留原规
 首屏和重连仍通过 HTTP 读取 snapshot，不通过 WS 发送完整历史。
 活动及归档会话的浏览器详情均读取最近 200 条持久消息，再应用浏览器字节预算。
 
+浏览器会话和原生详情的外层序列化跳过由投影填充的消息、待答问题及原生卡片字段。
+每张卡片生成一次 JSON 表示，裁剪后的展示值与原表示比较得到 `display_truncated`。
+原生关联、待答问题引用和分页游标以实际交付的投影为准。 [详情投影回归](../../tests/test_browser_messages.py)
+
 App Server 命令的 `output_capture.state=head_tail` 表示保存时已永久省略中段；
 `body_state=preview` 表示浏览器再次缩小这份记录，两者独立，head_tail 也可 inline。
 详情只补回已保存记录，不恢复未归档中段。展示转换在预览预算裁剪之前执行：

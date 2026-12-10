@@ -86,6 +86,13 @@ the verified native tool surface also exposes non-web functions and collaboratio
 tools. The leaf's prompt requests web research, but is not an enforcement boundary.
 Reasoning leaves use the distinct tool-free text worker below.
 
+The Codex web leaf uses native exec parsing for text, terminal outcomes and
+errors. Only a successful native terminal outcome qualifies the text as a
+result. The leaf profile has no activity observer. Interactive App Server
+rollout metrics continue to use the thread observer. Success, failure,
+cancellation and timeout all await the original execution's retirement, with
+unconfirmed cleanup retained by its owner. [Web leaf regressions](../../tests/test_research_leaf.py)
+
 Leaves are not delegation sessions: stateless extraction does not need named-agent
 conversations, parent questions, retained memory or collaboration UI. Each leaf is
 bounded and its original process remains owned until retirement is confirmed.

@@ -905,16 +905,20 @@ class ForkingMixin(SessionManagerBase):
                 status_code=404,
             )
         M = rewind_to_msg_seq
-        await self._require_unambiguous_transcript(parent)
-        messages = await self.db.load_messages(parent_id) if self.db else []
-        by_seq = {m["seq"]: m for m in messages}
-        if M < 0 or M not in by_seq:
+        target = None
+        if self.db is None:
+            await self._require_unambiguous_transcript(parent)
+        else:
+            try:
+                target = await self.db.read_fork_preview_target(parent_id, M)
+            except DuplicateMessageSequences as error:
+                raise _duplicate_transcript_error() from error
+        if target is None:
             raise ForkError(
                 f"No message at seq {M} in session {parent_id}",
                 reason="invalid_rewind_seq",
                 status_code=400,
             )
-        target = by_seq[M]
         if target["role"] != "user":
             raise ForkError(
                 f"Message at seq {M} is not a user message",

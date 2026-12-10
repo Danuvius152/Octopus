@@ -497,11 +497,17 @@ def session_view(
 ) -> BrowserSessionDetail:
     messages, clipped = _window(detail.id, detail.messages, newest=True, tool_context=tool_context,
                                 acp_invocations=acp_invocations)
-    return BrowserSessionDetail(**{**detail.model_dump(), "messages": messages,
-        "pending_questions": [question_view(detail.id, question) for question in detail.pending_questions],
-        "subagents": [subagent_view(child) for child in detail.subagents],
-        "oldest_loaded_seq": messages[0].seq if messages else None,
-        "has_more_messages": detail.has_more_messages or clipped})
+    fields = detail.model_dump(exclude={
+        "messages", "pending_questions", "subagents", "oldest_loaded_seq", "has_more_messages",
+    })
+    return BrowserSessionDetail(
+        **fields,
+        messages=messages,
+        pending_questions=[question_view(detail.id, question) for question in detail.pending_questions],
+        subagents=[subagent_view(child) for child in detail.subagents],
+        oldest_loaded_seq=messages[0].seq if messages else None,
+        has_more_messages=detail.has_more_messages or clipped,
+    )
 
 
 def question_view(session_id: str, question: PendingQuestionInfo) -> BrowserPendingQuestionInfo:
@@ -513,9 +519,10 @@ def question_view(session_id: str, question: PendingQuestionInfo) -> BrowserPend
 
 
 def subagent_view(child: SubagentRun) -> BrowserSubagentRun:
-    values = _card_display(child.model_dump(mode="json"))
-    values["display_truncated"] = values != child.model_dump(mode="json")
-    return BrowserSubagentRun.model_validate(values)
+    original = child.model_dump(mode="json")
+    display = _card_display(original)
+    display["display_truncated"] = display != original
+    return BrowserSubagentRun.model_validate(display)
 
 
 def page_view(
@@ -532,9 +539,14 @@ def native_view(
     session_id: str, page: NativeDetailPage, tool_context: SavedToolContext | None = None,
 ) -> BrowserNativeDetailPage:
     messages, clipped = _window(session_id, page.messages, newest=False, tool_context=tool_context)
-    return BrowserNativeDetailPage(**{**page.model_dump(), "messages": messages,
-        "child": subagent_view(page.child),
-        "next_after_seq": messages[-1].seq if messages else None, "has_more": page.has_more or clipped})
+    fields = page.model_dump(exclude={"messages", "child", "next_after_seq", "has_more"})
+    return BrowserNativeDetailPage(
+        **fields,
+        messages=messages,
+        child=subagent_view(page.child),
+        next_after_seq=messages[-1].seq if messages else None,
+        has_more=page.has_more or clipped,
+    )
 
 
 def unavailable_event(event: dict[str, Any], detail_ref: str | None = None) -> dict[str, Any]:

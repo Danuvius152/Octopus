@@ -1,0 +1,172 @@
+"""Authenticated rewind previews read stored history and preflight the real worktree."""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from server import fork_helpers
+from server.database import Database
+from server.db import sessions as session_storage
+from server.deps import get_session_manager
+from server.main import app
+from server.sessions import SessionManager
+from tests.accounts import create_account
+
+
+@pytest.fixture
+async def preview_runtime(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / "preview.sqlite3"))
+    await db.initialize()
+    try:
+        owner, bearer = await create_account(db, extra_roots=[tmp_path])
+        manager = SessionManager()
+        await manager.initialize(db)
+        agent = await db.get_system_agent(owner["id"])
+        worktree = tmp_path / "worktree"
+        worktree.mkdir()
+        parent = await manager.create_session(agent["id"], "Rewind preview", str(worktree), backend="claude-code")
+        monkeypatch.setitem(app.dependency_overrides, get_session_manager, lambda: manager)
+        async with AsyncClient(transport=ASGITransport(app), base_url="http://test",
+                               headers={"Authorization": f"Bearer {bearer}"}) as client:
+            yield db, parent, client, f"/api/sessions/{parent.id}/fork-preview"
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("seq", [0, 16])
+async def test_valid_preview_reads_one_target_then_the_full_history(preview_runtime, monkeypatch, seq):
+    db, parent, client, url = preview_runtime
+    for index in range(32):
+        await db.append_message(parent.id, index, "assistant" if index % 2 else "user", "text", f"Message {index}")
+
+    statements, decoded = [], []
+    decode = session_storage._decode_message
+
+    def count(row):
+        decoded.append(row[0])
+        return decode(row)
+
+    monkeypatch.setattr(session_storage, "_decode_message", count)
+    await db.conn.set_trace_callback(statements.append)
+    try:
+        response = await client.get(url, params={"rewind_to_msg_seq": seq})
+    finally:
+        await db.conn.set_trace_callback(None)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["prefilled_prompt"] == f"Message {seq}"
+    assert response.json()["rewind_to_msg_seq"] == seq
+    assert decoded == [seq, *range(32)]
+    target, history = [
+        index for index, sql in enumerate(statements)
+        if sql.startswith("SELECT seq, role, type, content,") and "FROM messages" in sql
+    ]
+    between = statements[target + 1:history]
+    assert between.index("COMMIT") < between.index("BEGIN")
+    assert "ORDER BY seq" in statements[history]
+    async with db.transaction(write=False) as tx:
+        plan = await tx.fetch_all("EXPLAIN QUERY PLAN " + statements[target])
+    assert any("SEARCH messages USING INDEX messages_unique_sequence (session_id=? AND seq=?)" in row[3] for row in plan)
+
+
+@pytest.mark.parametrize(("seq", "reason"), [
+    (-1, "invalid_rewind_seq"), (1, "target_not_user_message"), (2, "invalid_rewind_seq"),
+    (2**63, "invalid_rewind_seq"),
+])
+async def test_invalid_preview_validates_the_saved_history(preview_runtime, seq, reason):
+    db, parent, client, url = preview_runtime
+    await db.append_message(parent.id, -1, "user", "text", "Negative saved sequence")
+    await db.append_message(parent.id, 1, "assistant", "text", "Assistant reply")
+    await db.append_message(parent.id, 3, "user", "text", "An intact user message")
+    await db.append_message(parent.id, 4, "assistant", "text", "An unrelated saved reply")
+
+    statements = []
+    await db.conn.set_trace_callback(statements.append)
+    try:
+        response = await client.get(url, params={"rewind_to_msg_seq": seq})
+    finally:
+        await db.conn.set_trace_callback(None)
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["reason"] == reason
+    if seq in (1, 2):
+        target, history = [
+            index for index, sql in enumerate(statements)
+            if sql.startswith("SELECT seq, role, type, content,") and "FROM messages" in sql
+        ]
+        assert "ORDER BY seq" in statements[history]
+        assert "COMMIT" not in statements[target + 1:history]
+
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE messages SET runtime_metadata='{' WHERE session_id=? AND seq=4", (parent.id,))
+    for target in (seq, 3):
+        response = await client.get(url, params={"rewind_to_msg_seq": target})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == {"code": "invalid_runtime_record"}
+
+
+async def test_preview_refuses_another_account_and_duplicates_outside_the_target(preview_runtime):
+    db, parent, client, url = preview_runtime
+    await db.append_message(parent.id, 0, "user", "text", "Private prompt")
+    await db.append_message(parent.id, 3, "assistant", "text", "Retained reply")
+    _, other_bearer = await create_account(db, username="other-preview-account")
+    async with db.transaction() as tx:
+        await tx.execute("DROP INDEX messages_unique_sequence")
+        await tx.execute(
+            "INSERT INTO messages(session_id, seq, role, type, content) VALUES(?, 3, 'assistant', 'text', '\"Duplicate\"')",
+            (parent.id,),
+        )
+
+    response = await client.get(url, params={"rewind_to_msg_seq": 0},
+                                headers={"Authorization": f"Bearer {other_bearer}"})
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"]["reason"] == "parent_not_found"
+    response = await client.get(url, params={"rewind_to_msg_seq": 0})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["reason"] == "duplicate_message_sequences"
+
+
+@pytest.mark.parametrize("reuse_id", [False, True])
+async def test_preview_uses_private_git_baseline_and_tool_identity_across_the_cut(preview_runtime, reuse_id):
+    db, parent, client, url = preview_runtime
+    repo = Path(parent.working_dir)
+    subprocess.run(["git", "init", "-q"], cwd=repo, capture_output=True, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, capture_output=True, check=True)
+    (repo / ".git/info/exclude").write_text("private-baseline.txt\n")
+    (repo / "private-baseline.txt").write_text("Existing ignored file")
+    head, clean, ignored = await fork_helpers.capture_git_anchor(str(repo))
+    assert head and clean and ignored and "private-baseline.txt" in ignored
+
+    changed = repo / "created.txt"
+    changed.write_text("Agent created this file")
+    path = {"file_path": str(changed)}
+    read = {"request_id": "request", "attempt_id": "attempt", "tool_call_id": "read"}
+    edit = {**read, "tool_call_id": "edit"}
+    edit_id = "edit"
+    await db.append_message(parent.id, 0, "assistant", "tool_use", tool_name="Read",
+                            tool_input=path, tool_use_id=edit_id if reuse_id else "read", runtime_metadata=read)
+    await db.append_message(parent.id, 1, "user", "text", "Continue with the edit",
+                            git_head=head, git_status_clean=clean, git_ignored_baseline=ignored)
+    await db.append_message(parent.id, 2, "assistant", "tool_use", tool_name="Edit",
+                            tool_input=path, tool_use_id=edit_id, runtime_metadata=edit)
+    await db.append_message(parent.id, 3, "tool", "tool_result", "Edited",
+                            tool_use_id=edit_id, is_error=False, runtime_metadata=edit)
+
+    response = await client.get(url, params={"rewind_to_msg_seq": 1})
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["prefilled_prompt"] == "Continue with the edit"
+    assert preview["can_fork"] is True
+    assert preview["side_effect_summary"]["file_edits"] == [{"path": str(changed), "turns": 1}]
+    assert preview["side_effect_summary"]["agent_touched_paths"] == ([] if reuse_id else [str(changed)])
+    assert preview["side_effect_summary"]["other_tools"] == []
+    assert preview["revert"]["available"] is not reuse_id
+    if reuse_id:
+        assert "the agent didn't touch" in preview["revert"]["refused_reason"]
+    else:
+        assert preview["revert"]["refused_reason"] is None
+    for private in (head, "private-baseline.txt", "git_head", "git_status_clean", "git_ignored_baseline"):
+        assert private not in response.text
+    assert changed.read_text() == "Agent created this file"

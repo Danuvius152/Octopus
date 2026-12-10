@@ -102,20 +102,45 @@ def project_evidence(report: Path, run: Path, project: str, row: dict[str, Any])
     receipts = json.loads(run.read_text())
     selected = {(entry["project"], entry["file"]) for entry in receipts["selected"]}
     completed = {(entry["project"], entry["file"]) for entry in receipts["modules"]}
-    reported = {entry["name"] for entry in native["testResults"]}
+    reported = {entry["name"]: entry for entry in native["testResults"]}
     row["executed_files"] = len(completed)
-    row["failed_nodes"] = sorted(
-        f'{entry["name"]}::{case["fullName"]}' for entry in native["testResults"]
-        for case in entry["assertionResults"] if case["status"] == "failed"
-    )
-    if row["returncode"] != 0:
+    failures = [(entry["name"], case["fullName"]) for entry in native["testResults"]
+                for case in entry["assertionResults"] if case["status"] == "failed"]
+    row["failed_nodes"] = sorted(f"{file}::{name}" for file, name in failures)
+    exit_code = row["returncode"]
+    reason = receipts["reason"]
+    if exit_code not in (0, 1) or (exit_code == 1 and reason == "interrupted"):
         return
-    if (receipts["reason"] != "passed" or receipts["unhandled_errors"] or not selected or completed != selected
-        or any(name != project for name, _ in selected) or reported != {file for _, file in completed}
-        or native["success"] is not True
-        or not row["counts"]["total"] or row["counts"]["total"] != sum(
-            row["counts"][key] for key in ("passed", "failed", "skipped", "todo")
-        )
-        or any(entry["state"] not in {"passed", "skipped"} or entry["errors"] or entry["suites"]
-               for entry in receipts["modules"])):
-        raise ValueError("Vitest reports do not confirm the complete passing project")
+    if (reason not in {"passed", "failed"} or native["success"] is not (reason == "passed")
+        or receipts["unhandled_errors"] != [] or not selected or completed != selected
+        or len(selected) != len(receipts["selected"]) or len(completed) != len(receipts["modules"])
+        or any(name != project for name, _ in selected) or reported.keys() != {file for _, file in completed}
+        or len(reported) != len(native["testResults"])):
+        raise ValueError("Vitest reports do not agree on the complete project")
+
+    failed_files = {file for file, _ in failures}
+    failed_modules = set()
+    for module in receipts["modules"]:
+        file = module["file"]
+        state = module["state"]
+        entry = reported[file]
+        failed = state == "failed"
+        if (state not in {"passed", "skipped", "failed"}
+            or entry["status"] != ("failed" if failed else "passed")
+            or not isinstance(module["errors"], list) or not isinstance(module["suites"], list)
+            or failed != (file in failed_files or bool(module["errors"] or module["suites"]))
+            or any(case["status"] not in {"passed", "failed", "skipped", "todo"} for case in entry["assertionResults"])):
+            raise ValueError(f"Vitest reports do not agree on a completed result for {file}")
+        if failed:
+            failed_modules.add(file)
+
+    counts = row["counts"]
+    if reason == "passed":
+        if (failed_modules or not counts["total"] or counts["total"] != sum(
+            counts[key] for key in ("passed", "failed", "skipped", "todo")
+        )):
+            raise ValueError("Vitest reports do not confirm the complete passing project")
+    elif exit_code != 1 or not failed_modules or counts["failed"] != len(failures):
+        raise ValueError("Vitest reports do not confirm the complete failed project")
+    else:
+        row["confirmed_test_failure"] = True

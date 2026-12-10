@@ -29,6 +29,9 @@ class Ledger:
     passed: dict[str, str] = field(default_factory=dict)
     failed: dict[str, Failure] = field(default_factory=dict)
 
+    def matches_shared_inputs(self, inputs: BackendInputs, env_key: str) -> bool:
+        return self.shared_key == inputs.shared_key(self.files, env_key)
+
     def pending(self, root: Path, inputs: BackendInputs) -> tuple[str, tuple[str, ...]]:
         if not self.files <= inputs.files.keys():
             return "test file set changed", ("tests/",)
