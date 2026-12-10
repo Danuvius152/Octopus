@@ -23,7 +23,8 @@ interface Props {
 
 export function QuestionPrompt({ question, sessionId, onSubmit, onSnooze, agentLabel = "Agent" }: Props) {
   const [localError, setLocalError] = useState<{ key: string; message: string } | null>(null);
-  const detail = useMessageDetail(sessionId, question.detail_ref, question.message_seq ?? undefined);
+  const preview = question.body_state === "preview";
+  const detail = useMessageDetail(sessionId, question.detail_ref, question.message_seq ?? undefined, { enabled: preview });
   const saved = detail.body;
   const savedItems = saved?.tool_input?.questions;
   const complete = saved?.type === "question_request" && saved.tool_use_id === question.question_id &&

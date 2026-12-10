@@ -24,6 +24,7 @@ from server.scheduler import ScheduleRunner
 from server.session_manager import session_manager
 from server.sessions.runtime_types import SessionAdmissionClosed
 from server.users import UserManager
+from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
 from tests.harness_profiles import process_profile
 from tests.schedule_support import dispatch_schedule, save_schedule, schedule_job
@@ -31,13 +32,10 @@ from tests.test_session_retirement import _retire_original_test_process
 
 
 @pytest.fixture
-async def client():
+async def client(stable_test_master_key, initialize_without_message_prewarm):
     db = Database(":memory:")
-    await db.initialize()
-    users = UserManager(db)
-    owner = await users.create_user(username="agent-owner", password="test-password", is_admin=True)
-    set_user_manager(users)
-    token = await users.issue_token(owner["id"])
+    await initialize_without_message_prewarm(db)
+    _, token = await create_account(db, username="agent-owner")
     session_manager.sessions.clear()
     session_manager._admission_closed = False
     await session_manager.initialize(db)

@@ -80,6 +80,7 @@ async def _password_work[T](function: Callable[..., T], *args: Any) -> T:
 # still revokes every session at once (set_password / set_disabled), so the
 # window is not a way around either.
 SESSION_TTL = timedelta(days=30)
+TOKEN_TOUCH_INTERVAL_SECONDS = 60
 
 _USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{2,31}$")
 MIN_PASSWORD_LENGTH = 8
@@ -440,7 +441,20 @@ class UserManager:
         if user is None:
             return None
         if touch:
-            await self.db.touch_token(digest, at=_now())
+            now = datetime.now(UTC)
+            cutoff = now - timedelta(seconds=TOKEN_TOUCH_INTERVAL_SECONDS)
+            last_seen_raw = row.get("last_seen_at") if row is not None else None
+            fresh = False
+            if isinstance(last_seen_raw, str):
+                try:
+                    last_seen = datetime.fromisoformat(last_seen_raw)
+                    if last_seen.tzinfo is None:
+                        last_seen = last_seen.replace(tzinfo=UTC)
+                    fresh = cutoff < last_seen <= now
+                except ValueError:
+                    fresh = False
+            if not fresh:
+                await self.db.touch_token(digest, at=now.isoformat(), if_older_than=cutoff.isoformat())
         return user
 
     async def resolve_socket_access(self, token: str, session_id: str | None) -> tuple[dict[str, Any] | None, str | None]:

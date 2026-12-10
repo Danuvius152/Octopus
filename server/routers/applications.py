@@ -488,7 +488,10 @@ async def proxy_application_api(request: Request, app_id: str, path: str):
             _prepare_proxy_response(request, managed, response)
             return response
 
-        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
+        client = httpx.AsyncClient(
+            transport=_BorrowedTransport(use.proxy_transport()),
+            timeout=httpx.Timeout(30.0, read=300.0),
+        )
         use.add_cleanup(client.aclose)
         use.require_running()
         resp = await client.send(upstream, stream=True)
@@ -505,6 +508,19 @@ async def proxy_application_api(request: Request, app_id: str, path: str):
         if isinstance(exc, httpx.HTTPError):
             raise HTTPException(502, f"backend did not answer: {exc}") from exc
         raise
+
+
+class _BorrowedTransport(httpx.AsyncBaseTransport):
+    """Use an instance-owned connection pool without letting one request close it."""
+
+    def __init__(self, transport: httpx.AsyncHTTPTransport) -> None:
+        self._transport = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
 
 
 class BackendStreamingResponse(StreamingResponse):

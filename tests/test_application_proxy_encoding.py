@@ -54,7 +54,7 @@ async def test_ordinary_proxy_retains_transport_cleanup_through_repeated_cancell
     request = Request({"type": "http", "method": "GET", "path": "/apps/app/api/data",
                        "headers": [], "query_string": b""}, receive)
     monkeypatch.setattr(app_bridge, "begin", unmanaged)
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=Transport(), **kwargs))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(**{**kwargs, "transport": Transport()}))
     calling = asyncio.create_task(route.proxy_application_api(request, "app", "data"))
     try:
         await asyncio.wait_for(sending.wait(), 2)
@@ -95,7 +95,7 @@ async def test_proxy_encoding_matches_raw_stream_or_decoded_mutation(backend, mo
         return httpx.Response(200, headers=headers, stream=Stream())
 
     def client(**kwargs):
-        return real_client(transport=httpx.MockTransport(upstream), **kwargs)
+        return real_client(**{**kwargs, "transport": httpx.MockTransport(upstream)})
 
     class Mutation(app_bridge.AppMutation):
         def __init__(self):

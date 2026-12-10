@@ -666,3 +666,38 @@ async def test_invalid_async_receipt_stops_original_writer_and_keeps_its_effects
     assert (ctx["root"] / "note.md").read_text() == "# Effect before invalid receipt\n"
     assert not (ctx["state"] / "external-change.json").exists()
     assert not app_bridge._pending
+
+
+async def test_ordinary_proxy_reuses_instance_transport_without_leaking_visitor_state(sapphire_proxy, monkeypatch):
+    ctx = sapphire_proxy
+    first = await ctx["client"].get(
+        ctx["base"] + "/api/ordinary?cookie-action=set",
+        headers={**ctx["headers"], "Cookie": "visitor=first"},
+    )
+    assert first.status_code == 200
+    assert len(first.headers.get_list("set-cookie")) == 2
+    state = backend_supervisor.get(ctx["id"])
+    assert state is not None and state._proxy_transport is not None
+    original_transport = state._proxy_transport
+    closed = []
+    real_aclose = original_transport.aclose
+
+    async def spy_aclose():
+        closed.append(original_transport)
+        return await real_aclose()
+
+    monkeypatch.setattr(original_transport, "aclose", spy_aclose)
+
+    # Second visitor shares the same instance-scoped transport without cookie carryover.
+    second = await ctx["client"].get(ctx["base"] + "/api/ordinary", headers=ctx["headers"])
+    assert second.status_code == 200
+    assert state._proxy_transport is original_transport
+    assert not closed
+
+    # Stopping the backend closes the old transport; a new start creates a fresh one.
+    await backend_supervisor.stop(ctx["id"])
+    assert closed == [original_transport]
+    assert state._proxy_transport is None
+    third = await ctx["client"].get(ctx["base"] + "/api/ordinary", headers=ctx["headers"])
+    assert third.status_code == 200
+    assert state._proxy_transport is not None and state._proxy_transport is not original_transport

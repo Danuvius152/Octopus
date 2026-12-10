@@ -20,7 +20,7 @@ PEER = Path(__file__).parent / "_fixtures" / "claude_context_peer.py"
 
 
 @pytest.fixture
-async def claude_runtime(tmp_path, monkeypatch):
+async def claude_runtime(tmp_path, monkeypatch, stable_test_master_key):
     harness = get_harness("claude-code")
     render = harness.profile.build_turn_argv
     starts, events = [], []

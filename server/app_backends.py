@@ -26,6 +26,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
+import httpx
+
 from .aio import await_owned_task, complete_cleanup, drain_cancelled
 from .applications import (
     app_scope_token,
@@ -148,6 +150,17 @@ class BackendUse:
     def require_running(self) -> None:
         self.supervisor.require_running(self.state.app_id, self.target)
 
+    def proxy_transport(self) -> httpx.AsyncHTTPTransport:
+        """Instance-scoped HTTP connection pool shared across visitors without cookies."""
+        self.require_running()
+        transport = self.state._proxy_transport
+        if transport is None:
+            transport = httpx.AsyncHTTPTransport(
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            self.state._proxy_transport = transport
+        return transport
+
     def attach(self) -> None:
         # Consuming the captured response sends nothing to the backend port.
         # Its bytes remain valid even if that original process has exited.
@@ -258,6 +271,7 @@ class BackendState:
     # One install/start/process lifecycle, retained through its retirement.
     # Temporary operation/spawn tasks cannot identify it after startup exits.
     _resource_identity: object | None = field(default=None, repr=False)
+    _proxy_transport: httpx.AsyncHTTPTransport | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -709,6 +723,7 @@ class BackendSupervisor:
             raise process_error
         if errors or st._uses:
             raise RuntimeError(f"Application {st.app_id} request cleanup unconfirmed") from (errors[0] if errors else None)
+        await self._close_transport(st)
         self._release_process(st)
         if st._rebuild_dir is not None:
             st.installed = False
@@ -728,6 +743,7 @@ class BackendSupervisor:
         await self._stop_process(st)
         if st._uses:
             raise RuntimeError(f"Application {st.app_id} requests have not retired")
+        await self._close_transport(st)
         self._release_process(st)
         if not already_retiring and (st._retirement is None or st._retirement.done()):
             st._retiring = False
@@ -803,6 +819,13 @@ class BackendSupervisor:
                 await drain_process_pipes(proc)
                 assert st._waiter is not None
                 await await_owned_task(st._waiter)
+
+    async def _close_transport(self, st: BackendState) -> None:
+        transport = st._proxy_transport
+        if transport is not None:
+            st._proxy_transport = None
+            with contextlib.suppress(Exception):
+                await transport.aclose()
 
     def _release_process(self, st: BackendState) -> None:
         # Process, readers and consumers finish before ownership is released.

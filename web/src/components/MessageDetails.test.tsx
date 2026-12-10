@@ -3,7 +3,9 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { StateCreator } from "zustand";
 import { MessageDetails } from "./MessageDetails";
-import { useSessionStore, type Message } from "../stores/sessionStore";
+import { AcpCompactionSummary } from "./AcpCompactionSummary";
+import { QuestionPrompt } from "./QuestionPrompt";
+import { useSessionStore, type Message, type PendingQuestion } from "../stores/sessionStore";
 
 const subscriptions = vi.hoisted(() => ({ active: 0 }));
 vi.mock("zustand", async (importOriginal) => {
@@ -232,4 +234,46 @@ it.each(["reference", "session", "account", "window"])("never fills a new %s res
   expect(commits[0]).toContain("Preview 1");
   expect(commits[0]).not.toContain("Complete 1");
   expect(view.queryByText("Complete 1")).not.toBeInTheDocument();
+});
+
+it("leaves non-preview questions and unreferenced compaction rows without detail reader subscriptions", () => {
+  const question: PendingQuestion = {
+    question_id: "q-inline", request_id: "req", attempt_id: "att",
+    questions: [{ question: "Proceed?" }], interaction_policy: "human", wait_mode: "blocking", snoozed: false,
+  };
+  const previewQuestion: PendingQuestion = {
+    ...question, question_id: "q-preview", questions: [], message_seq: 4, body_state: "preview",
+    detail_ref: "/api/sessions/s/messages/4",
+  };
+  useSessionStore.setState({ pendingQuestions: { s: [question] } });
+  const beforeInline = subscriptions.active;
+  const qView = render(<QuestionPrompt sessionId="s" question={question} onSubmit={vi.fn()} />);
+  const inlineCount = subscriptions.active - beforeInline;
+  qView.rerender(<QuestionPrompt sessionId="s" question={previewQuestion} onSubmit={vi.fn()} />);
+  expect(subscriptions.active - beforeInline).toBeGreaterThan(inlineCount);
+  qView.rerender(<QuestionPrompt sessionId="s" question={question} onSubmit={vi.fn()} />);
+  expect(subscriptions.active - beforeInline).toBe(inlineCount);
+  qView.unmount();
+
+  const source = { kind: "acp" as const, session_id: "native", root_session_id: "root", connection_generation: "1" };
+  const baseCompaction = {
+    compaction_id: "c1", during_resume: false, mode: "update" as const, status: "completed",
+    summary: [{ type: "text", text: "Trimmed" }],
+  };
+  const noRefView = {
+    key: "c1",
+    records: [{
+      seq: 5, role: "system" as const, type: "native_compaction" as const, body_state: "preview" as const,
+      compaction: baseCompaction, detail_ref: "/api/sessions/other/messages/99",
+      runtime_metadata: { request_id: "req", attempt_id: "att", record: { version: 1 as const, source } },
+    }],
+  };
+  const beforeNoRef = subscriptions.active;
+  const cView = render(<AcpCompactionSummary sessionId="s" view={noRefView} />);
+  const noRefCount = subscriptions.active - beforeNoRef;
+  cView.rerender(<AcpCompactionSummary sessionId="s" view={{
+    ...noRefView,
+    records: [{ ...noRefView.records[0], detail_ref: "/api/sessions/s/messages/5" }],
+  }} />);
+  expect(subscriptions.active - beforeNoRef).toBeGreaterThan(noRefCount);
 });

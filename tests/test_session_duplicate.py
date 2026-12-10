@@ -36,10 +36,10 @@ from tests.installation_settings import installation_settings
 
 
 @pytest.fixture
-async def manager(tmp_path):
+async def manager(tmp_path, stable_test_master_key, initialize_without_message_prewarm):
     mgr = SessionManager()
     db = Database(":memory:")
-    await db.initialize()
+    await initialize_without_message_prewarm(db)
     await create_account(db, extra_roots=[tmp_path])
     await mgr.initialize(db)
     try:

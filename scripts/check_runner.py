@@ -1255,9 +1255,117 @@ def save_vitest_result(
     return int(report["exit_code"])
 
 
+def publish_release_ledgers(
+    root: Path, output: Path, report: dict[str, Any], save: Callable[[], None], *,
+    cold_backend: tuple[Gate, dict[str, Any], BackendInputs, str, set[str], dict[str, list[str]]] | None,
+    vitest_runs: list[VitestCompletion], caller: int | None,
+) -> None:
+    from .check_test_imports import check as check_test_imports
+
+    eligible_vitest = [
+        item for item in sorted(vitest_runs, key=lambda entry: entry.gate.vitest_project or "")
+        if item.row["status"] == "passed" and not item.row.get("evidence_error") and not item.row.get("cache_warning")
+    ]
+    if not cold_backend and not eligible_vitest:
+        return
+    warned = False
+    try:
+        git_dir = worktree_git_path(root, "octopus-check")
+        git_dir.mkdir(mode=0o700, exist_ok=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if cold_backend is not None:
+            cold_backend[1]["cache_warning"] = f"Could not publish backend ledger: {error}"
+        for item in eligible_vitest:
+            item.row["cache_warning"] = f"Could not publish Vitest project pass: {error}"
+        save()
+        return
+
+    if cold_backend is not None:
+        gate, row, initial, env_key, observed, failed = cold_backend
+        distribution = gate.native_backend
+        assert distribution is not None
+        try:
+            with ledger_lock(git_dir / "backend.lock", caller):
+                current = backend_inputs(root, output=output)
+                unchanged = (
+                    current.git.head == initial.git.head
+                    and formal_inputs(root, distribution) == env_key
+                    and observed.issubset(current.files)
+                    and all(initial.files.get(name) == key for name, key in current.files.items())
+                )
+                if unchanged:
+                    names = (name for name in current.files if name.endswith(".py")
+                             and name.partition("/")[0] in {"server", "tests", "scripts"})
+                    issues = check_test_imports(root, root / TEST_IMPORT_BASELINE, paths=(root / name for name in names))
+                    if issues:
+                        row["cache_warning"] = "Could not publish backend ledger: new test-case imports"
+                        warned = True
+                    else:
+                        passed_files = {name: current.files[name] for name in sorted(observed) if name not in failed}
+                        failed_files = {
+                            name: Failure(current.files[name], failed[name], row["report"])
+                            for name in sorted(failed)
+                        }
+                        updated = Ledger(
+                            current.git.head,
+                            current.shared_key(observed, env_key),
+                            observed,
+                            passed=passed_files,
+                            failed=failed_files,
+                        )
+
+                        def confirm_backend() -> bool:
+                            rechecked = backend_inputs(root, output=output)
+                            return (
+                                rechecked.git.head == current.git.head
+                                and rechecked.files == current.files
+                                and formal_inputs(root, distribution) == env_key
+                            )
+
+                        if passed_files:
+                            atomic_json(git_dir / "backend.json", updated.as_json(),
+                                        before_replace=confirm_backend, sync_parent=False)
+                        elif confirm_backend():
+                            (git_dir / "backend.json").unlink(missing_ok=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            row["cache_warning"] = f"Could not publish backend ledger: {error}"
+            warned = True
+
+    for item in eligible_vitest:
+        project = item.gate.vitest_project
+        assert project is not None
+        payload = {
+            "version": 1,
+            "key": json_digest([item.row["inputs"]["inputs_sha256"], item.env_key]),
+            "files": item.row["executed_files"],
+            "counts": item.row["counts"],
+        }
+
+        def confirm_vitest(entry: VitestCompletion = item, name: str = project) -> bool:
+            if vitest_project.environment_key(root, name, entry.gate.argv) != entry.env_key:
+                return False
+            git = read_git_inputs(root, git_bytes, vitest_project.IGNORED_PATHS)
+            if git.head != entry.inputs.git.head:
+                return False
+            after = worktree_inputs(root, git, output, entry.inputs.uses_path, git_bytes)
+            return not entry.inputs.changed_paths(after)
+
+        try:
+            with ledger_lock(git_dir / f"vitest-{project}.lock", caller):
+                atomic_json(git_dir / f"vitest-{project}.json", payload,
+                            before_replace=confirm_vitest, sync_parent=False)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            item.row["cache_warning"] = f"Could not publish Vitest project pass: {error}"
+            warned = True
+
+    if warned:
+        save()
+
+
 def run_checks(
     root: Path, gates: list[Gate], output: Path | None = None, *,
     cold: bool = False, fresh: bool = False, staged: bool = False, caller: int | None = None,
+    publish_ledger: bool = False,
 ) -> int:
     if len({gate.id for gate in gates}) != len(gates) or any(not re.fullmatch(r"[a-z0-9-]+", gate.id) for gate in gates):
         raise ValueError("Gate identifiers must be unique safe filenames")
@@ -1339,6 +1447,7 @@ def run_checks(
 
     state = "incomplete"
     completion: BackendCompletion | None = None
+    cold_backend: tuple[Gate, dict[str, Any], BackendInputs, str, set[str], dict[str, list[str]]] | None = None
     vitest_index: GitIndex | None = None
     vitest_runs: dict[str, VitestCompletion] = {}
     settlement_locks = ExitStack()
@@ -1354,8 +1463,16 @@ def run_checks(
                 return save_staged_result(output, report, completion, caller)
             if final_state == "complete" and projects:
                 assert output is not None
-                return save_vitest_result(root, output, report, list(vitest_runs.values()), vitest_index, caller)
-            save()
+                exit_code = save_vitest_result(root, output, report, list(vitest_runs.values()), vitest_index, caller)
+            else:
+                save()
+            if (publish_ledger and final_state == "complete"
+                    and not report["inputs_changed"] and not report["evidence_errors"]):
+                assert output is not None
+                publish_release_ledgers(
+                    root, output, report, save,
+                    cold_backend=cold_backend, vitest_runs=list(vitest_runs.values()), caller=caller,
+                )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Cannot save verification evidence: {error}", file=sys.stderr)
             return failure
@@ -1394,7 +1511,11 @@ def run_checks(
                             row.update(action="run", reason="release or CI cold run")
                             outcome = run_native_backend(gate, output, row, fixed[0], save, ("tests/",), None)
                             if outcome is not None:
-                                row.update(executed_files=len(outcome[0]), reused_files=0)
+                                observed, failed = outcome
+                                row.update(executed_files=len(observed), reused_files=0)
+                                if (publish_ledger and observed
+                                        and not row.get("evidence_error") and not row.get("cache_warning")):
+                                    cold_backend = (gate, row, fixed[0], fixed[1], observed, failed)
                         else:
                             completion = run_local_backend(
                                 gate, output, row, report, save, fresh=fresh,
@@ -1489,6 +1610,7 @@ def commit_gates(root: Path, e2e: bool, *, cold_typecheck: bool = False) -> list
     python = str(root / ".venv/bin/python")
     backend = f"tests/; {HERMETIC_PYTEST_SELECTION}"
     typecheck = "typecheck:cold" if cold_typecheck else "typecheck"
+    lint = "lint:cold" if cold_typecheck else "lint"
     gates = [
         Gate("python-pins", "Python dependency pins", (python, "scripts/python_environment.py", "check", "--extra", "test", "--extra", "dev"), root, "runtime + test + dev", quiet=True),
         Gate("hook", "commit hook installed", (str(root / "scripts/setup-hooks.sh"), "--check"), root, "pre-commit installation"),
@@ -1496,7 +1618,7 @@ def commit_gates(root: Path, e2e: bool, *, cold_typecheck: bool = False) -> list
         mypy_gate(root),
         Gate("pytest", "backend unit (full hermetic selection)", (python, "-m", "pytest"),
              root, backend, "pytest", pytest_context="required", pytest_selection="official", native_backend="loadfile"),
-        Gate("eslint", "frontend lint (eslint)", ("bun", "run", "lint"), root / "web", "ESLint configuration"),
+        Gate("eslint", "frontend lint (eslint)", ("bun", "run", lint), root / "web", "ESLint configuration"),
         *(Gate(f"vitest-{project}", f"Vitest {project} project", ("bun", "run", f"test:{project}", "--config", "vite.config.ts"),
                 root / "web", f"complete {project} project", "vitest", vitest_project=project)
           for project in vitest_project.PROJECTS),
@@ -1687,7 +1809,10 @@ def main() -> int:
         if args.staged_backend or args.staged_vitest:
             return run_staged_checks(root, gates, args.output)
         if args.release or args.ci or args.fresh:
-            return run_checks(root, gates, args.output, cold=args.release or args.ci, fresh=args.fresh)
+            return run_checks(
+                root, gates, args.output, cold=args.release or args.ci, fresh=args.fresh,
+                publish_ledger=args.release and not args.ci,
+            )
         return run_checks(root, gates, args.output)
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)

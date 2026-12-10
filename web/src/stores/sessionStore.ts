@@ -91,7 +91,11 @@ function notifyAcceptedText(consumers: readonly AcceptedTextConsumer[]) {
   }
 }
 
-const streamingBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+const utf8Encoder = new TextEncoder();
+const streamingBytes = (value: unknown) => utf8Encoder.encode(JSON.stringify(value)).length;
+const streamingEntryBytes = (key: string, value: unknown) => streamingBytes(key) + 1 + streamingBytes(value);
+const streamingTotalBytes = (count: number, entrySum: number) => 2 + entrySum + Math.max(0, count - 1);
+const streamingItemBudgets = new WeakMap<Record<string, StreamingItem>, { entries: Map<string, number>; entrySum: number }>();
 // Private facts follow the lifetime of each displayed preview.
 const streamingFacts = new WeakMap<{ content: string }, { truncated: boolean; arrival: symbol; afterSeq?: number }>();
 
@@ -1427,8 +1431,35 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         if (!chunk && item === previous) return s;
         streamingFacts.set(item, { truncated, arrival: Symbol() });
         if (item === previous) return s;
-        const items = { ...s.streamingItems[sessionId], [key]: item };
-        while (Object.keys(items).length > 32 || streamingBytes(items) > 256 * 1024) delete items[Object.keys(items)[0]];
+        const existing = s.streamingItems[sessionId];
+        const items = { ...existing, [key]: item };
+        const cached = existing ? streamingItemBudgets.get(existing) : undefined;
+        let entries: Map<string, number>;
+        let entrySum: number;
+        if (cached) {
+          entries = new Map(cached.entries);
+          entrySum = cached.entrySum;
+        } else {
+          entries = new Map<string, number>();
+          entrySum = 0;
+          if (existing) {
+            for (const [existingKey, existingValue] of Object.entries(existing)) {
+              const size = streamingEntryBytes(existingKey, existingValue);
+              entries.set(existingKey, size);
+              entrySum += size;
+            }
+          }
+        }
+        const nextSize = streamingEntryBytes(key, item);
+        entrySum += nextSize - (entries.get(key) ?? 0);
+        entries.set(key, nextSize);
+        while (entries.size > 32 || streamingTotalBytes(entries.size, entrySum) > 256 * 1024) {
+          const oldest = Object.keys(items)[0];
+          entrySum -= entries.get(oldest) ?? 0;
+          entries.delete(oldest);
+          delete items[oldest];
+        }
+        streamingItemBudgets.set(items, { entries, entrySum });
         return { streamingItems: { ...s.streamingItems, [sessionId]: items } };
       }
       const root = s.streamingText[sessionId];

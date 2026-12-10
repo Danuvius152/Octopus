@@ -21,7 +21,7 @@ from tests.schedule_support import dispatch_schedule
 
 
 @pytest.fixture
-async def manager(tmp_path, monkeypatch):
+async def manager(tmp_path, monkeypatch, stable_test_master_key):
     from server.harness import get_harness
 
     harness = get_harness("codex")

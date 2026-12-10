@@ -200,7 +200,7 @@ async def test_unstarted_transport_cleanup_timeout_keeps_original_slot_until_con
             closing.set()
             await release.wait()
 
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=Transport(), **kwargs))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(**{**kwargs, "transport": Transport()}))
     ready, body = asyncio.Event(), asyncio.Event()
     body.set()
     await route.proxy_application_api(request_for(ready, body), "a", "effect")
@@ -250,7 +250,7 @@ async def test_failed_response_close_still_closes_client_and_keeps_unconfirmed_r
 
     monkeypatch.setattr(route, "backend_supervisor", supervisor)
     monkeypatch.setattr(route, "_application_for_request", authorized)
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=Transport(), **kwargs))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(**{**kwargs, "transport": Transport()}))
     ready, release = asyncio.Event(), asyncio.Event()
     release.set()
     request = request_for(ready, release)

@@ -418,6 +418,68 @@ class TestTokens:
         assert (await mgr.resolve_token(pat))["id"] == user["id"]
 
     @pytest.mark.asyncio
+    async def test_resolve_token_throttles_touch_writes_within_60s_and_retries_after_failure(self, users, monkeypatch):
+        mgr, db = users
+        user = await mgr.create_user(username="archer", password="password1")
+        token = await mgr.issue_token(user["id"])
+        digest = token_digest(token)
+
+        touches: list[tuple[str | None, bool]] = []
+        original_touch = db.touch_token
+
+        async def spy_touch(token_hash: str, *, at: str, if_older_than: str | None = None) -> bool:
+            updated = await original_touch(token_hash, at=at, if_older_than=if_older_than)
+            touches.append((if_older_than, updated))
+            return updated
+
+        monkeypatch.setattr(db, "touch_token", spy_touch)
+
+        # First resolve touches once; subsequent resolves inside 60s open 0 write transactions.
+        assert (await mgr.resolve_token(token))["id"] == user["id"]
+        for _ in range(5):
+            assert (await mgr.resolve_token(token))["id"] == user["id"]
+        assert len(touches) == 1 and touches[0][1] is True
+
+        # Revocation takes effect immediately even within the 60s touch window.
+        token2 = await mgr.issue_token(user["id"])
+        assert (await mgr.resolve_token(token2))["id"] == user["id"]
+        await mgr.revoke_token(token2)
+        assert await mgr.resolve_token(token2) is None
+
+        # Concurrent expired resolves perform at most one effective DB update.
+        stale = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
+        await db.conn.execute("UPDATE auth_tokens SET last_seen_at = ? WHERE token_hash = ?", (stale, digest))
+        await db.conn.commit()
+        touches.clear()
+        results = await asyncio.gather(*(mgr.resolve_token(token) for _ in range(4)))
+        assert all(res is not None and res["id"] == user["id"] for res in results)
+        assert sum(1 for _, updated in touches if updated) == 1
+
+        # Explicit record_token_activity still updates unconditionally.
+        touches.clear()
+        await mgr.record_token_activity(token)
+        assert len(touches) == 1 and touches[0] == (None, True)
+
+        # Write failure does not suppress the next touch attempt.
+        await db.conn.execute("UPDATE auth_tokens SET last_seen_at = ? WHERE token_hash = ?", (stale, digest))
+        await db.conn.commit()
+        failed_once = False
+
+        async def flaky_touch(token_hash: str, *, at: str, if_older_than: str | None = None) -> bool:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise RuntimeError("transient db error")
+            return await spy_touch(token_hash, at=at, if_older_than=if_older_than)
+
+        monkeypatch.setattr(db, "touch_token", flaky_touch)
+        touches.clear()
+        with pytest.raises(RuntimeError, match="transient db error"):
+            await mgr.resolve_token(token)
+        assert (await mgr.resolve_token(token))["id"] == user["id"]
+        assert len(touches) == 1 and touches[0][1] is True
+
+    @pytest.mark.asyncio
     async def test_changing_a_password_signs_the_other_devices_out(self, users):
         mgr, _db = users
         user = await mgr.create_user(username="archer", password="password1")

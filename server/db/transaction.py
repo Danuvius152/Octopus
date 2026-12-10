@@ -108,6 +108,24 @@ class Transaction:
         raw = await self._wait(self._connection.executemany(sql, parameters))
         self._cursors.append(TransactionCursor(self, raw))
 
+    async def execute_statements(self, sql_statements: Iterable[str]) -> None:
+        """Execute static DDL/DML statements in one worker-thread hop inside this transaction."""
+        batch = tuple(sql_statements)
+        if not batch:
+            return
+        if "execute" in self._connection.__dict__:
+            for statement in batch:
+                await self.execute(statement)
+            return
+
+        def run_batch() -> None:
+            raw = self._connection._conn
+            assert raw is not None
+            for statement in batch:
+                raw.execute(statement)
+
+        await self._wait(self._connection._execute(run_batch))
+
     async def fetch_all(self, sql: str, parameters: Iterable[Any] = ()):
         cursor = await self.execute(sql, parameters)
         return await cursor.fetchall()

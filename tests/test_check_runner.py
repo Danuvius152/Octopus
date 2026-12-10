@@ -228,6 +228,7 @@ def test_cli_release_runs_the_selected_codex_scope(monkeypatch, tmp_path, live):
     assert output == tmp_path
     if live != "full-gate":
         assert next(gate for gate in gates if gate.id == "tsc").argv == ("bun", "run", "typecheck:cold")
+        assert next(gate for gate in gates if gate.id == "eslint").argv == ("bun", "run", "lint:cold")
         assert next(gate for gate in gates if gate.id == "pytest").pytest_context == "required"
         assert {"supervisor", "offline-e2e"} <= {gate.id for gate in gates}
     if live != "smoke":

@@ -20,6 +20,31 @@ describe("sessionStore", () => {
     expect(useSessionStore.getState().streamingText.legacy).toBeUndefined();
     expect(useSessionStore.getState().messages.legacy.at(-1)?.content).toBe("Full saved replacement");
   });
+
+  it("maintains exact JSON byte parity across text append, thinking snapshot replacement, escapes and eviction", () => {
+    useSessionStore.setState({ streamingText: {}, streamingItems: {}, messages: {}, activeAttempts: {} });
+    const store = useSessionStore.getState();
+    const attempt = { request_id: "req-parity", attempt_id: "att-parity" };
+    store.setActiveAttempt("parity", attempt);
+    const meta = (id: string) => ({
+      ...attempt,
+      native: { thread_id: "t", turn_id: "u", root_thread_id: "t", root_turn_id: "u", item_id: id },
+    });
+    const exactBytes = () => new TextEncoder().encode(JSON.stringify(useSessionStore.getState().streamingItems.parity ?? {})).length;
+    const tricky = '🚀"\\/\b\f\n\r\t中文\u0000';
+    // Append ordinary text items, replace cumulative thinking snapshots, and trigger eviction past 256 KiB.
+    for (let i = 0; i < 25; i++) {
+      store.appendStreamingText("parity", tricky.repeat(300), meta(`text-${i}`));
+      expect(exactBytes()).toBeLessThanOrEqual(256 * 1024);
+      store.appendStreamingText("parity", tricky.repeat(200), meta(`think-${i}`), "0");
+      store.appendStreamingText("parity", tricky.repeat(200) + "delta-" + tricky.repeat(100), meta(`think-${i}`), "0");
+      expect(exactBytes()).toBeLessThanOrEqual(256 * 1024);
+      expect(Object.keys(useSessionStore.getState().streamingItems.parity).length).toBeLessThanOrEqual(32);
+    }
+    // Verify incremental truncation matches full-map JSON bytes even right around the 256 KiB boundary.
+    expect(exactBytes()).toBeGreaterThan(128 * 1024);
+    expect(exactBytes()).toBeLessThanOrEqual(256 * 1024);
+  });
   beforeEach(() => {
     // Reset store between tests
     useSessionStore.setState({

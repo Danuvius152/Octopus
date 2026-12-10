@@ -505,3 +505,51 @@ async def test_cli_keeps_native_diagnostics_on_demand(store, monkeypatch, capsys
         assert value in output
         if report == "overview":
             assert "diagnostic-request" not in output and "diagnostic-input" not in output
+
+
+async def test_sampler_run_executes_off_event_loop_without_overlapping(monkeypatch):
+    import threading
+
+    from server.monitor import sampler
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+    active = 0
+    max_active = 0
+    recorded: list[Sample] = []
+
+    def slow_collect():
+        nonlocal calls, active, max_active
+        calls += 1
+        active += 1
+        max_active = max(max_active, active)
+        entered.set()
+        release.wait(timeout=2.0)
+        active -= 1
+        return [Sample("server_pss_mb", 42.0)]
+
+    monkeypatch.setattr(sampler, "SAMPLE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(sampler, "SAMPLE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(sampler, "collect", slow_collect)
+    monkeypatch.setattr(sampler, "collect_db", lambda _p: [])
+    monkeypatch.setattr(sampler, "sample", recorded.append)
+
+    task = asyncio.create_task(sampler.run("unused.db"))
+    try:
+        # Wait until slow_collect is running in the worker thread; event loop stays responsive.
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.09)  # Exceeds timeout + interval; must not spawn a second overlap.
+        assert max_active == 1 and calls == 1
+        release.set()
+        for _ in range(50):
+            if recorded:
+                break
+            await asyncio.sleep(0.01)
+        assert any(s.metric == "server_pss_mb" and s.value == 42.0 for s in recorded)
+    finally:
+        release.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

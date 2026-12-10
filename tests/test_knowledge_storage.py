@@ -103,6 +103,33 @@ async def test_tool_arguments_do_not_supply_a_request_identity_or_release_their_
     assert tool["tool_input"] == parameters and user_input["tool_input"] == request["tool_input"]
 
 
+async def test_record_request_idempotency_conflict_and_sequence_index(database):
+    request = {
+        "session_id": "parent", "role": "user", "type": "text",
+        "content": "/wiki Why?", "tool_input": {"request_context": REQUEST_CONTEXT},
+    }
+    await database.record_request(request_id="request-one", seq=0, **request)
+    # Exact duplicate (same seq and request_id) is idempotent.
+    await database.record_request(request_id="request-one", seq=0, **request)
+    # Same request_id at a different sequence is a conflict.
+    with pytest.raises(ValueError, match="conflict"):
+        await database.record_request(request_id="request-one", seq=1, **request)
+    # Different request_id at the same sequence is a conflict.
+    other_context = {**REQUEST_CONTEXT, "request_id": "request-two"}
+    with pytest.raises(ValueError, match="conflict"):
+        await database.record_request(
+            request_id="request-two", seq=0, session_id="parent", role="user", type="text",
+            content="/wiki Other?", tool_input={"request_context": other_context},
+        )
+    # Verify exact sequence lookup uses messages_unique_sequence index.
+    async with database.transaction(write=False) as tx:
+        plan = await tx.fetch_all(
+            "EXPLAIN QUERY PLAN SELECT seq FROM messages WHERE session_id = ? AND seq = ?",
+            ("parent", 0),
+        )
+    assert any("messages_unique_sequence" in str(row) for row in plan)
+
+
 @pytest.mark.parametrize("change", ["sequence", "identity", "knowledge", "content", "role"])
 async def test_request_retry_never_reuses_a_different_input(database, change):
     message = {

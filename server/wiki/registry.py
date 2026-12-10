@@ -725,7 +725,8 @@ class WikiRegistry:
     async def _run(self) -> None:
         assert self._stopping is not None
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + settings.wiki_reconcile_seconds
+        reconcile_interval = min(float(settings.wiki_reconcile_seconds), 60.0)
+        deadline = loop.time() + reconcile_interval
         while not self._stopping.is_set():
             try:
                 await asyncio.wait_for(self._stopping.wait(), timeout=0.25)
@@ -737,6 +738,8 @@ class WikiRegistry:
             for store in stores:
                 if self._stopping.is_set():
                     return
+                if "synchronize" not in store.__dict__ and store.is_idle_clean():
+                    continue
                 try:
                     await self.run_sync(store.synchronize)
                 except Exception:
@@ -745,7 +748,8 @@ class WikiRegistry:
                 return
             if loop.time() >= deadline:
                 await self.reconcile()
-                deadline = loop.time() + settings.wiki_reconcile_seconds
+                reconcile_interval = min(float(settings.wiki_reconcile_seconds), 60.0)
+                deadline = loop.time() + reconcile_interval
 
     async def stop(self) -> None:
         await complete_cleanup(self._stop())

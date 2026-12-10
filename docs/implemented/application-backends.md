@@ -354,6 +354,13 @@ characters. This is a text diagnostic, not a byte-for-byte archive. A disk-write
 failure does not stop the application, so completeness is not guaranteed when
 the filesystem rejects a write.
 
+Ordinary proxy requests reuse an instance-scoped HTTP connection pool
+(`httpx.AsyncHTTPTransport`) owned by the running backend instance, with no
+shared cookie jar across visitors; protected Wiki mutations continue to use
+their own client and `202` follower lifecycle. Stopping or replacing the
+instance closes the pool after all in-flight uses settle, and a restarted
+instance creates a fresh pool.
+
 The original supervisor consumes the merged stdout/stderr pipe in reads of at
 most 4 KiB, without waiting for a newline. The UTF-8 decoder retains at most
 three incomplete bytes. Display assembly retains less than 4,096 characters

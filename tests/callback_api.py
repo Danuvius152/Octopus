@@ -214,13 +214,13 @@ async def start_callback_api(
                 waiter.cancel()
                 await asyncio.gather(waiter, return_exceptions=True)
         task = asyncio.create_task(server.serve())
-        for _ in range(200):
+        for _ in range(2000):
             if task.done():
                 await task
                 raise RuntimeError("callback API server stopped before becoming ready")
             if server.started and server.servers:
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.005)
         else:  # pragma: no cover - a stuck uvicorn is a real failure, not a skip
             raise RuntimeError("callback API server never started")
         port = server.servers[0].sockets[0].getsockname()[1]
@@ -291,7 +291,7 @@ async def _await_namespaces(port: int, servers: dict[str, Any], token: str | Non
         "Content-Type": "application/json",
     }
     async with httpx.AsyncClient(timeout=10.0) as client:
-        for name in servers:
+        async def wait_one(name: str) -> None:
             url = f"http://127.0.0.1:{port}/mcp/{name}/mcp"
             last: Exception | None = None
             for _ in range(20):
@@ -300,12 +300,13 @@ async def _await_namespaces(port: int, servers: dict[str, Any], token: str | Non
                     # A complete body is the point: a truncated one is exactly
                     # the failure this exists to keep out of the tests.
                     if reply.status_code == 200 and reply.content:
-                        break
+                        return
                     last = RuntimeError(
                         f"{reply.status_code}, {len(reply.content)} bytes"
                     )
                 except Exception as e:  # httpx raises on a truncated response
                     last = e
                 await asyncio.sleep(0.1)
-            else:  # pragma: no cover - a namespace that never serves is a failure
-                raise RuntimeError(f"mcp/{name} never became ready: {last}")
+            raise RuntimeError(f"mcp/{name} never became ready: {last}")
+
+        await asyncio.gather(*(wait_one(name) for name in servers))

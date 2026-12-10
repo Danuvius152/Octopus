@@ -16,8 +16,9 @@ from tests.installation_settings import installation_settings
 
 
 @pytest.fixture
-async def installation(tmp_path, monkeypatch):
+async def installation(tmp_path, monkeypatch, _worker_master_key, initialize_without_message_prewarm):
     config, _ = installation_settings(tmp_path / 'installation')
+    config.master_key = _worker_master_key
     for name, value in config.model_dump().items():
         monkeypatch.setattr(settings, name, value)
     database = Database(config.db_path)

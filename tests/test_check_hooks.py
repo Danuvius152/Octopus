@@ -909,6 +909,116 @@ def pytest_sessionstart(session):
     assert json.loads((drift_out / "pytest-execution.json").read_text())["distribution"] == "worksteal"
 
 
+def test_local_release_publishes_backend_ledger_for_commit_reuse_while_ci_and_failures_do_not(
+    pytest_checkout, tmp_path,
+):
+    root, env = pytest_checkout
+    (root / "tests/test_gate.py").write_text("def test_ok(): pass\n")
+    git(root, env, "add", "tests/test_gate.py")
+    git(root, env, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "baseline test")
+    (root / "tests/test_gate.py").write_text("def test_ok(): assert 1 + 1 == 2\n")
+    git(root, env, "add", "tests/test_gate.py")
+
+    ledger_path = root / ".git/octopus-check/backend.json"
+    env["PYTEST_XDIST_AUTO_NUM_WORKERS"] = "2"
+
+    # --ci cold run never writes the local ledger.
+    ci_out = tmp_path / "ci-run"
+    ci_res = subprocess.run(
+        ["./scripts/check.sh", "--ci", "--gate", "pytest", "--output", str(ci_out)],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert ci_res.returncode == 0, ci_res.stdout + ci_res.stderr
+    assert not ledger_path.exists()
+
+    # Local --release runs cold, publishes the verified pass, and git commit reuses it with 0 pytest runs.
+    rel_out = tmp_path / "release-run"
+    rel_res = subprocess.run(
+        ["./scripts/check.sh", "--release", "--gate", "pytest", "--output", str(rel_out)],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert rel_res.returncode == 0, rel_res.stdout + rel_res.stderr
+    assert ledger_path.is_file()
+
+    commit_out = tmp_path / "commit-reuse"
+    commit_res = subprocess.run(
+        ["./scripts/check.sh", "--staged-backend", "--output", str(commit_out)],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert commit_res.returncode == 0, commit_res.stdout + commit_res.stderr
+    [commit_gate] = json.loads((commit_out / "results.json").read_text())["gates"]
+    assert commit_gate["action"] == "reuse" and commit_gate["executed_files"] == 0
+
+    # A second --release still runs cold even when the ledger is warm.
+    rel2_out = tmp_path / "release-still-cold"
+    rel2_res = subprocess.run(
+        ["./scripts/check.sh", "--release", "--gate", "pytest", "--output", str(rel2_out)],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert rel2_res.returncode == 0, rel2_res.stdout + rel2_res.stderr
+    [rel2_gate] = json.loads((rel2_out / "results.json").read_text())["gates"]
+    assert rel2_gate["action"] == "run" and rel2_gate["reused_files"] == 0
+
+    # Unwritable ledger directory records cache_warning without failing --release.
+    ledger_dir = root / ".git/octopus-check"
+    ledger_path.unlink()
+    ledger_dir.chmod(0o500)
+    try:
+        warn_out = tmp_path / "release-warn"
+        warn_res = subprocess.run(
+            ["./scripts/check.sh", "--release", "--gate", "pytest", "--output", str(warn_out)],
+            cwd=root, env=env, text=True, capture_output=True, timeout=30,
+        )
+        assert warn_res.returncode == 0, warn_res.stdout + warn_res.stderr
+        [warn_gate] = json.loads((warn_out / "results.json").read_text())["gates"]
+        assert warn_gate["cache_warning"]
+    finally:
+        ledger_dir.chmod(0o700)
+
+    # A failing --release with all files failing revokes any prior pass and leaves no ledger.
+    (root / "tests/test_gate.py").write_text("def test_fail(): assert False\n")
+    fail_out = tmp_path / "release-fail"
+    fail_res = subprocess.run(
+        ["./scripts/check.sh", "--release", "--gate", "pytest", "--output", str(fail_out)],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert fail_res.returncode != 0
+    assert not ledger_path.exists()
+
+    # Ordinary assertion failure in one file preserves completed passing files in the local ledger
+    # while keeping the failing file pending for local incremental retest (and --release stays failed).
+    flake_flag = tmp_path / "pass-now"
+    (root / "tests/test_pass.py").write_text("def test_other(): assert True\n")
+    (root / "tests/test_gate.py").write_text(
+        f"from pathlib import Path\ndef test_flaky(): assert Path({str(flake_flag)!r}).exists()\n"
+    )
+    git(root, env, "add", "tests/test_pass.py", "tests/test_gate.py")
+    partial_out = tmp_path / "release-partial"
+    partial_res = subprocess.run(
+        ["./scripts/check.sh", "--release", "--gate", "pytest", "--output", str(partial_out)],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert partial_res.returncode != 0
+    assert ledger_path.is_file()
+    saved = json.loads(ledger_path.read_text())
+    assert "tests/test_pass.py" in saved["passed"]
+    assert "tests/test_gate.py" not in saved["passed"]
+    assert "tests/test_gate.py" in saved["failed"]
+
+    # Local --gate pytest runs only the failing file and records it as retest_passed_files on unchanged inputs.
+    flake_flag.write_text("ok\n")
+    retest_out = tmp_path / "local-retest"
+    retest_res = subprocess.run(
+        ["./scripts/check.sh", "--gate", "pytest", "--output", str(retest_out)],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert retest_res.returncode == 0, retest_res.stdout + retest_res.stderr
+    [retest_gate] = json.loads((retest_out / "results.json").read_text())["gates"]
+    assert retest_gate["executed_files"] == 1 and retest_gate["reused_files"] == 1
+    assert retest_gate["retest_passed_files"] == ["tests/test_gate.py"]
+    assert ledger_path.is_file()
+
+
 @pytest.mark.parametrize(("scenario", "test", "hooks_code", "reason"), [
     ("collection", "def test_invalid(: pass", "", "collection"),
     ("crash", "def test_crash(): os._exit(7)", "", "workers did not finish normally"),
@@ -1646,10 +1756,10 @@ def test_vitest_hook_reuses_staged_rejects_ignored_and_handles_drift(vitest_chec
     frontend, tooling = json.loads((out_ignored / "results.json").read_text())["gates"]
     assert "web/source.local.test.ts" in frontend["reason"] and tooling["action"] == "skip"
 
-    # Removing the ignored file lets local pass publish and commit reuse it with 0 Vitest runs.
+    # Removing the ignored file lets --release publish and staged vitest reuse it with 0 Vitest runs.
     (web / "source.local.test.ts").unlink()
     warm_fe = subprocess.run(
-        ["./scripts/check.sh", "--gate", "vitest-frontend", "--output", str(tmp_path / "warm-fe")],
+        ["./scripts/check.sh", "--release", "--gate", "vitest-frontend", "--output", str(tmp_path / "warm-fe")],
         cwd=root, env=env, text=True, capture_output=True, timeout=25,
     )
     assert warm_fe.returncode == 0, warm_fe.stdout + warm_fe.stderr

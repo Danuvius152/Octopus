@@ -77,6 +77,25 @@ def test_resolves_nested_relative_path(tmp_path):
     assert r.relative_path == str(Path("sub/deep/file.py"))
 
 
+def test_find_files_prunes_high_cost_dirs_while_preserving_browse_and_direct_read(tmp_path):
+    for pruned in (".git", "node_modules", ".venv", "__pycache__"):
+        d = tmp_path / pruned / "nested"
+        d.mkdir(parents=True)
+        (d / "target_match.py").write_text("# inside pruned dir\n")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "target_match.py").write_text("# real business file\n")
+    sources = cwd_source(tmp_path)
+    result = file_viewer.find_files(sources, str(tmp_path), "target_match", lambda: None)
+    assert [entry.path for entry in result.entries] == ["src/target_match.py"]
+    assert not result.truncated
+    # Browsing and direct reading inside pruned directories continue to work.
+    listed = file_viewer.browse_files(sources, str(tmp_path), "node_modules/nested", lambda: None)
+    assert [entry.name for entry in listed.entries] == ["target_match.py"]
+    loaded, _ = load_safe_file(sources, "node_modules/nested/target_match.py")
+    assert loaded.relative_path == "node_modules/nested/target_match.py"
+
+
 def test_viewer_reads_a_deep_path_with_a_low_descriptor_limit(tmp_path):
     directory = tmp_path.joinpath(*(["nested"] * 48))
     directory.mkdir(parents=True)
@@ -217,10 +236,10 @@ def test_classify_yaml_is_code(tmp_path):
 
 
 @pytest.fixture
-async def client(tmp_path):
+async def client(tmp_path, stable_test_master_key, initialize_without_message_prewarm):
     """In-memory DB + ASGI client, mirrors test_attachments.client."""
     db = Database(":memory:")
-    await db.initialize()
+    await initialize_without_message_prewarm(db)
     _, bearer = await create_account(db, extra_roots=[tmp_path])
     session_manager.sessions.clear()
     session_manager._admission_closed = False

@@ -1467,16 +1467,22 @@ class SessionsMixin(DatabaseBase):
                 "runtime_metadata", "terminal_request_id", "git_ignored_baseline",
             )
             # No extra request registry: the input's existing sequence owns the
-            # context. Also find the same request at a different sequence, which
-            # would otherwise make an uncertain retry duplicate the input.
-            query = (
-                f"SELECT {', '.join(columns)} FROM messages WHERE session_id = ? "
-                "AND (seq = ? OR CASE WHEN role='user' AND type='text' AND json_valid(tool_input) THEN "
-                "json_extract(tool_input, '$.request_context.request_id') = ? ELSE 0 END)"
-            )
-            params = (message["session_id"], message["seq"], request_id)
-            cursor = await tx.execute(query, params)
-            rows = list(await cursor.fetchall())
+            # context. Split into two exact lookups so seq hits
+            # messages_unique_sequence directly instead of forcing a full table
+            # scan across sessions via OR CASE WHEN.
+            cols = ", ".join(columns)
+            seq_rows = list(await tx.fetch_all(
+                f"SELECT {cols} FROM messages WHERE session_id = ? AND seq = ?",
+                (message["session_id"], message["seq"]),
+            ))
+            req_rows = list(await tx.fetch_all(
+                f"SELECT {cols} FROM messages WHERE session_id = ? AND seq != ? "
+                "AND role = 'user' AND type = 'text' AND tool_input IS NOT NULL "
+                "AND json_valid(tool_input) "
+                "AND json_extract(tool_input, '$.request_context.request_id') = ?",
+                (message["session_id"], message["seq"], request_id),
+            ))
+            rows = [*seq_rows, *req_rows]
             if len(rows) > 1:
                 raise ValueError("request record conflict")
             message = dict(message)

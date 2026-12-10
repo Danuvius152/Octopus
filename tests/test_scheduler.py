@@ -32,9 +32,9 @@ from tests.session_runtime import wait_dispatch_idle
 
 
 @pytest.fixture
-async def setup(tmp_path, monkeypatch):
+async def setup(tmp_path, monkeypatch, stable_test_master_key, initialize_without_message_prewarm):
     db = Database(":memory:")
-    await db.initialize()
+    await initialize_without_message_prewarm(db)
     await create_account(db, extra_roots=[tmp_path])
     mgr = SessionManager()
     await mgr.initialize(db)

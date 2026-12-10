@@ -22,21 +22,60 @@ import { useSessionStore, type Identity } from "../stores/sessionStore";
  * last so a phone returning from the background re-checks rather than trusting
  * a session that may have lapsed while it slept.
  */
+interface IdentityRead {
+  accountGeneration: number;
+  token: string;
+  dispatchGeneration: string | null;
+  promise: Promise<void>;
+}
+
+let inFlight: IdentityRead | null = null;
+let latestRead: IdentityRead | null = null;
+
 export async function loadIdentity(): Promise<void> {
-  const { token, setIdentity, setToken } = useSessionStore.getState();
+  const { accountGeneration, token, dispatchGeneration, setIdentity, setToken } = useSessionStore.getState();
   if (!token) return;
-  try {
-    const res = await fetch(`${window.location.origin}/api/auth/identity`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (useSessionStore.getState().token !== token) return;
-    if (res.status === 401) {
-      setIdentity(null);
-      setToken("");
-      return;
-    }
-    if (res.ok) setIdentity((await res.json()) as Identity);
-  } catch {
-    // Unreachable server (offline / mid-restart): keep the token, stay put.
+  if (
+    inFlight &&
+    inFlight.accountGeneration === accountGeneration &&
+    inFlight.token === token &&
+    inFlight.dispatchGeneration === dispatchGeneration
+  ) {
+    return inFlight.promise;
   }
+  const read: IdentityRead = {
+    accountGeneration,
+    token,
+    dispatchGeneration,
+    promise: Promise.resolve(),
+  };
+  read.promise = (async () => {
+    try {
+      const res = await fetch(`${window.location.origin}/api/auth/identity`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const current = useSessionStore.getState();
+      if (
+        latestRead !== read ||
+        current.token !== token ||
+        current.accountGeneration !== accountGeneration ||
+        (dispatchGeneration !== null && current.dispatchGeneration !== dispatchGeneration)
+      ) {
+        return;
+      }
+      if (res.status === 401) {
+        setIdentity(null);
+        setToken("");
+        return;
+      }
+      if (res.ok) setIdentity((await res.json()) as Identity);
+    } catch {
+      // Unreachable server (offline / mid-restart): keep the token, stay put.
+    } finally {
+      if (inFlight === read) inFlight = null;
+    }
+  })();
+  inFlight = read;
+  latestRead = read;
+  return read.promise;
 }

@@ -2452,3 +2452,64 @@ async def test_deleted_moved_source_is_not_replaced_by_same_text_at_its_old_path
     ).json()
     assert topic["metadata"]["sources"][0]["doc"] == original["id"]
     assert topic["stale"] is True
+
+
+async def test_idle_clean_wiki_skips_redundant_sync_until_external_edit_or_failed_ack(client, tmp_path, monkeypatch):
+    from server.wiki import registry
+
+    vault = tmp_path / "vault"
+    (vault / "Library").mkdir(parents=True)
+    (vault / "Library/note.md").write_text("# Idle Note\n\nInitial body.\n")
+    config = await configure(client, vault)
+    owner = (await wiki_api.session_manager.db.get_agent(config["curator_agent_id"]))["user_id"]
+    store = registry.store(owner)
+
+    # First read settles the vault to idle-clean.
+    first = await client.get("/api/wiki/read", params={"doc": "Library/note.md"}, headers=client.headers)
+    assert first.status_code == 200 and "Initial body." in first.json()["content"]
+    assert store.is_idle_clean()
+
+    sync_calls = 0
+    real_sync = store._synchronize
+
+    def spy_sync(*args, **kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        return real_sync(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_synchronize", spy_sync)
+
+    # Repeated idle reads skip _synchronize (0 lock / write-connection churn).
+    for _ in range(3):
+        reply = await client.get("/api/wiki/read", params={"doc": "Library/note.md"}, headers=client.headers)
+        assert reply.status_code == 200 and "Initial body." in reply.json()["content"]
+    assert sync_calls == 0
+
+    # External edit wakes inotify immediately on the very next read.
+    (vault / "Library/note.md").write_text("# Idle Note\n\nUpdated externally.\n")
+    after_edit = await client.get("/api/wiki/read", params={"doc": "Library/note.md"}, headers=client.headers)
+    assert after_edit.status_code == 200 and "Updated externally." in after_edit.json()["content"]
+    assert sync_calls == 1 and store.is_idle_clean()
+
+    # If acknowledge_changes fails after commit, store stays non-clean so the next sync retries.
+    real_ack = store.acknowledge_changes
+    failed_once = False
+
+    def flaky_ack():
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise OSError("transient ack failure")
+        return real_ack()
+
+    monkeypatch.setattr(store, "acknowledge_changes", flaky_ack)
+    (vault / "Library/note.md").write_text("# Idle Note\n\nAfter ack retry.\n")
+    failed_read = await client.get("/api/wiki/read", params={"doc": "Library/note.md"}, headers=client.headers)
+    assert failed_read.status_code == 503
+    assert not store.is_idle_clean()
+    recovered = await client.get("/api/wiki/read", params={"doc": "Library/note.md"}, headers=client.headers)
+    assert recovered.status_code == 200 and "After ack retry." in recovered.json()["content"]
+    # Reconciliation flag stays set until an explicit refresh confirms recovery.
+    assert not store.is_idle_clean()
+    store.refresh()
+    assert store.is_idle_clean()

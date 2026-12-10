@@ -1200,6 +1200,34 @@ def test_render_delivery_prompt_handles_truncation_and_stderr():
     assert "boom" in text
 
 
+def test_render_delivery_prompt_bounds_large_model_output_while_preserving_tails():
+    from server.bg_tasks import MAX_MODEL_OUTPUT_BYTES
+
+    big_stdout = ("early stdout line\n" * 6000) + "FINAL_STDOUT_MARKER\n"
+    big_stderr = ("early stderr line\n" * 3000) + "FINAL_STDERR_MARKER\n"
+    rec = BgTaskRecord(
+        id="big1",
+        session_id="s1",
+        command="python heavy.py",
+        description="heavy run",
+        working_dir="/tmp",
+        status="failed",
+        exit_code=2,
+        stdout=big_stdout,
+        stderr=big_stderr,
+        truncated=False,
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:05Z",
+    )
+    text = render_delivery_prompt(rec)
+    assert len(text.encode("utf-8")) < MAX_MODEL_OUTPUT_BYTES + 2048
+    assert "FINAL_STDOUT_MARKER" in text
+    assert "FINAL_STDERR_MARKER" in text
+    assert "earlier output omitted" in text
+    # UI record retains full original buffers untouched.
+    assert rec.stdout == big_stdout and rec.stderr == big_stderr
+
+
 # ---------------------------------------------------------------------------
 # REST endpoints
 # ---------------------------------------------------------------------------

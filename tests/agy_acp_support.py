@@ -71,7 +71,7 @@ def acp_peer(tmp_path, monkeypatch, _hermetic_execution_boundary):
 
 
 @pytest.fixture
-async def acp_installation(acp_peer, tmp_path, monkeypatch, request):
+async def acp_installation(acp_peer, tmp_path, monkeypatch, request, _worker_master_key):
     work = acp_peer
     if getattr(request, "param", None) == "portable":
         config, _ = installation_settings(tmp_path)
@@ -79,6 +79,8 @@ async def acp_installation(acp_peer, tmp_path, monkeypatch, request):
         config.antigravity_cli_binary = settings.antigravity_cli_binary
         for key, value in config.model_dump().items():
             monkeypatch.setattr(settings, key, value)
+    else:
+        monkeypatch.setattr(settings, "master_key", _worker_master_key)
     db = Database(str(tmp_path / "product.sqlite"))
     await db.initialize()
     account, token = await create_account(db, extra_roots=[work])

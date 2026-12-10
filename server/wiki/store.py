@@ -196,6 +196,8 @@ class WikiStore:
         self._on_retired: Callable[[WikiStore], None] | None = None
         self._recovery = recovery
         self._schema_ready = False
+        self._idle_clean = False
+        self._idle_clean_db_stat: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
         # Up to four immutable raw coordinate maps for interleaved reads. No text,
         # parser tokens, document authority or read coverage survives here.
         self._raw_coordinates: OrderedDict[str, RawCoordinates] | None = None
@@ -429,8 +431,35 @@ class WikiStore:
             state["index_errors_truncated"] = True
         return {**state, "index_errors": errors, "observer_mode": self.events.mode}
 
+    def _db_stat(self) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
+        result: list[tuple[int, int, int] | None] = []
+        for candidate in (self.db_path, Path(str(self.db_path) + "-wal")):
+            try:
+                info = os.stat(candidate)
+                result.append((info.st_ino, info.st_size, info.st_mtime_ns))
+            except OSError:
+                result.append(None)
+        return (result[0], result[1])
+
+    def invalidate_idle_clean(self) -> None:
+        self._idle_clean = False
+        self._idle_clean_db_stat = None
+
+    def is_idle_clean(self) -> bool:
+        if not self._idle_clean or self._idle_clean_db_stat is None:
+            return False
+        if self.events.has_pending_work():
+            self._idle_clean = False
+            return False
+        if self._db_stat() != self._idle_clean_db_stat:
+            self._idle_clean = False
+            return False
+        return True
+
     def synchronize(self, *, dirty=True, removed_paths=frozenset(), journal_moves=(), source_plans=None) -> None:
         with self.operation():
+            if dirty and not removed_paths and not journal_moves and not source_plans and self.is_idle_clean():
+                return
             self._synchronize(dirty=dirty, removed_paths=removed_paths, journal_moves=journal_moves, source_plans=source_plans)
 
     def _synchronize(self, *, dirty=True, removed_paths=frozenset(), journal_moves=(), source_plans=None) -> None:
@@ -441,6 +470,8 @@ class WikiStore:
         from .history import WikiHistory
 
         with WikiHistory(self).locked():
+            self._idle_clean = False
+            self._idle_clean_db_stat = None
             self._synchronizing.active = True
             try:
                 events = self.pending_changes(removed_paths=removed_paths)
@@ -459,6 +490,9 @@ class WikiStore:
                             self.events.journal.mark_applied(db, events.receipts)
                 if not changed:
                     self.acknowledge_changes()
+                    if not self.events.has_pending_work():
+                        self._idle_clean_db_stat = self._db_stat()
+                        self._idle_clean = True
                     return
                 if not self.root.is_dir() or self.root.is_symlink():
                     raise WikiError("Vault unavailable; existing index retained", 503)
@@ -491,6 +525,9 @@ class WikiStore:
                     if self.events.journal is not None:
                         self.events.journal.mark_applied(db, events.receipts)
                 self.acknowledge_changes()
+                if not self.events.has_pending_work():
+                    self._idle_clean_db_stat = self._db_stat()
+                    self._idle_clean = True
             except ObservationUnavailable:
                 raise
             except (OSError, WikiError, sqlite3.DatabaseError) as error:
@@ -889,6 +926,7 @@ class WikiStore:
     def refresh(self) -> None:
         from . import materials
 
+        self.invalidate_idle_clean()
         if not self.root.is_dir() or self.root.is_symlink():
             raise WikiError("Vault unavailable; existing index retained", 503)
         # Receipt must commit independently before any application transaction.
@@ -942,6 +980,9 @@ class WikiStore:
                 self.events.journal.mark_applied(db, queued.receipts)
         self.acknowledge_changes()
         self.events.needs_reconciliation = bool(self.events.error)
+        if not self.events.has_pending_work():
+            self._idle_clean_db_stat = self._db_stat()
+            self._idle_clean = True
 
     def rebuild_search(self) -> None:
         """Rebuild only derived chapters/FTS, retaining all durable ledgers."""

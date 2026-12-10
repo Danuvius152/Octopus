@@ -31,6 +31,7 @@ _FILE_PATH_CHANGED = "The file path changed. Reopen the file to read it."
 _FIND_ENTRY_LIMIT = 5_000
 _FIND_RESULT_LIMIT = 100
 _FIND_SECONDS = 0.2
+_FIND_PRUNED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
 
 
 # Extension → semantic kind the frontend renderer dispatches on.
@@ -615,7 +616,8 @@ def find_files(sources: FileSources, source: str, query: str, check_cancelled: C
                             if item is None:
                                 skipped = True
                             elif item.kind == "directory":
-                                children.append(Path(item.path))
+                                if item.name not in _FIND_PRUNED_DIRS:
+                                    children.append(Path(item.path))
                             elif needle in item.name.casefold():
                                 found.append(item)
                             if examined >= _FIND_ENTRY_LIMIT or len(matches) + len(found) >= _FIND_RESULT_LIMIT:

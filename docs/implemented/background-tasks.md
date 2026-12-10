@@ -34,6 +34,9 @@ scope 和[可信知识请求](knowledge-requests.md)绑定原 work。manager 在
 
 stdout、stderr 并发读取，各保留最多 200 KiB 的尾部，超限丢弃最早字节并在
 最终文本插入截断标记，`truncated` 显式告知信息不完整。UTF-8 解码使用替代字符；
+自动注入模型的 `[bg-task-result]` 消息将 stdout 与 stderr 合并限制在 16 KiB
+尾部摘录（双路均有输出时优先保住 stderr 尾部，并提示 UI 保留至多 200 KiB 或将长输出重定向到文件），
+任务记录与 UI 仍保留原有 200 KiB 上限。
 这里不承诺还能读取被丢弃的原字节。REST 详情提供保留的完整尾部，事件/卡片可
 只带摘要；浏览器合并规则归[辅助读取](frontend-session-observation.md#会话打开与辅助数据)。
 

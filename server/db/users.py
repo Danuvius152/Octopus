@@ -314,14 +314,20 @@ class UsersMixin(DatabaseBase):
         columns = ", ".join(f"u.{column.strip()}" for column in _USER_COLUMNS.split(","))
         row = await tx.fetch_one(
             f"SELECT {columns}, t.revoked_at, t.expires_at, "
-            "(SELECT user_id FROM sessions WHERE id = ?) "
+            "(SELECT user_id FROM sessions WHERE id = ?), t.last_seen_at "
             "FROM auth_tokens AS t JOIN users AS u ON u.id = t.user_id "
             "WHERE t.token_hash = ?",
             (session_id, token_hash),
         )
         if row is None:
             return None
-        return {"user": _row_to_user(row), "revoked_at": row[8], "expires_at": row[9], "session_owner": row[10]}
+        return {
+            "user": _row_to_user(row),
+            "revoked_at": row[8],
+            "expires_at": row[9],
+            "session_owner": row[10],
+            "last_seen_at": row[11],
+        }
 
     async def list_tokens(self, user_id: str) -> list[dict[str, Any]]:
         async with self.transaction(write=False) as tx:
@@ -338,17 +344,29 @@ class UsersMixin(DatabaseBase):
                     out.append(token)
             return out
 
-    async def touch_token(self, token_hash: str, *, at: str) -> None:
+    async def touch_token(
+        self, token_hash: str, *, at: str, if_older_than: str | None = None,
+    ) -> bool:
         """Record that a bearer was just used.
 
         This short operation commits independently of transcript writes, so
         authentication cannot accidentally commit another operation's input.
+        When `if_older_than` is supplied, updates conditionally so concurrent
+        requests past the throttle window perform at most one write.
         """
         async with self.transaction(write=True) as tx:
-            await tx.execute(
-                "UPDATE auth_tokens SET last_seen_at = ? WHERE token_hash = ?",
-                (at, token_hash),
-            )
+            if if_older_than is None:
+                cursor = await tx.execute(
+                    "UPDATE auth_tokens SET last_seen_at = ? WHERE token_hash = ?",
+                    (at, token_hash),
+                )
+            else:
+                cursor = await tx.execute(
+                    "UPDATE auth_tokens SET last_seen_at = ? WHERE token_hash = ? "
+                    "AND (last_seen_at IS NULL OR last_seen_at <= ?)",
+                    (at, token_hash, if_older_than),
+                )
+            return bool(cursor.rowcount)
 
     async def revoke_token(self, token_hash: str, *, at: str) -> None:
         async with self.transaction(write=True) as tx:

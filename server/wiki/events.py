@@ -302,6 +302,29 @@ class VaultEvents:
         elif visible and mask & 0x00000600:
             changed.lifecycle.append(FileEvent("delete", path, directory=bool(mask & 0x40000000) or bool(record.get("self"))))
 
+    def has_pending_work(self) -> bool:
+        """Non-blocking check whether the observer has kernel, queued, move or error work."""
+        with self._lock:
+            if (
+                self._closed
+                or self._fd < 0
+                or self.error is not None
+                or self._uncertain_reason is not None
+                or self.needs_reconciliation
+                or self._moves
+                or self._changes.paths
+                or self._changes.lifecycle
+                or self._changes.receipts
+                or self.queued.paths
+                or self.queued.lifecycle
+                or self.queued.receipts
+            ):
+                return True
+            try:
+                return bool(select.select([self._fd], [], [], 0)[0])
+            except (OSError, ValueError):
+                return True
+
     def drain(self) -> FileChanges:
         with self._lock:
             if self._fd < 0:

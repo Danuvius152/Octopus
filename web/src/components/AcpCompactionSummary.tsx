@@ -33,7 +33,8 @@ function SavedCompactionObservation({ sessionId, row, onRead }: {
     return body;
   }, [seq, id, mode, nativeSession, root, generation]);
   const expected = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${seq}`;
-  const detail = useSavedRead(sessionId, row.detail_ref === expected ? `${expected}?view=browser` : undefined, parse);
+  const hasDetailRef = row.detail_ref === expected;
+  const detail = useSavedRead(sessionId, hasDetailRef ? `${expected}?view=browser` : undefined, parse, { enabled: hasDetailRef });
   const patch = isAcpCompactionPatch(detail.body?.content) ? detail.body.content : undefined;
   useEffect(() => {
     if (patch) {

@@ -51,9 +51,7 @@ async def initialize_main_storage(tx: Transaction) -> None:
         return
     if version != 0 or await tx.fetch_one(_NONEMPTY) is not None:
         raise UnsupportedMainStorage()
-    for statement in statements(_SCHEMA):
-        await tx.execute(statement)
-    await tx.execute(f"PRAGMA user_version={CURRENT_VERSION}")
+    await tx.execute_statements((*_SCHEMA_STATEMENTS, f"PRAGMA user_version={CURRENT_VERSION}"))
 
 
 _SCHEMA = """
@@ -536,3 +534,5 @@ CREATE UNIQUE INDEX messages_unique_sequence ON messages(session_id, seq);
 CREATE INDEX wiki_job_notifications_target
   ON wiki_job_notifications(user_id,target,vault_id,job_id,state_version DESC);
 """ + MESSAGE_RELATION_SCHEMA
+
+_SCHEMA_STATEMENTS = tuple(statements(_SCHEMA))

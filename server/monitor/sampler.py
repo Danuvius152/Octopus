@@ -27,6 +27,7 @@ from . import Sample, sample
 logger = logging.getLogger(__name__)
 
 SAMPLE_INTERVAL_SECONDS = 60.0
+SAMPLE_TIMEOUT_SECONDS = 30.0
 _PROC = Path("/proc")
 
 
@@ -166,16 +167,33 @@ def collect_db(db_path: str) -> list[Sample]:
     return out
 
 
+def _collect_all(db_path: str) -> list[Sample]:
+    return [*collect(), *collect_db(db_path)]
+
+
 async def run(db_path: str, held_process_count=None) -> None:
-    """Sample forever. Cancelled by the caller on shutdown."""
-    while True:
-        try:
-            await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
-            for s in (*collect(), *collect_db(db_path)):
-                sample(s)
-            if held_process_count is not None:
-                sample(Sample("held_process_count", float(held_process_count())))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("metrics sampler iteration failed", exc_info=True)
+    """Sample forever in a bounded, non-overlapping worker thread. Cancelled on shutdown."""
+    in_flight: asyncio.Task[list[Sample]] | None = None
+    try:
+        while True:
+            try:
+                await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
+                if in_flight is None or in_flight.done():
+                    in_flight = asyncio.create_task(asyncio.to_thread(_collect_all, db_path))
+                samples = await asyncio.wait_for(asyncio.shield(in_flight), timeout=SAMPLE_TIMEOUT_SECONDS)
+                in_flight = None
+                for s in samples:
+                    sample(s)
+                if held_process_count is not None:
+                    sample(Sample("held_process_count", float(held_process_count())))
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                logger.warning("metrics sampler iteration timed out after %.1fs", SAMPLE_TIMEOUT_SECONDS)
+            except Exception:
+                in_flight = None
+                logger.warning("metrics sampler iteration failed", exc_info=True)
+    finally:
+        if in_flight is not None and not in_flight.done():
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(in_flight), timeout=min(SAMPLE_TIMEOUT_SECONDS, 5.0))

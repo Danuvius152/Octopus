@@ -78,6 +78,15 @@ logger = logging.getLogger(__name__)
 # they can redirect to a file inside working_dir and `/showme` it.
 MAX_STREAM_BYTES = 200 * 1024
 
+# Total stdout+stderr excerpt budget injected into the model's auto-turn
+# `[bg-task-result]` message. The UI continues to display the full 200 KiB
+# retained tail per stream stored on the task record.
+MAX_MODEL_OUTPUT_BYTES = 16 * 1024
+_MODEL_EXCERPT_MARKER = (
+    "[... earlier output omitted from model prompt; "
+    "the UI retains up to 200 KiB per stream, or redirect long commands to a file ...]\n"
+)
+
 # A task always has a positive wall-clock cap, even when it explicitly
 # disables idle checks. SIGTERM at the limit, then SIGKILL after a grace.
 DEFAULT_TIMEOUT_SECONDS = 30 * 60  # 30 min
@@ -1167,6 +1176,47 @@ class BgTaskError(Exception):
     can read and adjust."""
 
 
+def _tail_excerpt(text: str, budget_bytes: int) -> tuple[str, bool]:
+    """Return a UTF-8 tail excerpt bounded to `budget_bytes` (including marker)."""
+    raw = text.encode("utf-8")
+    if len(raw) <= budget_bytes:
+        return text, False
+    marker_bytes = _MODEL_EXCERPT_MARKER.encode("utf-8")
+    keep = max(0, budget_bytes - len(marker_bytes))
+    if keep == 0:
+        return _MODEL_EXCERPT_MARKER.rstrip("\n"), True
+    tail = raw[-keep:]
+    # Drop leading UTF-8 continuation bytes so decoding stays clean.
+    start = 0
+    while start < len(tail) and (tail[start] & 0xC0) == 0x80:
+        start += 1
+    return _MODEL_EXCERPT_MARKER + tail[start:].decode("utf-8", errors="replace"), True
+
+
+def _bounded_model_streams(stdout: str, stderr: str, budget: int = MAX_MODEL_OUTPUT_BYTES) -> tuple[str, str, bool]:
+    """Bound combined stdout+stderr bytes for model prompt injection, favoring tails and stderr."""
+    out_text = stdout.rstrip() if stdout else ""
+    err_text = stderr.rstrip() if stderr else ""
+    out_len = len(out_text.encode("utf-8"))
+    err_len = len(err_text.encode("utf-8"))
+    if out_len + err_len <= budget:
+        return out_text, err_text, False
+    if out_text and err_text:
+        err_budget = min(err_len, budget // 2)
+        out_budget = budget - err_budget
+        if out_len < out_budget:
+            err_budget = budget - out_len
+            out_budget = out_len
+        out_excerpt, out_cut = _tail_excerpt(out_text, out_budget)
+        err_excerpt, err_cut = _tail_excerpt(err_text, err_budget)
+        return out_excerpt, err_excerpt, out_cut or err_cut
+    if out_text:
+        out_excerpt, out_cut = _tail_excerpt(out_text, budget)
+        return out_excerpt, "", out_cut
+    err_excerpt, err_cut = _tail_excerpt(err_text, budget)
+    return "", err_excerpt, err_cut
+
+
 def render_delivery_prompt(rec: BgTaskRecord) -> str:
     """Synthesize the user-message text we inject into the session when
     a bg task completes. Format is chosen to be unambiguous to the
@@ -1189,22 +1239,28 @@ def render_delivery_prompt(rec: BgTaskRecord) -> str:
     lines.append("")
     lines.append("Command:")
     lines.append(f"  {shlex.quote(rec.command) if ' ' in rec.command else rec.command}")
+    stdout_text, stderr_text, prompt_excerpted = _bounded_model_streams(rec.stdout, rec.stderr)
     if rec.truncated:
         lines.append("")
         lines.append("Note: output was truncated (head bytes dropped, tail preserved).")
-    if rec.stdout:
+    elif prompt_excerpted:
+        lines.append("")
+        lines.append(
+            "Note: model prompt shows a compact tail excerpt; the UI retains up to 200 KiB per stream."
+        )
+    if stdout_text:
         lines.append("")
         lines.append("stdout:")
         lines.append("```")
-        lines.append(rec.stdout.rstrip())
+        lines.append(stdout_text)
         lines.append("```")
-    if rec.stderr:
+    if stderr_text:
         lines.append("")
         lines.append("stderr:")
         lines.append("```")
-        lines.append(rec.stderr.rstrip())
+        lines.append(stderr_text)
         lines.append("```")
-    if not rec.stdout and not rec.stderr:
+    if not stdout_text and not stderr_text:
         lines.append("")
         lines.append("(no output)")
     lines.append("")

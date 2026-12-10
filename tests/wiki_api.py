@@ -13,7 +13,7 @@ session_manager = SessionManager()
 
 
 @pytest.fixture
-async def client(tmp_path, monkeypatch):
+async def client(tmp_path, monkeypatch, stable_test_master_key=None, initialize_without_message_prewarm=None):
     import sys
 
     from server.deps import get_session_manager
@@ -24,7 +24,10 @@ async def client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "agents_dir", str(tmp_path / "agents"))
     monkeypatch.setattr(settings, "users_root", str(tmp_path / "users"))
     db = Database(":memory:")
-    await db.initialize()
+    if initialize_without_message_prewarm is not None:
+        await initialize_without_message_prewarm(db)
+    else:
+        await db.initialize()
     _, bearer = await create_account(db, extra_roots=[tmp_path])
     session_manager.sessions.clear()
     session_manager._admission_closed = False

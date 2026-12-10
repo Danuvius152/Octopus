@@ -81,9 +81,9 @@ def apps_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def db(tmp_path, stable_test_master_key):
+async def db(tmp_path, stable_test_master_key, initialize_without_message_prewarm):
     d = Database(":memory:")
-    await d.initialize()
+    await initialize_without_message_prewarm(d)
     await create_account(d, extra_roots=[tmp_path])
     yield d
     await d.close()
