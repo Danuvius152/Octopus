@@ -129,25 +129,30 @@ it.each(["request", "attempt", "thread", "turn", "account", "session"])("does no
   expect(view.container.querySelector(".subagent-summary-row")).toHaveAttribute("aria-expanded", "false");
 });
 
-it("preserves the same mounted work while its detail resources retire independently through a history prepend", async () => {
+it("keeps the verified work detail while the full card record reader retires through a history prepend", async () => {
   useSessionStore.setState({ token: "detail-reader" });
   const preview: Message = { ...saved, body_state: "preview", detail_ref: "/api/sessions/s/messages/11" };
   applyTranscript("s", { messages: [child, preview], next_message_seq: 12, oldest_loaded_seq: 10, has_more_messages: true });
   const original = useSessionStore.getState().messageWindows.s;
   const bodies = new Map<number, (response: Response) => void>();
   const fullReads: number[] = [];
+  const detailReads: number[] = [];
   vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     const seq = Number(url.pathname.split("/").at(-1));
-    if (url.pathname.includes("/native-details/")) return Promise.resolve(Response.json({ anchor_seq: seq,
-      child: liveRun, availability: "available", messages: [{ role: "assistant", type: "text", seq: 10,
-        content: `Native detail ${seq}` }], next_after_seq: null, has_more: false }));
+    if (url.pathname.includes("/native-details/")) {
+      detailReads.push(seq);
+      return Promise.resolve(Response.json({ anchor_seq: seq,
+        child: liveRun, availability: "available", messages: [{ role: "assistant", type: "text", seq: 10,
+          content: `Native detail ${seq}` }], next_after_seq: null, has_more: false }));
+    }
     fullReads.push(seq);
     return new Promise<Response>((resolve) => { bodies.set(seq, resolve); });
   }));
   const view = render(<MessageBubble sessionId="s" message={projectedWork("s")} />);
   fireEvent.click(view.container.querySelector<HTMLButtonElement>(".subagent-summary-row")!);
-  expect(await view.findByText("Native detail 11")).toBeVisible();
+  const loadedDetail = await view.findByText("Native detail 11");
+  expect(loadedDetail).toBeVisible();
   const shell = view.container.querySelector(".subagent-card");
   fireEvent.click(view.getByRole("button", { name: "View full message" }));
   expect(view.getByText("Loading full message…")).toBeVisible();
@@ -161,8 +166,8 @@ it("preserves the same mounted work while its detail resources retire independen
   expect(view.container.querySelector(".subagent-card")).toBe(shell);
   expect(view.container.querySelector(".subagent-summary-row")).toHaveAttribute("aria-expanded", "true");
   expect(view.queryByText("Loading full message…")).not.toBeInTheDocument();
-  expect(view.queryByText("Native detail 11")).not.toBeInTheDocument();
-  expect(await view.findByText("Native detail 5")).toBeVisible();
+  expect(view.getByText("Native detail 11")).toBe(loadedDetail);
+  expect(detailReads).toEqual([11]);
   const expand = view.getByRole("button", { name: "View full message" });
   expect(expand).toBeEnabled();
   expect(fullReads).toEqual([11]);

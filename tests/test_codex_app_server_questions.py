@@ -728,9 +728,9 @@ async def test_output_overflow_retires_before_presentation_and_never_reports_suc
     read_history = database.session_input_history
     monkeypatch.setattr(run_module, "_EVENT_BUFFER_COUNT", 4)
 
-    async def hold_start_history(*args):
+    async def hold_start_history(*args, **kwargs):
         nonlocal reads
-        result = await read_history(*args)
+        result = await read_history(*args, **kwargs)
         reads += 1
         if reads == 2:
             history_waiting.set()

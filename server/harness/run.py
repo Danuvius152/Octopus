@@ -33,26 +33,37 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from ..aio import await_owned_task as _await_owned_task
 from ..aio import complete_cleanup
 from ..config import settings
-from ..diagnostics import DiagnosticStream, diagnostic_text, exception_diagnostic
+from ..diagnostics import (
+    DiagnosticStream,
+    clean_diagnostic,
+    diagnostic_text,
+    exception_diagnostic,
+    safe_diagnostic,
+)
 from ..mcp_identity import McpInputGate
 from ..models import RuntimeMetadata, ToolReceipt
 from ..process_groups import (
     BACKEND_RETIRE_TIMEOUT,
+    child_environment,
     drain_process_pipes,
     group_exists,
     wait_group_exit,
 )
-from ..runtime_records import AcpResumeExit
+from ..runtime_records import AcpAnswerSource, AcpInputGroup, AcpResumeExit
 from ..session_operations import CompactResult
-from ..submission_models import NativeInputEvidence
+from ..submission_models import AcpHistoryInstallation, NativeInputEvidence
 from . import assembly
+from .antigravity_execution import AcpConfigObservation, observe_release_configuration
+from .antigravity_login_view import AntigravityLoginView, AntigravityLoginWrapperExited
 from .driver import ActiveTurnRef, InputDispatch, InputTarget, SteerNotAccepted
 from .driver_host import (
     BusinessInputScope,
+    DirectAcpLaunch,
     HostConnection,
     NativeInputRecorder,
     NativeReply,
@@ -71,10 +82,12 @@ from .events import (
     WORK_OBSERVATION_LIMIT,
     WORK_STATE_EVENT_BYTES,
     AcpFormQuestionRef,
+    AcpPromptResult,
     HarnessCredential,
     HarnessDeadlineExceeded,
     HarnessEvent,
     HarnessPreparationError,
+    NativeFramePosition,
     NativeQuestionRef,
     ObservationQueueBudget,
     QuestionCleanupTarget,
@@ -90,7 +103,14 @@ from .model_settings import (
     SettingSource,
 )
 from .private_settings import PrivateLaunchSettings
-from .profile import ActivityObserver, ParseOutput, RuntimeProfile, TurnContext
+from .profile import (
+    ActivityObserver,
+    ExecutionBinding,
+    ParseOutput,
+    PreparedExecutable,
+    RuntimeProfile,
+    TurnContext,
+)
 
 if TYPE_CHECKING:
     from .managed_process import ManagedProcesses
@@ -108,6 +128,7 @@ _STDOUT_LINE_LIMIT_BYTES = 4 * 1024 * 1024
 _NATIVE_REQUEST_COUNT = 1024
 _RETAINED_TOOL_IDENTITY_LIMIT = 256
 _PREVIEW_EVENTS = frozenset({"text_delta", "thinking_delta"})
+_ROOT_TEXT_EVENTS = _PREVIEW_EVENTS | {"text", "thinking"}
 _WORK_DETAIL_BUFFER_COUNT = _EVENT_BUFFER_COUNT // 4
 _WORK_DETAIL_BUFFER_BYTES = _EVENT_BUFFER_BYTES
 _WORK_STATE_BUFFER_COUNT = 4 * WORK_OBSERVATION_LIMIT
@@ -200,7 +221,7 @@ def prepare_spawn(
     cwd = kwargs.get("cwd")
     if create_cwd and cwd:
         os.makedirs(cwd, exist_ok=True)
-    env = kwargs.get("env") or os.environ.copy()
+    env = child_environment(kwargs.get("env") or os.environ)
     cli_dir = os.path.dirname(argv[0]) if argv and os.path.isabs(argv[0]) else None
     env["PATH"] = augmented_path(env.get("PATH"), cli_dir)
     validate_launch(argv, env)
@@ -342,6 +363,7 @@ class RetirementObservation:
     def __init__(self) -> None:
         self._started = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._process_exit_code: int | None = None
 
     @property
     def state(self) -> Literal["pending", "proven", "failed"]:
@@ -374,7 +396,7 @@ class HarnessRun:
 
     def __init__(
         self, profile: RuntimeProfile, config: RunConfig | None = None, *,
-        capture_model_defaults: Callable[[os.stat_result, Hashable, float], NativeDefaultsPublisher] | None = None,
+        capture_model_defaults: Callable[[os.stat_result, Hashable, Hashable | None, float], NativeDefaultsPublisher] | None = None,
         short_processes: ManagedProcesses | None = None,
     ) -> None:
         self._profile = profile
@@ -383,7 +405,10 @@ class HarnessRun:
         self._tool_context: tuple[str, str] | None = None
         self._config = config or RunConfig()
         self._capture_model_defaults = capture_model_defaults
-        self._launched_model_revision: Hashable | None = None
+        self._execution_binding: ExecutionBinding | None = None
+        self._direct_acp_launch: DirectAcpLaunch | None = None
+        self._acp_config_observation: AcpConfigObservation | None = None
+        self._private_launch_guard: Callable[[Callable[[], None]], Awaitable[None]] | None = None
         self._publish_model_defaults: NativeDefaultsPublisher | None = None
         self._configuration_write: Callable[[], AbstractAsyncContextManager[None]] = nullcontext
         self.run_lease_id = uuid_module.uuid4().hex
@@ -397,6 +422,7 @@ class HarnessRun:
         # business input was submitted by this attempt; True is uncertainty,
         # not a provider acknowledgment. Reset only before a reused turn.
         self.input_may_have_run = False
+        self._business_write_guard: Callable[[Callable[[], None]], Awaitable[None]] | None = None
         self._spawn_task: asyncio.Task[asyncio.subprocess.Process | None] | None = None
         self._preparation_task: asyncio.Task[Any] | None = None
         self._private_preparation_retired: asyncio.Future[None] | None = None
@@ -425,6 +451,7 @@ class HarnessRun:
         self._native_request_id_bytes = 0
         self._native_reply_facts: list[NativeReplyEvidence] = []
         self._input_recorder: NativeInputRecorder | None = None
+        self._handoff_group_recorder: Callable[[str, dict[str, AcpHistoryInstallation]], Awaitable[None]] | None = None
         self._input_history_recorder: Callable[[str | None, bool], Awaitable[None]] | None = None
         self._input_history_lock = asyncio.Lock()
         self._input_history_scan: tuple[asyncio.Task[str | None], threading.Event] | None = None
@@ -455,15 +482,24 @@ class HarnessRun:
         self._output_released = False
         self._retirement_output: bool | None = None
         self._stream_failure: HarnessEvent | None = None
+        self._root_output_cutoff = False
+        self._stdout_frame_bytes = 0
+        self._max_native_event_bytes = 0
+        self._peak_output_count = 0
+        self._peak_output_bytes = 0
+        self._terminal_before_collection_error = False
+        self._terminal_before_output_overflow = False
         # A bound provider terminal must survive presentation overflow too.
         # It is delivered once, after the accepted finite output prefix.
         self._provider_terminal: HarnessEvent | None = None
+        self._provider_terminal_needs_input_proof = False
         self.collection_preceded_terminal = False
         self._failure_delivered = False
         self.native_end_reason = "process_ended"
         self._activity_generation = 0
         self._activity_callback: Callable[[float | None], None] | None = None
         self._admission_close_callback: Callable[[AttemptSeal], None] | None = None
+        self._steering_wake: Callable[[], None] | None = None
         self._observation_clock: Callable[[float], dict[str, Any]] | None = None
         # Events that arrive with no turn in flight (native-subagents.md §7):
         # an asynchronous sub-agent finishing, the follow-up turn the CLI
@@ -485,17 +521,31 @@ class HarnessRun:
         if publish is None:
             return None
         self._publish_model_defaults = None
-        return publish(working_dir, self._require_working_directory(working_dir), defaults)
+        self.verify_execution_binding(working_dir)
+        return publish(working_dir, self.require_working_directory(working_dir), defaults)
 
-    def verify_model_revision(self, working_dir: str) -> None:
-        identify = self._profile.model_discovery_identity
-        if identify is not None and (
-            self._launched_model_revision is None or identify(working_dir) != self._launched_model_revision
-        ):
-            raise HarnessPreparationError(
-                "Antigravity host login, executable or project settings changed before sending the prompt. Retry with the current settings.",
-                error_code="configuration_changed",
+    def verify_execution_binding(self, working_dir: str) -> Hashable | None:
+        if self._profile.capture_execution_binding is None:
+            return None
+        binding = self._execution_binding
+        if binding is None:
+            raise HarnessPreparationError.pre_send(
+                f"The original {self._profile.display_name} execution could not be verified.", "configuration_changed",
             )
+        binary = self._profile.turn_binary() if self._profile.turn_binary else self._profile.binary
+        binding.verify(working_dir, _which_with_fallback(binary) or binary)
+        return binding.identity
+
+    @property
+    def prepared_executable(self) -> PreparedExecutable | None:
+        return self._execution_binding.executable if self._execution_binding is not None else None
+
+    @property
+    def direct_acp_launch(self) -> DirectAcpLaunch | None:
+        return self._direct_acp_launch
+
+    def bind_private_launch(self, guard: Callable[[Callable[[], None]], Awaitable[None]]) -> None:
+        self._private_launch_guard = guard
 
     def bind_configuration_write(self, boundary: Callable[[], AbstractAsyncContextManager[None]]) -> None:
         self._configuration_write = boundary
@@ -503,6 +553,11 @@ class HarnessRun:
     def bind_working_directory(self, fd: int, authorize: Callable[[], Awaitable[str]]) -> None:
         """Borrow the request's open directory until this run retires."""
         self._working_directory = (fd, authorize)
+
+    def _working_directory_changed(self, message: str) -> HarnessPreparationError:
+        if self._execution_binding is not None:
+            return HarnessPreparationError.pre_send(message, "working_directory_changed")
+        return HarnessPreparationError(message, error_code="working_directory_changed")
 
     async def _physical_working_directory(self) -> str:
         if self._working_directory is not None:
@@ -513,19 +568,21 @@ class HarnessRun:
                 raise OSError("The runtime has not started")
             return os.readlink(f"/proc/{process_id}/cwd")
         except OSError as error:
+            if self._execution_binding is not None:
+                raise self._working_directory_changed("The runtime working directory is unavailable.") from error
             raise HarnessPreparationError("The runtime working directory is unavailable") from error
 
-    def _require_working_directory(self, path: str) -> os.stat_result:
+    def require_working_directory(self, path: str) -> os.stat_result:
         try:
-            process_id = self.process_group_id
+            launch = self._direct_acp_launch
+            process_id = self.process_group_id if launch is None else launch.pid
             if process_id is None:
                 raise OSError("The runtime has not started")
             expected = os.stat(path) if self._working_directory is None else os.fstat(self._working_directory[0])
             require_process_working_directory(process_id, path, expected)
             return expected
         except OSError as error:
-            raise HarnessPreparationError("The runtime working directory changed or is unavailable",
-                                          error_code="working_directory_changed") from error
+            raise self._working_directory_changed("The runtime working directory changed or is unavailable") from error
 
     async def discover_native_defaults(self, working_dir: str) -> NativeModelEvidence | None:
         discover = self._config.discover_native_defaults
@@ -537,11 +594,14 @@ class HarnessRun:
             async with budget:
                 self._check_input_admission()
                 if await self._physical_working_directory() != working_dir:
-                    raise HarnessPreparationError("The Antigravity working directory moved before model discovery")
-                directory = self._require_working_directory(working_dir)
+                    raise self._working_directory_changed(
+                        f"The {self._profile.display_name} working directory moved before model discovery",
+                    )
+                directory = self.require_working_directory(working_dir)
                 timeout = min(15.0, deadline - time.monotonic()) if deadline is not None else 15.0
                 admission = ModelAdmission(
                     self, self._check_input_admission, self._config.authorize_spawn, self._track_model_probe,
+                    execution_binding=self._execution_binding,
                 )
                 return await discover(working_dir, directory, admission, timeout)
         except TimeoutError as error:
@@ -563,7 +623,18 @@ class HarnessRun:
 
     def format_exception(self, error: BaseException) -> str:
         """Format full local details using this run's captured credentials."""
+        if self._driver.private_protocol_diagnostics:
+            return "Private native history observation failed"
         return exception_diagnostic(error, secrets=self._diagnostic_secrets)
+
+    def format_diagnostic(self, parts: Iterable[str]) -> str | None:
+        """Check both original fields and the composed message before truncating."""
+        # JSON can carry unpaired surrogates that the browser cannot receive.
+        cleaned = (clean_diagnostic(part, secrets=self._diagnostic_secrets)
+                   for part in parts if part and not re.search(r"[\ud800-\udfff]", part))
+        # Removing controls or inserting separators may reconstruct a credential.
+        text = "\n".join(part for part in cleaned if part)
+        return safe_diagnostic(diagnostic_text(text, secrets=self._diagnostic_secrets))
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -580,6 +651,7 @@ class HarnessRun:
         context = assembly.assemble_turn(
             self._profile, self._config, prompt, working_dir, resume_id, credential,
             run_lease_id=self.run_lease_id, work_id=self.work_id,
+            transport_only=self._mcp_input_gate is not None,
         )
         context.turn_deadline = self._turn_deadline
         return context
@@ -622,25 +694,22 @@ class HarnessRun:
         if not work_is_open(self.work_id):
             raise RuntimeError("Delegated work is closed")
 
-        identify_models = self._profile.model_discovery_identity
-
-        async def prepare() -> tuple[TurnContext, list[str], dict[str, Any], Hashable | None]:
+        async def prepare() -> tuple[TurnContext, list[str], dict[str, Any]]:
             await self._driver.begin_input(self, resume_id, operation=operation)
             context = self._make_context(prompt, working_dir, resume_id, credential)
             context.operation = operation
             if self._mcp_resume_notice is not None:
                 context.system_prompt = "\n\n".join((context.system_prompt, self._mcp_resume_notice))
             argv, kwargs = self._driver.build_argv(context)
-            self._private_settings = kwargs.pop("private_settings", None)
             argv, kwargs = prepare_spawn(argv, kwargs, create_cwd=not self._profile.binds_working_directory)
-            revision = None
-            if identify_models is not None:
-                revision_dir = f"/proc/self/fd/{self._working_directory[0]}" if self._working_directory else context.working_dir
-                revision = identify_models(revision_dir, executable=argv[0])
+            if capture := self._profile.capture_execution_binding:
+                directory = f"/proc/self/fd/{self._working_directory[0]}" if self._working_directory else context.working_dir
+                self._execution_binding = capture(directory, argv[0])
             try:
                 await self._driver.prepare(self, context, argv, kwargs)
             except Exception as exc:
                 raise HarnessPreparationError(str(exc), error_code=getattr(exc, "error_code", None)) from exc
+            self._private_settings = kwargs.pop("private_settings", None)
             if self._private_settings is not None:
                 self._check_turn_deadline()
                 await self._private_settings.prepare(
@@ -648,12 +717,12 @@ class HarnessRun:
                     track_retirement=self._track_private_preparation,
                     processes=self._short_processes,
                 )
-            return context, argv, kwargs, revision
+            return context, argv, kwargs
 
         preparation = asyncio.create_task(prepare(), name="harness-preparation")
         self._preparation_task = preparation
         try:
-            ctx, argv, kwargs, prepared_model_revision = await preparation
+            ctx, argv, kwargs = await preparation
         except BaseException:
             self._begin_retirement()
             raise
@@ -664,6 +733,11 @@ class HarnessRun:
             raise asyncio.CancelledError
         self._diagnostic_secrets += self._driver.diagnostic_secrets(ctx)
         spawn_identity = self._context_signature(ctx)
+        # Freeze the actual HTTP selection before spawn, including any private ask relay.
+        input_routes = frozenset(
+            (urlsplit(entry.url).path, entry.installation_id)
+            for entry in ctx.mcp_servers if entry.is_http
+        ) if self._mcp_input_gate is not None else frozenset()
         if self._profile.activity_observer is not None:
             generation = self._activity_generation
             self._activity_observer = self._profile.activity_observer(
@@ -684,20 +758,18 @@ class HarnessRun:
 
         request_id, attempt_id = self._tool_context or (None, None)
         physical_dir = ctx.working_dir
+        login_view = self._private_settings if isinstance(self._private_settings, AntigravityLoginView) else None
 
-        def verify_launch_revision() -> Hashable | None:
-            if identify_models is None:
-                return None
-            revision = identify_models(physical_dir, executable=argv[0])
-            if revision != prepared_model_revision or revision != identify_models(physical_dir):
-                raise HarnessPreparationError(
-                    "Antigravity settings changed before process startup. Retry with the current settings.",
-                    error_code="configuration_changed",
+        def bind_model_observation(directory: str, binding: Hashable | None) -> None:
+            identify = self._profile.model_discovery_identity
+            if identify is not None and resume_id is None and self._capture_model_defaults is not None:
+                expected = os.fstat(self._working_directory[0]) if self._working_directory else os.stat(directory)
+                self._publish_model_defaults = self._capture_model_defaults(
+                    expected, identify(directory, executable=argv[0]), binding, time.monotonic(),
                 )
-            return revision
 
         async def spawn_process() -> asyncio.subprocess.Process | None:
-            nonlocal physical_dir
+            nonlocal login_view, physical_dir
             if self._config.authorize_spawn is not None:
                 try:
                     await self._config.authorize_spawn()
@@ -712,10 +784,30 @@ class HarnessRun:
             from ..mcp_identity import register_run
             if self._config.session_id:
                 register_run(self.run_lease_id, self._config.session_id, self._config.user_id, self.work_id,
-                             input_gate=self._mcp_input_gate)
-            launch_argv = (
-                self._private_settings.materialize(argv, working_dir=physical_dir) if self._private_settings else argv
-            )
+                             input_gate=self._mcp_input_gate, input_routes=input_routes)
+            binding = self._execution_binding
+            if login_view is not None:
+                observation = observe_release_configuration(
+                    kwargs["env"].get("HOME", ""), physical_dir, self.invalidate_steering, executable=argv[0],
+                    sealed_login=True,
+                ) if self.mcp_input_available else None
+                if observation is not None and observation.config_sha256 in login_view.approved_configurations:
+                    self._acp_config_observation = observation
+                else:
+                    if observation is not None:
+                        observation.close()
+                    login_view.close()
+                    login_view = self._private_settings = None
+            if login_view is not None:
+                if binding is None or binding.host_login_digest is None or kwargs["env"].get("HOME") != str(login_view.home):
+                    raise HarnessPreparationError.pre_send(
+                        "The Antigravity launch has no authorized login source.", "agy_login_view_unavailable",
+                    )
+                login_view.invalidate = self.invalidate_steering
+                login_view.source_digest = binding.host_login_digest
+            launch_argv = self._private_settings.materialize(
+                argv, working_dir=physical_dir, executable=binding.executable if binding is not None else None,
+            ) if self._private_settings else argv
             logger.info("Harness spawn provider=%s run=%s request=%s attempt=%s argv=%s cwd=%s",
                         self._profile.backend, self.run_lease_id, request_id, attempt_id,
                         diagnostic_text(str(launch_argv), secrets=self._diagnostic_secrets),
@@ -724,73 +816,113 @@ class HarnessRun:
             try:
                 validate_launch(launch_argv, kwargs.get("env"))
                 self._check_turn_deadline()
-                if identify_models is not None:
-                    revision = verify_launch_revision()
-                    self._launched_model_revision = revision
-                    if resume_id is None and self._capture_model_defaults is not None:
-                        expected = os.fstat(self._working_directory[0]) if self._working_directory else os.stat(physical_dir)
-                        self._publish_model_defaults = self._capture_model_defaults(expected, revision, time.monotonic())
+                identity = self.verify_execution_binding(physical_dir)
+                if self._private_settings is None:
+                    bind_model_observation(physical_dir, identity)
                 if self._driver.input_in_argv:
                     self.input_may_have_run = True
-                return await asyncio.create_subprocess_exec(
+                observe_launch = self._private_settings is None and self._driver.observes_acp_release_configuration
+                if observe_launch:
+                    self._acp_config_observation = observe_release_configuration(
+                        kwargs["env"].get("HOME", ""), physical_dir, self.invalidate_steering, executable=argv[0],
+                    )
+                spawn_kwargs = kwargs
+                if login_view is not None:
+                    spawn_kwargs = {**kwargs, "pass_fds": (*kwargs.get("pass_fds", ()), *login_view.spawn_fds)}
+                process = await asyncio.create_subprocess_exec(
                     *launch_argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     limit=self._driver.stdout_line_limit_bytes or _STDOUT_LINE_LIMIT_BYTES,
-                    **kwargs,
+                    **spawn_kwargs,
                 )
+                if login_view is not None:
+                    login_view.finish_spawn()
+                if observe_launch:
+                    environment = kwargs["env"]
+                    self._direct_acp_launch = DirectAcpLaunch(
+                        process.pid, tuple(launch_argv[1:]), environment.get("HOME", ""),
+                        environment.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
+                        self._acp_config_observation,
+                    )
+                return process
             except BaseException:
+                if self._acp_config_observation is not None:
+                    self._acp_config_observation.close()
                 if self._private_settings is not None:
                     self._private_settings.close()
                 raise
 
-        spawn = asyncio.create_task(spawn_process())
-        self._spawn_task = spawn
-        try:
-            process = await _await_owned_task(spawn)
-            self._spawned_at = time.monotonic()
-        except HarnessDeadlineExceeded:
+        async def launch_process() -> asyncio.subprocess.Process:
+            spawn = asyncio.create_task(spawn_process())
+            self._spawn_task = spawn
+            try:
+                process = await _await_owned_task(spawn)
+                self._spawned_at = time.monotonic()
+            except HarnessDeadlineExceeded:
+                self._spawn_task = None
+                self._begin_retirement()
+                raise
+            except asyncio.CancelledError:
+                # Retirement adopts a handle if the OS spawn was submitted.
+                self._begin_retirement()
+                raise
+            except Exception as error:
+                logger.error("Harness spawn failed provider=%s run=%s request=%s attempt=%s error_type=%s errno=%s elapsed_ms=%s\n%s",
+                             self._profile.backend, self.run_lease_id, request_id, attempt_id,
+                             type(error).__name__, error.errno if isinstance(error, OSError) else None,
+                             int((time.monotonic() - started_at) * 1000),
+                             exception_diagnostic(error, secrets=self._diagnostic_secrets))
+                self._spawn_task = None
+                self._begin_retirement()
+                raise
+            if process is None:
+                self._spawn_task = None
+            if process is None or self._lease_closed or not work_is_open(self.work_id):
+                self._begin_retirement()
+                raise asyncio.CancelledError
+            self._process = process
             self._spawn_task = None
-            self._begin_retirement()
-            raise
-        except asyncio.CancelledError:
-            # A transport can have spawned the process before returning its
-            # handle. Keep that reservation alive until the captured group is
-            # reaped; cancellation must not lose the process reference.
-            self._begin_retirement()
-            raise
-        except Exception as error:
-            logger.error("Harness spawn failed provider=%s run=%s request=%s attempt=%s error_type=%s errno=%s elapsed_ms=%s\n%s",
-                         self._profile.backend, self.run_lease_id, request_id, attempt_id,
-                         type(error).__name__, error.errno if isinstance(error, OSError) else None,
-                         int((time.monotonic() - self._started_at) * 1000),
-                         exception_diagnostic(error, secrets=self._diagnostic_secrets))
-            self._spawn_task = None  # The original spawn has definitively failed.
-            self._begin_retirement()
-            raise
-        if process is None:
-            self._spawn_task = None
-            self._begin_retirement()
-            raise asyncio.CancelledError
-        if self._lease_closed or not work_is_open(self.work_id):
-            # Only the original retirement adopts this unconsumed handle.
-            # A concurrent stop may already be waiting on the same spawn.
-            self._begin_retirement()
-            raise asyncio.CancelledError
-        self._process = process
-        self._spawn_task = None
+            return process
+
+        started_at = self._started_at
+        process = await launch_process()
         if self._private_settings is not None:
-            def admit_private_launch() -> None:
-                verify_launch_revision()
-                self._check_input_admission()
+            async def admit_private_launch(permit: Callable[[], None]) -> None:
+                directory = await self._physical_working_directory()
+
+                def write_permit() -> None:
+                    binding = self.verify_execution_binding(directory)
+                    self.require_working_directory(directory)
+                    self._check_input_admission()
+                    bind_model_observation(directory, binding)
+                    permit()
+
+                if self._private_launch_guard is not None:
+                    await self._private_launch_guard(write_permit)
+                else:
+                    write_permit()
 
             confirmation = self._private_settings.confirm_launch(process, admit_private_launch)
             if confirmation is not None:
-                confirming = asyncio.create_task(confirmation, name="harness-private-launch")
+                async def confirm_or_join_failed_wrapper() -> bool:
+                    try:
+                        await confirmation
+                    except AntigravityLoginWrapperExited:
+                        if login_view is None or self.input_may_have_run:
+                            raise
+                        # Keep the wrapper owned until both the group and pipes have retired.
+                        async with asyncio.timeout(2.0):
+                            await wait_group_exit(process.pid, timeout=2.0)
+                            await drain_process_pipes(process)
+                        return False
+                    return True
+
+                confirming = asyncio.create_task(confirm_or_join_failed_wrapper(), name="harness-private-launch")
                 self._preparation_task = confirming
                 try:
-                    await confirming
+                    mounted = await confirming
                     if self._lease_closed:
                         raise asyncio.CancelledError
                 except BaseException:
@@ -799,6 +931,22 @@ class HarnessRun:
                 finally:
                     if confirming.done():
                         self._preparation_task = None
+                if not mounted:
+                    assert login_view is not None
+                    login_view.close()
+                    if self._acp_config_observation is not None:
+                        self._acp_config_observation.close()
+                        self._acp_config_observation = None
+                    login_view = self._private_settings = None
+                    self._process = None
+                    process = await launch_process()
+        if login_view is not None:
+            assert login_view.pid is not None
+            env = kwargs["env"]
+            self._direct_acp_launch = DirectAcpLaunch(
+                login_view.pid, tuple(argv[1:]), env.get("HOME", ""), env.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
+                self._acp_config_observation, login_view.verify,
+            )
         self._connection = HostConnection(self.run_lease_id)
         self._business_input = BusinessInputScope(self._connection, self._tool_context)
         self._spawn_identity = spawn_identity
@@ -925,45 +1073,65 @@ class HarnessRun:
                     # Recheck authority after storage, before the actual write.
                     await recorder(None, True)
                 await self.authorize_input()
-                async with nullcontext() if native_steer else self._configuration_write():
+                async with self._configuration_write():
                     if working_dir is not None and await self._physical_working_directory() != working_dir:
-                        raise HarnessPreparationError(
-                            "The runtime session directory moved before input was written", error_code="working_directory_changed",
-                        )
+                        raise self._working_directory_changed("The runtime session directory moved before input was written")
                     proc = self._process
-                    if proc is None or proc.stdin is None or proc.stdin.is_closing():
+                    stdin = proc.stdin if proc is not None else None
+                    if stdin is None:
                         raise RuntimeError("CLI stdin is not open")
-                    if verify is not None:
-                        verify()
-                    if working_dir is not None:
-                        self._require_working_directory(working_dir)
-                    self._require_business_scope(scope)
-                    self._check_input_admission()
-                    # Register before the write at the final synchronous admission boundary.
-                    if self._mcp_input_gate is not None and not native_steer:
-                        owner, attempt = self.input_identity
-                        self._mcp_input_gate.input_written(owner, attempt, owner)
-                    if before_write is not None:
-                        before_write()
-                    self.input_may_have_run = True
-                    write_started = True
-                    try:
-                        proc.stdin.write(data)
-                    finally:
-                        if on_write is not None:
-                            on_write()
+
+                    def write() -> None:
+                        nonlocal write_started
+                        if stdin.is_closing():
+                            raise RuntimeError("CLI stdin is not open")
+                        self._require_login_view()
+                        if verify is not None:
+                            verify()
+                        if working_dir is not None:
+                            self.require_working_directory(working_dir)
+                        self._require_business_scope(scope)
+                        try:
+                            self._check_input_admission()
+                        except Exception:
+                            self.invalidate_steering()
+                            raise
+                        if self._mcp_input_gate is not None and not native_steer:
+                            owner, attempt = self.input_identity
+                            self._mcp_input_gate.input_written(owner, attempt, owner)
+                        if before_write is not None:
+                            before_write()
+                        self.input_may_have_run = True
+                        write_started = True
+                        try:
+                            stdin.write(data)
+                        finally:
+                            if on_write is not None:
+                                on_write()
+
+                    guard = self._business_write_guard
+                    if guard is None:
+                        write()
+                    else:
+                        await guard(write)
             except (Exception, asyncio.CancelledError) as error:
                 if native_steer and not write_started:
+                    if isinstance(error, HarnessPreparationError):
+                        self.invalidate_steering()
                     raise SteerNotAccepted(str(error)) from error
                 raise
-            await proc.stdin.drain()
+            await stdin.drain()
         finally:
             self._write_lock.release()
 
     async def authorize_input(self) -> None:
-        if self._config.authorize_spawn is not None:
-            await self._config.authorize_spawn()
-        self._check_input_admission()
+        try:
+            if self._config.authorize_spawn is not None:
+                await self._config.authorize_spawn()
+            self._check_input_admission()
+        except Exception:
+            self.invalidate_steering()
+            raise
 
     def _track_model_probe(self, retired: asyncio.Future[None]) -> None:
         self._check_input_admission()
@@ -992,12 +1160,17 @@ class HarnessRun:
     def restrict_mcp_input(self, notice: str | None = None) -> None:
         if self._mcp_input_gate is not None:
             self._mcp_input_gate.seal()
+            if self._direct_acp_launch is not None:
+                self.invalidate_steering()
             if notice is not None:
                 self._mcp_resume_notice = notice
 
     @property
     def mcp_input_available(self) -> bool:
         return self._mcp_input_gate is not None and not self._mcp_input_gate.sealed
+
+    def recognizes_mcp_input_challenge(self, challenge: object) -> bool:
+        return self._mcp_input_gate is not None and self._mcp_input_gate.recognizes_challenge(challenge)
 
     @property
     def mcp_opening_input_observed(self) -> bool:
@@ -1039,12 +1212,29 @@ class HarnessRun:
     def bind_input_recorder(self, recorder: NativeInputRecorder) -> None:
         self._input_recorder = recorder
 
+    def bind_business_write(self, guard: Callable[[Callable[[], None]], Awaitable[None]] | None) -> None:
+        self._business_write_guard = guard
+
     def bind_input_history_recorder(self, recorder: Callable[[str | None, bool], Awaitable[None]] | None) -> None:
         self._input_history_recorder = recorder
 
     @property
     def needs_input_history_proof(self) -> bool:
         return self._input_history_recorder is not None
+
+    def bind_handoff_input_group(
+        self, recorder: Callable[[str, dict[str, AcpHistoryInstallation]], Awaitable[None]],
+    ) -> None:
+        self._handoff_group_recorder = recorder
+
+    @property
+    def verifies_handoff_input_group(self) -> bool:
+        return self._handoff_group_recorder is not None
+
+    async def record_handoff_input_group(self, root: str, members: dict[str, AcpHistoryInstallation]) -> None:
+        recorder = self._handoff_group_recorder
+        if recorder is not None and members:
+            await recorder(root, members)
 
     def require_live_input_history_commit(self) -> None:
         """Check the original run immediately before committing an active replay proof."""
@@ -1053,6 +1243,10 @@ class HarnessRun:
     @property
     def installed_history_authorizer(self) -> Callable[[], None] | None:
         return self.require_live_input_history_commit if self._driver.requires_live_history_commit else None
+
+    @property
+    def installed_acp_members(self) -> dict[str, AcpHistoryInstallation]:
+        return self._driver.installed_acp_members()
 
     async def record_installed_input(self, *, deadline: float | None = None) -> None:
         """Settle the original recorder from the driver's exact opening input."""
@@ -1136,15 +1330,22 @@ class HarnessRun:
         if recorder is None:
             raise RuntimeError("Native input requires its original submission recorder")
 
-        async def record(evidence: NativeInputEvidence, *, only_if_reserved: bool = False) -> None:
+        async def record(evidence: NativeInputEvidence, *, only_if_reserved: bool = False,
+                         history: AcpHistoryInstallation | None = None) -> None:
             if evidence.state in {"accepted", "rejected"}:
                 # An observed proof outlives cancellation of its reader.
                 save = recorder(evidence, only_if_reserved=True) if only_if_reserved else recorder(evidence)
                 await complete_cleanup(save)
+            elif history is not None:
+                await recorder(evidence, history=history)
             else:
                 await recorder(evidence)
 
         return record
+
+    def _require_login_view(self) -> None:
+        if isinstance(self._private_settings, AntigravityLoginView):
+            self._private_settings.require_valid()
 
     async def write_active_control(
         self, scope: BusinessInputScope, data: bytes | Callable[[str], bytes], *,
@@ -1160,21 +1361,24 @@ class HarnessRun:
             if callable(data):
                 working_dir = await self._physical_working_directory()
                 data = data(working_dir)
-                self._require_working_directory(working_dir)
+                self.require_working_directory(working_dir)
             self._require_business_scope(scope)
             self._check_input_admission()
+            self._require_login_view()
             await self._write_control_frame(data, on_write=on_write, claim=verify)
 
     def _retirement_control_open(self) -> bool:
         until = self._retirement_control_until
         return self._lease_closed and until is not None and asyncio.get_running_loop().time() < until
 
-    async def write_retirement_control(self, connection: HostConnection, data: bytes) -> None:
+    async def write_retirement_control(
+        self, connection: HostConnection, data: bytes, *, on_write: Callable[[], None] | None = None,
+    ) -> None:
         async with self._write_lock:
             if (connection is not self.connection or not self._retirement_started.is_set()
                     or not self._retirement_control_open()):
                 raise RuntimeError("The original CLI retirement control is closed")
-            await self._write_control_frame(data)
+            await self._write_control_frame(data, on_write=on_write)
 
     async def _write_control_frame(
         self, data: bytes, *, on_write: Callable[[], None] | None = None,
@@ -1483,7 +1687,17 @@ class HarnessRun:
 
     @property
     def can_steer(self) -> bool:
-        return self._profile.can_steer
+        return not self._lease_closed and self._driver.can_steer
+
+    def invalidate_steering(self) -> None:
+        self._driver.invalidate_steering()
+
+    def bind_steering_wake(self, wake: Callable[[], None]) -> None:
+        self._steering_wake = wake
+
+    def steering_changed(self) -> None:
+        if self._steering_wake is not None:
+            self._steering_wake()
 
     @property
     def active_turn(self) -> ActiveTurnRef | None:
@@ -1513,6 +1727,13 @@ class HarnessRun:
         return self._driver.native_terminal_status
 
     @property
+    def native_cancel_observed(self) -> bool:
+        return self._driver.native_cancel_observed
+
+    def recorded_acp_opening_response_source(self) -> AcpAnswerSource | None:
+        return self._driver.recorded_acp_opening_response_source()
+
+    @property
     def in_flight_work(self) -> str | None:
         return self._driver.in_flight_work
 
@@ -1534,7 +1755,11 @@ class HarnessRun:
     async def steer(self, text: str, *, input_id: str | None = None,
                     target: InputTarget | None = None) -> InputDispatch:
         """Deliver to the captured target with the driver's native evidence."""
+        if target is None and self._profile.session_scoped_steering:
+            raise SteerNotAccepted("The original session target was not captured")
         if not self.can_steer:
+            if target is not None:
+                raise SteerNotAccepted("The original native target closed before writing")
             raise RuntimeError(f"{self._profile.backend} does not support steering")
         return await self._driver.steer(self, text, input_id=input_id, target=target)
 
@@ -1568,7 +1793,8 @@ class HarnessRun:
         # steer contract; they do not replace spawn-time configuration.
         config = replace(config, turn_instructions=self._config.turn_instructions, fork_note=self._config.fork_note)
         context = assembly.assemble_turn(self._profile, config, "", working_dir, credential=credential,
-                                        run_lease_id=self.run_lease_id, work_id=config.work_id)
+                                        run_lease_id=self.run_lease_id, work_id=config.work_id,
+                                        transport_only=self._mcp_input_gate is not None)
         return self.spawn_signature(working_dir, credential) == self._context_signature(context, config)
 
     def _context_signature(self, ctx: TurnContext, config: RunConfig | None = None) -> str:
@@ -1618,18 +1844,6 @@ class HarnessRun:
         return (self.reusable and connection is not None and not self._lease_closed and self.is_alive()
                 and (not self._driver.requests_process_hold or self._held_connection is connection))
 
-    async def send_turn(self, prompt: str) -> None:
-        """Run another turn on the process already up.
-
-        This is the whole point of keeping it: spawning the CLI costs ~1.5s
-        that a live process doesn't pay, and its prompt cache stays warm
-        (inline-steering.md §3). The per-turn stream state is reset so
-        `stream()` can be iterated again; the process, its parser (which holds
-        the engine's session id) and its MCP children all carry over.
-        """
-        self.prepare_turn_stream()
-        await self.write_turn_input(prompt)
-
     def prepare_turn_stream(self) -> None:
         """Open this turn's reader before its initial stdin operation waits."""
         if not self.reusable:
@@ -1649,8 +1863,12 @@ class HarnessRun:
         self._event_changed.set()
         self.protocol_issues.clear()
         self._provider_terminal = None
+        self._provider_terminal_needs_input_proof = False
         self.collection_preceded_terminal = False
         self.protocol_locations.clear()
+        self._root_output_cutoff = False
+        self._terminal_before_output_overflow = False
+        self._max_native_event_bytes = self._peak_output_count = self._peak_output_bytes = 0
         self._driver.begin_turn()
         if self._driver.requests_process_hold and self._tool_identity_tracker is not None:
             from .tool_identity import ToolIdentityTracker
@@ -1691,7 +1909,8 @@ class HarnessRun:
                 # observations still follow all accepted items and their saves.
                 if self._provider_terminal is not None:
                     terminal, self._provider_terminal = self._provider_terminal, None
-                    yield terminal
+                    if not self._provider_terminal_needs_input_proof:
+                        yield terminal
                 if self._driver.multiplexed:
                     self._tool_context = None
                     self._tool_identity_tracker = None
@@ -1720,6 +1939,10 @@ class HarnessRun:
             self._notify_attempt_seal(self.admission_closed_at, "stop" if stopped else "backend")
             self._retirement_control_until = asyncio.get_running_loop().time() + _REPLY_GRACE + _INTERRUPT_GRACE
             self._lease_closed = True
+            if self._acp_config_observation is not None:
+                self._acp_config_observation.close()
+            self.steering_changed()
+            self._steering_wake = None
             reason = {"user_stop": "parent_stopped", "parent_stop": "parent_stopped",
                       "service_shutdown": "service_shutdown"}.get(self.native_end_reason, "attempt_ended")
             for request in self._native_requests.values():
@@ -1778,8 +2001,14 @@ class HarnessRun:
         gate = self._mcp_input_gate
         return self._driver.resume_exit(
             observations_complete=self.protocol_stream_intact,
+            process_exit_code=self._retirement._process_exit_code,
             host_dispatched=gate is not None and gate.input_seen_in_run,
             host_effects_settled=gate is None or gate.effects_settled,
+        )
+
+    def recorded_acp_input_group(self, owner_session_id: str, *, recording_complete: bool) -> AcpInputGroup | None:
+        return self._driver.recorded_acp_input_group(
+            owner_session_id, observations_complete=recording_complete and self.protocol_stream_intact,
         )
 
     @property
@@ -2002,6 +2231,7 @@ class HarnessRun:
             async with asyncio.timeout(grace):
                 await drain_process_pipes(proc)
 
+        self._retirement._process_exit_code = proc.returncode
         logger.info("Harness exit provider=%s run=%s elapsed_ms=%s exit_code=%s",
                     self._profile.backend, self.run_lease_id,
                     int((time.monotonic() - self._started_at) * 1000) if self._started_at is not None else None,
@@ -2009,6 +2239,8 @@ class HarnessRun:
 
         await self._driver.finish_observations()
         await self.record_installed_input()
+        if not self.needs_input_history_proof:
+            self._provider_terminal_needs_input_proof = False
         self._process = None
         self._stdout_task = None
         self._stderr_task = None
@@ -2094,12 +2326,14 @@ class HarnessRun:
             if budget == "coverage":
                 return count < _COVERAGE_BUFFER_COUNT and size <= _COVERAGE_EVENT_BYTES
             return count < _WORK_DETAIL_BUFFER_COUNT and used + size <= _WORK_DETAIL_BUFFER_BYTES
-        reserved_count = sum(count for count, _ in self._observation_queue_usage.values())
-        reserved_bytes = sum(used for _, used in self._observation_queue_usage.values())
+        count, used = self._shared_queue_usage()
         # Drivers with a strict budget must fit each normalized observation.
         fits_alone = not self._event_queue and not preview and not self._driver.strict_event_budget
-        return (len(self._event_queue) - reserved_count < _EVENT_BUFFER_COUNT
-                and (fits_alone or self._event_bytes - reserved_bytes + size <= _EVENT_BUFFER_BYTES))
+        return count < _EVENT_BUFFER_COUNT and (fits_alone or used + size <= _EVENT_BUFFER_BYTES)
+
+    def _shared_queue_usage(self) -> tuple[int, int]:
+        return (len(self._event_queue) - sum(count for count, _ in self._observation_queue_usage.values()),
+                self._event_bytes - sum(used for _, used in self._observation_queue_usage.values()))
 
     def _compact_work_states(self, incoming: HarnessEvent) -> None:
         # Keep each anchor and closed observation, and retain the last known
@@ -2118,6 +2352,7 @@ class HarnessRun:
     def _fits_native_event(self, event: HarnessEvent, size: int) -> bool:
         if not self._driver.strict_event_budget:
             return True
+        self._max_native_event_bytes = max(self._max_native_event_bytes, size)
         budget = _event_budget(event)
         if budget == "coverage":
             return size <= _COVERAGE_EVENT_BYTES
@@ -2125,12 +2360,24 @@ class HarnessRun:
         if size <= limit:
             return True
         if event.type not in _PREVIEW_EVENTS:
-            detail = "Necessary native output exceeded the bounded handoff capacity"
-            if self._stream_failure is not None:
-                self.note_protocol_issue("native_output_overflow", detail)
-            else:
-                self.fail_stream("native_output_overflow", detail)
+            if budget is None and event.type != "result":
+                self._root_output_cutoff = True
+            position = event.frame_position or self.stdout_frame_position
+            self.fail_stream("native_output_overflow", "Necessary native output exceeded the event capacity", context={
+                "capacity": "single_event", "event_bytes": size, "limit_bytes": limit,
+                "line": position.line, "wire_bytes": position.wire_bytes,
+            })
         return False
+
+    def _past_root_output_cutoff(self, event: HarnessEvent) -> bool:
+        return self._root_output_cutoff and event.type in _ROOT_TEXT_EVENTS and event.observation_work is None
+
+    def _hold_acp_terminal(self, event: AcpPromptResult) -> bool:
+        if self._provider_terminal is not None or not self._fits_native_event(event, event_payload_size(event)):
+            return False
+        self._provider_terminal = event
+        self._provider_terminal_needs_input_proof = True
+        return True
 
     async def emit_event(self, event: HarnessEvent) -> None:
         """Admit an event to the original managed stream, including provider results."""
@@ -2150,7 +2397,16 @@ class HarnessRun:
         self.retire()
 
     async def _admit_event(self, event: HarnessEvent) -> None:
-        if self._stream_closed or self._closed_observations is not None:
+        if self._stream_closed or self._past_root_output_cutoff(event):
+            return
+        if self._closed_observations is not None:
+            if isinstance(event, AcpPromptResult) and self.output_overflow_after_matched_terminal:
+                self._hold_acp_terminal(event)
+            return
+        acp_terminal = event if isinstance(event, AcpPromptResult) else None
+        # The reader can be cancelled with the dequeued result in hand.
+        # Stage it before proof I/O so retirement can still finish the handoff.
+        if acp_terminal is not None and not self._hold_acp_terminal(acp_terminal):
             return
         if event.type == "result":
             deadline = self.native_completion_deadline
@@ -2165,7 +2421,13 @@ class HarnessRun:
                     raise
                 if recorder is self._input_history_recorder:
                     self._input_history_recorder = None
+                if acp_terminal is not None:
+                    self._provider_terminal = None
                 self.fail_stream("native_collection_incomplete", self.format_exception(error))
+                return
+            if acp_terminal is not None:
+                if self._closed_observations is None or not self.needs_input_history_proof:
+                    self._provider_terminal_needs_input_proof = False
                 return
             if self._stream_closed or self._closed_observations is not None:
                 return
@@ -2198,7 +2460,25 @@ class HarnessRun:
                             retained.append((queued, charged))
                     self._event_queue = retained
                 if not self._event_fits(size, budget=budget):
-                    self.fail_stream("native_output_overflow", "Necessary native output exceeded the bounded handoff capacity")
+                    if budget is None:
+                        if self._driver.strict_event_budget:
+                            self._root_output_cutoff = True
+                        count, used = self._shared_queue_usage()
+                        count_limit, byte_limit = _EVENT_BUFFER_COUNT, _EVENT_BUFFER_BYTES
+                    else:
+                        count, used = self._observation_queue_usage.get(budget, (0, 0))
+                        count_limit, byte_limit = (
+                            (_WORK_STATE_BUFFER_COUNT, _WORK_STATE_BUFFER_BYTES) if budget == "work_state"
+                            else (_WORK_DETAIL_BUFFER_COUNT, _WORK_DETAIL_BUFFER_BYTES)
+                        )
+                    position = event.frame_position or self.stdout_frame_position
+                    self.fail_stream("native_output_overflow", "Necessary native output exceeded the bounded handoff capacity", context={
+                        "capacity": "queue_count" if count >= count_limit else "queue_bytes",
+                        "event_bytes": size, "queue_count": count, "queue_bytes": used,
+                        "limit_count": count_limit, "limit_bytes": byte_limit,
+                        "line": position.line, "wire_bytes": position.wire_bytes,
+                        **({"observation_budget": budget} if budget is not None else {}),
+                    })
                     return
         else:
             while not self._stream_closed and not self._event_fits(size):
@@ -2208,6 +2488,10 @@ class HarnessRun:
             return
         self._event_queue.append((event, size))
         self._charge_event(event, size, delta=1)
+        if self._driver.strict_event_budget and _event_budget(event) is None:
+            count, used = self._shared_queue_usage()
+            self._peak_output_count = max(self._peak_output_count, count)
+            self._peak_output_bytes = max(self._peak_output_bytes, used)
         self._event_changed.set()
 
     def fail_stream(self, code: str, detail: str, *, context: dict[str, Any] | None = None) -> None:
@@ -2217,12 +2501,26 @@ class HarnessRun:
         read its accepted prefix first, then this failure after reader closure.
         """
         if self._stream_failure is None:
-            # Retain whether collection failure initiated cleanup before a
-            # provider terminal existed. Cleanup's later interrupted terminal
-            # is evidence, not permission to replace that earlier failure.
+            # Preserve the existing business decision while recording when the
+            # matching RPC was received, even if Owner has yet to settle it.
             self.collection_preceded_terminal = self.native_terminal_status is None
+            self._terminal_before_collection_error = self._driver.native_terminal_received
             self._stream_failure = HarnessEvent(type="collection_error", is_error=True, error_code=code, content=detail)
-            self.note_protocol_issue(code, detail, context=context)
+            if code != "native_output_overflow":
+                self.note_protocol_issue(code, detail, context=context)
+        if code == "native_output_overflow" and code not in self.protocol_issues:
+            request_id, attempt_id = self._tool_context or (None, None)
+            self._terminal_before_output_overflow = self._driver.native_terminal_received
+            self.note_protocol_issue(code, detail, context={
+                "wire_bytes": self._stdout_frame_bytes,
+                "max_event_bytes": self._max_native_event_bytes,
+                "peak_queue_count": self._peak_output_count, "peak_queue_bytes": self._peak_output_bytes,
+                "native_terminal_before_overflow": self._terminal_before_output_overflow,
+                "native_terminal_before_first_error": self._terminal_before_collection_error,
+                "first_collection_error": self._stream_failure.error_code,
+                "request_id": request_id, "attempt_id": attempt_id,
+                **self._driver.output_capacity_observation(), **(context or {}),
+            })
         self.retire(reason="parent_error")
 
     def _freeze_retirement_prefix(self) -> None:
@@ -2235,12 +2533,18 @@ class HarnessRun:
             # their original input recording boundary.
             accepted.extend(event for event, binding in pending
                             if binding is None and event.type not in _PREVIEW_EVENTS and event.type != "result"
+                            and not self._past_root_output_cutoff(event)
                             and self._fits_native_event(event, event_payload_size(event)))
+            if self.output_overflow_after_matched_terminal:
+                for event, binding in pending:
+                    if binding is None and isinstance(event, AcpPromptResult):
+                        self._hold_acp_terminal(event)
             pending.clear()
         suffix = ParseOutput(self._driver.flush_retirement_output())
         aliases = self._normalize_driver_events(suffix, self._tool_context)
         accepted.extend(event for index, event in enumerate(suffix.events)
                         if index not in aliases and event.type not in _PREVIEW_EVENTS
+                        and not self._past_root_output_cutoff(event)
                         and self._fits_native_event(event, event_payload_size(event)))
         self._closed_observations = (*accepted, *self._driver.retirement_events(
             self.native_end_reason, reconcile=self._stream_failure is not None,
@@ -2267,6 +2571,14 @@ class HarnessRun:
     def collection_error(self) -> HarnessEvent | None:
         """The reliable recording diagnostic, separate from provider failure."""
         return self._stream_failure
+
+    @property
+    def output_overflow_after_matched_terminal(self) -> bool:
+        return self._terminal_before_output_overflow
+
+    @property
+    def stdout_frame_position(self) -> NativeFramePosition:
+        return NativeFramePosition(line=self._stdout_line_number, wire_bytes=self._stdout_frame_bytes)
 
     # ------------------------------------------------------------------ readers
 
@@ -2369,19 +2681,33 @@ class HarnessRun:
             return
         if self._activity_observer is not None:
             self._activity_observer.observe_stdout(obj)
+        wire_bytes = 0
+        if self._driver.strict_event_budget:
+            wire_bytes = len(line) if line.isascii() else len(line.encode())
         await self.deliver_driver_output(
-            lambda: ParseOutput() if self._driver.multiplexed and (
+            lambda: () if self._driver.multiplexed and (
                 self._stream_closed or self._closed_observations is not None
-            ) else self._driver.receive_frame(self, obj, raw=line),
+            ) else self._driver.receive_frame_batches(self, obj, raw=line),
+            wire_bytes=wire_bytes,
         )
 
-    async def deliver_driver_output(self, produce: Callable[[], ParseOutput]) -> None:
+    async def deliver_driver_output(self, produce: Callable[[], ParseOutput | Iterable[ParseOutput]], *,
+                                    wire_bytes: int = 0) -> None:
         """Serialize parser output and a writer's deferred terminal on one stream."""
         async with self._driver_output_lock:
             # A terminal can revoke the lease while releasing an accepted prefix.
             # Capture its original context before letting the driver settle it.
             context = self._tool_context
-            await self._deliver_output(produce(), context)
+            self._stdout_frame_bytes = wire_bytes
+            try:
+                produced = produce()
+                batches = (produced,) if isinstance(produced, ParseOutput) else produced
+                for batch in batches:
+                    await self._deliver_output(batch, context)
+                    if self._root_output_cutoff or self._stream_closed or self._closed_observations is not None:
+                        break
+            finally:
+                self._stdout_frame_bytes = 0
 
     async def _deliver_output(self, out: ParseOutput, context: tuple[str, str] | None) -> None:
         request_id, attempt_id = context or (None, None)
@@ -2474,17 +2800,22 @@ class HarnessRun:
 
     def note_protocol_issue(self, kind: str, line: str = "", *, error: Exception | None = None,
                              context: dict[str, Any] | None = None) -> None:
+        context = context or {}
+        line_number = context.get("line", self._stdout_line_number)
         self.protocol_issues[kind] = self.protocol_issues.get(kind, 0) + 1
+        if kind == "native_output_overflow" and len(self.protocol_locations) == 8:
+            self.protocol_locations.pop()
         if len(self.protocol_locations) < 8:
-            self.protocol_locations.append({"kind": kind, "line": self._stdout_line_number,
+            self.protocol_locations.append({"kind": kind, "line": line_number,
                                             "characters": len(line),
-                                            "sha256": hashlib.sha256(line.encode()).hexdigest(), **(context or {})})
+                                            "sha256": hashlib.sha256(line.encode()).hexdigest(), **context})
         request_id, attempt_id = self._tool_context or (None, None)
         logger.warning("Harness protocol issue provider=%s run=%s request=%s attempt=%s kind=%s line=%s characters=%s error_type=%s content=%s%s",
                        self._profile.backend, self.run_lease_id, request_id, attempt_id,
-                       kind, self._stdout_line_number, len(line), type(error).__name__ if error else None,
-                       "" if self._driver.strict_json else diagnostic_text(line, secrets=self._diagnostic_secrets),
-                       "\n" + exception_diagnostic(error, secrets=self._diagnostic_secrets) if error else "")
+                       kind, line_number, len(line), type(error).__name__ if error else None,
+                       "" if self._driver.strict_json or self._driver.private_protocol_diagnostics
+                       else diagnostic_text(line, secrets=self._diagnostic_secrets),
+                       "\n" + self.format_exception(error) if error else "")
 
     async def _read_stdout_line(self, stdout: asyncio.StreamReader) -> bytes:
         if not self._driver.accepts_retirement_requests:
@@ -2620,6 +2951,10 @@ class HarnessRun:
         try:
             pending = ""
             while raw := await self._process.stderr.read(8192):
+                if self._driver.private_protocol_diagnostics:
+                    # A load may replay secrets from another connection,
+                    # including in provider error diagnostics.
+                    continue
                 text = decoder.decode(raw)
                 retain(text)
                 if self._activity_observer is not None:
@@ -2630,7 +2965,8 @@ class HarnessRun:
                     # Supplementary observation is line-based, not an authority.
                     # Oversize diagnostics must still drain and remain bounded.
                     pending = pending[-8192:]
-            retain(decoder.decode(b"", final=True), final=True)
+            if not self._driver.private_protocol_diagnostics:
+                retain(decoder.decode(b"", final=True), final=True)
         except asyncio.CancelledError:
             raise
         except Exception as error:

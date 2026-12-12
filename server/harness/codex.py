@@ -25,6 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..backend_metadata import BACKEND_CREDENTIAL_STYLES
 from .codex_activity import diagnostic_environment
 from .codex_control import controller_message, turn_message
 from .driver import ArgvDriver
@@ -617,6 +618,7 @@ class CodexEventParser(EventParser):
                 type="tool_result",
                 tool_use_id=item_id,
                 content="\n\n".join(done) if done else tool,
+                is_error=item.get("status") == "failed",
                 child_tool=call,
                 opened_children=call.targets if spawning and accepted else (),
                 continued_children=continuations,
@@ -988,7 +990,7 @@ CODEX_WEB_LEAF = RuntimeProfile(
     backend="codex",
     binary="codex",
     tools_prompt="",
-    credential_style="home_dir",
+    credential_style=BACKEND_CREDENTIAL_STYLES["codex"],
     premature_exit_recovery=False,
     auth_error_patterns=_CODEX_AUTH_ERROR_PATTERNS,
     transient_error_patterns=_CODEX_TRANSIENT_ERROR_PATTERNS,

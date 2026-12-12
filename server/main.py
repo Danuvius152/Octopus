@@ -73,6 +73,7 @@ from .service_health import ServiceHealth
 from .service_installation import InstallationOwner, read_service_profile
 from .session_manager import session_manager
 from .sessions.owner import SessionOwnerUnavailable
+from .sessions.runtime_types import IdlePolicy
 from .storage_verification import (
     verify_publication_recovery,
     verify_publication_storage,
@@ -91,6 +92,18 @@ logging.basicConfig(
 )
 protect_request_logs()
 logger = logging.getLogger(__name__)
+
+
+def _log_turn_watchdogs() -> None:
+    for harness in all_harnesses():
+        profile = harness.profile
+        policy = IdlePolicy.capture(profile)
+        logger.info("Turn watchdog backend=%s idle_limit_seconds=%d idle_warning_seconds=%s "
+                    "idle_policy_source=%s overall_limit_seconds=%d",
+                    profile.backend, policy.hard, policy.soft, policy.source, settings.effective_turn_max_seconds)
+        if policy.global_below_profile:
+            logger.warning("OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS=%d overrides the %ss idle profile for %s",
+                           policy.hard, profile.idle_timeout_seconds, profile.backend)
 
 
 @asynccontextmanager
@@ -125,6 +138,7 @@ async def lifespan(app: FastAPI):
         await db.initialize()
         for harness in all_harnesses():
             harness.open_admission()
+        _log_turn_watchdogs()
         from .wiki.app_bridge import reopen as reopen_wiki_app_writers
         reopen_wiki_app_writers()
         started.add("sessions")
@@ -712,6 +726,7 @@ async def list_backends(_: str = Depends(verify_token)):
 
     harnesses = {kind: get_harness(kind) for kind in all_backends()}
     profiles = {kind: harness.profile for kind, harness in harnesses.items()}
+    idle_policy = {kind: IdlePolicy.capture(profile) for kind, profile in profiles.items()}
     return backends.BackendCatalog(
         supported=list(profiles),
         available=available_backends(),
@@ -722,6 +737,9 @@ async def list_backends(_: str = Depends(verify_token)):
         can_oneshot={kind: harness.can_oneshot for kind, harness in harnesses.items()},
         oneshot_isolation={kind: harness.oneshot_isolation for kind, harness in harnesses.items()},
         display_name={kind: profile.display_name or kind for kind, profile in profiles.items()},
+        idle_policy={kind: backends.BackendIdlePolicy(hard_seconds=policy.hard, soft_seconds=policy.soft,
+            source=policy.source, global_below_profile=policy.global_below_profile) for kind, policy in idle_policy.items()},
+        overall_limit_seconds=settings.effective_turn_max_seconds,
     )
 
 

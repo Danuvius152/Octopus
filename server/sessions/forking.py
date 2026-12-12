@@ -37,6 +37,7 @@ from ..harness import HarnessRun, get_harness
 from ..harness.fork import ForkCheckpoint, ForkCwd, ForkHooks, read_fork_checkpoint
 from ..models import MessageContent
 from ..workspace import WorkspaceError, confine
+from .agy_history import verify_reserved_acp_history
 from .base import (
     ActiveRun,
     ForkError,
@@ -451,8 +452,6 @@ class ForkingMixin(SessionManagerBase):
         fork_id = uuid.uuid4().hex[:12]
         try:
             assert self.db is not None  # The reservation retains its database binding.
-            snapshot = await self.db.snapshot_fork_messages(parent_id, fork_after_seq)
-            copied = [MessageContent(**row) for row in snapshot.messages]
             summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=source.backend)
             metadata: dict[str, Any] = {
                 "prefilled_prompt": prefilled_prompt,
@@ -463,6 +462,13 @@ class ForkingMixin(SessionManagerBase):
             }
             if worktree.identity is not None:
                 metadata["rewind_worktree_id"] = worktree.identity
+            unverified = await verify_reserved_acp_history(self, owner, source, fork_after_seq)
+            snapshot = await self.db.snapshot_fork_messages(parent_id, fork_after_seq)
+            copied = [MessageContent(**row) for row in snapshot.messages]
+            if (retained := snapshot.acp_history_unverified) is not None:
+                unverified = retained
+            if unverified is not None:
+                metadata["acp_history_unverified"] = unverified
             candidate = replace(source, id=fork_id, claude_session_id=None,
                                 fork_metadata=json.dumps(metadata), _run=ActiveRun())
             await self._validate_fork_replay(candidate, copied)
@@ -718,6 +724,15 @@ class ForkingMixin(SessionManagerBase):
                 "full_copy": True, "duplicated_from": parent.name,
                 "copy_layout": location.layout, "copy_creation": creation, "copy_delivery_pending": True,
             }
+            unverified = await verify_reserved_acp_history(self, owner, source, last_seq)
+            replay_snapshot = None
+            if harness.profile.fork_copy is None:
+                assert self.db is not None
+                replay_snapshot = await self.db.snapshot_fork_messages(parent_id, last_seq)
+                if (retained := replay_snapshot.acp_history_unverified) is not None:
+                    unverified = retained
+            if unverified is not None:
+                fork_meta_dict["acp_history_unverified"] = unverified
             if harness.profile.credential_style == "home_dir":
                 fork_meta_dict["cleanup_credential_id"] = eff_cred_id
             fork_meta = json.dumps(fork_meta_dict)
@@ -731,9 +746,7 @@ class ForkingMixin(SessionManagerBase):
                 fork_metadata=fork_meta, fork_status="initializing",
             )
             assert self.db is not None  # Original saga drains before DB close.
-            replay_snapshot = None
-            if harness.profile.fork_copy is None:
-                replay_snapshot = await self.db.snapshot_fork_messages(parent_id, last_seq)
+            if replay_snapshot is not None:
                 await self._validate_fork_replay(fork, [MessageContent(**row) for row in replay_snapshot.messages])
             # 1. Commit recovery responsibility before any directory copy.
             #    fork_after_seq = last_seq is the replay cutoff (it's also what

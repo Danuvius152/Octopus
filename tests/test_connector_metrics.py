@@ -8,21 +8,11 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from server.mcp_servers.connectors import _shared, custom, github, gmail
-from server.monitor import Event, MetricsStore, query
+from server.monitor import Event, query
 from tests.connector_runtime import clock as clock
 from tests.connector_runtime import connector_tool as connector_tool
+from tests.connector_runtime import metrics as metrics
 from tests.connector_runtime import provider_transport as provider_transport
-
-
-@pytest.fixture
-async def metrics(tmp_path, monkeypatch):
-    import server.monitor
-
-    store = MetricsStore(str(tmp_path / "metrics.db"))
-    await store.initialize()
-    monkeypatch.setattr(server.monitor, "monitor", store)
-    yield store
-    await store.stop()
 
 
 async def test_token_failure_then_recovery_counts_both_resource_results(provider_transport, metrics):

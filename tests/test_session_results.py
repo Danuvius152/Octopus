@@ -7,7 +7,60 @@ from threading import Event
 import pytest
 
 from server.database import Database
+from server.session_results import LiveReply
 from tests.accounts import create_account
+
+
+@pytest.mark.parametrize("backend,root,child", [
+    ("claude-code", {"kind": "claude", "session_id": "root"}, {"agent_id": "worker"}),
+    ("codex", {"kind": "codex", "thread_id": "root", "root_thread_id": "root",
+               "turn_id": "turn", "root_turn_id": "turn"}, {"thread_id": "worker"}),
+    ("antigravity-cli", {"kind": "acp", "session_id": "root", "root_session_id": "root",
+                         "input_group_id": "prompt"}, {"session_id": "worker"}),
+    ("antigravity-cli", {"kind": "agy_transcript", "session_id": "root", "root_session_id": "root",
+                         "record_id": "row", "input_group_id": "prompt"}, {"session_id": "worker"}),
+])
+def test_live_delta_only_delivers_root_progress(backend, root, child):
+    live = LiveReply("original", backend=backend)
+    scope = {"request_id": "original", "attempt_id": "attempt"}
+    delta = {"type": "assistant_delta", **scope, "content": "preview"}
+    record = {"version": 1, "source": root}
+    live.observe({**delta, "runtime_metadata": {**scope, "record": record}})
+    assert live.delivery == "progress" and live.text() == ""
+
+    live.observe({**delta, "runtime_metadata": {**scope, "record": {**record, "source": {**root, **child}}}})
+    assert live.delivery == "ignore" and live.text() == ""
+
+
+@pytest.mark.parametrize("metadata_patch,record", [
+    ({}, None),
+    ({}, {"version": True, "source": {"kind": "claude", "session_id": "root"}}),
+    ({}, {"version": 1, "source": {"kind": "claude", "session_id": "root", "parent_agent_id": "other"}}),
+    ({}, {"version": 1, "source": {"kind": "acp", "session_id": "root", "root_session_id": "root", "input_group_id": "p"}}),
+    ({"request_id": "other"}, {"version": 1, "source": {"kind": "claude", "session_id": "root"}}),
+    ({"attempt_id": "first"}, {"version": 1, "source": {"kind": "claude", "session_id": "root"}}),
+])
+def test_invalid_versioned_delta_cannot_replace_the_active_reply(metadata_patch, record):
+    live = LiveReply("original", backend="claude-code")
+    live.observe({"type": "assistant_text", "request_id": "original", "attempt_id": "first", "content": "kept"})
+    scope = {"request_id": "original", "attempt_id": "second"}
+    reset = live.observe({"type": "assistant_delta", **scope, "content": "unexpected",
+                          "runtime_metadata": {**scope, **metadata_patch, "record": record}})
+    assert reset is False and live.delivery == "ignore"
+    assert live.text() == "kept" and live.attempt_id == "first"
+
+
+def test_live_delta_requires_an_acp_input_group_and_preserves_legacy_claude_progress():
+    scope = {"request_id": "original", "attempt_id": "attempt"}
+    delta = {"type": "assistant_delta", **scope, "content": "preview"}
+    live = LiveReply("original", backend="antigravity-cli")
+    source = {"kind": "acp", "session_id": "root", "root_session_id": "root"}
+    live.observe({**delta, "runtime_metadata": {**scope, "record": {"version": 1, "source": source}}})
+    assert live.delivery == "ignore"
+
+    legacy = LiveReply("original", backend="claude-code")
+    legacy.observe(delta)
+    assert legacy.delivery == "progress" and legacy.text() == ""
 
 
 @pytest.fixture

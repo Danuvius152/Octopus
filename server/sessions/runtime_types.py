@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..config import settings
 from ..context_models import ContextBinding
 from ..harness import Harness, HarnessCredential, HarnessEvent, HarnessRun
-from ..models import MessageContent, RuntimeMetadata, TurnOutcome
+from ..models import (
+    IdlePolicySource,
+    MessageContent,
+    RuntimeMetadata,
+    TurnOutcome,
+    WatchdogReason,
+)
 from ..runtime_records import NativeResponseFact
 from ..session_operations import OperationKind
 from .native_commands import AcpCommandRecording
@@ -46,6 +52,7 @@ class _Settlement:
     # Original notification resources can outlive the question attempt/record.
     question_prefix: tuple[QuestionNotification, ...] = ()
     interruption_cause: Literal["user", "shutdown"] | None = None
+    conversation_opening_unsent: bool = False
 
     @property
     def overall_deadline(self) -> float | None:
@@ -71,12 +78,13 @@ class _Settlement:
 class IdlePolicy:
     hard: int
     soft: int | None
-    source: Literal["backend", "global", "profile", "default"]
+    source: IdlePolicySource
+    global_below_profile: bool
 
     @classmethod
     def capture(cls, profile: RuntimeProfile) -> IdlePolicy:
         overrides = settings.turn_idle_timeout_by_backend
-        source: Literal["backend", "global", "profile", "default"]
+        source: IdlePolicySource
         if profile.backend in overrides:
             hard, source = overrides[profile.backend], "backend"
         elif settings.turn_idle_timeout_seconds is not None:
@@ -86,7 +94,9 @@ class IdlePolicy:
         else:
             hard, source = 300, "default"
         soft = profile.idle_warning_seconds
-        return cls(hard, soft if soft is not None and 0 < soft < hard else None, source)
+        global_below_profile = (source == "global" and profile.idle_timeout_seconds is not None
+                                and hard < profile.idle_timeout_seconds)
+        return cls(hard, soft if soft is not None and 0 < soft < hard else None, source, global_below_profile)
 
 
 @dataclass
@@ -98,7 +108,8 @@ class AttemptClock:
     last_progress: float | None = None
     last_progress_scope: str | None = None
     closure: AttemptSeal | None = None
-    timeout: tuple[str, int] | None = None
+    timeout: tuple[WatchdogReason, int] | None = None
+    cancel_requested: bool = False
     waiting_questions: set[str] = field(default_factory=set)
     warned_baseline: float | None = None
 
@@ -180,8 +191,10 @@ class _Attempt:
     # Error notifications are diagnostic until the final result is known.
     saw_error_event: bool = False
     error_code: str | None = None
-    error_text: str = ""
+    error_text: str = ""  # Classifier evidence, including private raw frames.
+    error_diagnostic: str = ""  # Visible error events if no terminal arrives.
     preparation_failed: bool = False
+    pre_send_refusal: bool = False
     # Streaming-text coalescing (inline-steering.md §4 S1). The CLI emits one
     # delta per token; forwarding each as its own WS frame would be a frame
     # per token and a React render per token. We batch them into at most one
@@ -192,11 +205,13 @@ class _Attempt:
     delta_metadata: dict[str, Any] | None = None
     delta_last_flush: float = 0.0
     @property
-    def timeout(self) -> tuple[str, int] | None:
+    def timeout(self) -> tuple[WatchdogReason, int] | None:
         """The deadline selected by the watchdog or original close evidence."""
         return self.clock.timeout
 
-    def timeout_at_end(self, settlement: _Settlement, *, observed_at: float | None = None) -> tuple[str, int] | None:
+    def timeout_at_end(
+        self, settlement: _Settlement, *, observed_at: float | None = None,
+    ) -> tuple[WatchdogReason, int] | None:
         """Prefer the original seal to a later observation of stream completion."""
         if self.clock.closure is not None and self.clock.closure.source == "stop":
             return self.timeout
@@ -218,6 +233,11 @@ class _Attempt:
     @property
     def failure_code(self) -> str | None:
         return (self.result.error_code if self.result else None) or self.error_code
+
+    @property
+    def failure_message(self) -> str | None:
+        """An accepted terminal owns the diagnostic even if it supplied no text."""
+        return self.result.content if self.result is not None else self.error_diagnostic
 
 @dataclass
 class _Turn:

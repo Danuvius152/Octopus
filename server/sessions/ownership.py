@@ -28,6 +28,7 @@ def _agy_fatal_diagnostic(event: monitor.Event) -> tuple[str, str]:
         "overall_limit_ms", "idle_suspended", "timeout_limit_seconds", "last_activity_scope",
         "last_activity_age_ms", "observations_intact", "activity_coverage_limited",
         "acp_session_observed", "acp_child_observation_enabled",
+        "cancel_requested", "terminal_recording", "recording_integrity",
     ):
         if key not in details:
             continue
@@ -42,6 +43,20 @@ def _agy_fatal_diagnostic(event: monitor.Event) -> tuple[str, str]:
 
 
 class OwnershipMixin(SessionManagerBase):
+    def has_unretired_writer(self, session_id: str) -> bool:
+        """Observe the original Owner and any resources retained during takeover."""
+        live = self.sessions.get(session_id)
+        if self.session_deleting(session_id) or (live is not None and (
+                live._run.request is not None or live._run.backend is not None or live._run.retirements
+                or live._forking or live._archive_reservation is not None)):
+            return True
+        return any(
+            owner.session.id == session_id and (
+                owner.runtime.busy or owner.resource_cleanup is not None and not owner.resource_cleanup.done()
+            )
+            for owner in self._session_owners.values()
+        )
+
     def drain_blockers(self) -> tuple[str, ...]:
         """Derive current responsibilities without creating or waking owners."""
         blockers = [f"session {owner.session.id}: {reason}"

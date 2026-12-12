@@ -313,9 +313,12 @@ def root_key(source: RecordSource) -> tuple[str, ...]:
 
 
 def matches_answer_source(source: RecordSource, expected: RecordSource) -> bool:
-    """A Claude message ID, when retained, narrows the selected root to that message."""
+    """Match the saved root and any finer message or connection identity."""
     if isinstance(expected, ClaudeRecordSource) and expected.message_id is not None:
         if not isinstance(source, ClaudeRecordSource) or source.message_id != expected.message_id:
+            return False
+    if isinstance(expected, AcpRecordSource) and expected.connection_generation is not None:
+        if not isinstance(source, AcpRecordSource) or source.connection_generation != expected.connection_generation:
             return False
     return root_key(source) == root_key(expected)
 
@@ -328,7 +331,7 @@ def child_key(source: RecordSource) -> tuple[str, ...] | None:
     return (source.session_id,) if source.session_id != source.root_session_id else None
 
 
-def _answer_root(source: RecordSource) -> bool:
+def is_answer_root(source: RecordSource) -> bool:
     return child_key(source) is None and (
         not isinstance(source, (AcpRecordSource, AgyTranscriptRecordSource)) or source.input_group_id is not None
     )
@@ -428,7 +431,7 @@ class RuntimeRecord(VersionOneRecord):
         ):
             raise ValueError("Only command observations can carry command evidence")
         if self.text_purpose == "final_answer" and (
-            self.work is not None or not _answer_root(self.source) or
+            self.work is not None or not is_answer_root(self.source) or
             isinstance(self.source, CodexRecordSource) and (not self.source.item_id or self.source.phase != "final_answer")
         ):
             raise ValueError("Final answer text requires native root body evidence")
@@ -612,6 +615,28 @@ class PriorNativeResponseAttempt(BaseModel):
 MAX_ACP_STEER_WRITE_ORDER = 255
 
 
+class AcpGroupOpening(VersionOneRecord):
+    """Retain the original session of an opening cited by a failed group terminal."""
+
+    owner_session_id: NativeId
+
+
+class AcpAnswerGroup(VersionOneRecord):
+    """The original possible writes used to prove a committed group answer."""
+
+    owner_session_id: NativeId | None = None
+    tail_input_id: NativeId
+    steer_writes: dict[NativeId, Annotated[int, Field(ge=1, le=MAX_ACP_STEER_WRITE_ORDER)]] = Field(
+        max_length=MAX_ACP_STEER_WRITE_ORDER,
+    )
+
+    @model_validator(mode="after")
+    def check_writes(self) -> AcpAnswerGroup:
+        if self.tail_input_id not in self.steer_writes or len(set(self.steer_writes.values())) != len(self.steer_writes):
+            raise ValueError("ACP answer group must identify its distinct writes and effective tail")
+        return self
+
+
 class AcpResumeSteerTail(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -619,6 +644,35 @@ class AcpResumeSteerTail(BaseModel):
     rpc_id: NativeId
     write_order: int = Field(ge=1, le=MAX_ACP_STEER_WRITE_ORDER)
     opening_stop_reason: NativeId
+
+
+class AcpSteerContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    protocol: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+    recipe: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+
+
+class AcpInputGroup(VersionOneRecord):
+    """The original writer's possible writes, retained independently of its exit proof."""
+
+    owner_session_id: NativeId
+    root_session_id: NativeId
+    connection_generation: NativeId
+    rpc_id: NativeId
+    contract: AcpSteerContract
+    coverage: Literal["covered", "invalidated"]
+    agent_name: str | None = Field(default=None, min_length=1, max_length=96)
+    agent_version: str | None = Field(default=None, min_length=1, max_length=96)
+    steer_writes: dict[NativeId, Annotated[int, Field(ge=1, le=MAX_ACP_STEER_WRITE_ORDER)]] = Field(
+        min_length=1, max_length=MAX_ACP_STEER_WRITE_ORDER,
+    )
+
+    @model_validator(mode="after")
+    def check_writes(self) -> AcpInputGroup:
+        if len(set(self.steer_writes.values())) != len(self.steer_writes):
+            raise ValueError("ACP input group must identify distinct writes")
+        return self
 
 
 class AcpResumeExit(VersionOneRecord):
@@ -674,6 +728,6 @@ class VersionedFinalAnswerRef(VersionOneRecord):
 
     @model_validator(mode="after")
     def _check_selection(self) -> VersionedFinalAnswerRef:
-        if not _answer_root(self.source) or any(before >= after for before, after in pairwise(self.message_seqs)):
+        if not is_answer_root(self.source) or any(before >= after for before, after in pairwise(self.message_seqs)):
             raise ValueError("Final answer needs a proven native root and ordered unique sequences")
         return self

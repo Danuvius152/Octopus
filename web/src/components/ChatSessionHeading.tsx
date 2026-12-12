@@ -20,9 +20,6 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
     const warning = state.dispatchStates[activeSession.id]?.idle_warning;
     return warning?.attempt_id === state.activeAttempts[activeSession.id]?.attempt_id ? warning : undefined;
   });
-  const warningLabel = idleWarning
-    ? [`No new activity for ${idleWarning.after_seconds}s`, idleWarning.in_flight].filter(Boolean).join(" · ")
-    : null;
   const defaults = activeSession?.defaults_source !== "backend" ? activeAgent : undefined;
   const backend = activeSession?.backend ?? "claude-code";
   const antigravity = backend === "antigravity-cli";
@@ -94,16 +91,7 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
           ? [activeAgent?.name ?? "Agent", activeSession.name || "Session"]
           : ["Octopus"]
       }
-      meta={activeSession ? (
-        <span className="inline-flex flex-wrap items-center gap-x-2">
-          {renderStatusBadge(activeSession.status)}
-          {activeSession.status === "running" && warningLabel && (
-            <span role="status" className="max-w-[36vw] truncate text-xs text-muted-foreground" title={warningLabel}>
-              {warningLabel}
-            </span>
-          )}
-        </span>
-      ) : undefined}
+      meta={activeSession ? renderStatusBadge(activeSession.status) : undefined}
       actions={
         <>
           {activeSession && onOpenModel && !activeSession.archived && (
@@ -217,5 +205,15 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
       </div>
     ) : null;
 
-  return <>{header}{forkBanner}{delegationBanner}</>;
+  const idleNotice = activeSession?.status === "running" && idleWarning && (
+    <div role="status" className="shrink-0 border-b border-border bg-muted/50 px-4 py-1.5 text-xs text-muted-foreground">
+      <span>
+        No validated activity for {idleWarning.idle_seconds}s. Idle limit {idleWarning.idle_limit_seconds}s ({idleWarning.idle_policy_source}).
+      </span>{" "}
+      {idleWarning.in_flight && <><span>Last observed in progress: {idleWarning.in_flight}.</span>{" "}</>}
+      <span>You can keep waiting or use Stop.</span>
+    </div>
+  );
+
+  return <>{header}{idleNotice}{forkBanner}{delegationBanner}</>;
 }

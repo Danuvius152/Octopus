@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from server import fork_git, fork_helpers
+from server.conversation_handoff import build_handoff_draft, handoff_snapshot
 from server.sessions.client_submissions import submit_client_message
 from tests.claude_runtime import SID, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
@@ -49,6 +50,24 @@ async def finish_edit(backend, tmp_path, paths):
         claude_inject(tmp_path, {"type": "result", "subtype": "success", "is_error": False,
             "session_id": SID, "parent_tool_use_id": None, "user_message_uuid": opening["uuid"],
             "user_message_uuids": [opening["uuid"]], "result": "Saved"})
+
+
+async def test_handoff_reads_file_changes_from_the_original_backend_records(file_runtime, tmp_path):
+    manager, database, source, backend = file_runtime
+    receipt = await submit_client_message(manager, source.id, "Review the file evidence", [], "file-change", wiki_mode=None)
+    assert receipt["accepted"]
+    if backend == "codex":
+        await until(lambda: source._run.backend is not None and source._run.backend.active_turn is not None)
+    path = tmp_path / "document.txt"
+    await finish_edit(backend, tmp_path, [path])
+    await wait_dispatch_idle(manager, source.id)
+    async with database.transaction(write=False) as tx:
+        snapshot = await handoff_snapshot(tx, source.id, source.user_id)
+        assert snapshot is not None
+        draft = await build_handoff_draft(tx, manager, snapshot)
+    evidence = draft.prompt.split("## Recorded file evidence", 1)[1].split("## Unknown inputs", 1)[0]
+    assert str(path) in evidence
+    assert f"/api/sessions/{source.id}/messages/" in evidence
 
 
 @pytest.mark.parametrize("case", [

@@ -2,7 +2,7 @@ import type { RuntimeMetadata } from "../api";
 import type { Message, StreamingItem, SubagentRun } from "../stores/sessionStore";
 import { projectAcpCompactions } from "./acpCompaction";
 import { readRuntimeMetadata, sameAttempt } from "./toolIdentity";
-import { projectVersionedToolRows } from "./versionedTool";
+import { isVersionedToolOpening, projectVersionedToolRows, versionedToolOrigin } from "./versionedTool";
 
 export function nativeItemKey(value: unknown): string | undefined {
   const identity = readRuntimeMetadata(value);
@@ -17,20 +17,106 @@ export function isNativeChild(value: RuntimeMetadata | null | undefined): boolea
   return Boolean(value?.native && value.native.thread_id !== value.native.root_thread_id);
 }
 
-function workKey(identity: RuntimeMetadata, thread: string | null | undefined, turn: string | null | undefined): string {
-  const card = identity.record?.work?.card_id;
-  if (card) return JSON.stringify([identity.request_id, identity.attempt_id, card]);
-  // Missing fields can still match older collected rows. Keep them distinct
-  // from an explicit null in a status patch or snapshot.
-  return JSON.stringify([identity.request_id, identity.attempt_id,
-    thread === undefined ? false : thread, turn === undefined ? false : turn]);
-}
-
 export function nativeWorkKey(value: unknown, thread?: unknown, turn?: unknown): string | undefined {
   const identity = readRuntimeMetadata(value);
   if (!identity) return;
-  if (identity.record?.work?.card_id) return workKey(identity, undefined, undefined);
-  if (typeof thread === "string" && thread && typeof turn === "string" && turn) return workKey(identity, thread, turn);
+  const card = identity.record?.work?.card_id;
+  if (typeof card === "string" && card && identity.record?.version === 1) {
+    return JSON.stringify(["work", identity.request_id, identity.attempt_id, card]);
+  }
+  const source = identity.native;
+  if (source && source.thread_id === thread && source.turn_id === turn && source.thread_id !== source.root_thread_id) {
+    return JSON.stringify(["child", identity.request_id, identity.attempt_id, source.root_thread_id,
+      source.root_turn_id, thread, turn]);
+  }
+}
+
+export function parentHelperKey(value: unknown, call?: unknown): string | undefined {
+  const identity = readRuntimeMetadata(value);
+  const id = call ?? identity?.tool_call_id;
+  if (identity && typeof id === "string" && id) {
+    return JSON.stringify(["tool", identity.request_id, identity.attempt_id, id]);
+  }
+}
+
+type CardIdentity = Pick<SubagentRun, "runtime_metadata" | "card_id" | "tool_call_id" |
+  "task_id" | "native_thread_id" | "native_turn_id" | "parent_thread_id">;
+
+function observedCardKey(run: CardIdentity): string | undefined {
+  const identity = readRuntimeMetadata(run.runtime_metadata);
+  if (!identity) return;
+  if (identity.record?.work) return nativeWorkKey(identity);
+  const source = identity.native;
+  const thread = run.native_thread_id;
+  if (!source || !run.card_id || !thread || thread === source.root_thread_id) return;
+  const bound = source.thread_id === thread && source.turn_id === run.native_turn_id;
+  const pending = !run.native_turn_id && source.item_id && source.thread_id === run.parent_thread_id &&
+    source.thread_id !== thread && run.task_id === thread;
+  if (!bound && !pending) return;
+  const linked = identity.tool_call_id && identity.tool_call_id === run.tool_call_id;
+  if (linked || legacySpawnCard(run, identity)) {
+    return JSON.stringify(["native-card", identity.request_id, identity.attempt_id,
+      source.root_thread_id, source.root_turn_id, thread, run.card_id]);
+  }
+  if (bound) return nativeWorkKey(identity, thread, run.native_turn_id);
+}
+
+/** Older App Server records encoded the original opener coordinates in the card ID. */
+function legacySpawnCard(run: CardIdentity, identity: RuntimeMetadata): boolean {
+  const source = identity.native;
+  if (!run.card_id?.startsWith("[") || !source || !run.parent_thread_id) return false;
+  try {
+    const card: unknown = JSON.parse(run.card_id);
+    if (!Array.isArray(card) || card.length !== 6) return false;
+    const [request, attempt, child, parent, turn, item] = card;
+    return request === identity.request_id && attempt === identity.attempt_id && child === run.native_thread_id &&
+      parent === run.parent_thread_id && typeof turn === "string" && !!turn && typeof item === "string" && !!item &&
+      (run.native_turn_id ? parent === source.parent_thread_id :
+        parent === source.thread_id && turn === source.turn_id && item === source.item_id);
+  } catch {
+    return false;
+  }
+}
+
+export function subagentCacheKey(run: CardIdentity): string | undefined {
+  const work = observedCardKey(run) ?? nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
+  if (work) return work;
+  const identity = readRuntimeMetadata(run.runtime_metadata);
+  if (identity && run.card_id) return JSON.stringify(["card", identity.request_id, identity.attempt_id, run.card_id]);
+  const parent = parentHelperKey(identity, run.tool_call_id);
+  if (parent && run.tool_call_id) return JSON.stringify([parent, run.task_id]);
+  return run.card_id || run.tool_call_id || undefined;
+}
+
+export function nativeCardId(row: Message): string | undefined {
+  const id = row.runtime_metadata?.record?.work?.card_id ?? row.tool_input?.card_id;
+  return typeof id === "string" && id ? id : undefined;
+}
+
+function cardIdentity(row: Message): CardIdentity {
+  const fields = row.tool_input as Partial<SubagentRun> | undefined;
+  const cardId = nativeCardId(row);
+  const native = row.runtime_metadata?.native;
+  const thread = fields?.native_thread_id === undefined && isNativeChild(row.runtime_metadata)
+    ? native?.thread_id : fields?.native_thread_id;
+  const turn = fields?.native_turn_id === undefined && native?.thread_id === thread ? native?.turn_id : fields?.native_turn_id;
+  return { task_id: fields?.task_id ?? "", card_id: cardId, tool_call_id: fields?.tool_call_id,
+    runtime_metadata: row.runtime_metadata, native_thread_id: thread, native_turn_id: turn,
+    parent_thread_id: fields?.parent_thread_id };
+}
+
+export function nativeCardKey(row: Message): string | undefined {
+  const run = cardIdentity(row);
+  const observed = observedCardKey(run);
+  if (observed) return observed;
+  if (run.card_id && row.seq !== undefined && !acpInvocationCall(row)) {
+    return JSON.stringify(["saved", row.seq, run.card_id]);
+  }
+  return subagentCacheKey(run);
+}
+
+export function nativeCardMountKey(row: Message): string | undefined {
+  return row.helper_mount_key ?? nativeCardKey(row);
 }
 
 export function thinkingItemKey(value: unknown, block: unknown): string | undefined {
@@ -83,7 +169,8 @@ export function nativeRootPreviews(items: StreamingItems | undefined): Streaming
 const OBSERVED_CARD_PREFIX = "observed:";
 
 interface NativeHistory {
-  statuses: Map<unknown, Message[]>;
+  statuses: Map<string, Message[]>;
+  statusKeys: Map<string, Set<string>>;
   work: Map<string, Message[]>;
   answers: Map<string, Message[]>;
 }
@@ -101,14 +188,21 @@ function groupRow<Key>(groups: Map<Key, Message[]>, key: Key, message: Message) 
 function nativeHistory(messages: Message[]): NativeHistory {
   const indexed = nativeHistories.get(messages);
   if (indexed) return indexed;
-  const history: NativeHistory = { statuses: new Map(), work: new Map(), answers: new Map() };
+  const history: NativeHistory = { statuses: new Map(), statusKeys: new Map(), work: new Map(), answers: new Map() };
   for (const message of messages) {
     const identity = message.runtime_metadata;
     if (message.type === "native_subagent") {
-      groupRow(history.statuses, identity?.record?.work?.card_id ?? message.tool_input?.card_id, message);
+      const key = nativeCardKey(message);
+      const card = nativeCardId(message);
+      if (key && card) {
+        groupRow(history.statuses, key, message);
+        const keys = history.statusKeys.get(card);
+        if (keys) keys.add(key);
+        else history.statusKeys.set(card, new Set([key]));
+      }
     }
-    if (identity && (isNativeChild(identity) || (message.type === "text" && message.role === "assistant"))) {
-      const key = workKey(identity, identity.native?.thread_id, identity.native?.turn_id);
+    const key = nativeWorkKey(identity, identity?.native?.thread_id, identity?.native?.turn_id);
+    if (key && isNativeChild(identity)) {
       groupRow(history.work, key, message);
       if (message.type === "text" && message.role === "assistant") groupRow(history.answers, key, message);
     }
@@ -118,8 +212,8 @@ function nativeHistory(messages: Message[]): NativeHistory {
 }
 
 function nativeAnswerRows(messages: Message[], run: SubagentRun): Message[] | undefined {
-  const identity = run.runtime_metadata;
-  return identity ? nativeHistory(messages).answers.get(workKey(identity, run.native_thread_id, run.native_turn_id)) : undefined;
+  const key = nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
+  return key ? nativeHistory(messages).answers.get(key) : undefined;
 }
 
 type NativeAnswerPart = { text: string } & (
@@ -156,16 +250,20 @@ export function nativeAnswer(run: SubagentRun, workPreviews: StreamingItems | un
 export function nativeDetailAnchor(messages: Message[], card: SubagentRun): number | undefined {
   const identity = card.runtime_metadata;
   const history = nativeHistory(messages);
-  const status = history.statuses.get(card.card_id)?.find((message) => {
+  const work = nativeWorkKey(identity, card.native_thread_id, card.native_turn_id);
+  if (!work) return;
+  const key = subagentCacheKey(card);
+  const status = (key && history.statuses.get(key) || []).find((message) => {
     const source = message.runtime_metadata;
     return message.seq !== undefined && source &&
-      (source.native || source.record?.work?.card_id === card.card_id) &&
+      (source.native && source.native.thread_id === card.native_thread_id &&
+        source.native.turn_id === card.native_turn_id || source.record?.work?.card_id === card.card_id) &&
       source.request_id === identity?.request_id && source.attempt_id === identity?.attempt_id;
   });
   if (status) return status.seq;
-  if (identity?.record?.work) return history.work.get(workKey(identity, undefined, undefined))?.find((row) => row.seq !== undefined)?.seq;
+  if (identity?.record?.work) return history.work.get(work)?.find((row) => row.seq !== undefined)?.seq;
   if (!identity || !card.native_thread_id || !card.native_turn_id) return undefined;
-  return history.work.get(workKey(identity, card.native_thread_id, card.native_turn_id))?.find((message) =>
+  return history.work.get(work)?.find((message) =>
     message.seq !== undefined && isNativeChild(message.runtime_metadata) &&
     message.runtime_metadata?.native?.root_thread_id === identity.native?.root_thread_id &&
     message.runtime_metadata?.native?.root_turn_id === identity.native?.root_turn_id)?.seq;
@@ -178,7 +276,9 @@ function observedCard(message: Message): SubagentRun | undefined {
     status: "unknown", name: "", description: "", prompt: "", summary: "", steps: [] };
   const source = identity?.native;
   if (!["text", "thinking", "tool_use", "tool_result"].includes(message.type) || !isNativeChild(identity) || !source) return undefined;
-  return { card_id: `${OBSERVED_CARD_PREFIX}${workKey(identity, source.thread_id, source.turn_id)}`,
+  const key = nativeWorkKey(identity, source.thread_id, source.turn_id);
+  if (!key) return undefined;
+  return { card_id: `${OBSERVED_CARD_PREFIX}${key}`,
     task_id: source.thread_id, native_thread_id: source.thread_id, native_turn_id: source.turn_id,
     parent_thread_id: source.parent_thread_id, runtime_metadata: identity,
     status: "unknown", name: "", description: "", prompt: "", summary: "", steps: [] };
@@ -188,6 +288,105 @@ function cardAnchor(card: SubagentRun, anchor?: Message): Message {
   const { runtime_metadata, ...details } = card;
   return { ...anchor, role: "system", type: "native_subagent", content: undefined,
     runtime_metadata: runtime_metadata || anchor?.runtime_metadata, tool_input: details };
+}
+
+function acpInvocationCall(row: Message): string | undefined {
+  const call = row.tool_input?.tool_call_id;
+  if (row.acp_subagent_invocation !== true || row.seq === undefined) return;
+  const scope = readRuntimeMetadata(row.runtime_metadata);
+  if (scope && !scope.native && !scope.record && typeof call === "string" &&
+      call === nativeCardId(row) && call === row.tool_input?.task_id) return call;
+}
+
+export function helperParent(row: Message): string | undefined {
+  const metadata = row.runtime_metadata;
+  const work = metadata?.record?.work;
+  if (work?.kind === "command") return undefined;
+  if (work?.trigger_tool_call_id && nativeWorkKey(metadata)) {
+    return parentHelperKey(metadata, work.trigger_tool_call_id);
+  }
+  const acp = acpInvocationCall(row);
+  if (acp) return parentHelperKey(metadata, acp);
+  const call = metadata?.tool_call_id;
+  if (metadata?.native && call && call === row.tool_input?.tool_call_id && observedCardKey(cardIdentity(row))) {
+    return parentHelperKey(metadata);
+  }
+}
+
+/** Associate visible parent evidence while keeping native work in its own row. */
+function attachHelperCards(rows: Message[], snapshots: SubagentRun[]): Message[] {
+  if (!snapshots.length && !rows.some((row) => row.type === "native_subagent")) return rows;
+  const calls = new Map<string, Message>();
+  for (const row of rows) {
+    if (row.type !== "tool_use" && row.type !== "tool_result" || row.runtime_metadata?.record &&
+        !row.tool_records?.some(isVersionedToolOpening)) continue;
+    const parent = parentHelperKey(row.runtime_metadata);
+    if (parent && (!calls.has(parent) || row.type === "tool_use" && calls.get(parent)?.type === "tool_result")) {
+      calls.set(parent, row);
+    }
+  }
+  if (!calls.size) return rows;
+  const attached = new Map<Message, Map<string, Message>>();
+  const represented = new Set<string>();
+  const hidden = new Set<Message>();
+  const nativeParents = new Map<Message, Message>();
+  const snapshotRows: Message[] = [];
+  const attach = (tool: Message, row: Message, key: string) => {
+    let cards = attached.get(tool);
+    if (!cards) attached.set(tool, cards = new Map());
+    cards.set(key, row);
+  };
+  const visibleParent = (row: Message) => {
+    const parent = helperParent(row);
+    const tool = parent && calls.get(parent);
+    if (!tool) return;
+    const source = tool.runtime_metadata?.record?.source;
+    const native = row.runtime_metadata?.native;
+    const toolNative = tool.runtime_metadata?.native;
+    if (native && (native.root_thread_id !== toolNative?.root_thread_id ||
+        native.root_turn_id !== toolNative.root_turn_id)) return;
+    if (acpInvocationCall(row) && (tool.type !== "tool_use" || source?.kind !== "acp" ||
+        source.session_id !== source.root_session_id || !versionedToolOrigin(tool.runtime_metadata) ||
+        tool.seq === undefined || tool.seq >= row.seq!)) return;
+    return tool;
+  };
+  for (const row of rows) {
+    if (row.type !== "native_subagent") continue;
+    const key = nativeCardKey(row);
+    if (!key) continue;
+    represented.add(key);
+    const tool = visibleParent(row);
+    if (!tool) continue;
+    if (row.runtime_metadata?.native) {
+      nativeParents.set(row, tool);
+    } else {
+      attach(tool, row, key);
+      hidden.add(row);
+    }
+  }
+  for (const run of snapshots) {
+    const work = run.runtime_metadata?.record?.work;
+    if (work) continue;
+    const parent = run.tool_call_id && parentHelperKey(run.runtime_metadata, run.tool_call_id);
+    const key = subagentCacheKey(run);
+    if (!parent || !key || represented.has(key)) continue;
+    const card = cardAnchor(run);
+    if (run.runtime_metadata?.native) {
+      const tool = visibleParent(card);
+      if (tool) snapshotRows.push({ ...card, helper_parent: tool });
+    } else {
+      const tool = calls.get(parent);
+      if (tool) attach(tool, card, key);
+    }
+  }
+  if (!attached.size && !nativeParents.size && !snapshotRows.length) return rows;
+  return rows.flatMap((row) => {
+    if (hidden.has(row)) return [];
+    const parent = nativeParents.get(row);
+    if (parent) return [{ ...row, helper_parent: parent }];
+    const cards = attached.get(row);
+    return [cards ? { ...row, helper_cards: Array.from(cards.values()) } : row];
+  }).concat(snapshotRows);
 }
 
 export function acpSessionPatch(message: Message): Record<string, unknown> | undefined {
@@ -235,13 +434,23 @@ export function projectAcpSessionMessages(messages: Message[]): Message[] {
 /** Display filtering never changes the transcript or its global sequence. */
 export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[] = [], activeRequest?: string | null): Message[] {
   const cards = new Set<string>();
-  const known = new Set(messages.filter((message) => message.type === "native_subagent").map((message) =>
-    nativeWorkKey(message.runtime_metadata, message.tool_input?.native_thread_id, message.tool_input?.native_turn_id)));
+  const known = new Set<string>();
+  const cardWork = new Map<string, string>();
+  for (const row of messages) {
+    if (row.type !== "native_subagent") continue;
+    const key = nativeCardKey(row);
+    if (!key) continue;
+    known.add(key);
+    const subject = cardIdentity(row);
+    const work = nativeWorkKey(subject.runtime_metadata, subject.native_thread_id, subject.native_turn_id);
+    if (work) cardWork.set(key, work);
+  }
+  const visibleWork = new Set(cardWork.values());
   const snapshotsByWork = new Map<string | undefined, SubagentRun>();
   for (const run of snapshots) {
     if (!run.card_id) continue;
     const work = nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
-    if (!snapshotsByWork.has(work)) snapshotsByWork.set(work, run);
+    if (work && !snapshotsByWork.has(work)) snapshotsByWork.set(work, run);
   }
   const visible: Message[] = [];
   for (const message of projectAcpSessionMessages(projectVersionedToolRows(messages))) {
@@ -250,13 +459,14 @@ export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[]
     if (message.type === "question_snoozed") continue;
     if (message.type === "tool_progress" || message.type === "tool_patch" && message.runtime_metadata?.record) continue;
     if (message.type === "native_subagent") {
-      const key = message.runtime_metadata?.record?.work?.card_id ?? message.tool_input?.card_id;
-      const identity = nativeWorkKey(message.runtime_metadata) ?? key;
-      if (typeof key !== "string" || typeof identity !== "string" || cards.has(identity)) continue;
+      const key = nativeCardId(message);
+      const identity = nativeCardKey(message);
+      if (!key || !identity || cards.has(identity)) continue;
       cards.add(identity);
-      visible.push(key === message.tool_input?.card_id ? message : {
-        ...message, tool_input: { ...message.tool_input, card_id: key },
-      });
+      const work = cardWork.get(identity);
+      visible.push(work || key !== message.tool_input?.card_id ? {
+        ...message, helper_work: work, tool_input: { ...message.tool_input, card_id: key },
+      } : message);
     } else if (isNativeChild(message.runtime_metadata)) {
       const source = message.runtime_metadata?.native;
       const snapshot = snapshotsByWork.size
@@ -264,42 +474,78 @@ export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[]
       const card = snapshot || observedCard(message);
       if (!card?.card_id) continue;
       const owner = nativeWorkKey(message.runtime_metadata, card.native_thread_id, card.native_turn_id);
-      const key = message.runtime_metadata?.record?.work ? owner ?? card.card_id : card.card_id;
-      if (known.has(owner) || cards.has(key)) continue;
+      const key = subagentCacheKey(card);
+      if (!key || known.has(key) || cards.has(key) || owner && visibleWork.has(owner)) continue;
       // A window may start after the status observation. Keep the real body
       // reachable without inventing completion or changing persisted rows.
       cards.add(key);
+      if (owner) visibleWork.add(owner);
       visible.push(cardAnchor(card, message));
     } else if (message.type !== "thinking" || message.tool_input?.provider === "antigravity-cli") {
       visible.push(message);
     }
   }
   for (const run of snapshots) {
-    const key = run.runtime_metadata?.record?.work ? nativeWorkKey(run.runtime_metadata) ?? run.card_id : run.card_id;
+    const key = subagentCacheKey(run);
+    const work = nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
     if (key && run.card_id && (run.native_thread_id || run.runtime_metadata?.record?.work) && !cards.has(key) &&
+        (!work || !visibleWork.has(work)) &&
         (["running", "unknown"].includes(run.status) || activeRequest && run.runtime_metadata?.request_id === activeRequest)) {
       cards.add(key);
+      if (work) visibleWork.add(work);
       visible.push(cardAnchor(run));
     }
   }
-  return visible;
+  return attachHelperCards(visible, snapshots);
+}
+
+function boundHelperRows(rows: Message[]) {
+  const workRows = new Map<string, Message | undefined>();
+  for (const row of rows) {
+    if (row.type !== "native_subagent" || !row.runtime_metadata?.native) continue;
+    const card = cardIdentity(row);
+    const work = row.helper_work ?? nativeWorkKey(card.runtime_metadata, card.native_thread_id, card.native_turn_id);
+    if (work) workRows.set(work, workRows.has(work) ? undefined : row);
+  }
+  return workRows;
+}
+
+/** Continue the mounted row as a uniquely bound child gains or loses observations. */
+export function retainNativeHelperMounts(rows: Message[], previous: Message[]): Message[] {
+  const prior = boundHelperRows(previous);
+  if (!prior.size) return rows;
+  const logicalKeys = new Set(rows.filter((row) => row.type === "native_subagent").map(nativeCardKey));
+  const replacements = new Map<Message, string>();
+  for (const [work, row] of boundHelperRows(rows)) {
+    const oldRow = prior.get(work);
+    if (!row || !oldRow) continue;
+    const mount = nativeCardMountKey(oldRow);
+    if (mount && !logicalKeys.has(mount)) replacements.set(row, mount);
+  }
+  if (!replacements.size) return rows;
+  return rows.map((row) => {
+    const key = replacements.get(row);
+    return key ? { ...row, helper_mount_key: key } : row;
+  });
 }
 
 /** Rebuild a card from collected rows; no separate persistent body or ledger. */
 export function nativeCardState(messages: Message[], cardId: string, cached?: SubagentRun,
-  owner?: string): SubagentRun | undefined {
+  owner?: string, boundWork?: string): SubagentRun | undefined {
   const history = nativeHistory(messages);
+  const keys = history.statusKeys.get(cardId);
+  const cacheKey = cached && subagentCacheKey(cached);
+  const key = owner ?? cacheKey ?? (keys?.size === 1 ? keys.values().next().value : undefined);
   let card: SubagentRun | undefined;
   let identity: RuntimeMetadata | undefined;
   let acpInvocation: { identity: RuntimeMetadata; call: string } | undefined;
-  for (const message of history.statuses.get(cardId) ?? []) {
-    if (owner && nativeWorkKey(message.runtime_metadata) !== owner) continue;
+  for (const message of key ? history.statuses.get(key) ?? [] : []) {
     const runtime = message.runtime_metadata?.record;
     const patch = { ...(message.tool_input as Partial<SubagentRun> ?? {}),
       ...(runtime?.work && { card_id: runtime.work.card_id }) };
     const rowIdentity = readRuntimeMetadata(message.runtime_metadata);
-    acpInvocation = message.acp_subagent_invocation === true && rowIdentity && typeof patch.tool_call_id === "string"
-      ? { identity: rowIdentity, call: patch.tool_call_id } : undefined;
+    const call = acpInvocationCall(message);
+    acpInvocation = call && rowIdentity ? { identity: rowIdentity, call } : undefined;
     identity = rowIdentity ?? identity;
     const confirmed = card && ["completed", "failed", "cancelled", "interrupted"].includes(card.status) ? card.status : undefined;
     card = { task_id: "", status: "running", name: "", description: "", prompt: "", summary: "", steps: [],
@@ -312,7 +558,8 @@ export function nativeCardState(messages: Message[], cardId: string, cached?: Su
       card.status = confirmed;
     }
   }
-  if (cached?.card_id === cardId && (!owner || nativeWorkKey(cached.runtime_metadata) === owner)) {
+  if (cached && cacheKey === key && (cached.card_id === cardId ||
+      key !== undefined && nativeWorkKey(cached.runtime_metadata, cached.native_thread_id, cached.native_turn_id) === key)) {
     const confirmed = card && ["completed", "failed", "cancelled", "interrupted"].includes(card.status) ? card.status : undefined;
     card = { ...card, ...cached };
     if (confirmed && cached.status !== "completed" && !cached.runtime_metadata?.record?.observation) card.status = confirmed;
@@ -322,8 +569,9 @@ export function nativeCardState(messages: Message[], cardId: string, cached?: Su
     const row = history.work.get(owner)?.find((message) => message.runtime_metadata?.record?.work?.card_id === cardId);
     if (row) return observedCard(row);
   }
-  if (!card && cardId.startsWith(OBSERVED_CARD_PREFIX)) {
-    for (const message of history.work.get(cardId.slice(OBSERVED_CARD_PREFIX.length)) ?? []) {
+  const observedWork = cardId.startsWith(OBSERVED_CARD_PREFIX) ? cardId.slice(OBSERVED_CARD_PREFIX.length) : boundWork;
+  if (!card && observedWork) {
+    for (const message of history.work.get(observedWork) ?? []) {
       card = observedCard(message);
       if (card) {
         identity = card.runtime_metadata ?? undefined;

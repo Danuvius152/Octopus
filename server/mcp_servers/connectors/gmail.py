@@ -67,6 +67,9 @@ ctx = ConnectorContext()
 
 _API = "https://gmail.googleapis.com/gmail/v1"
 _GET_BUDGET_SECONDS = 50.0
+# Two 256 KiB alternatives need up to 699,056 base64url bytes together.
+# Leave the rest for headers, MIME structure and other JSON fields.
+_FULL_MESSAGE_MAX_BYTES = 1024 * 1024
 _BODY_MAX_BYTES = 256 * 1024
 _BODY_MAX_EXTERNAL_READS = 4
 _BODY_JSON_OVERHEAD = 1024
@@ -543,6 +546,7 @@ async def get(message_id: str) -> str:
             message, error = await _api(
                 "GET", path, retry_safe=True, decode=_full_message,
                 finish=partial(_finish_message, path=path), params={"format": "full"},
+                max_response_bytes=_FULL_MESSAGE_MAX_BYTES, include_error_detail=True,
             )
             return error or truncate(to_text(message))
     except TimeoutError:

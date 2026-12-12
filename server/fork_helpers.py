@@ -7,8 +7,8 @@ Everything here is backend-agnostic and side-effect-contained:
   - the strict safe-revert preflight + git ops (§5.6.3)
   - the first-turn system-context note (§5.6.4)
 
-`SessionManager.fork_session` orchestrates these; the harness owns native
-preparation and decoding the saved protocol's explicit file-effect facts.
+`SessionManager.fork_session` orchestrates these. The harness owns native
+preparation. `native_output` reads file effects from the saved tool records.
 """
 
 from __future__ import annotations
@@ -39,13 +39,13 @@ from .fork_git import (
     worktree_retiring,
 )
 from .fork_git import run_git as _git
-from .harness.native_output import (
+from .knowledge import decode_context
+from .models import MessageContent, MessageRole
+from .native_output import (
     recorded_file_change_paths,
     recorded_paired_file_paths,
     recorded_tool_effect_reader,
 )
-from .knowledge import decode_context
-from .models import MessageContent, MessageRole
 from .runtime_records import (
     ClaudeRecordSource,
     CodexRecordSource,
@@ -72,8 +72,52 @@ def consumed_fork_metadata(metadata: str | None) -> str | None:
     if not metadata:
         return None
     meta = json.loads(metadata)
-    durable = {key: meta[key] for key in ("full_copy", "duplicated_from") if key in meta}
+    durable = {key: meta[key] for key in ("full_copy", "duplicated_from", "acp_history_unverified") if key in meta}
     return json.dumps(durable) if durable else None
+
+
+def recorded_handoff_evidence(
+    rows: list[dict[str, Any]], backend: str,
+    raw_openings: dict[tuple[str, str, str], int],
+) -> tuple[list[tuple[str, int, int]], list[tuple[str, int]], list[int]]:
+    """Describe paired tool and observed file records without consulting the working tree."""
+    pairs = pair_tool_records(rows)
+    openings = Counter(saved_tool_key(row) for row in rows if is_tool_opening(row["type"], row["content"]))
+    verified = []
+    files: list[tuple[str, int]] = []
+    unpaired = []
+    for index, row in enumerate(rows):
+        if row["type"] == "tool_result":
+            files.extend((absolute, row["seq"]) for path in recorded_file_change_paths(row, successful_only=True)
+                         if (absolute := _absolute_file_effect_path(path)) is not None)
+        if not is_tool_opening(row["type"], row["content"]):
+            continue
+        result_index = pairs.get(index)
+        if result_index is None or openings[saved_tool_key(row)] != 1:
+            unpaired.append(row["seq"])
+            continue
+        result = rows[result_index]
+        identity = row["runtime_metadata"]
+        raw_key = (identity["request_id"], identity["attempt_id"], row["tool_use_id"])
+        if raw_openings.get(raw_key) != 1 or row["tool_use_id"] != result["tool_use_id"]:
+            unpaired.append(row["seq"])
+            continue
+        if result["is_error"]:
+            continue
+        verified.append((row["tool_name"] or "Tool", row["seq"], result["seq"]))
+        paths = _paired_file_write_paths(backend, row, result)
+        files.extend((absolute, result["seq"]) for path in paths
+                     if (absolute := _absolute_file_effect_path(path)) is not None)
+    return verified, files, unpaired
+
+
+def _paired_file_write_paths(backend: str | None, opening: dict[str, Any], result: dict[str, Any]) -> set[str | None]:
+    if backend in (None, "claude-code") and opening["tool_name"] in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
+        fields = opening["tool_input"] or {}
+        if isinstance(fields, dict) and not result.get("is_error"):
+            if path := _absolute_file_effect_path(fields.get("file_path") or fields.get("notebook_path") or fields.get("path")):
+                return {path}
+    return recorded_paired_file_paths(backend, opening, result)
 
 
 # Tools that read but don't change the world — excluded from side-effect
@@ -374,7 +418,7 @@ async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: s
             elif opening and call_id not in calls_with_progress:
                 other_counts[effect.name] = other_counts.get(effect.name, 0) + 1
             if opening and (result := paired_result(index)) is not None:
-                verified = {_absolute_file_effect_path(path) for path in recorded_paired_file_paths(backend, m, result)}
+                verified = {_absolute_file_effect_path(path) for path in _paired_file_write_paths(backend, m, result)}
                 if None not in verified:
                     touched_paths.update(path for path in verified if path is not None)
             continue
@@ -404,11 +448,10 @@ async def classify_side_effects(db, parent_id: str, from_seq: int, *, backend: s
             if path:
                 file_turns.setdefault(path, set()).add(seq)
                 result = paired_result(index)
-                absolute = _absolute_file_effect_path(path)
-                if absolute is not None and result is not None and not result.get("is_error"):
+                if result is not None:
                     # Historical relative tool arguments have no saved cwd/base.
                     # Keep them in disclosure without inventing execution facts.
-                    touched_paths.add(absolute)
+                    touched_paths.update(absolute for absolute in _paired_file_write_paths(None, m, result) if absolute is not None)
         elif name == "Bash":
             cmd = ti.get("command") or ""
             targets = _bash_write_targets(cmd)

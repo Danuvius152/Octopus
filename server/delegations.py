@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ValidationError
 
 if TYPE_CHECKING:
     from .database import Database
@@ -65,6 +65,7 @@ from .bg_tasks import bg_task_manager
 from .db.applications import ApplicationDeleting
 from .db.base import DatabaseBusy
 from .db.sessions import DelegationWorkPending, TicketReviewAdmissionClosed
+from .delegation_records import LEGACY_RELAY_FIELDS, PersistedRound, TerminalDisposition
 from .diagnostics import exception_diagnostic, safe_diagnostic
 from .knowledge import (
     AdmittedRequest,
@@ -138,14 +139,29 @@ _DELEGATION_PROTOCOL = (
     "reply. Only an explicit caller follow-up starts a new delegation round."
 )
 
-TerminalDisposition = Literal[
-    "accepted", "duplicate", "steered", "closed", "unbound", "unavailable", "not_replayed", "stopped", "unknown",
-]
 DelegationPurpose = Literal["consultation", "ticket_review"]
 
 
 DELEGATION_ADMISSION_HEADER = "X-Octopus-Delegation-Admission"
-_LEGACY_RELAY_FIELDS = {"awaiting_sub_relay", "deferred_request_id"}
+DELEGATION_CALL_ID_HEADER = "X-Octopus-Delegation-Call-Id"
+DELEGATION_PRE_ADMISSION_STATUSES = frozenset({400, 401, 403, 422, 429})
+
+
+class DelegationResponse(BaseModel):
+    delegation_id: str
+    sub_session_id: str
+    parent_session_id: str
+    target_agent_id: str
+    target_agent_name: str
+    request: str
+    work_id: str
+    state: Literal["running", "completed", "failed", "cancelled", "interrupted"]
+    created_at: str
+    finished_at: str | None
+    error: str | None
+    terminal_disposition: TerminalDisposition | None
+    terminal_delivery_error: str | None
+    recording_state: Literal["committed"]
 
 
 class DelegationError(Exception):
@@ -161,38 +177,6 @@ class DelegationError(Exception):
 
 class _ParentAdmissionRefused(DelegationError):
     """The original parent refused a new round before child input handoff."""
-
-
-class _PersistedRound(BaseModel):
-    """The current round storage contract, validated before restoring identity."""
-
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-    work_id: str = Field(min_length=1)
-    parent_work_id: str | None
-    target_agent_name: str
-    request: str
-    created_at: str
-    state: Literal["running", "completed", "failed", "cancelled", "interrupted"]
-    finished_at: str | None
-    error: str | None
-    child_work_ids: list[str] = Field(default_factory=list)
-    candidate_request_id: str | None = None
-    terminal_disposition: TerminalDisposition | None
-    terminal_delivery_error: str | None
-    knowledge_context: str | None = None
-    human_caller: bool = False
-    review_ticket_id: str | None = Field(default=None, min_length=1)
-
-    @model_validator(mode="before")
-    @classmethod
-    def retire_legacy_relay_markers(cls, value):
-        # Existing snapshots have these two markers. Read them only to retire
-        # their representation; they never prove consumption or a final result.
-        if isinstance(value, dict) and "candidate_request_id" not in value:
-            return {key: field for key, field in value.items()
-                    if key not in _LEGACY_RELAY_FIELDS}
-        return value
 
 
 @dataclass
@@ -434,7 +418,7 @@ class DelegationManager:
                 return dict(pairs)
 
             json.loads(rec._persisted_state, object_pairs_hook=remember_object)
-            retained = [(key, value) for key, value in members if key not in progress and key not in _LEGACY_RELAY_FIELDS]
+            retained = [(key, value) for key, value in members if key not in progress and key not in LEGACY_RELAY_FIELDS]
             fields = sorted([*retained, *progress.items()], key=lambda pair: pair[0])
             encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
             return "{" + ",".join(encoder.encode({key: value})[1:-1] for key, value in fields) + "}"
@@ -860,7 +844,7 @@ class DelegationManager:
         """Restore future round receipts; never resume work or replay replies."""
         assert self.db is not None
         try:
-            rows = [(row, _PersistedRound.model_validate_json(row["delegation_state"]))
+            rows = [(row, PersistedRound.model_validate_json(row["delegation_state"]))
                     for row in await self.db.load_delegation_states()]
         except ValidationError:
             # Invalid input has acquired no work or cleanup resources. Keep
@@ -868,7 +852,7 @@ class DelegationManager:
             raise RuntimeError("Invalid persisted delegation state") from None
         await self._command(self._restore(rows))
 
-    async def _restore(self, rows: list[tuple[dict[str, Any], _PersistedRound]]) -> None:
+    async def _restore(self, rows: list[tuple[dict[str, Any], PersistedRound]]) -> None:
         assert self.db is not None
         for row, data in rows:
             saved = row["delegation_state"]

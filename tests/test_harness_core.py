@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from server.backend_metadata import BACKEND_CREDENTIAL_STYLES
 from server.harness import (
     EventParser,
     Harness,
@@ -24,6 +25,7 @@ from server.harness import (
     RunConfig,
     RuntimeProfile,
     TurnContext,
+    all_backends,
     assembly,
     available_backends,
     get_harness,
@@ -33,6 +35,7 @@ from server.harness.claude_code import ClaudeDriver
 from server.harness.codex import CODEX_WEB_LEAF
 from server.harness.driver import ArgvDriver, RunDriver
 from server.harness.registry import _REGISTRY
+from server.models import BackendKind
 
 FAKE_CLI = Path(__file__).parent / "_fixtures" / "fake_cli.py"
 
@@ -323,6 +326,13 @@ def test_compose_system_prompt_orders_persona_then_tools():
 # --------------------------------------------------------------------------- #
 
 
+def test_persisted_backend_metadata_matches_every_registered_profile():
+    assert set(BACKEND_CREDENTIAL_STYLES) == {kind.value for kind in BackendKind} == set(all_backends())
+    for backend, style in BACKEND_CREDENTIAL_STYLES.items():
+        profile = get_harness(backend).profile
+        assert (profile.backend, profile.credential_style) == (backend, style)
+
+
 def test_registry_register_get_and_unknown():
     # A profile under a unique backend name so we don't collide with real ones.
     profile = RuntimeProfile(**{**_stream_profile().__dict__, "backend": "fake-test-backend"})
@@ -344,8 +354,7 @@ def test_registry_register_get_and_unknown():
 
 def test_derived_predicates_no_codec():
     h = Harness(_stream_profile())
-    assert h.can_export is False
-    assert h.can_import is False
+    assert h.transcript_codec is None
     assert h.login is None
     assert h.premature_exit_recovery is False
 
@@ -513,11 +522,14 @@ def test_is_transient_error_retries_server_side_throttle():
 # (MCP servers / subagents) are reaped as a unit, not orphaned.
 
 
-def test_prepare_spawn_sets_session_leader():
+def test_prepare_spawn_sets_session_leader(monkeypatch):
     from server.harness.run import prepare_spawn
 
+    monkeypatch.setenv("OCTOPUS_MASTER_KEY", "synthetic-signing-key")
+    monkeypatch.setenv("octopus_master_key", "synthetic-setting")
     _, kwargs = prepare_spawn(["sh", "-c", "true"], {})
     assert kwargs.get("start_new_session") is True
+    assert not any(k.upper() == "OCTOPUS_MASTER_KEY" for k in kwargs["env"])
 
 
 @pytest.mark.asyncio

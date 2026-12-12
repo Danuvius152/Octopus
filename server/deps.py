@@ -169,9 +169,8 @@ async def scope_user_id(
     user = await manager.resolve_token(presented)
     if user is not None:
         return user["id"]
-    # A tool call from inside a turn acts as its session's owner (§7). The
-    # bearer is the MCP scope the CLI was given; `auth._allowed` has already
-    # accepted it, and this is the same claim read for the same request.
+    # A host tool calls back as its session's owner (§7). Only the callback
+    # signature is valid here, even when the transport has the same scope.
     scope = verify_mcp_scope(presented)
     if scope is not None and scope.user_id is not None and await scope_is_authorized(scope):
         return scope.user_id

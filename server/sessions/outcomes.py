@@ -12,6 +12,7 @@ from typing import Any
 
 from ..credential_use import CredentialUse
 from ..harness import get_harness
+from ..models import IdlePolicySource, TurnWatchdogTimeout, WatchdogReason
 from .base import (
     Session,
     SessionManagerBase,
@@ -22,29 +23,27 @@ class OutcomesMixin(SessionManagerBase):
 
 
     async def _surface_turn_timeout(
-        self, session: Session, *, reason: str, limit: int, backend: str, retries: int = 0
+        self, session: Session, *, reason: WatchdogReason, limit: int, backend: str, retries: int = 0,
+        idle_policy_source: IdlePolicySource | None = None,
     ) -> dict[str, Any]:
         """Build the failure explanation for a watchdog-stopped turn
         (turn-safety.md §3)."""
         display = self._BACKEND_DISPLAY.get(backend, backend)
         if reason == "idle":
+            source = f" ({idle_policy_source} policy)" if idle_policy_source else ""
             human = (
-                f"This turn was stopped after {limit}s without validated activity from "
-                f"{display}. Conversation history and completed work "
-                "have been kept; try again, and consider narrowing the task."
+                f"This turn reached its idle limit after {limit}s without validated activity from {display}{source}."
             )
             if retries:
                 human += f" Automatic recovery stopped after {retries} retries."
         else:
-            human = (
-                f"This turn hit the {limit}s maximum duration and was stopped. "
-                "Try again or break the work into smaller steps."
-            )
+            human = f"This turn reached the {limit}s maximum duration."
         event: dict[str, Any] = {
             "type": "error",
             "session_id": session.id,
             "message": human,
             "code": "turn_timeout",
+            "watchdog": TurnWatchdogTimeout(reason=reason, limit_seconds=limit, idle_policy_source=idle_policy_source),
         }
         return event
 

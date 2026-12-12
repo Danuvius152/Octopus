@@ -137,7 +137,10 @@ async def update_agent(
     # passing null clears a nullable field (model/credential_id/avatar).
     fields = req.model_dump(exclude_unset=True)
     try:
-        agent = await _get_manager().update_agent(agent_id, user_id, bearer=bearer, **fields)
+        agent = await _get_manager().update_agent(
+            agent_id, user_id, bearer=bearer,
+            configuration_committed=session_manager.agent_configuration_committed, **fields,
+        )
     except AgentError as e:
         raise _agent_http_error(e)
     await _publish(session_manager, "agent_updated", agent)

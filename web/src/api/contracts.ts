@@ -564,6 +564,23 @@ export interface paths {
         patch: operations["update_session_api_sessions__session_id__patch"];
         trace?: never;
     };
+    "/api/sessions/{session_id}/handoff-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Handoff Draft */
+        get: operations["get_handoff_draft_api_sessions__session_id__handoff_draft_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions/{session_id}/dispatch/resume": {
         parameters: {
             query?: never;
@@ -644,6 +661,23 @@ export interface paths {
         get: operations["get_submission_status_api_sessions__session_id__submissions__client_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sessions/{session_id}/submissions/{client_id}/close-handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close Handoff Submission */
+        post: operations["close_handoff_submission_api_sessions__session_id__submissions__client_id__close_handoff_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3425,6 +3459,7 @@ export interface components {
             write_order?: number | null;
             /** Response Error Code */
             response_error_code?: number | null;
+            steer_contract?: components["schemas"]["AcpSteerContract"] | null;
         };
         /** AcpRecordSource */
         AcpRecordSource: {
@@ -3467,6 +3502,13 @@ export interface components {
             /** Child Work Segment */
             child_work_segment?: number | null;
             turn_id?: never;
+        };
+        /** AcpSteerContract */
+        AcpSteerContract: {
+            /** Protocol */
+            protocol: string;
+            /** Recipe */
+            recipe: string;
         };
         /** Addition */
         Addition: {
@@ -4092,6 +4134,38 @@ export interface components {
             display_name: {
                 [key: string]: string;
             };
+            /** Idle Policy */
+            idle_policy: {
+                [key: string]: components["schemas"]["BackendIdlePolicy"];
+            };
+            /**
+             * Overall Limit Seconds
+             * @description Maximum logical turn duration across attempts. Zero disables the limit.
+             */
+            overall_limit_seconds: number;
+        };
+        /** BackendIdlePolicy */
+        BackendIdlePolicy: {
+            /**
+             * Hard Seconds
+             * @description Effective idle timeout. Zero disables both idle checks.
+             */
+            hard_seconds: number;
+            /**
+             * Soft Seconds
+             * @description Effective soft warning threshold, or null when disabled.
+             */
+            soft_seconds: number | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "backend" | "global" | "profile" | "default";
+            /**
+             * Global Below Profile
+             * @description The global setting overrides a larger runtime profile limit.
+             */
+            global_below_profile: boolean;
         };
         /**
          * BackendKind
@@ -4355,6 +4429,7 @@ export interface components {
             defaults_source?: ("agent" | "backend") | null;
             /** Configuration Version */
             configuration_version: number;
+            handoff_source?: components["schemas"]["ConversationHandoffSource"] | null;
             /** Has Inputs */
             has_inputs?: boolean | null;
             /** Model */
@@ -4403,6 +4478,8 @@ export interface components {
              * @default false
              */
             fork_is_full_copy: boolean;
+            /** Acp History Unverified */
+            acp_history_unverified?: string[] | null;
             /**
              * Archived
              * @default false
@@ -4631,6 +4708,7 @@ export interface components {
             /** Operation */
             operation?: (components["schemas"]["MessageOperation"] | components["schemas"]["CompactOperation"]) | null;
             expected_backend?: components["schemas"]["BackendKind"] | null;
+            handoff_source?: components["schemas"]["ConversationHandoffSource"] | null;
         };
         /** ClientSubmissionStatus */
         ClientSubmissionStatus: {
@@ -5254,6 +5332,27 @@ export interface components {
             /** Agent Settings Revision */
             agent_settings_revision: number | null;
         };
+        /** ConversationHandoffDraft */
+        ConversationHandoffDraft: {
+            source: components["schemas"]["ConversationHandoffSource"];
+            /** Working Dir */
+            working_dir: string;
+            /** Prompt */
+            prompt: string;
+            /** Acp History Unverified */
+            acp_history_unverified?: string[] | null;
+        };
+        /** ConversationHandoffSource */
+        ConversationHandoffSource: {
+            /** Session Id */
+            session_id: string;
+            /** Request Id */
+            request_id?: string | null;
+            /** Attempt Id */
+            attempt_id?: string | null;
+            /** Revision */
+            revision: string;
+        };
         /** CreateAgentScheduleRequest */
         CreateAgentScheduleRequest: {
             /** Wiki Mode */
@@ -5284,6 +5383,7 @@ export interface components {
             reasoning_effort?: string | null;
             /** Service Tier */
             service_tier?: ("default" | "fast") | null;
+            handoff_source?: components["schemas"]["ConversationHandoffSource"] | null;
         };
         /** CreateCredentialRequest */
         CreateCredentialRequest: {
@@ -5353,6 +5453,7 @@ export interface components {
             reasoning_effort?: string | null;
             /** Service Tier */
             service_tier?: ("default" | "fast") | null;
+            handoff_source?: components["schemas"]["ConversationHandoffSource"] | null;
             /** Agent Id */
             agent_id: string;
         };
@@ -5759,8 +5860,23 @@ export interface components {
         IdleWarning: {
             /** Attempt Id */
             attempt_id: string;
-            /** After Seconds */
+            /**
+             * After Seconds
+             * @description The attempt's soft warning threshold.
+             */
             after_seconds: number;
+            /**
+             * Idle Seconds
+             * @description Elapsed idle seconds when the warning was issued.
+             */
+            idle_seconds: number;
+            /** Idle Limit Seconds */
+            idle_limit_seconds: number;
+            /**
+             * Idle Policy Source
+             * @enum {string}
+             */
+            idle_policy_source: "backend" | "global" | "profile" | "default";
             /** In Flight */
             in_flight: string | null;
         };
@@ -7717,6 +7833,7 @@ export interface components {
             defaults_source?: ("agent" | "backend") | null;
             /** Configuration Version */
             configuration_version: number;
+            handoff_source?: components["schemas"]["ConversationHandoffSource"] | null;
             /** Has Inputs */
             has_inputs?: boolean | null;
             /** Model */
@@ -7765,6 +7882,8 @@ export interface components {
              * @default false
              */
             fork_is_full_copy: boolean;
+            /** Acp History Unverified */
+            acp_history_unverified?: string[] | null;
             /**
              * Archived
              * @default false
@@ -7855,6 +7974,7 @@ export interface components {
             defaults_source?: ("agent" | "backend") | null;
             /** Configuration Version */
             configuration_version: number;
+            handoff_source?: components["schemas"]["ConversationHandoffSource"] | null;
             /** Has Inputs */
             has_inputs?: boolean | null;
             /** Model */
@@ -7903,6 +8023,8 @@ export interface components {
              * @default false
              */
             fork_is_full_copy: boolean;
+            /** Acp History Unverified */
+            acp_history_unverified?: string[] | null;
             /**
              * Archived
              * @default false
@@ -8428,8 +8550,13 @@ export interface components {
             message?: string | null;
             /** Code */
             code?: string | null;
+            watchdog?: components["schemas"]["TurnWatchdogTimeout"] | null;
             /** Provider Code */
             provider_code?: string | null;
+            /** Error Details */
+            error_details?: {
+                [key: string]: unknown;
+            } | null;
             /** Recovery */
             recovery?: {
                 [key: string]: number;
@@ -8457,6 +8584,35 @@ export interface components {
             compact?: components["schemas"]["CompactResult"] | null;
             /** Ticket Supplement */
             ticket_supplement?: ("adopted" | "not_applied") | null;
+        };
+        /** TurnWatchdogTimeout */
+        TurnWatchdogTimeout: {
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "idle" | "overall";
+            /** Limit Seconds */
+            limit_seconds: number;
+            /** Idle Policy Source */
+            idle_policy_source?: ("backend" | "global" | "profile" | "default") | null;
+            /**
+             * Cancel Requested
+             * @description The watchdog requested local cancellation of this attempt.
+             * @default false
+             */
+            cancel_requested: boolean;
+            /**
+             * Native Cancel Observed
+             * @description An attributed native terminal reported cancellation.
+             * @default false
+             */
+            native_cancel_observed: boolean;
+            /**
+             * Retirement
+             * @description Original backend retirement evidence. Null means no attempt is associated.
+             */
+            retirement?: ("proven" | "failed" | "unconfirmed") | null;
         };
         /** UpdateConnectorRequest */
         UpdateConnectorRequest: {
@@ -8583,8 +8739,13 @@ export interface components {
             message?: string | null;
             /** Code */
             code?: string | null;
+            watchdog?: components["schemas"]["TurnWatchdogTimeout"] | null;
             /** Provider Code */
             provider_code?: string | null;
+            /** Error Details */
+            error_details?: {
+                [key: string]: unknown;
+            } | null;
             /** Recovery */
             recovery?: {
                 [key: string]: number;
@@ -10061,6 +10222,41 @@ export interface operations {
             };
         };
     };
+    get_handoff_draft_api_sessions__session_id__handoff_draft_get: {
+        parameters: {
+            query?: {
+                request_id?: string | null;
+                attempt_id?: string | null;
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationHandoffDraft"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     resume_dispatch_api_sessions__session_id__dispatch_resume_post: {
         parameters: {
             query?: {
@@ -10240,6 +10436,40 @@ export interface operations {
         };
     };
     get_submission_status_api_sessions__session_id__submissions__client_id__get: {
+        parameters: {
+            query?: {
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientSubmissionStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    close_handoff_submission_api_sessions__session_id__submissions__client_id__close_handoff_post: {
         parameters: {
             query?: {
                 token?: string | null;

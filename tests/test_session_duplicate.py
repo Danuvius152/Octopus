@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,7 @@ from server import session_manager as sm
 from server.config import settings
 from server.database import Database
 from server.db.transaction import Transaction
-from server.harness import HarnessEvent
+from server.harness import BackendForkNotSupported, HarnessEvent
 from server.harness.claude_code import _claude_project_dir
 from server.main import app
 from server.session_manager import ForkError, SessionManager
@@ -868,21 +869,17 @@ async def test_duplicate_refused_queued_message(manager, tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_duplicate_backend_not_supported(manager, tmp_path, monkeypatch):
-    from server.sessions import owner_runtime
-
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     repo = _repo(tmp_path)
     parent = await _seed_parent(manager, repo)
-
-    class _NoFork:
-        can_fork = False
-        backend_kind = "claude_code"
-
-    monkeypatch.setattr(owner_runtime, "get_harness", lambda b: _NoFork())
-    from server.harness import BackendForkNotSupported
+    harness = sm_forking.get_harness(parent.backend)
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, can_fork=False))
 
     with pytest.raises(BackendForkNotSupported):
         await manager.duplicate_session(parent.id)
+    rows = await manager.db.load_sessions(include_archived=True)
+    assert [row["id"] for row in rows] == [parent.id]
+    assert not parent._forking
 
 
 @pytest.mark.asyncio

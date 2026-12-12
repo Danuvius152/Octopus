@@ -341,6 +341,8 @@ class AppAgentManager:
         try:
             rows = await db.load_messages(conversation_id, include_terminal_identity=True)
         except RuntimeRecordError as error:
+            if str(error) in {"input_unconfirmed", "answer_reference_invalid"}:
+                raise AppAgentError(f"The recorded reply is unavailable: {error}", status_code=409) from error
             raise AppAgentError("The recorded conversation is unavailable", status_code=409) from error
         native_requests = {(row.get("runtime_metadata") or {})["request_id"]
                            for row in rows if (metadata := row.get("runtime_metadata"))
@@ -360,9 +362,9 @@ class AppAgentManager:
         versioned_answers: dict[int, str] = {}
         for request_id in native_requests:
             saved = committed_result(request_id, request_id, associated[request_id], backend=session.backend)
+            answer = saved.outcome.final_answer if saved.outcome is not None else None
             if saved.missing not in {None, "terminal_missing", "answer_reference_missing"}:
                 raise AppAgentError(f"The recorded reply is unavailable: {saved.missing}", status_code=409)
-            answer = saved.outcome.final_answer if saved.outcome is not None else None
             if isinstance(answer, VersionedFinalAnswerRef) and not isinstance(answer.source, CodexAnswerSource):
                 if saved.message_seqs and (text := saved.reply_text()):
                     versioned_answers[saved.message_seqs[0]] = text

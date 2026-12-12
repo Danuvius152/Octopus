@@ -5,10 +5,12 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from server.config import settings
 from server.wiki import grants, job_events, maintenance_inputs, protocols, schema
 from server.wiki.jobs import WikiJobs
 from server.wiki.registry import registry
 from server.wiki.store import WikiStore
+from tests.installation_settings import verify_storage_offline
 from tests.test_wiki_format_admission import registered_account as registered_account
 from tests.wiki_current_storage import facts
 
@@ -48,6 +50,8 @@ async def test_current_owned_format_shares_the_complete_current_contract(registe
         with store.connect() as db:
             assert db.execute("SELECT acknowledged,outcome FROM wiki_job_deliveries WHERE event_id=? AND subscriber_id=?",
                               (event, subscriber)).fetchone()[:] == (1, "delivered")
+    report = await verify_storage_offline(settings.db_path, settings.users_root, settings.wiki_dir)
+    assert report["registered_wiki_ledgers"] == [{"schema_version": schema.VERSION, "protocols_complete": True}]
     assert (root / "source.md").read_bytes() == original_body
     assert (state / "config.json").read_bytes() == original_config
 

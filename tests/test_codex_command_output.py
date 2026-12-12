@@ -85,7 +85,7 @@ def test_structured_tool_and_complete_answer_are_not_command_previews():
 
 
 def test_json_edge_search_handles_an_empty_tail_without_taking_the_entire_body():
-    from server.harness.codex_items import _output_edge
+    from server.runtime_output_capture import _output_edge
 
     assert _output_edge("😀", 0, tail=True) == ""
     assert _output_edge("😀", 11, tail=True) == ""

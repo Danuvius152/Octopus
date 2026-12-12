@@ -2465,6 +2465,55 @@ async def test_user_interrupt_stops_idle_recovery(manager, monkeypatch):
     assert session.status == SessionStatus.idle
 
 
+async def test_stop_during_idle_retry_selection_preserves_one_terminal(manager, monkeypatch):
+    from server.config import settings
+    from server.harness import HarnessEvent
+
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .1)
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
+    session = await _new(manager, "Stop before idle retry")
+    runs = []
+
+    def make_run(*args, **kwargs):
+        backend = _StallBackend([HarnessEvent(type="session_started", session_id="saved-thread")])
+        runs.append(backend)
+        return backend
+
+    monkeypatch.setattr(manager, "_make_run", model_run_factory(make_run))
+    selected, release = asyncio.Event(), asyncio.Event()
+    classify = manager._after_attempt
+
+    async def hold_retry(target, turn, attempt):
+        if not selected.is_set():
+            attempt.result = HarnessEvent(type="result", is_error=True, cost=.23)
+        decision = await classify(target, turn, attempt)
+        if decision.retry:
+            selected.set()
+            await release.wait()
+        return decision
+
+    monkeypatch.setattr(manager, "_after_attempt", hold_retry)
+    receipt = await manager.start_message(session.id, "One paid attempt")
+    try:
+        await asyncio.wait_for(selected.wait(), 3)
+        owner = manager._session_owners[id(session)]
+        stop = asyncio.create_task(manager.interrupt(session.id))
+        async with asyncio.timeout(3):
+            while not owner.stop_waiting:
+                await asyncio.sleep(0)
+    finally:
+        release.set()
+    assert await stop
+    completion = await asyncio.wait_for(receipt.wait(), 3)
+    assert completion.outcome.code == "turn_timeout" and completion.outcome.recovery["idle"] == 0
+    rows = await manager.db.load_messages(session.id)
+    assert not any(row["type"] == "recovery" and row["content"]["code"] == "turn_timeout_retry" for row in rows)
+    terminal, = [row for row in rows if row["type"] == "result"]
+    assert terminal["cost"] == .23
+    assert len(runs) == 1
+
+
 class _DripBackend(FakeRunBase):
     """Yields text progress every `interval`s forever (so idle keeps resetting),
     until stop() unblocks it — to prove the OVERALL cap trips on a steadily-

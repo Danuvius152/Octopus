@@ -26,9 +26,15 @@ class CredentialsMixin(DatabaseBase):
     async def require_run_authority(self, user_id: str | None, credential_id: str | None, backend: str) -> None:
         """Check the account and captured credential in one committed view."""
         async with self.transaction(write=False) as tx:
-            if not await owner_is_available(tx, user_id):
-                raise ValueError("Account is unavailable")
-            await self._require_active_credential(tx, user_id, credential_id, backend)
+            await self.require_run_authority_in(tx, user_id, credential_id, backend)
+
+    async def require_run_authority_in(
+        self, tx: Transaction, user_id: str | None, credential_id: str | None, backend: str,
+        *, use: CredentialUse | None = None,
+    ) -> None:
+        if not await owner_is_available(tx, user_id):
+            raise ValueError("Account is unavailable")
+        await self._require_active_credential(tx, user_id, credential_id, backend, use=use)
 
     async def _require_active_credential(
         self, tx: Transaction, user_id: str | None, credential_id: str | None, backend: str,

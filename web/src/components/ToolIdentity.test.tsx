@@ -225,13 +225,17 @@ it.each(["live", "snapshot"])("keeps native helpers separate under repeated prov
   const old = { ...toolUse("native-old"), tool_name: "subagent:spawn_agent" };
   const fresh = { ...toolUse("native-new"), tool_name: "subagent:spawn_agent" };
   const runs: SubagentRun[] = [
-    { task_id: "helper-old", tool_use_id: "item_0", tool_call_id: "native-old", status: "completed", name: "First helper", description: "First work", prompt: "First brief", summary: "First answer", steps: [] },
-    { task_id: "helper-new", tool_use_id: "item_0", tool_call_id: "native-new", status: "running", name: "Second helper", description: "Second work", prompt: "Second brief", summary: "", steps: [] },
+    { task_id: "helper-old", tool_use_id: "item_0", tool_call_id: "native-old", runtime_metadata: old.runtime_metadata,
+      status: "completed", name: "First helper", description: "First work", prompt: "First brief", summary: "First answer", steps: [] },
+    { task_id: "helper-new", tool_use_id: "item_0", tool_call_id: "native-new", runtime_metadata: fresh.runtime_metadata,
+      status: "running", name: "Second helper", description: "Second work", prompt: "Second brief", summary: "", steps: [] },
   ];
   if (mode === "live") {
     for (const run of runs) handleWsMessage({ type: "subagent", session_id: "parent", ...run });
   } else useSessionStore.getState().setSubagents("parent", runs);
-  const { container } = render(<><MessageBubble sessionId="parent" message={old} /><MessageBubble sessionId="parent" message={fresh} /></>);
+  const rows = nativeChatMessages([old, fresh], Object.values(useSessionStore.getState().subagents.parent));
+  const { container } = render(<>{rows.map((row) =>
+    <MessageBubble key={row.runtime_metadata?.tool_call_id} sessionId="parent" message={row} />)}</>);
   const cards = container.querySelectorAll<HTMLElement>(".subagent-card");
   expect(within(cards[0]).getByText("done")).toBeVisible();
   expect(within(cards[0]).getByText("First answer")).toBeTruthy();
@@ -245,6 +249,7 @@ it.each(["live", "snapshot"])("renders a running rollout-only helper at its orig
     tool_input: { agent_path: "/root/wire_probe", native_thread_id: "child" } };
   const run: SubagentRun = {
     task_id: "child", tool_use_id: "rollout-spawn", tool_call_id: "rollout-call", status: "running",
+    runtime_metadata: call.runtime_metadata,
     name: "/root/wire_probe", description: "started: /root/wire_probe", prompt: "", summary: "", steps: [],
   };
   if (mode === "live") {
@@ -255,7 +260,9 @@ it.each(["live", "snapshot"])("renders a running rollout-only helper at its orig
     useSessionStore.getState().setMessages("parent", [call]);
     useSessionStore.getState().setSubagents("parent", [run]);
   }
-  const { container } = render(<MessageBubble sessionId="parent" message={useSessionStore.getState().messages.parent[0]} />);
+  const state = useSessionStore.getState();
+  const [row] = nativeChatMessages(state.messages.parent, Object.values(state.subagents.parent));
+  const { container } = render(<MessageBubble sessionId="parent" message={row} />);
   const card = container.querySelector<HTMLElement>(".subagent-card")!;
   expect(card).toHaveClass("subagent-running");
   expect(within(card).getByRole("button", { name: /wire_probe/ })).toBeVisible();

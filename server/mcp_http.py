@@ -291,13 +291,23 @@ class _ScopeMiddleware:
         raw = headers.get(b"authorization", b"").decode("latin-1")
         if raw.lower().startswith("bearer "):
             bearer = raw[7:].strip()
-        resolved = verify(bearer)
+        resolved = verify(bearer, transport_only=True)
+        transport_only = resolved is not None
+        if resolved is None:
+            resolved = verify(bearer)
+        # Keep the signature purpose after revocation removes the run's input gate.
+        owner = (resolved, transport_only)
         transport = None
         session_id = headers.get(b"mcp-session-id", b"").decode("latin-1")
         if self.manager is not None and session_id:
             transport = self.manager._server_instances.get(session_id)
-        owns_transport = transport is not None and self._owners.get(transport) == resolved
-        reason = await scope_rejection_reason(resolved) if resolved is not None else "invalid_signature" if bearer else "missing_bearer"
+        owns_transport = transport is not None and self._owners.get(transport) == owner
+        if resolved is not None:
+            reason = await scope_rejection_reason(
+                resolved, mcp_path=f"{mount_path(self.name)}/mcp", transport_only=transport_only,
+            )
+        else:
+            reason = "invalid_signature" if bearer else "missing_bearer"
         authorized = reason is None
         cleanup = (scope.get("method") == "DELETE" and resolved is not None
                    and resolved.user_id is not None and owns_transport)
@@ -319,7 +329,7 @@ class _ScopeMiddleware:
                 created = response_headers.get(b"mcp-session-id", b"").decode("latin-1")
                 current = self.manager._server_instances.get(created)
                 if current is not None:
-                    self._owners.setdefault(current, resolved)
+                    self._owners.setdefault(current, owner)
             await send(message)
 
         ask_response_done: asyncio.Future[None] | None = None

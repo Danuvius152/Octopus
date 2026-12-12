@@ -44,9 +44,9 @@ async def test_valid_preview_reads_one_target_then_the_full_history(preview_runt
     statements, decoded = [], []
     decode = session_storage._decode_message
 
-    def count(row):
+    def count(row, *, retain_import_provenance=False):
         decoded.append(row[0])
-        return decode(row)
+        return decode(row, retain_import_provenance=retain_import_provenance)
 
     monkeypatch.setattr(session_storage, "_decode_message", count)
     await db.conn.set_trace_callback(statements.append)

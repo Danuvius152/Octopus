@@ -436,7 +436,10 @@ for line in frames():
             pending_clean = True
         continue
     if method == "turn/interrupt":
-        send({"id": frame["id"], "result": {}})
+        if mode == "control_interrupt_rejected":
+            send({"id": frame["id"], "error": {"code": -32602, "message": "Interrupt rejected"}})
+        elif mode != "control_interrupt_unacknowledged":
+            send({"id": frame["id"], "result": {}})
         if mode not in {"control_stop_tail", "compact_stop_tail"}:
             send({"method": "turn/completed", "params": {"threadId": thread_id,
                 "turn": {"id": params["turnId"], "status": "interrupted"}}})

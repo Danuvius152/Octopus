@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, closing
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
-from .harness.antigravity_output import ACP_UNNAMED_TOOL
+from .antigravity_output import ACP_UNNAMED_TOOL
 from .sqlite_schema import statements
 
 if TYPE_CHECKING:

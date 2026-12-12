@@ -237,12 +237,16 @@ the process does not independently reread, repair or replay work in that generat
 
 ## The agent model
 
-An **Agent** is the durable definition of an assistant: name/avatar, system
-prompt, model, default backend (`claude-code` | `codex`), an attached credential,
-an optional backend-supported reasoning-effort default,
-its MCP/tool set, tool allow/deny policy, and enabled connectors. Agents **own**
-their Sessions and Schedules. Each account starts with its own protected
+An **Agent** owns its Sessions and Schedules. It stores a name and avatar,
+system prompt, model, optional reasoning effort, default backend, MCP tools,
+tool policy and connectors. Each account starts with its own protected
 **Default Agent** (`is_system=1`).
+
+The installation's `OCTOPUS_DEFAULT_BACKEND` supplies the initial choice for
+new agents. Each agent saves its own backend (`claude-code`, `codex` or
+`antigravity-cli`). Claude Code and Codex can bind a compatible account
+credential. Antigravity uses the service account's native login and stores a
+null credential ID. See [runtime settings](implemented/model-reasoning.md#runtime-metadata-and-validation).
 
 Global session and schedule creation requires an explicit, authorized
 `agent_id`. Agent-scoped URLs supply that identity themselves; their request
@@ -288,6 +292,10 @@ See [model and reasoning settings](implemented/model-reasoning.md).
    ordinary Codex owns one App Server host/root per attempt and later requests
    resume the captured native thread after the prior writer exits. Its separate
    Research exec leaf and tool-free worker do not replace ordinary execution.
+   Antigravity starts a new ACP process per attempt and uses the saved native
+   session ID for [cold resume](implemented/input-reliability.md#antigravity-history-recovery).
+   [Steering eligibility](implemented/inline-steering.md#current-capability-and-delivery)
+   belongs to the current run.
 4. The driver reports original request/attempt/native facts. Native acceptance,
    model consumption, root outcome, saved final items, notification delivery and
    actual resource exit remain distinct. Root terminal or Stop closes business

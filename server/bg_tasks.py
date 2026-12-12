@@ -48,7 +48,7 @@ from .database import Database
 from .diagnostics import exception_diagnostic, safe_diagnostic
 from .knowledge import OwnedTaskContext, capture, derive, encode
 from .mcp_identity import McpScope, require_live_scope, work_is_open
-from .process_groups import drain_process_pipes
+from .process_groups import child_environment, drain_process_pipes
 from .process_groups import group_exists as _group_exists
 from .process_groups import (
     group_has_live_members_after_kill as _group_has_live_members_after_kill,
@@ -559,6 +559,7 @@ class BgTaskManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=working_dir,
+                env=child_environment(os.environ),
                 start_new_session=True,  # isolate process group so we can SIGTERM cleanly
             )
 

@@ -92,45 +92,48 @@ application-owned conversations are removed. See the
 See the [original completion contract](input-reliability.md#原请求完成与失败交接)
 for the shared ownership and retirement rules. Deployment is verified separately.
 
-Historical request status uses the shared
-[session result association](input-reliability.md#原请求结果读取): ordered fragments
-from legacy records are joined with two newlines without trimming the whole
-saved reply, including failed outcomes. For versioned Codex and Claude answers,
-status and live replies assemble the terminal's selected root fragments by
-omitting empty fragments, joining with two newlines and stripping the whole
-reply. Versioned Antigravity (ACP) answers concatenate the selected non-empty
-root fragments in output order without inserting newlines before stripping the
-whole reply. Conversation refresh uses the same selection,
-including provisional text confirmed by that terminal. Codex refresh returns
-the selected fragments as separate messages at their saved sequence numbers.
-Commentary and child text remain available in the full product conversation. Invalid or missing
-references return an explicit error, including HTTP 409 on historical lookup.
-A valid empty
-selection returns an empty reply. Live ask/SSE retains attempt resets and requires
-delivered notifications. Legacy records cannot prove every lost body row.
+## Reply selection and conversation refresh
 
-Conversation refresh groups saved rows by their runtime request ID and a
-dictionary-valued attempt context's request ID in one pass. Different IDs may
-associate the same row with both requests; equal IDs contribute it once, in
-original order. Null, string or array attempt context remains opaque tool input
-and cannot break a valid runtime association. The common committed-result
-selector still owns native final references; grouping avoids rescanning the
-whole conversation for every request and adds no persistent answer cache.
-A successful message without its proved answer and a declared native final
-answer that could not be saved both report the reply as unavailable. A
-provider rejection that declares no answer keeps its original error. Other
-turns remain readable in the conversation.
-Claude text deltas in versioned turns are progress, including older frames
-that omit the native session ID. Completed blocks need native source evidence
-to enter saved output. A turn whose successful reply lacks proof is reported as
-unavailable by ask, SSE and request status. Conversation refresh shows the
-remaining recorded exchanges.
-`tests/test_app_agent.py` checks the public history path, constant full-history
-passes, dual-ID association and opaque input compatibility.
+For versioned turns, `ask`, SSE `done.reply`, request status and conversation
+refresh use the [original terminal's ordered root selection](input-reliability.md#原请求结果读取).
+It can confirm provisional text. Commentary and child text stay in the full
+product transcript. For an [ACP input group](inline-steering.md#antigravity-acp-input-groups),
+the opening request owns the answer even when its RPC returns early.
 
-Without a saved outcome, `running` and `queued` require the original live,
-nonfailed Owner and its current execution or queue entry. A retained App turn or
-run request can still hold capacity during cleanup but cannot establish running.
+| Backend | Live and saved `reply` | Assistant messages after refresh |
+| --- | --- | --- |
+| Antigravity ACP | Concatenate selected fragments in order with no added separator, preserving text split across output chunks. | One message at the first selected sequence number if the assembled reply is nonempty. |
+| Claude Code | Join selected fragments with two newlines. | One message at the first selected sequence number if the assembled reply is nonempty. |
+| Codex | Join selected fragments with two newlines. | Each nonblank selected fragment at its saved sequence number. |
+
+Reply assembly skips empty fragments and trims the combined text once. A
+valid empty selection yields an empty reply and no assistant message on
+refresh. Live delivery still requires the original notifications. For legacy
+records without final references, status joins saved fragments with two
+newlines and preserves outer whitespace, including on failure. These records
+cannot prove every lost body row.
+
+A successful message missing its answer reference or a declared answer that
+could not be saved makes the reply unavailable to `ask`, SSE and request status
+(HTTP 409 for the status lookup). Refresh can still show the other exchanges.
+An invalid reference fails refresh with HTTP 409. Status also returns 409
+when the outcome can be confirmed but its answer reference is invalid.
+A provider rejection that declares no answer keeps its original error.
+Versioned Claude text deltas remain progress even on older frames that omit
+the native session ID. Saving a completed block requires native source evidence.
+
+Refresh groups rows in one pass by terminal request ID, runtime request ID
+and the request ID of a dictionary-valued attempt context. Each distinct
+matching ID gets the row once in saved order. Other attempt contexts remain
+opaque tool input. The shared result reader validates each selection without
+a persistent answer cache. [App history tests](../../tests/test_app_agent.py)
+cover association and full-history passes. [ACP app tests](../../tests/test_antigravity_acp_tickets.py)
+compare live replies, status and refresh after restart.
+
+Without a confirmed outcome, status is `unknown` unless the original live,
+nonfailed Owner has a matching execution (`running`) or queue entry (`queued`).
+A retained App turn or run request can still hold capacity during cleanup
+but cannot establish running.
 `waiting_for_input` reads only the current human question matching that request
 and attempt. This status read neither expires a question nor acquires answer
 authority; another request's question does not count.

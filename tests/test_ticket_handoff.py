@@ -58,6 +58,7 @@ from tests.claude_runtime import SID
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inject as claude_inject
 from tests.claude_runtime import inputs as claude_inputs
+from tests.installation_settings import verify_storage_offline
 from tests.native_app_server import (
     ROOT,
     active_root,
@@ -3104,8 +3105,8 @@ async def test_ticket_acceptance_rejects_unproven_adoption_of_a_later_request(na
     await finish_current(later)
     await manager.stop_all_held_processes()
     valid = copy_product_database(tmp_path, "independent-after-acceptance")
-    with closing(sqlite3.connect(valid)) as reader:
-        verify_main(reader)
+    report = await verify_storage_offline(valid, tmp_path / "users", tmp_path / "wiki")
+    assert report["registered_wiki_ledgers"] == []
     for label, batch_id in (("orphan-adoption", "absent-batch"), ("late-adoption", root.request_id)):
         damaged = copy_product_database(tmp_path, label)
         with closing(sqlite3.connect(damaged)) as reader, reader:

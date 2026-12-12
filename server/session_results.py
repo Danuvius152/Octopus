@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
-from .models import FinalAnswerRef, TurnOutcome
+from .models import FinalAnswerRef, RuntimeNonTextMetadata, TurnOutcome
 from .runtime_record_reads import (
     RuntimeRecordError,
     answer_fragments,
@@ -22,6 +22,7 @@ from .runtime_records import (
     VersionedFinalAnswerRef,
     child_key,
     has_versioned_record,
+    is_answer_root,
 )
 from .session_operations import OperationKind
 
@@ -236,6 +237,16 @@ class LiveReply:
                 or self.session_id is not None and event.get("session_id") != self.session_id):
             return None
         self.delivery = None
+        kind = event.get("type")
+        metadata = event.get("runtime_metadata") or {}
+        if kind == "assistant_delta" and (not isinstance(metadata, dict) or "record" in metadata):
+            # A rejected preview must not reset the current attempt.
+            if not self._root_delta(event):
+                self.delivery = "ignore"
+                return False
+            self.delivery = "progress"
+        elif kind == "assistant_delta" and self.backend == "claude-code":
+            self.delivery = "progress"
         reset = False
         attempt = event.get("attempt_id")
         if attempt and attempt != self.attempt_id:
@@ -246,16 +257,12 @@ class LiveReply:
             self._answer_rows.clear()
             self._conflicting_seqs.clear()
             self.missing = None
-        kind = event.get("type")
-        metadata = event.get("runtime_metadata") or {}
         if event.get("retrying") and kind in {"recovery", "result", "error"}:
             self.fragments.clear()
             reset |= kind == "recovery"
-        elif kind == "assistant_delta" and ("record" in metadata or self.backend == "claude-code"):
-            self.delivery = "progress"
         elif kind == "assistant_text" and "record" in metadata:
             self.delivery = self._observe_versioned_body(event)
-        elif kind in {"assistant_delta", "assistant_text"}:
+        elif kind in {"assistant_delta", "assistant_text"} and self.delivery is None:
             native = metadata.get("native")
             if native and (native.get("thread_id") != native.get("root_thread_id")
                            or native.get("turn_id") != native.get("root_turn_id")):
@@ -306,6 +313,18 @@ class LiveReply:
             self._answer_rows.clear()
             self._conflicting_seqs.clear()
         return reset
+
+    def _root_delta(self, event: dict[str, Any]) -> bool:
+        # Broadcast previews have neither a saved sequence nor a text purpose.
+        try:
+            metadata = RuntimeNonTextMetadata.model_validate(event["runtime_metadata"], strict=True)
+        except ValidationError:
+            return False
+        return (
+            metadata.request_id == self.request_id and metadata.attempt_id == event.get("attempt_id")
+            and metadata.record.backend == self.backend and is_answer_root(metadata.record.source)
+            and metadata.tool_call_id is None and metadata.receipt is None and isinstance(event.get("content"), str)
+        )
 
     def _observe_versioned_body(self, event: dict[str, Any]) -> Literal["progress", "message", "ignore"]:
         row = {**event, "type": "text", "role": "assistant", "seq": event.get("seq")}

@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 # Hard cap per tool result. Above this the CLI may silently drop the
 # tool_result event; we truncate and tell the model to narrow/paginate.
 MAX_RESULT_BYTES = 32 * 1024
+_HTTP_ERROR_CHARS = 300
 _HTTP_TIMEOUT = 10.0
 RESOURCE_CALL_BUDGET_SECONDS = 30.0
 
@@ -172,7 +173,7 @@ def response_failure(
     status = response.status_code
     if 200 <= status < 300:
         return None
-    reason = f"HTTP {status}: {response.text[:300]}"
+    reason = f"HTTP {status}: {response.text[:_HTTP_ERROR_CHARS]}"
     if 300 <= status < 400:
         reason = f"HTTP {status}: upstream redirect refused; check the original API target."
     if status in rejected_statuses:
@@ -204,12 +205,38 @@ def retry_delay(response: httpx.Response, attempt: int) -> float | None:
     return max(float(2**attempt), delay) if delay is not None else float(2**attempt)
 
 
-async def _read_bounded_response(response: httpx.Response, limit: int) -> httpx.Response:
-    # Error statuses are sufficient for the calling resource. The retry
-    # decision has already consumed the response headers.
+async def _read_error_preview(response: httpx.Response, limit: int) -> httpx.Response:
+    # Allow four bytes per UTF-8 character. Count only complete characters
+    # so a split character does not end the preview.
+    cap = min(limit, 4 * _HTTP_ERROR_CHARS)
+    encoding = response.encoding or "utf-8"
+    preview = bytearray()
+    text = ""
+    async for chunk in response.aiter_bytes():
+        preview.extend(chunk[:cap - len(preview)])
+        try:
+            text = preview.decode(encoding, errors="ignore")
+        except (LookupError, UnicodeError):
+            # An unusable diagnostic charset cannot change an HTTP rejection.
+            return httpx.Response(response.status_code)
+        if len(preview) == cap or len(text) >= _HTTP_ERROR_CHARS:
+            break
+    # Some provider charsets can decode to isolated surrogates.
+    detail = text[:_HTTP_ERROR_CHARS].encode("utf-8", errors="replace")
+    return httpx.Response(response.status_code, content=detail)
+
+
+async def _read_bounded_response(
+    response: httpx.Response, limit: int, *, include_error_detail: bool,
+) -> httpx.Response:
+    identity = response.headers.get("Content-Encoding", "").strip().lower() in ("", "identity")
     if not response.is_success:
+        # Retry decisions already used the headers. A 401 needs only the grant
+        # callback, and an encoded error must not hide the original HTTP status.
+        if include_error_detail and response.is_client_error and response.status_code != 401 and identity:
+            return await _read_error_preview(response, limit)
         return httpx.Response(response.status_code)
-    if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+    if not identity:
         raise ResourceDecodeError("bounded resource response must use identity encoding")
     body = bytearray()
     async for chunk in response.aiter_bytes():
@@ -223,6 +250,7 @@ async def request_with_retry(
     method: str, url: str, *, retry_safe: bool, operation: str, check: str,
     delay_for_response: Callable[[httpx.Response, int], float | None] = retry_delay,
     max_response_bytes: int | None = None,
+    include_error_detail: bool = False,
     **kwargs: Any,
 ) -> tuple[httpx.Response | None, RequestFailure | None]:
     """One resource budget includes response bodies, all attempts and backoff.
@@ -253,7 +281,9 @@ async def request_with_retry(
                         async with client.stream(method, url, timeout=remaining, **kwargs) as response:
                             delay = delay_for_response(response, attempt)
                             if delay is None:
-                                return await _read_bounded_response(response, max_response_bytes), None
+                                return await _read_bounded_response(
+                                    response, max_response_bytes, include_error_detail=include_error_detail,
+                                ), None
                     limited = response.status_code in {403, 429}
                     reason = f"{'rate_limited' if limited else 'upstream_unavailable'}: HTTP {response.status_code}; retry delay at least {delay:g}s"
                     if not retry_safe:

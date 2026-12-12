@@ -123,6 +123,21 @@ class TestMountedNamespaces:
 
 
 class TestAssemblyEmitsHttpEntries:
+    def test_gated_transport_covers_private_ask_and_connector_installation(self):
+        from types import SimpleNamespace
+
+        connector = SimpleNamespace(kind="custom", mcp_key=lambda _: "demo_abcdef")
+        entries = assembly.select_mcp_servers(
+            ["ask"], [(connector, {"id": "abcdef-1"})], {}, session_id="session", user_id="owner",
+            wiki_task_id="wiki", run_lease_id="lease", work_id="work", transport_only=True,
+        )
+        assert [e.key for e in entries] == ["ask", "wiki", "demo_abcdef"]
+        for entry, installation in zip(entries, [None, None, "abcdef-1"], strict=True):
+            assert verify(entry.credential) is None
+            assert verify(entry.credential, transport_only=True) == McpScope(
+                "session", installation, "owner", "wiki", "lease", "work",
+            )
+
     def test_a_session_gets_http_entries(self):
         entries = assembly.select_mcp_servers(None, [], {}, session_id="s-1")
         assert entries, "expected the builtin namespaces"

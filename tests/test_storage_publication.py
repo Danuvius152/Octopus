@@ -2,6 +2,8 @@
 
 import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -18,6 +20,23 @@ from server.storage_verification import verify_main, verify_storage
 from tests.accounts import create_account
 from tests.storage_publication_support import admit_periodic_schedule
 from tests.storage_publication_support import installation as installation
+
+
+@pytest.mark.parametrize("module", [
+    "server.runtime_record_reads", "server.browser_messages", "server.message_relations",
+    "server.storage_verification", "server.db.sessions",
+])
+def test_history_import_does_not_register_live_backends(module):
+    program = """
+import importlib
+import sys
+
+importlib.import_module(sys.argv[1])
+assert "server.harness" not in sys.modules, sys.argv[1]
+"""
+    result = subprocess.run([sys.executable, "-c", program, module], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize('damage', ['missing-index', 'missing-active-session-index', 'retained-index', 'extra-column', 'unknown-trigger',
@@ -79,6 +98,32 @@ async def test_publication_verification_leaves_current_messages_and_input_facts_
         assert submission['request_id'] == 'original-request'
     finally:
         await database.close()
+
+
+@pytest.mark.parametrize("revision", [None, "a" * 64, "damaged"])
+def test_publication_validates_declared_conversation_handoff_bindings(installation, revision):
+    path = Path(installation.db_path)
+    metadata: dict[str, object] = {"prefilled_prompt": "saved"}
+    if revision is not None:
+        metadata["handoff_source"] = {"session_id": "other-source", "revision": revision}
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE sessions SET fork_metadata=? WHERE id='original'", (json.dumps(metadata),))
+        if revision == "damaged":
+            with pytest.raises(RuntimeError, match="invalid conversation handoff binding"):
+                verify_main(db)
+        else:
+            assert verify_main(db) == CURRENT_VERSION
+
+
+def test_publication_requires_a_closed_handoff_admission_to_have_no_execution(installation):
+    with closing(sqlite3.connect(installation.db_path)) as db, db:
+        db.execute("INSERT INTO client_submissions (session_id,client_id,payload_sha256,request_id,receipt,execution_state,reason_code) "
+                   "VALUES ('original','sealed','','sealed-id',?,'withdrawn','handoff_admission_closed')",
+                   (json.dumps({"accepted": False, "code": "handoff_admission_closed"}),))
+        assert verify_main(db) == CURRENT_VERSION
+        db.execute("UPDATE client_submissions SET execution_owner='sealed-id' WHERE client_id='sealed'")
+        with pytest.raises(RuntimeError, match="invalid closed handoff admission"):
+            verify_main(db)
 
 
 def test_publication_checks_legacy_schedule_evidence_without_inventing_a_completion(installation):

@@ -190,21 +190,28 @@ Drafts, retrospectives and personal preferences can inform discussion.
    highest-risk cross-entry counterexample. Before a ticket is authorized and
    confirmed active, use an ordinary consultation. Its purpose remains
    consultation when the formal review opens.
-2. **First formal review.** After the prerequisite checks pass, Octo provides
-   the baseline, fixed candidate, diff, evidence, outstanding checks and open
-   questions. The coverage table maps each key behavior to its deciding owner,
-   write point, entry points, consumers and public contract, with the applicable
-   normal, failure, cancellation and recovery paths. Vera checks the candidate
-   and diff, traces omitted consumers, records coverage against the table, and
-   groups the blockers found along the same behavior path in one verdict.
-   A simple ticket can record the coverage and verdict in a few lines.
+2. **First formal review.** After the prerequisite checks pass, Octo gives Vera
+   the requirements, applicable contracts and rules, baseline, fixed candidate,
+   diff and a neutral coverage checklist. Include check results, pending checks
+   and open questions. Map each key behavior to its deciding owner, write point,
+   entry points, consumers and public contract, covering applicable normal,
+   failure, cancellation and recovery paths.
+
+   Keep the author's diagnosis and earlier audit findings separate from this
+   brief. Vera first inspects the candidate and diff, traces omitted consumers
+   and records independent findings and coverage gaps against the checklist.
+   If that pass finds no issues, say so. Only then does Vera compare the record
+   with the author's diagnosis and any prior audits, verify additional claims
+   against the same candidate and group blockers on the same path in one verdict.
+   A simple ticket can record both steps in a few lines.
 3. **Follow-up review.** Octo verifies findings and examines shared decisions
    and neighboring consumers before fixing them. Preserve evidence and
    [retire the old checks](../testing.md#retiring-a-candidates-checks) before
    replacing the candidate. Wait for the prior round's terminal state, then
-   use its `delegation_id` and record the new `work_id`. Provide the candidate
-   and incremental diff, how the old counterexamples were closed, and which
-   evidence still applies. Vera directly reviews those changes and affected
+   use its `delegation_id` and record the new `work_id`. Identify both fixed
+   candidates and provide the exact diff from the last reviewed version,
+   how the old counterexamples were closed and which evidence still applies.
+   Vera checks that diff against both versions and reviews the affected
    behavior paths. Expand coverage for changed shared decisions, authorization,
    persistence, ownership, or a discovered coverage gap. A redesign or substantial
    rewrite returns to first-review coverage and repeats both review axes.

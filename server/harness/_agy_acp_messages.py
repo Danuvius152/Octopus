@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..runtime_records import AcpRecordSource, NativeWorkRef
 from ._agy_acp_codec import activity_content_block, object_fields
 from .antigravity_redaction import AcpOutputRedactor, AcpTextFrame
-from .events import EVENT_BUFFER_BYTES, HarnessEvent, event_payload_size
+from .events import (
+    EVENT_BUFFER_BYTES,
+    HarnessEvent,
+    NativeFramePosition,
+    event_payload_size,
+)
 
 if TYPE_CHECKING:
     from _hashlib import HASH
@@ -82,12 +87,19 @@ class AcpMessageFrame:
 
 
 class AcpSessionMessages:
-    def __init__(self) -> None:
+    def __init__(self, secrets: tuple[str, ...] = ()) -> None:
+        self._secrets = secrets
         self._progress: dict[tuple[str, str], _MessageProgress] = {}
         self._projected: dict[tuple[str, str], _MessageProjection] = {}
         # An overflow means there may be a gap in any stream. A full snapshot
         # can establish continuity for any individual projected stream again.
         self._staging_gaps: set[tuple[str, str]] | None = set()
+
+    def add_secret(self, secret: str) -> None:
+        self._secrets += (secret,)
+        for stream in self._projected.values():
+            if stream.redactor is not None:
+                stream.redactor.add_secret(secret)
 
     def observe(
         self, update: dict[str, Any], source: AcpRecordSource, mask: Callable[[str], str],
@@ -157,7 +169,8 @@ class AcpSessionMessages:
 
     def project(
         self, update: dict[str, Any], frame: AcpMessageFrame, work: NativeWorkRef | None, *,
-        staged: bool, secrets: tuple[str, ...], mask: Callable[[str], str], redact: Callable[[Any], Any],
+        position: NativeFramePosition, staged: bool,
+        mask: Callable[[str], str], redact: Callable[[Any], Any],
     ) -> tuple[list[HarnessEvent], bool]:
         stream = self._projected.get(frame.key)
         append = frame.mode == "append"
@@ -167,7 +180,7 @@ class AcpSessionMessages:
             gapped = not staged and self._has_staging_gap(frame.key)
             if gapped and append:
                 return [], False
-            redactor = None if gapped else AcpOutputRedactor(secrets, max_events=16, max_bytes=_PATCH_BYTES)
+            redactor = None if gapped else AcpOutputRedactor(self._secrets, max_events=16, max_bytes=_PATCH_BYTES)
             stream = self._projected[frame.key] = _MessageProjection(frame.source, redactor)
         if append and stream.redactor is None:
             return [], False
@@ -182,7 +195,7 @@ class AcpSessionMessages:
             if frame.mode == "replace":
                 patch["replace_content"] = True
                 prefix = stream.break_continuity()
-                stream.redactor = AcpOutputRedactor(secrets, max_events=16, max_bytes=_PATCH_BYTES)
+                stream.redactor = AcpOutputRedactor(self._secrets, max_events=16, max_bytes=_PATCH_BYTES)
         content: list[str] = []
         other = []
         for value in frame.blocks:
@@ -195,7 +208,8 @@ class AcpSessionMessages:
             patch["blocks"] = other
         text = "".join(content)
         event = HarnessEvent(type="text_delta" if text else "text", content=text, text_purpose="child",
-                            observation_source=stream.source, observation_work=work, tool_input={"acp_session_message": patch})
+                            observation_source=stream.source, observation_work=work, tool_input={"acp_session_message": patch},
+                            frame_position=position)
         redactor = stream.redactor
         if event_payload_size(event) > _PATCH_BYTES:
             if frame.mode != "patch":

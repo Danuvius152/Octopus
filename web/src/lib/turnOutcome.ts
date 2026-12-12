@@ -9,6 +9,7 @@ export interface TurnOutcome {
   request_id?: string;
   message?: string;
   code?: string;
+  watchdog?: components["schemas"]["TurnWatchdogTimeout"];
   provider_code?: string;
   recovery: Record<string, number>;
   final_answer?: components["schemas"]["TurnOutcome"]["final_answer"];
@@ -28,6 +29,29 @@ export interface TurnRecovery {
   attempt?: number;
   maximum?: number;
   delay?: number;
+  risk?: typeof resumeRisks[number];
+  blocking_request_id?: string;
+  blocking_attempt_id?: string;
+  missing_evidence?: (keyof typeof resumeEvidenceLabels)[];
+  read_budget_exceeded?: boolean;
+}
+
+export const resumeRisks = ["input_unconfirmed", "retirement_unconfirmed", "effects_unconfirmed"] as const;
+export const resumeEvidenceLabels = {
+  input_delivery: "Input delivery",
+  execution_retirement: "Execution retirement",
+  observations: "Complete observations",
+  effect_settlement: "Tool and child work settlement",
+  recording_integrity: "Complete execution record",
+  completed_audit: "Completed history audit",
+};
+
+export function isResumeEvidence(value: unknown): value is keyof typeof resumeEvidenceLabels {
+  return typeof value === "string" && Object.hasOwn(resumeEvidenceLabels, value);
+}
+
+function isResumeRisk(value: unknown): value is typeof resumeRisks[number] {
+  return resumeRisks.some(risk => risk === value);
 }
 
 export type MessageInput = Omit<Message, "content"> & { content?: unknown };
@@ -39,6 +63,16 @@ function record(value: unknown): Record<string, unknown> {
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function readWatchdog(value: unknown): TurnOutcome["watchdog"] {
+  const watchdog = record(value);
+  if ((watchdog.reason !== "idle" && watchdog.reason !== "overall") ||
+      typeof watchdog.limit_seconds !== "number" || !Number.isFinite(watchdog.limit_seconds) || watchdog.limit_seconds <= 0 ||
+      typeof watchdog.cancel_requested !== "boolean" || typeof watchdog.native_cancel_observed !== "boolean" ||
+      (watchdog.idle_policy_source != null && !["backend", "global", "profile", "default"].some(source => source === watchdog.idle_policy_source)) ||
+      (watchdog.retirement != null && !["proven", "failed", "unconfirmed"].some(state => state === watchdog.retirement))) return undefined;
+  return watchdog as NonNullable<TurnOutcome["watchdog"]>;
 }
 
 export function normalizeMessage(message: MessageInput): Message {
@@ -64,6 +98,7 @@ export function normalizeMessage(message: MessageInput): Message {
       request_id: text(data.request_id),
       message: text(data.message) ?? text(message.content),
       code: text(data.code), provider_code: text(data.provider_code), recovery,
+      watchdog: valid && data.code === "turn_timeout" && data.status === "failed" ? readWatchdog(data.watchdog) : undefined,
       final_answer: data.final_answer as TurnOutcome["final_answer"],
       native_status: data.native_status as TurnOutcome["native_status"],
       compact: data.compact as TurnOutcome["compact"],
@@ -85,6 +120,11 @@ export function normalizeMessage(message: MessageInput): Message {
       attempt: typeof data.attempt === "number" ? data.attempt : undefined,
       maximum: typeof data.maximum === "number" ? data.maximum : undefined,
       delay: typeof data.delay === "number" ? data.delay : undefined,
+      risk: isResumeRisk(data.risk) ? data.risk : undefined,
+      blocking_request_id: text(data.blocking_request_id),
+      blocking_attempt_id: text(data.blocking_attempt_id),
+      missing_evidence: Array.isArray(data.missing_evidence) ? data.missing_evidence.filter(isResumeEvidence) : undefined,
+      read_budget_exceeded: typeof data.read_budget_exceeded === "boolean" ? data.read_budget_exceeded : undefined,
     };
     return { ...message, content: recovery.message, recovery };
   }
@@ -136,7 +176,10 @@ export function presentOutcome(message: Message) {
     : outcome.ticket_supplement === "not_applied" ? "补充未纳入" : undefined;
   const answerUnavailable = outcome.operation !== "compact" && outcome.status === "success" && outcome.final_answer == null &&
     (message.runtime_metadata?.record?.version === 1 || Boolean(outcome.recording_issues?.native_answer_source_missing));
-  return { outcome, label: outcome.operation === "compact" ? compactLabels[outcome.status] : labels[outcome.status], supplement, answerUnavailable,
+  const watchdogLabel = outcome.watchdog?.reason === "idle" ? "Idle timeout"
+    : outcome.watchdog?.reason === "overall" ? "Turn time limit reached" : undefined;
+  return { outcome, label: watchdogLabel ?? (outcome.operation === "compact" ? compactLabels[outcome.status] : labels[outcome.status]),
+    supplement, answerUnavailable,
     showFailure: outcome.status === "failed" && !compactReturnUnconfirmed,
     primary: outcome.operation === "compact" ? [primary,
       compactReason && !outcome.message?.includes(compactReason) ? compactReason : undefined,

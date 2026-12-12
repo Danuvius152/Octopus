@@ -390,6 +390,10 @@ Codex 登录位置保持原绑定。共享依赖的改变仍会影响正式服�
 本地开发的 `bun run dev` 使用 5173 端口；8000 提供服务快照的 `web/dist`。
 开发目录改动不会直接出现在 8000，不能靠反复重启把未验收源码带入正式服务。
 
+如需把 Antigravity CLI 升级集中到维护窗口，可在服务的原生环境设置中加入
+`AGY_CLI_DISABLE_AUTO_UPDATE=true`。正在准备发送的回合仍会在写入前复核
+原可执行对象，检测到升级替换时会报告 `executable_changed`。
+
 ## 手机公网入口
 
 本机使用 Cloudflare Quick Tunnel，将公网 HTTPS 请求转到现有的

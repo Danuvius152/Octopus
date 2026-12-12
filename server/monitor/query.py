@@ -260,6 +260,7 @@ async def antigravity_attempts(conn: aiosqlite.Connection, window: str = "24h") 
         "idle_policy_source", "idle_limit_ms", "idle_warning_ms", "idle_suspended", "overall_limit_ms",
         "last_activity_scope", "last_activity_age_ms", "acp_session_observed", "acp_child_observation_enabled",
         "observations_intact", "activity_coverage_limited", "resource_state", "owner_failed", "native_stop_reason",
+        "cancel_requested", "terminal_recording", "recording_integrity",
     ))
 
 

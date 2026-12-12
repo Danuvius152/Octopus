@@ -1,7 +1,7 @@
 # Octopus
 
-Octopus is a personal agent platform for Claude Code and Codex. Agents run on
-your own machine and are reachable from your phone or any browser.
+Octopus is a personal agent platform for Claude Code, Codex and Antigravity CLI.
+Agents run on your own machine and are reachable from your phone or any browser.
 
 One install can serve more than one trusted person. Each **account** owns its
 agents, sessions, applications, credentials, memory and workspace. This is
@@ -14,27 +14,28 @@ is outside the product's scope.
 
 Each agent keeps its own persistent setup (prompt, model, tools, schedules,
 connectors), keeps work running in the background across turns, and can reach
-real third-party APIs. Octopus uses Claude stream-JSON and Codex App Server for
-ordinary interaction, using the backend login or API key you attach.
+real third-party APIs. Ordinary conversations run through a local CLI using
+Claude stream-JSON, Codex App Server or Antigravity's Agent Client Protocol (ACP).
 
 ## How It Works
 
 ```
 Phone / Browser
   → REST + WebSocket → FastAPI (web UI + API on one port)
-      → Agent  (durable: prompt · model · credential · tool policy · connectors)
-          → backend: Claude stream-JSON or Codex App Server (local subprocess)
+      → Agent  (prompt · model · optional credential binding · tool policy · connectors)
+          → backend: Claude stream-JSON, Codex App Server or Antigravity ACP
           → MCP tools: bg · ask · ask_agent · schedule · research · connectors
                        (served in-process at /mcp/<name>, not spawned per session)
 ```
 
 ## Features
 
-- Agents have their own prompt, model, credentials, tools, connectors and
-  schedules. Open sessions pick up saved agent changes on the next turn.
-  Claude Code and Codex support the same chat surface, with backend-specific
-  execution capabilities described in the [Harness contract](docs/implemented/harness-layer.md).
-  Both use one [per-agent memory directory](docs/implemented/memory.md).
+- All three backends share the chat interface and use the
+  [agent's memory directory](docs/implemented/memory.md). Open sessions pick up
+  applicable agent settings on the next turn. See the
+  [Harness contract](docs/implemented/harness-layer.md) for backend capabilities.
+  Antigravity accepts human steering only on [qualifying new ACP sessions](docs/implemented/inline-steering.md#current-capability-and-delivery).
+  On resume, follow-up messages queue for the next turn.
 - Accounts use invite-only signup, password authentication, account-scoped
   records, workspace selection and concurrency quotas. Credentials and connector
   tokens are encrypted under an account key wrapped by the installation master
@@ -44,7 +45,10 @@ Phone / Browser
 - Conversations stream over WebSocket, reconnect after browser disconnects,
   support interruption and queued input, and load long histories on demand.
   `/showme` opens local files in a browser viewer. `/rewind` branches from a prior
-  message; `/fork` copies the current workspace and supported native history.
+  message. `/fork` copies the current workspace and branches the conversation.
+  Claude copies the native transcript and Codex forks the native thread.
+  Octopus replays saved messages for Antigravity, for a parent without a native
+  session ID or when the parent Claude transcript file is missing.
   Side effects and capability limits are covered by the
   [rewind](docs/implemented/session-rewind.md) and
   [fork](docs/implemented/session-fork.md) contracts.
@@ -54,8 +58,8 @@ Phone / Browser
   can reuse the delegated session. See [background work](docs/implemented/background-tasks.md),
   [schedules](docs/implemented/scheduled-runs.md) and
   [collaboration](docs/implemented/agent-collaboration.md) for delivery and cancellation.
-- `/research` and the research tool produce cited reports using parallel native
-  web research, verification and synthesis. The
+- On Claude Code and Codex, `/research` and the research tool produce cited
+  reports using parallel native web research, verification and synthesis. The
   [research contract](docs/implemented/native-deep-research.md) owns its phases,
   cancellation and persistence. [Native helper cards](docs/implemented/native-subagents.md)
   expose status and token observations from the model runtime.
@@ -115,9 +119,11 @@ chatting. For standalone phone access, install `cloudflared` and use
 instead use a separate tunnel to its local port; see this installation's
 [manual phone access](docs/user-guide.md#6-手机远程访问cloudflare-tunnel).
 
-Auth for the agent's backend uses your existing CLI login (`claude login` /
-`codex login`) by default — or add an API key under **Credentials** and attach
-it to an agent.
+Claude Code and Codex use the host CLI login by default. You can also attach a
+compatible credential under **Credentials**. Antigravity uses the `agy` login
+of the OS account running Octopus. All Octopus accounts using Antigravity on
+that service share this login. Its [settings](docs/implemented/model-reasoning.md#runtime-metadata-and-validation)
+have no credential picker.
 
 Install development dependencies with
 `PIP_CONSTRAINT="$PWD/constraints-python.txt" .venv/bin/pip install -c constraints-python.txt -c constraints-wiki.txt -e '.[test,dev]'`.
@@ -145,7 +151,8 @@ environment with `pip check`, server import and MCP/account isolation tests.
 
 These commands are for a separate standalone development environment. First
 configure isolated database, Wiki, uploads, applications, keys, workspace and
-provider homes (`CODEX_HOME`, `CLAUDE_CONFIG_DIR` and per-credential homes) using
+provider homes (including `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, per-credential
+homes and the host profile used by `agy`) using
 the [environment guide](docs/local-wsl.md#环境重建). Never point a reload server
 at the managed installation's state or provider homes.
 
@@ -174,25 +181,27 @@ local transcript. Supported formats and failure boundaries are described in the
 
 ## Tech Stack
 
-**Backend**: Python 3.12+ · FastAPI · `claude` + `codex` CLI subprocesses ·
+**Backend**: Python 3.12+ · FastAPI · `claude`, `codex` and `agy` CLI subprocesses ·
 aiosqlite · APScheduler · cryptography (Fernet) · MCP namespaces served
 in-process over streamable-HTTP
 **Frontend**: React 19 · TypeScript (strict) · Vite · zustand · Tailwind v4 · Radix
 
 ## Testing
 
-Offline correctness covers both backends. Live checks depend on the selected
-provider and isolated credentials; consult the
-[validation policy](docs/testing.md#markers-providers-and-isolation) and
-[local setup](docs/local-wsl.md#live-凭据与网络) instead of assuming a CLI is
-installed or logged in. Report unexecuted provider coverage accurately.
+Offline correctness covers all three backends. Routine live validation uses
+Codex only. Check the [provider policy](docs/testing.md#verification) and
+[local credentials and network](docs/local-wsl.md#live-凭据与网络) before
+running live tests. Report offline and live coverage separately.
 
-Use [`testing.md`](docs/testing.md#test-coverage) for suite commands, provider
-selection and isolated test state. `./scripts/check.sh` runs the code-commit
-gates. Live pytest requires **`--run-real` and the appropriate marker selection**;
-`-m real` alone excludes those cases. Counts come from current collection, not
-a copied inventory. Documentation-only work checks affected links, both generated
-indexes and `git diff --check`.
+Use the [testing guide](docs/testing.md#test-coverage) for suite commands.
+Live pytest needs both `--run-real` and the appropriate
+[marker selection](docs/testing.md#markers-providers-and-isolation).
+`./scripts/check.sh` runs the [code-commit gates](docs/testing.md#full-checks-before-code-commits).
+For focused work, start with the [backend gate](docs/testing.md#completing-the-hermetic-backend-gate),
+[browser tests](docs/testing.md#browser-ownership-and-execution) or
+[protocol fixtures](docs/testing.md#shared-fixtures-and-protocol-evidence).
+Documentation-only work checks affected links, both generated indexes and
+`git diff --check`.
 
 ### Pre-commit hooks (optional)
 
@@ -200,8 +209,10 @@ Install [lefthook](https://github.com/evilmartians/lefthook) and run
 `./scripts/setup-hooks.sh`. Commits then run the same gates `./scripts/check.sh`
 does, scoped to what you staged: ruff + mypy + the hermetic pytest tier for
 Python, eslint + `tsc` + vitest for web, and the generated-contract and
-docs-index checks when they could have drifted. Each skips when no relevant file
-is staged, so a doc-only commit stays fast.
+docs-index checks when they could have drifted. See
+[execution evidence](docs/testing.md#reading-execution-evidence) and
+[staged backend coverage](docs/testing.md#verifying-staged-backend-coverage)
+to check which results apply to the active index.
 
 ## Architecture
 

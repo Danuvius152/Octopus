@@ -21,6 +21,11 @@ from pydantic import TypeAdapter
 from ..aio import complete_cleanup
 from ..attachments import AttachmentRecord, save_upload
 from ..config import settings
+from ..conversation_handoff import (
+    ConversationHandoffNotRetired,
+    build_handoff_draft,
+    require_handoff_source,
+)
 from ..credential_bindings import validate_credential_binding
 from ..db.applications import ApplicationDeleting, application_deletion_blocks_session
 from ..db.base import DatabaseBusy
@@ -43,7 +48,14 @@ from ..models import (
     SessionRestoreRequest,
     SessionRestoreStatus,
 )
-from ..runtime_record_reads import SavedToolContext, history_message
+from ..runtime_record_reads import (
+    RuntimeRecordError,
+    SavedToolContext,
+    acp_steer_link,
+    history_message,
+)
+from ..session_operations import ConversationHandoffSource
+from ..submission_models import acp_history_observation
 from ..users import owner_is_available
 from ..workspace import WorkspaceError, confine, decode_extra_roots
 from .base import (
@@ -70,10 +82,14 @@ from .owner_runtime import (
     CloseExecution,
     ReleaseApplication,
     ReleaseArchive,
+    ReserveFork,
 )
 from .presentation import session_info
 from .restoration import RestoreOperation, RestoreRefused
-from .runtime_types import SessionAdmissionBusy, SessionAdmissionClosed
+from .runtime_types import (
+    SessionAdmissionBusy,
+    SessionAdmissionClosed,
+)
 from .schedule_fires import settle_original_fire
 from .submission import ReturnRefused
 
@@ -88,22 +104,37 @@ _ARCHIVED_MESSAGE_WINDOW = 200
 _IMPORT_MESSAGES_JSON = TypeAdapter(Sequence[MessageContent])
 
 
-def _imported_tool_input(message: MessageContent, *, typed_transcript: bool) -> dict[str, Any] | None:
+def _imported_tool_input(message: MessageContent, *, typed_backend: str | None) -> dict[str, Any] | None:
     # Request, replay and result readers interpret these keys on history rows.
     # Other rows can carry tool arguments with the same names.
     if not message.tool_input:
         return message.tool_input
     if message.type == "result":
         reserved = {"ticket_supplement_receipt"}
-        if typed_transcript and message.terminal_request_id is not None:
+        if typed_backend is not None and message.terminal_request_id is not None:
             reserved.update(("copied_compact", "imported_compact"))
     elif message.type == "text" and message.role == MessageRole.user:
         reserved = {"request_context", "handoff_id", "handoff_withdrawn", "copied_input"}
+        try:
+            observation = acp_history_observation(message.tool_input)
+        except ValueError:
+            raise RuntimeRecordError("invalid_acp_history_observation") from None
+        if observation is not None and typed_backend != "antigravity-cli":
+            reserved.add("acp_history_observation")
     elif message.type == "text" and message.role == MessageRole.assistant:
         reserved = {"handoff_withdrawn"}
     else:
         return message.tool_input
-    return {key: value for key, value in message.tool_input.items() if key not in reserved} or None
+    fields = {key: value for key, value in message.tool_input.items() if key not in reserved}
+    if (typed_backend == "antigravity-cli" and message.type == "text" and message.role == MessageRole.user
+            and message.seq is not None and (link := acp_steer_link(message.seq, message.tool_input)) is not None):
+        if not link.member_id_valid:
+            raise RuntimeRecordError("invalid_acp_group_member")
+        if link.input_ids:
+            # Keep the member's identity in the historical link. Execution
+            # readers only use the request context and receipts removed above.
+            fields["native_steer_group"] = {**fields["native_steer_group"], "input_id": next(iter(link.input_ids))}
+    return fields or None
 
 
 class SessionArchiveFailed(RuntimeError):
@@ -545,7 +576,7 @@ class LifecycleMixin(SessionManagerBase):
         app_id: str | None = None,
         *, model: str | None = None, reasoning_effort: str | None = None, service_tier: str | None = None,
         defaults_source: SessionDefaultsSource | None = None, validate_models: bool = False,
-        bearer: str | None = None,
+        bearer: str | None = None, handoff_source: ConversationHandoffSource | None = None,
     ) -> Session:
         db = self.input_database()
         async def read_candidate() -> tuple[Session, dict[str, Any] | None]:
@@ -589,16 +620,61 @@ class LifecycleMixin(SessionManagerBase):
                 except ValueError as error:
                     preflight_error = error
 
+        async def checked_candidate() -> tuple[Session, dict[str, Any] | None]:
+            session, agent = await read_candidate()
+            if snapshot is not None and snapshot != configuration_snapshot(session, agent):
+                raise SessionConfigurationConflict()
+            if snapshot is None and preflight and session.backend == "antigravity-cli":
+                raise SessionConfigurationConflict()
+            if preflight_error is not None:
+                raise preflight_error
+            return session, agent
+
         async def create() -> Session:
+            if handoff_source is not None:
+                from .agy_history import verify_reserved_acp_history
+
+                async with db.configuration_lock:
+                    destination, agent = await checked_candidate()
+                    credential = model_settings.effective_settings(destination, agent)["credential_id"]
+                    await validate_credential_binding(db, credential, destination.backend, destination.user_id)
+                    if verify_evidence is not None:
+                        verify_evidence()
+                async with db.transaction(write=False) as tx:
+                    snapshot_source = await require_handoff_source(tx, handoff_source, destination.user_id,
+                                                                   destination.working_dir)
+                original = self.get_session(handoff_source.session_id, destination.user_id)
+                if original is not None and snapshot_source.backend == "antigravity-cli" and snapshot_source.native_id:
+                    try:
+                        owner = self._session_owner(original)
+                        source_configuration = await owner.call_runtime(ReserveFork(True))
+                    except (ForkError, SessionOwnerUnavailable):
+                        pass  # The draft still reports saved uncertainty while the source is busy.
+                    else:
+                        try:
+                            async with db.transaction(write=False) as tx:
+                                await require_handoff_source(tx, handoff_source, destination.user_id, destination.working_dir)
+                            await verify_reserved_acp_history(
+                                self, owner, source_configuration, snapshot_source.through_seq, root=snapshot_source.native_id,
+                            )
+                        except ForkError as error:
+                            raise ConversationHandoffNotRetired() from error
+                        finally:
+                            await self._release_session_reservation(owner, ReserveFork(False))
             async with db.configuration_lock:
-                session, agent = await read_candidate()
-                if snapshot is not None and snapshot != configuration_snapshot(session, agent):
-                    raise SessionConfigurationConflict()
-                if snapshot is None and preflight and session.backend == "antigravity-cli":
-                    raise SessionConfigurationConflict()
-                if preflight_error is not None:
-                    raise preflight_error
-                return await self._finalize_session_creation(session, agent, persist=True, verify_evidence=verify_evidence)
+                session, agent = await checked_candidate()
+                if handoff_source is not None:
+                    async with db.transaction(write=False) as tx:
+                        source = await require_handoff_source(tx, handoff_source, session.user_id, session.working_dir)
+                        draft = await build_handoff_draft(tx, self, source)
+                    session.fork_metadata = json.dumps({
+                        "prefilled_prompt": draft.prompt, "handoff_source": handoff_source.model_dump(),
+                        **({"acp_history_unverified": draft.acp_history_unverified}
+                           if draft.acp_history_unverified is not None else {}),
+                    })
+                return await self._finalize_session_creation(
+                    session, agent, persist=True, verify_evidence=verify_evidence, handoff_source=handoff_source,
+                )
 
         return await self._run_agent_operation(agent_id, create)
 
@@ -696,6 +772,7 @@ class LifecycleMixin(SessionManagerBase):
     async def _finalize_session_creation(
         self, session: Session, agent: dict[str, Any] | None, *, persist: bool,
         verify_evidence: Callable[[], None] | None = None,
+        handoff_source: ConversationHandoffSource | None = None,
     ) -> Session:
         if self.db:
             credential = model_settings.effective_settings(session, agent)["credential_id"]
@@ -718,6 +795,8 @@ class LifecycleMixin(SessionManagerBase):
                 defaults_source=session.defaults_source,
                 model=session.model, reasoning_effort=session.reasoning_effort, service_tier=session.service_tier,
                 verify_configuration=verify_evidence,
+                fork_metadata=session.fork_metadata,
+                handoff_source=handoff_source,
             )
         if persist:
             self.sessions[session.id] = session
@@ -753,12 +832,13 @@ class LifecycleMixin(SessionManagerBase):
         sid = uuid.uuid4().hex[:12]
         if typed_transcript and backend is None:
             raise ValueError("A typed transcript requires its original backend")
+        typed_backend = backend if typed_transcript else None
         history = [
             message.model_copy(update={
                 "seq": message.seq if typed_transcript else seq,
                 "terminal_request_id": message.terminal_request_id if typed_transcript else None,
                 "created_at": message.created_at or datetime.now(UTC).isoformat(),
-                "tool_input": _imported_tool_input(message, typed_transcript=typed_transcript),
+                "tool_input": _imported_tool_input(message, typed_backend=typed_backend),
                 "content": transcript_result_content(message.type, message.content),
             })
             for seq, message in enumerate(messages or [])
@@ -766,7 +846,7 @@ class LifecycleMixin(SessionManagerBase):
         message_count = len(history)
         # SQLite accepts JSON that the HTTP response serializer can refuse.
         _IMPORT_MESSAGES_JSON.dump_json(history)
-        rows = prepare_imported_message_rows(sid, history, typed_backend=backend if typed_transcript else None)
+        rows = prepare_imported_message_rows(sid, history, typed_backend=typed_backend)
         next_seq = (history[-1].seq or 0) + 1 if history else 0
         response_history = [history_message(message.model_dump(exclude={"terminal_request_id"})) for message in history]
 
@@ -1140,7 +1220,7 @@ class LifecycleMixin(SessionManagerBase):
 
     async def load_archived_session_detail(
         self, session_id: str, user_id: str | None = None, *, tool_context: SavedToolContext | None = None,
-        acp_invocations: set[int] | None = None,
+        acp_invocations: set[int] | None = None, include_terminal_identity: bool = False,
     ) -> SessionDetail | None:
         """Read full message history for an archived session straight
         from the DB. Returns None if the id isn't an archived row — or isn't
@@ -1156,7 +1236,7 @@ class LifecycleMixin(SessionManagerBase):
         # (polish-2026-09.md §4 B2).
         messages_raw = await database.load_messages(
             session_id, limit=_ARCHIVED_MESSAGE_WINDOW, newest_first=True, tool_context=tool_context,
-            acp_invocations=acp_invocations,
+            acp_invocations=acp_invocations, include_terminal_identity=include_terminal_identity,
         )
         messages = [history_message(row) for row in messages_raw]
         total, duplicates = match["message_count"], match["duplicate_seqs"]

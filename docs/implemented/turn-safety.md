@@ -91,15 +91,24 @@ Idle limit precedence is an explicit backend setting
 `{"antigravity-cli":1200}`), an explicit global
 `OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS`, the runtime profile, then the code default
 of 300 seconds. An omitted global setting inherits the profile. An explicit
-300 overrides the profile. The Antigravity profile uses a 900-second hard
-limit and a fixed 300-second soft threshold. A hard limit of 0 disables both
-idle checks. A positive hard limit at or below the soft threshold only stops
-the attempt at the hard limit. The Owner checks the original close time before
+300 overrides the profile. The Antigravity profile uses a 1,800-second hard
+limit and a 300-second soft threshold. A hard limit of 0 disables both
+idle checks. The warning applies only when its threshold is positive and
+strictly below the effective hard limit.
+
+Startup logs and `GET /api/backends` expose the effective limits, the winning
+source (`backend`, `global`, `profile` or `default`) and the independent overall
+limit. A lower global value triggers a startup warning and sets
+`idle_policy[backend].global_below_profile` only when the global setting wins.
+Check a new attempt's captured policy after changing the deployment settings.
+An existing attempt keeps its original limits and source.
+The Owner checks the original close time before
 holding a reusable process. A late terminal that crossed the idle deadline
 requires retirement before any retry or subsequent input.
 
 Antigravity shows the soft warning once per quiet interval in the running
-status, with a bounded label for known in-flight work. Valid progress, human
+status, with elapsed quiet time, the effective limit, policy source and a
+bounded label for known in-flight work. Valid progress, human
 blocking or closure clears the warning at admission. Warning changes revise
 the last committed dispatch snapshot and go through the session publisher
 during an Owner storage wait. Reconnecting clients read the same projection.

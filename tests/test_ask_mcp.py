@@ -275,6 +275,13 @@ if change in {{"none", "state_link"}}:
     assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
     os.write(1, b"mounted\\n")
 else:
+    # Expose the verified executable at its original path without mounting
+    # the config overlay. Moving the snapshot itself would change its ctime.
+    bind = sys.argv.index("--ro-bind")
+    snapshot, executable = map(Path, sys.argv[bind + 1:bind + 3])
+    assert executable.name == snapshot.name
+    executable.parent.rename(executable.parent.with_name("unmounted"))
+    executable.parent.symlink_to(snapshot.parent, target_is_directory=True)
     command = sys.argv[sys.argv.index("--") + 1:]
     if change == "mount_missing":
         gemini = Path(command[command.index("--gemini-dir") + 1])
@@ -284,13 +291,17 @@ else:
     wrapper.chmod(0o700)
     private = AntigravityAskSettings(str(wrapper), McpServerEntry("ask", url="http://127.0.0.1/mcp/ask/mcp"), 300)
     started = tmp_path / "command-started"
-    command = tmp_path / "mounted-command"
+    command = tmp_path / "bin" / "agy-executable"
+    command.parent.mkdir()
     command.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(started)!r}).touch()\n")
     command.chmod(0o700)
     _hermetic_execution_boundary.allow_fake_executable(command)
-    profile = process_profile(get_harness("codex").profile, build_turn_argv=lambda ctx: (
-        [str(command)], {"cwd": ctx.working_dir, "private_settings": private},
-    ))
+    profile = process_profile(
+        get_harness("codex").profile,
+        turn_binary=lambda: str(command),
+        capture_execution_binding=get_harness("antigravity-cli").profile.capture_execution_binding,
+        build_turn_argv=lambda ctx: ([str(command)], {"cwd": ctx.working_dir, "private_settings": private}),
+    )
 
     async def authorize():
         if change == "config":

@@ -72,8 +72,8 @@ async def main(configuration, phase):
     if phase == "input":
         recover = db.recover_client_submissions
 
-        async def interrupt_inputs():
-            generations = await recover()
+        async def interrupt_inputs(*, previous_writers_retired=False):
+            generations = await recover(previous_writers_retired=previous_writers_retired)
             states = {identity: (await db.get_client_submission("legacy", identity))["execution_state"]
                       for identity in ("staged", "started", "unknown", "exact", "successor")}
             (root / "input-recovery.json").write_text(json.dumps({"generations": sorted(generations), "states": states}))

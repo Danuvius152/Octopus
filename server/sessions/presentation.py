@@ -9,6 +9,11 @@ from ..models import SessionInfo, SessionStatus
 from .base import Session, fork_info_fields
 
 
+def has_live_steering_target(session: Session) -> bool:
+    run = session._run.backend
+    return session._steer_open and run is not None and run.active_input_target is not None
+
+
 def session_info(
     source: Session | dict[str, Any], message_count: int | None = None,
     archived: bool = False, *, transcript_integrity: str | None = None, has_inputs: bool | None = None,
@@ -25,6 +30,9 @@ def session_info(
         can_steer, can_observe_context, supports_compact = profile.can_steer, profile.can_observe_context, profile.can_compact
     except ValueError:
         can_steer = can_observe_context = supports_compact = False
+    else:
+        if profile.session_scoped_steering:
+            can_steer = isinstance(source, Session) and not archived and has_live_steering_target(source)
     held = getattr(get("_run"), "backend", None)
     unavailable_environment = held is not None and not getattr(held, "can_compact", True)
     compact_reason = ("This runtime does not support native compaction." if not supports_compact else

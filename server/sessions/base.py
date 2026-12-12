@@ -21,7 +21,12 @@ from ..database import Database
 from ..db.applications import ApplicationDeleting
 from ..db.base import DatabaseBusy, DatabaseLockAdmission
 from ..diagnostics import exception_diagnostic
-from ..fork_git import WorktreeChanged, require_rewind_worktree
+from ..fork_git import (
+    DirectoryIdentity,
+    GitRepositoryIdentity,
+    WorktreeChanged,
+    require_rewind_worktree,
+)
 from ..harness import (
     HarnessCredential,
     HarnessEvent,
@@ -31,14 +36,16 @@ from ..harness import (
 )
 from ..harness.driver import MAX_PENDING_STEERS
 from ..models import (
+    IdlePolicySource,
     IdleWarning,
     MessageContent,
     SessionDefaultsSource,
     SessionStatus,
     ThinkingPreview,
+    WatchdogReason,
 )
 from ..process_groups import BACKEND_RETIRE_TIMEOUT
-from ..session_operations import OperationKind
+from ..session_operations import ConversationHandoffSource, OperationKind
 from .fork_directory import ForkDirectoryError, require_saved_copy
 from .observation import RequestObservation
 from .restoration import RestoreOperation
@@ -199,11 +206,15 @@ def fork_info_fields(
     except Exception:
         can_fork = False
     prefilled: str | None = None
+    handoff_source = None
+    unverified_history = None
     full_copy = False
     if fork_metadata:
         try:
             meta = json.loads(fork_metadata)
             prefilled = meta.get("prefilled_prompt")
+            handoff_source = meta.get("handoff_source")
+            unverified_history = meta.get("acp_history_unverified")
             full_copy = bool(meta.get("full_copy"))
         except (json.JSONDecodeError, AttributeError):
             prefilled = None
@@ -218,6 +229,8 @@ def fork_info_fields(
         "forked_from_session_id": forked_from_session_id,
         "fork_after_seq": fork_after_seq,
         "fork_prefilled_prompt": prefilled,
+        "handoff_source": handoff_source,
+        "acp_history_unverified": unverified_history,
         "fork_revert_record": revert,
         # A /fork copy-dir duplicate vs a /rewind branch — the UI renders the
         # fork banner / sidebar badge differently (session-fork.md).
@@ -241,6 +254,15 @@ class RequestIdentity:
     ticket_batch_candidate_for: str | None = None
 
 
+@dataclass(frozen=True)
+class QueuedGitAnchor:
+    directory: DirectoryIdentity
+    repository: GitRepositoryIdentity | None
+    head: str | None
+    clean: bool | None
+    ignored_baseline: str | None
+
+
 @dataclass
 class QueuedPrompt(RequestIdentity):
     """A user turn waiting to run.
@@ -258,6 +280,9 @@ class QueuedPrompt(RequestIdentity):
     trusted_request: str | None = None
     knowledge_context: KnowledgeContext | None = None
     return_attempt_id: str | None = None
+    handoff_source: ConversationHandoffSource | None = None
+    handoff_client_id: str | None = None
+    git_anchor: QueuedGitAnchor | None = None
 
     @property
     def summary(self) -> str:
@@ -293,6 +318,7 @@ class PendingInput:
     ticket_batch_candidate_for: str | None = None
     reason_code: str | None = None
     delivery_id: str | None = None
+    git_anchor: QueuedGitAnchor | None = None
 
     @property
     def started(self) -> bool:
@@ -443,7 +469,7 @@ class Session:
     # (native-subagents.md §4). Broadcast-only state: the durable record is
     # the Task / collab tool call already in the transcript, so this exists
     # to keep a card alive across a browser reload, not across a restart.
-    _subagents: dict[str, Any] = field(default_factory=dict, repr=False)
+    _subagents: dict[str | tuple[str, str, str, str | None], Any] = field(default_factory=dict, repr=False)
     # Session tree-rewind / fork (session-rewind.md §4). All NULL/False
     # on non-fork sessions. fork_metadata / fork_revert_record hold raw JSON
     # strings (parsed lazily); fork_status drives crash recovery.
@@ -467,6 +493,8 @@ class Session:
     # the PARENT (session-rewind.md §5.4). start_message() refuses while
     # set; the original owner installs and releases this lifecycle reservation.
     _forking: bool = field(default=False, repr=False)
+    # Stop revokes history observation for the rest of the source reservation.
+    _fork_history_cancelled: bool = field(default=False, repr=False)
     _run: ActiveRun = field(default_factory=ActiveRun, repr=False)
     _deletion_task: asyncio.Task[bool] | None = field(default=None, repr=False)
     _command_receipts: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict, repr=False)
@@ -764,7 +792,8 @@ class SessionManagerBase:
         raise NotImplementedError  # provided by a mixin
 
     async def _surface_turn_timeout(
-        self, session: Session, *, reason: str, limit: int, backend: str, retries: int = 0
+        self, session: Session, *, reason: WatchdogReason, limit: int, backend: str, retries: int = 0,
+        idle_policy_source: IdlePolicySource | None = None,
     ) -> dict[str, Any]:
         raise NotImplementedError  # provided by a mixin
 
@@ -816,6 +845,9 @@ class SessionManagerBase:
         raise NotImplementedError  # provided by a mixin
 
     async def _failed_owner_retirement(self, owner: SessionOwner) -> asyncio.Task[None] | None:
+        raise NotImplementedError  # provided by ownership
+
+    def has_unretired_writer(self, session_id: str) -> bool:
         raise NotImplementedError  # provided by ownership
 
     async def interrupt(self, session_id: str) -> bool:
@@ -1012,7 +1044,7 @@ class SessionManagerBase:
         self._restore_previous_writers_retired = previous_writers_retired
         self._retired_dispatch_generations = frozenset()
         await db.verify_ticket_acceptance_limits()
-        previous_generations = await db.recover_client_submissions()
+        previous_generations = await db.recover_client_submissions(previous_writers_retired=previous_writers_retired)
         # Only the verified startup boundary can prove retirement of these
         # pre-existing generations. Current work always retains its Owner and
         # exact resources; later unknown inputs cannot inherit this proof.

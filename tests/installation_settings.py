@@ -1,7 +1,10 @@
 """Shared temporary installation preparation; no resources at import time."""
 
+import asyncio
 import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -36,6 +39,27 @@ def installation_settings(tmp_path):
     config_file = tmp_path / "settings.json"
     config_file.write_text(json.dumps(paths))
     return Settings(_env_file=None, **paths), config_file
+
+
+async def verify_storage_offline(db_path: str | Path, users_root: str | Path, wiki_dir: str | Path) -> dict:
+    """Inspect the installation in a fresh process without registering model backends."""
+    program = """
+import json
+import sys
+from server.config import Settings
+from server.storage_verification import verify_storage
+
+config = Settings(_env_file=None, db_path=sys.argv[1], users_root=sys.argv[2], wiki_dir=sys.argv[3])
+report = verify_storage(config)
+assert "server.harness" not in sys.modules
+print(json.dumps(report))
+"""
+    result = await asyncio.to_thread(
+        subprocess.run, [sys.executable, "-c", program, db_path, users_root, wiki_dir],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
 
 
 def main_table_rows(path: Path) -> dict[str, list[tuple]]:

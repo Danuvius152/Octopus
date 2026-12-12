@@ -36,7 +36,7 @@ const inFlight = new Map<string, object>();
 
 /** One reader owns the original observation and window. Ending a view frees
  * its read slot without allowing its late response to publish into a new view. */
-export function observeOlderMessages(sessionId: string, beforeMerge?: () => void) {
+export function observeOlderMessages(sessionId: string, beforeMerge?: (pageSize: number) => void) {
   const start = useSessionStore.getState();
   const lifetime = sessions.observe(sessionId, start);
   const identity = {};
@@ -61,7 +61,7 @@ export function observeOlderMessages(sessionId: string, beforeMerge?: () => void
       const page = await response.json();
       if (!current()) return { state: "obsolete" };
       if (!Array.isArray(page.messages)) throw new Error("Invalid history page.");
-      beforeMerge?.();
+      beforeMerge?.(page.messages.length);
       return useSessionStore.getState().prependMessages(sessionId, page.messages as MessageInput[],
         typeof page.oldest_loaded_seq === "number" ? page.oldest_loaded_seq : null,
         Boolean(page.has_more_messages), basis);

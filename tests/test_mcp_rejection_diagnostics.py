@@ -65,6 +65,46 @@ async def test_rejection_reason_keeps_authority_and_logs_only_verified_correlati
         assert token not in caplog.text
 
 
+async def test_input_lease_requires_the_selected_mount_and_installation(active_account, monkeypatch):
+    monkeypatch.setattr(mcp_identity, "_run_leases", {})
+    owner = active_account["id"]
+
+    async def authorize():
+        pytest.fail("Mount selection must precede tool dispatch")
+
+    gate = mcp_identity.McpInputGate(mcp_identity.McpInputBinding("input", "fixture"), authorize)
+    routes = frozenset({("/mcp/bg/mcp", None), ("/mcp/custom/mcp", "selected")})
+    mcp_identity.register_run("run", "session", owner, None, input_gate=gate, input_routes=routes)
+    mcp_identity.register_run("empty", "session", owner, None, input_gate=gate)
+    reached = []
+
+    async def downstream(scope, receive, send):
+        reached.append(mcp_identity.current_scope().installation_id)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def status(namespace, installation=None, lease="run", *, transport_only=True):
+        app = _ScopeMiddleware(downstream, namespace)
+        token = mcp_identity.mint("session", installation, owner, run_lease_id=lease, transport_only=transport_only)
+        assert mcp_identity.verify(token, transport_only=not transport_only) is None
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
+            return response.status_code
+
+    assert await status("bg", lease="empty") == 401
+    assert await status("custom") == 401
+    assert await status("custom", "different") == 401
+    assert await status("bg", "selected") == 401
+    assert await status("custom", "selected") == 200
+    assert await status("bg") == 200
+    gate.seal()
+    assert await status("bg", transport_only=False) == 401
+    mcp_identity.register_run("legacy", "session", owner, None)
+    assert await status("bg", lease="legacy") == 401
+    assert await status("bg", lease="legacy", transport_only=False) == 200
+    assert reached == ["selected", None, None]
+
+
 async def test_non_ascii_header_signature_is_rejected_by_the_mounted_namespace():
     from server.main import app
 

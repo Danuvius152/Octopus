@@ -1,80 +1,13 @@
-"""Codex work generations and offline interpretation of saved file changes."""
+"""Codex work generations in the live App Server stream."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, replace
 from typing import Any
 
 from ..models import NativeSource, RuntimeMetadata
 from .events import HarnessEvent, SubagentUpdate
-
-
-def _saved_source(metadata: dict[str, Any]) -> dict[str, Any]:
-    record = metadata.get("record")
-    if not isinstance(record, dict):
-        return metadata.get("native") or {}
-    source = record.get("source")
-    return source if isinstance(source, dict) and source.get("kind") == "codex" else {}
-
-
-def missing_summary_finals(rows: list[dict[str, Any]], *, references: set[int], attempt_id: str,
-                           root: dict[str, Any], expected: dict[str, str]) -> list[str]:
-    """Verify the saved Codex items named by the original root's summary."""
-    recorded = {}
-    for row in rows:
-        metadata = row.get("runtime_metadata") or {}
-        native = _saved_source(metadata)
-        if (row["seq"] in references and metadata.get("attempt_id") == attempt_id
-                and native.get("thread_id") == root["thread_id"] and native.get("turn_id") == root["turn_id"]
-                and native.get("root_thread_id") == root["thread_id"] and native.get("root_turn_id") == root["turn_id"]
-                and native.get("phase") == "final_answer" and row["type"] == "text" and isinstance(row.get("content"), str)):
-            recorded[native.get("item_id")] = hashlib.sha256(row["content"].encode()).hexdigest()
-    return [identifier for identifier, digest in expected.items() if recorded.get(identifier) != digest]
-
-
-def recorded_file_change_paths(message: dict[str, Any], *, successful_only: bool = False) -> list[str]:
-    """Read saved native patch facts, including a completion without a start.
-
-    The wire payload stays in its original tool record. Consumers never infer
-    paths from model text or mistake an arbitrary tool's JSON output for a patch.
-    """
-    native = _saved_source(message.get("runtime_metadata") or {})
-    if not native or message.get("tool_name") != "fileChange":
-        return []
-    if message.get("type") == "tool_use":
-        params = message.get("tool_input")
-    elif message.get("type") == "tool_result" and isinstance(message.get("content"), str):
-        try:
-            params = json.loads(message["content"])
-        except (ValueError, TypeError):
-            return []
-    else:
-        return []
-    if not isinstance(params, dict):
-        return []
-    item = params.get("item")
-    if (not isinstance(item, dict) or item.get("type") != "fileChange"
-            or (params.get("threadId"), params.get("turnId"), item.get("id"))
-            != (native.get("thread_id"), native.get("turn_id"), native.get("item_id"))):
-        return []
-    if successful_only and (message.get("type") != "tool_result" or message.get("is_error")
-                            or item.get("status") != "completed"):
-        return []
-    changes = item.get("changes")
-    if not isinstance(changes, list):
-        return []
-    paths = []
-    for change in changes:
-        if not isinstance(change, dict):
-            continue
-        if isinstance(change.get("path"), str) and change["path"]:
-            paths.append(change["path"])
-        kind = change.get("kind")
-        if isinstance(kind, dict) and kind.get("type") == "update" and isinstance(kind.get("move_path"), str) and kind["move_path"]:
-            paths.append(kind["move_path"])
-    return paths
 
 
 @dataclass
@@ -125,10 +58,12 @@ class CodexNativeOutput:
 
     def _event(self, work: _Work) -> HarnessEvent:
         metadata = self.metadata(work.source)
+        if work.update.tool_call_id is not None:
+            metadata["tool_call_id"] = work.update.tool_call_id
         return HarnessEvent(type="subagent", subagent=replace(work.update, runtime_metadata=metadata),
             runtime_metadata=metadata, identity_checked=True)
 
-    def observe(self, method: str, params: dict[str, Any]) -> list[HarnessEvent]:
+    def observe(self, method: str, params: dict[str, Any], *, spawn_call_id: str | None = None) -> list[HarnessEvent]:
         thread = params["threadId"]
         if not isinstance(thread, str):
             raise ValueError("Native output has no thread identity")
@@ -188,8 +123,10 @@ class CodexNativeOutput:
                 if child in self._pending:
                     continue
                 card = json.dumps([self.request_id, self.attempt_id, child, thread, source.turn_id, source.item_id])
+                status = "unknown" if item.get("status") in {"failed", "interrupted"} else "running"
                 update = SubagentUpdate(task_id=child, card_id=card, native_thread_id=child,
-                    parent_thread_id=self.parents.get(child), name=self.names.get(child, ""), prompt=item.get("prompt") or "")
+                    parent_thread_id=self.parents.get(child), name=self.names.get(child, ""), prompt=item.get("prompt") or "",
+                    tool_call_id=spawn_call_id, status=status)
                 pending = self._pending[child] = _Work(update, source)
                 events.append(self._event(pending))
         if thread != self.thread_id and method in {"turn/started", "turn/completed"}:
@@ -230,7 +167,10 @@ class CodexNativeOutput:
         events = []
         for work in [*self._work.values(), *self._pending.values()]:
             if work.update.status in {"running", "unknown"}:
-                work.update = replace(work.update, status="interrupted", stop_reason=reason)
+                if work.update.status == "running" or work.update.native_turn_id is not None:
+                    work.update = replace(work.update, status="interrupted", stop_reason=reason)
+                elif not reconcile:
+                    continue
             elif not reconcile:
                 continue
             # Failure may have withheld a real terminal after updating this

@@ -9,8 +9,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import { SubagentCard } from "./SubagentCard";
-import { useSessionStore, type SubagentRun } from "../stores/sessionStore";
+import { NativeSubagentCard } from "./SubagentCard";
+import { useSessionStore, type Message, type SubagentRun } from "../stores/sessionStore";
+
+const entry: Message = { role: "system", type: "native_subagent", tool_input: { task_id: "t1", tool_call_id: "call-1" } };
 
 const run = (o: Partial<SubagentRun> = {}): SubagentRun =>
   ({
@@ -37,10 +39,8 @@ afterEach(cleanup);
 
 describe("SubagentCard", () => {
   it("renders nothing when there's no run for the tool call", () => {
-    // Every tool call mounts one; only the ones that spawned a sub-agent
-    // have anything to say.
     const { container } = render(
-      <SubagentCard sessionId="s1" toolCallId="call-1" />
+      <NativeSubagentCard sessionId="s1" row={entry} />
     );
     expect(container.firstChild).toBeNull();
   });
@@ -50,7 +50,7 @@ describe("SubagentCard", () => {
       run({ tokens: 11843, tool_uses: 3, duration_ms: 6100 }),
     ]);
     const { container } = render(
-      <SubagentCard sessionId="s1" toolCallId="call-1" />
+      <NativeSubagentCard sessionId="s1" row={entry} />
     );
     expect(container.querySelector(".subagent-name")?.textContent).toBe("Explore");
     expect(container.querySelector(".subagent-description")?.textContent).toBe(
@@ -73,7 +73,7 @@ describe("SubagentCard", () => {
         run({ status: "completed", summary: "It's in notes.txt" }),
       ]);
     const { container } = render(
-      <SubagentCard sessionId="s1" toolCallId="call-1" />
+      <NativeSubagentCard sessionId="s1" row={entry} />
     );
     expect(container.querySelector(".subagent-completed")).toBeTruthy();
     expect(container.querySelector(".subagent-spinner")).toBeNull();
@@ -95,7 +95,7 @@ describe("SubagentCard", () => {
       }),
     ]);
     const { container } = render(
-      <SubagentCard sessionId="s1" toolCallId="call-1" />
+      <NativeSubagentCard sessionId="s1" row={entry} />
     );
     expect(container.querySelector(".subagent-steps")).toBeNull();
 
@@ -111,7 +111,7 @@ describe("SubagentCard", () => {
   it("says a failure is a failure", () => {
     useSessionStore.getState().setSubagents("s1", [run({ status: "failed" })]);
     const { container } = render(
-      <SubagentCard sessionId="s1" toolCallId="call-1" />
+      <NativeSubagentCard sessionId="s1" row={entry} />
     );
     expect(container.querySelector(".subagent-failed")).toBeTruthy();
     expect(container.querySelector(".subagent-description")?.textContent).toBe(
@@ -124,7 +124,7 @@ describe("SubagentCard", () => {
       status: "interrupted", stop_reason: "user_stop", summary: "Partial evidence",
       steps: ["Opened the file", "Compared the references"],
     })]);
-    const { container } = render(<SubagentCard sessionId="s1" toolCallId="call-1" />);
+    const { container } = render(<NativeSubagentCard sessionId="s1" row={entry} />);
     expect(screen.getByText("interrupted")).toBeTruthy();
     expect(screen.getByText("Stopped by you")).toBeTruthy();
     expect(screen.getByText("Partial evidence")).toBeTruthy();
@@ -143,7 +143,7 @@ describe("SubagentCard", () => {
     ["unknown", null, "unconfirmed", null],
   ] as const)("shows %s accurately for %s", (status, stop_reason, label, explanation) => {
     useSessionStore.getState().setSubagents("s1", [run({ status, stop_reason })]);
-    const { container } = render(<SubagentCard sessionId="s1" toolCallId="call-1" />);
+    const { container } = render(<NativeSubagentCard sessionId="s1" row={entry} />);
     expect(screen.getByText(label)).toBeTruthy();
     if (explanation) expect(screen.getByText(explanation)).toBeTruthy();
     expect(container.querySelector(".subagent-spinner")).toBeNull();

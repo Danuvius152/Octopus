@@ -6,9 +6,15 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from .models import AttachmentMetadata, BackendKind, TurnOutcome
-from .runtime_records import MAX_ACP_STEER_WRITE_ORDER, AcpResumeExit
+from .runtime_records import (
+    MAX_ACP_STEER_WRITE_ORDER,
+    AcpInputGroup,
+    AcpResumeExit,
+    AcpSteerContract,
+)
 from .session_operations import (
     CompactOperation,
+    ConversationHandoffSource,
     MessageOperation,
     OperationKind,
     ResumeAssessment,
@@ -62,6 +68,7 @@ class ClientSubmissionRequest(BaseModel):
     recovery_of_client_id: Utf8Text | None = Field(default=None, min_length=1, max_length=128)
     operation: SessionOperation | None = None
     expected_backend: BackendKind | None = None
+    handoff_source: ConversationHandoffSource | None = None
 
     @model_validator(mode="after")
     def validate_operation(self) -> "ClientSubmissionRequest":
@@ -70,8 +77,8 @@ class ClientSubmissionRequest(BaseModel):
             if self.model_fields_set & {"content", "attachment_ids", "wiki_mode"}:
                 raise ValueError("Supply either an operation or message fields")
             if operation.kind == "compact":
-                if self.recovery_of_client_id is not None:
-                    raise ValueError("Compaction cannot replay a recovered input")
+                if self.recovery_of_client_id is not None or self.handoff_source is not None:
+                    raise ValueError("Compaction cannot replay an input or open a handoff")
                 return self
         message = operation if operation is not None else self
         if not message.content.strip() and not message.attachment_ids:
@@ -193,6 +200,7 @@ class AcpNativeInputEvidence(BaseModel):
     stop_reason: str | None = Field(default=None, min_length=1)
     write_order: int | None = Field(default=None, ge=1, le=MAX_ACP_STEER_WRITE_ORDER, strict=True)
     response_error_code: int | None = Field(default=None, strict=True)
+    steer_contract: AcpSteerContract | None = Field(default=None, exclude_if=lambda contract: contract is None)
 
     @property
     def has_response(self) -> bool:
@@ -235,6 +243,8 @@ class AcpNativeInputEvidence(BaseModel):
             raise ValueError("Opening ACP input must belong to its own execution")
         if self.kind != "steer" and self.write_order is not None:
             raise ValueError("ACP steer order follows the opening input")
+        if self.steer_contract is not None and (self.kind == "compact" or self.rpc_id is None):
+            raise ValueError("ACP steering contract must identify a prompt write")
         if self.response_error_code is not None and self.stop_reason is not None:
             raise ValueError("An ACP error cannot also claim a stop reason")
         if self.state == "not_sent":
@@ -253,6 +263,105 @@ class AcpNativeInputEvidence(BaseModel):
 NativeInputTransport = Literal["codex-app-server", "antigravity-acp"]
 
 
+class AcpHistoryInstallation(BaseModel):
+    """Original wire input commitment and independent replay observation."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: Literal[1]
+    attempt_id: str = Field(min_length=1)
+    owner_request_id: str = Field(min_length=1)
+    opening_rpc_id: str = Field(min_length=1)
+    native_session_id: str = Field(min_length=1)
+    connection_generation: str = Field(min_length=1)
+    rpc_id: str = Field(min_length=1)
+    write_order: int = Field(ge=0, le=MAX_ACP_STEER_WRITE_ORDER)
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    marker_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    state: Literal["unknown", "confirmed"]
+
+    def matches(self, evidence: object) -> bool:
+        return (isinstance(evidence, AcpNativeInputEvidence) and evidence.kind in {"start", "steer"}
+                and evidence.steer_contract is not None
+                and (evidence.owner_request_id or evidence.input_id) == self.owner_request_id
+                and ((evidence.rpc_id == self.opening_rpc_id) == (evidence.kind == "start"))
+                and (evidence.attempt_id, evidence.thread_id, evidence.connection_generation,
+                     evidence.rpc_id, evidence.write_order or 0)
+                == (self.attempt_id, self.native_session_id, self.connection_generation, self.rpc_id, self.write_order)
+                and (self.state == "unknown" or evidence.state in {"accepted", "unknown"} and evidence.stop_reason is not None))
+
+
+def read_acp_history_installation(
+    raw_payload: str, entries: list["NativeInputEvidence"],
+) -> AcpHistoryInstallation | None:
+    from .runtime_record_reads import _runtime_json
+
+    try:
+        payload = _runtime_json(raw_payload)
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid ACP submission payload")
+        if "acp_history_installation" not in payload:
+            return None
+        installation = AcpHistoryInstallation.model_validate(payload["acp_history_installation"])
+        if sum(installation.matches(item) for item in entries) == 1:
+            return installation
+    except ValueError:
+        pass
+    raise ValueError("Invalid ACP history installation evidence")
+
+
+@dataclass(frozen=True)
+class AcpHistoryMember:
+    owner: str
+    installation: AcpHistoryInstallation | None
+    retained: bool
+    response_observed: bool
+
+
+class AcpHistoryObservation(BaseModel):
+    """History-only projection. It carries neither the digest nor authority."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["antigravity_history_installation"] = "antigravity_history_installation"
+    version: Literal[1]
+    source_session_id: str = Field(min_length=1)
+    request_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    state: Literal["unknown", "confirmed"]
+
+
+def acp_history_observation(fields: dict[str, Any] | None) -> AcpHistoryObservation | None:
+    observation = fields.get("acp_history_observation") if isinstance(fields, dict) else None
+    if isinstance(observation, dict) and observation.get("kind") == "antigravity_history_installation":
+        return AcpHistoryObservation.model_validate(observation)
+    return None
+
+
+def require_acp_history_group(
+    installation: AcpHistoryInstallation, group: AcpInputGroup, attempt: str, item: AcpNativeInputEvidence,
+) -> None:
+    if (not installation.matches(item) or item.steer_contract != group.contract
+            or installation.attempt_id != attempt
+            or (installation.native_session_id, installation.connection_generation)
+            != (group.root_session_id, group.connection_generation)
+            or installation.opening_rpc_id != group.rpc_id
+            or (item.kind == "steer" and group.steer_writes.get(item.input_id) != installation.write_order)):
+        raise ValueError("ACP history evidence is outside its original input group")
+
+
+def require_acp_history_opening(
+    installation: AcpHistoryInstallation, item: AcpNativeInputEvidence, openings: list["NativeInputEvidence"],
+) -> None:
+    if not any(isinstance(opening, AcpNativeInputEvidence) and opening.kind == "start"
+               and opening.state in {"unknown", "accepted"} and opening.steer_contract == item.steer_contract
+               and (opening.input_id, opening.attempt_id, opening.thread_id, opening.connection_generation, opening.rpc_id)
+               == (installation.owner_request_id, installation.attempt_id, installation.native_session_id,
+                   installation.connection_generation, installation.opening_rpc_id)
+               for opening in openings):
+        raise ValueError("ACP history installation has no original opening write")
+
+
 @dataclass(frozen=True)
 class SavedResumeInput:
     request_id: str
@@ -262,6 +371,7 @@ class SavedResumeInput:
     input: AcpNativeInputEvidence
     terminal: dict[str, Any] | None
     resume_exit: AcpResumeExit | None = None
+    input_group: AcpInputGroup | None = None
 
 
 @dataclass(frozen=True)

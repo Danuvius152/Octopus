@@ -57,26 +57,6 @@ class WikiJobs:
             pass  # Check the captured Store's connection guard even with a supplied registration.
 
     @staticmethod
-    def initialize_ledger(db):
-        """Create the job ledger before its dependents in the creation transaction."""
-        if not db.in_transaction:
-            raise ValueError("Job initialization requires an explicit transaction")
-        db.execute(WikiJobs.LEDGER_DDL)
-        db.execute("""CREATE TABLE job_requests (
-          request_key TEXT PRIMARY KEY,request_hash TEXT NOT NULL,job_id TEXT NOT NULL
-        )""")
-        db.execute("INSERT INTO wiki_protocols VALUES('maintenance_jobs',1)")
-
-    LEDGER_DDL = """CREATE TABLE "jobs" (
-          id TEXT UNIQUE NOT NULL,request_key TEXT UNIQUE NOT NULL,payload_hash TEXT NOT NULL,
-          payload TEXT NOT NULL,status TEXT NOT NULL,items TEXT NOT NULL,error TEXT,
-          session_id TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
-          attempt_errors TEXT NOT NULL DEFAULT '{}',
-          admission_sequence INTEGER PRIMARY KEY AUTOINCREMENT
-        )"""
-
-
-    @staticmethod
     def request_hash(request):
         return hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 

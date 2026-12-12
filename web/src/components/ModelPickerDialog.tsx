@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { SessionUpdate } from "../api";
 import { accountFetch } from "../lib/accountFetch";
+import { readConversationHandoff, type ConversationHandoffDraft, type ConversationHandoffSelection } from "../lib/conversationHandoff";
 import { loadSessionSnapshots } from "../lib/hydrateSession";
 import { selectSession } from "../lib/selectSession";
 import { withAgentRequest } from "../lib/refreshAgents";
@@ -21,6 +22,7 @@ interface ModelPickerProps {
   session: SessionInfo;
   open: boolean;
   createInSameDirectory?: boolean;
+  handoffSelection?: ConversationHandoffSelection;
   onOpenChange: (open: boolean) => void;
   onApplied?: (session: SessionInfo) => void;
   onModelDefault?: (observed: RuntimeModelDefault) => void;
@@ -43,7 +45,7 @@ export function ModelPickerDialog(props: ModelPickerProps) {
     : null;
 }
 
-function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpenChange, onApplied, onModelDefault,
+function SessionModelPickerDialog({ session, open, createInSameDirectory, handoffSelection, onOpenChange, onApplied, onModelDefault,
   onAntigravityCatalog }: ModelPickerProps) {
   const token = useSessionStore((state) => state.token);
   const agent = useSessionStore((state) => state.agents.find((item) => item.id === session.agent_id));
@@ -59,6 +61,9 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpen
   const [busy, setBusy] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [handoffDraft, setHandoffDraft] = useState<ConversationHandoffDraft>();
+  const [handoffLoading, setHandoffLoading] = useState(false);
+  const handoffRead = useRef<AbortController | null>(null);
   const write = useRef(false);
   const foreground = useRef(false);
   const focusBeforeOpen = useRef(document.activeElement);
@@ -72,8 +77,27 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpen
         dismiss();
       }
     });
-    return () => { foreground.current = false; unsubscribe(); };
+    return () => { foreground.current = false; handoffRead.current?.abort(); unsubscribe(); };
   }, []);
+
+  const prepareHandoff = async () => {
+    handoffRead.current?.abort();
+    const read = new AbortController();
+    handoffRead.current = read;
+    setHandoffDraft(undefined);
+    setHandoffLoading(true);
+    setError(null);
+    try {
+      const prepared = await readConversationHandoff(session.id, session.working_dir, read.signal, handoffSelection);
+      if (foreground.current && handoffRead.current === read) setHandoffDraft(prepared);
+    } catch (cause) {
+      if (foreground.current && handoffRead.current === read) {
+        setError(cause instanceof Error ? cause.message : "Could not prepare the handoff draft.");
+      }
+    } finally {
+      if (foreground.current && handoffRead.current === read) setHandoffLoading(false);
+    }
+  };
 
   const initialBackend = initial.backend ?? "claude-code";
   const switching = backend !== initialBackend;
@@ -235,7 +259,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpen
   };
 
   const apply = async () => {
-    if (!foreground.current || write.current || unconfirmed || (!needsReload && !canApply)) return;
+    if (!foreground.current || write.current || unconfirmed || handoffLoading || (!needsReload && !canApply)) return;
     const observation = sessionList.capture();
     const deadline = new ArchiveDeadline();
     write.current = true;
@@ -254,7 +278,8 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpen
           method: startNew ? "POST" : "PATCH",
           signal: deadline.signal,
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-          body: JSON.stringify(startNew ? { ...changes, backend, working_dir: session.working_dir }
+          body: JSON.stringify(startNew ? { ...changes, backend, working_dir: session.working_dir,
+            ...(handoffDraft ? { handoff_source: handoffDraft.source } : {}) }
             : { ...changes, ...precondition }),
         });
         if (!res.ok) {
@@ -396,6 +421,16 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, onOpen
         </DialogHeader>
         <form className="flex min-h-0 flex-col gap-3" onSubmit={(event) => { event.preventDefault(); void apply(); }}>
           <fieldset disabled={!canEdit} className="min-h-0 space-y-4 overflow-y-auto p-1">
+            {createInSameDirectory && <section className="space-y-2">
+              <Button type="button" size="sm" variant="outline" disabled={handoffLoading}
+                onClick={() => void prepareHandoff()}>
+                {handoffLoading ? "Reading original conversation…" : handoffDraft ? "Refresh handoff draft" : "Prepare handoff draft"}
+              </Button>
+              {handoffDraft && <details>
+                <summary>Review handoff draft</summary>
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words text-xs">{handoffDraft.prompt}</pre>
+              </details>}
+            </section>}
             {conflict === "review" && <section className="space-y-1 rounded-lg border border-border p-3 text-sm">
               <p className="font-medium">Current saved settings</p>
               <dl className="grid grid-cols-[max-content_1fr] gap-x-3">

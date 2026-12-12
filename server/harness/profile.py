@@ -13,6 +13,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from ..backend_metadata import CredentialStyle
 from ..submission_models import NativeInputTransport, ResumeInputProof
 from .events import HarnessCredential, HarnessEvent
 from .fork import ForkCleanup, ForkCopy
@@ -23,7 +24,6 @@ if TYPE_CHECKING:
     from .driver import RunDriver
     from .driver_host import HostConnection, ObservationBinding
 
-CredentialStyle = Literal["env_secret", "home_dir", "host_native"]
 OneshotIsolation = Literal["strict_tool_free", "permission_denied_headless"]
 STRICT_TEXT: frozenset[OneshotIsolation] = frozenset({"strict_tool_free"})
 PARSER_TEXT: frozenset[OneshotIsolation] = frozenset({"strict_tool_free", "permission_denied_headless"})
@@ -141,7 +141,7 @@ class OneShotContext:
 class ManagedProbeRunner(Protocol):
     async def __call__[T](
         self, argv: list[str], options: dict[str, Any], collect: Callable[[asyncio.subprocess.Process], Awaitable[T]],
-        /, *, interactive: bool = False,
+        /, *, interactive: bool = False, stream_limit: int = ...,
     ) -> T: ...
 
 
@@ -182,6 +182,20 @@ class ModelDiscovery(Protocol):
 
 class ModelDiscoveryIdentity(Protocol):
     def __call__(self, cwd: str | None, /, *, executable: str | None = None) -> Hashable: ...
+
+
+@dataclass(frozen=True)
+class PreparedExecutable:
+    path: str
+    revision: tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class ExecutionBinding:
+    identity: Hashable
+    verify: Callable[[str, str], None]
+    executable: PreparedExecutable
+    host_login_digest: bytes | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -293,6 +307,8 @@ class RuntimeProfile:
     # The Owner saves an original native-input preparation record before the
     # driver's fallible startup. Synthetic and non-native profiles omit it.
     native_input_transport: NativeInputTransport | None = None
+    # Interpret the saved proof before telling the user a refused input can be retried.
+    proves_unsent_input: Callable[[dict[str, Any], str], bool] | None = None
     requires_native_answer_source: bool = False
     resume_input_proof: ResumeInputProof | None = None
     # A submitted opening and a verified installed history have different receipt timing.
@@ -308,6 +324,8 @@ class RuntimeProfile:
     inline_large_inputs: bool = False
     # Independent adapter guarantees. An open stdin pipe proves neither.
     can_steer: bool = False
+    # A session target must be captured and qualified by the live Run.
+    session_scoped_steering: bool = False
     # A qualified session-scoped writer may also carry ordinary managed returns.
     managed_return_session_scope: bool = False
     reusable: bool = False
@@ -366,6 +384,7 @@ class RuntimeProfile:
     model_settings: Callable[[HarnessCredential | None], ModelSettings] | None = None
     discover_model_settings: ModelDiscovery | None = None
     model_discovery_identity: ModelDiscoveryIdentity | None = None
+    capture_execution_binding: Callable[[str, str], ExecutionBinding] | None = None
     # Collaborators (optional features):
     activity_observer: ActivityObserverFactory | None = None
     # Deliver current controller instructions before resuming a runtime whose

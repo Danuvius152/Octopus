@@ -45,6 +45,20 @@ terminal preceding round. It can explicitly restore archived history but cannot
 reuse a hard-deleted child. Concurrent independent requests use separate children.
 The two modes share one tool to avoid a redundant model-facing interface.
 
+For an MCP ask, the trusted loopback endpoint echoes a distinct call ID.
+The client checks that ID and the typed receipt's parent, child, work ID
+and original request. A follow-up must name the same delegation. Even
+identical briefs in one turn have independent receipts.
+
+HTTP 400, 401, 403, 422 and 429 prove pre-admission rejection on this path.
+For 404 and 409 a new delegation can use the status alone. A follow-up also
+requires `X-Octopus-Delegation-Admission: rejected`. The server withholds
+that header on uncertain admission and maps ambiguous errors that would
+otherwise prove rejection to 503. An explicit refusal settles the original
+MCP call once. A timeout, redirect, server error, unmarked follow-up conflict
+or invalid success receipt leaves admission unconfirmed. The original saved
+admission or effect evidence remains authoritative.
+
 Formal review belongs to an active, confirmed implementation ticket. The
 binding is the original human request ID for the first ticket and the accepted
 handoff's opening request ID for subsequent tickets. Registration leaves the

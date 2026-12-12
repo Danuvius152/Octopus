@@ -233,7 +233,7 @@ async def test_real_worker_attention_terminal_returns_in_a_single_or_mixed_group
 
 
 async def test_return_preserves_ancestor_context_of_the_immediate_submitter(jobs, returning):
-    from server.sessions.client_submissions import saved_context
+    from server.execution_inputs import saved_context
 
     await finish_original(returning)
     original_id = returning.receipt.request_id

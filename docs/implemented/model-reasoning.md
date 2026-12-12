@@ -179,6 +179,15 @@ restores the effective default for the captured configuration, including on
 resume. The native subscription tier is account metadata and does not
 populate the session speed control.
 
+The managed ACP catalog probe has eight seconds for discovery and counts
+the entire response stream through close. Each frame, including its line
+ending when present, must fit in 4 MiB less 4 KiB. The connection allows
+16 MiB in total. The separate CLI candidate list allows 512 KiB. After an
+ACP capacity failure the optional list can use only the remaining discovery
+time. Preview and save retain the original capacity diagnosis and any
+affected control. A fallback list cannot verify that control. The probe
+retires its process before the same discovery can run again.
+
 Antigravity model discovery runs outside the configuration lock and the
 SessionOwner event loop. The short save then rechecks the stored version and
 the effective model, effort, speed and credential inputs, including inherited

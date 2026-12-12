@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from ..execution_inputs import saved_context, ticket_proposal_inputs
 from ..harness import get_harness, has_backend
 from ..mcp_identity import McpScope, require_live_scope, scope_is_live
 from ..session_operations import (
@@ -161,7 +162,7 @@ async def _confirmed_batch_inputs(db: Database, origin: RequestRef,
                                   proposal: TicketExecutionBinding | None = None,
                                   transaction: Transaction | None = None,
                                   ) -> _ConfirmedBatchInputs | None:
-    from .client_submissions import confirmed_execution, ticket_proposal_inputs
+    from .client_submissions import confirmed_execution
 
     original = None
     steers: list[tuple[int, AdmittedRequest]] = []
@@ -241,10 +242,7 @@ async def resolve_handoff_human_scope(manager: SessionManager, chat: Session, pa
 
 async def continuation_context(manager: SessionManager, chat: Session, request_id: str) -> KnowledgeContext | None:
     from ..knowledge import AdmittedRequest, RequestRef
-    from .client_submissions import (
-        confirmed_execution,
-        saved_context,
-    )
+    from .client_submissions import confirmed_execution
 
     db = manager.input_database()
     row = await db.get_submission_for_request(chat.id, request_id)
@@ -293,13 +291,6 @@ async def continuation_context(manager: SessionManager, chat: Session, request_i
                 return None
         return updated
     return await updated_batch_context(manager, chat, registered, decisions)
-
-
-def confirmed_handoff_opening(row: dict[str, Any]) -> bool:
-    """Automatic returns need a completed, natively accepted opening."""
-    payload = row["payload"]
-    return (payload.get("source") == "handoff" and bool(payload.get("fresh_native_id"))
-            and row["delivery_state"] == "confirmed" and (row["terminal"] or {}).get("status") == "success")
 
 
 async def updated_batch_context(manager: SessionManager, chat: Session, context: KnowledgeContext,
@@ -407,8 +398,6 @@ def _matches_copied_batch_request(messages: list[MessageContent], snapshot: Know
 
 async def _legacy_replay_scope(db: Database, message: MessageContent, snapshot: KnowledgeContext,
                                request_id: str) -> KnowledgeContext | None:
-    from .client_submissions import saved_context
-
     origin = snapshot.origin
     row = await db.get_submission_for_request(origin.session_id, request_id)
     payload = row["payload"] if row else None
@@ -448,6 +437,8 @@ def handoff_receipt(row: dict[str, Any], handoff_id: str) -> dict[str, Any]:
               "native_id": fresh, "reason": row["reason_code"]}
     if state == "registered" and (payload.get("handoff_intent") or {}).get("state") == "pending_validation":
         result["pending_validation"] = True
+    if "acp_history_unverified" in payload:
+        result["acp_history_unverified"] = payload["acp_history_unverified"]
     backend_kind = payload.get("handoff_backend")
     if (fresh and isinstance(backend_kind, str) and has_backend(backend_kind)
             and get_harness(backend_kind).profile.handoff_opening == "submitted_input"):

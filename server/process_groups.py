@@ -8,9 +8,15 @@ also distinguish inert orphan zombies from processes that can still write.
 
 import asyncio
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 BACKEND_RETIRE_TIMEOUT = 8.0
+
+
+def child_environment(source: Mapping[str, str]) -> dict[str, str]:
+    """Keep the server's signing key out of model and background environments."""
+    return {k: v for k, v in source.items() if k.upper() != "OCTOPUS_MASTER_KEY"}
 
 
 async def drain_process_pipes(proc: asyncio.subprocess.Process) -> None:

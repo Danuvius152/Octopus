@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef } from "react";
 import { newSubmissionId, type SubmissionReply } from "../lib/submission";
+import type { ConversationHandoffSource } from "../lib/conversationHandoff";
 import {
   loadSessionSnapshots,
+  observeSession,
   hydrateSession,
   confirmAuxiliaryTask,
 } from "../lib/hydrateSession";
@@ -313,7 +315,10 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
     }
 
     case "status":
-      sessionList.patch(sessionId, { status: data.status });
+      sessionList.patch(sessionId, {
+        status: data.status,
+        ...(data.can_steer === undefined ? {} : { can_steer: data.can_steer }),
+      });
       break;
 
     case "recovery":
@@ -342,6 +347,9 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       if (!identity) clearStreamingText(sessionId);
       if (data.code === "auth_expired") {
         void modelCredentials.authenticationExpired();
+      }
+      if (getState().sessions.some((session) => session.id === sessionId && session.handoff_source)) {
+        void observeSession(sessionId, "metadata", { fresh: true }).done.catch(() => {});
       }
       break;
     }
@@ -622,7 +630,7 @@ export function useWebSocket() {
 
   const sendMessage = useCallback(
     (sessionId: string, content: string, attachmentIds?: string[], wikiMode?: WikiMessageMode, submissionId?: string,
-      recoveryOfClientId?: string, expectedBackend?: string): Promise<SubmissionReply> => {
+      recoveryOfClientId?: string, expectedBackend?: string, handoffSource?: ConversationHandoffSource): Promise<SubmissionReply> => {
       // Don't optimistically add to chat — the backend broadcasts a
       // user_message event whether the prompt fires immediately or after
       // dequeue, so a single broadcast handler keeps state consistent.
@@ -637,6 +645,7 @@ export function useWebSocket() {
       }
       if (wikiMode) payload.wiki_mode = wikiMode;
       if (recoveryOfClientId) payload.recovery_of_client_id = recoveryOfClientId;
+      if (handoffSource) payload.handoff_source = handoffSource;
       let clientRequestId: string;
       try {
         clientRequestId = submissionId || newSubmissionId();

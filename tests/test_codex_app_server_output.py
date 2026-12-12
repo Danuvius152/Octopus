@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from server.browser_messages import event_view
+from server.routers.sessions import get_session
 from server.sessions.client_submissions import submit_client_message
 from tests import native_app_server as native_tests
 from tests.native_app_server import (
@@ -77,6 +79,57 @@ async def test_wait_captured_before_child_binding_finishes_the_original_saved_ca
     assert len([row for row in rows if row["content"] == "Helper answer"]) == 1
 
 
+@pytest.mark.parametrize("with_opening", [True, False], ids=["with-opening", "completion-first"])
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+async def test_unsuccessful_app_server_spawn_keeps_parent_call_proof_without_claiming_child_completion(
+    native_runtime, tmp_path, with_opening, status,
+):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+    spawn = {"id": "unsuccessful-spawn", "type": "collabAgentToolCall", "tool": "spawnAgent",
+             "senderThreadId": ROOT, "receiverThreadIds": ["unconfirmed"], "agentsStates": {}}
+    if with_opening:
+        inject(tmp_path, {"method": "item/started", "params": {"threadId": ROOT, "turnId": "turn-1",
+            "item": {**spawn, "status": "inProgress"}}})
+    inject(tmp_path, {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1",
+        "item": {**spawn, "status": status}}}, terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    result, = [row for row in rows if row["type"] == "tool_result"]
+    card, = [row for row in rows if row["type"] == "native_subagent"]
+    call = result["runtime_metadata"]["tool_call_id"]
+    assert call and result["is_error"]
+    assert card["runtime_metadata"]["tool_call_id"] == card["tool_input"]["tool_call_id"] == call
+    assert card["tool_input"]["status"] == "unknown" and card["tool_input"]["native_turn_id"] is None
+    if with_opening:
+        opening, = [row for row in rows if row["type"] == "tool_use"]
+        assert opening["runtime_metadata"]["tool_call_id"] == call
+    live, = [event for event in events if event["type"] == "subagent"]
+    cached, = session._subagents.values()
+    assert live["runtime_metadata"] == card["runtime_metadata"] == cached.runtime_metadata
+    assert live["tool_call_id"] == cached.tool_call_id == call
+
+
+async def test_interrupted_app_server_spawn_keeps_the_independent_child_terminal(native_runtime, tmp_path):
+    manager, database, session, _, _, _ = native_runtime
+    await start_output(native_runtime)
+    spawn = {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
+        "id": "interrupted-spawn", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "interrupted",
+        "senderThreadId": ROOT, "receiverThreadIds": ["child"], "agentsStates": {}}}}
+    inject(tmp_path, spawn, child_start(), child_end(), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    result, = [row for row in rows if row["type"] == "tool_result"]
+    assert result["is_error"]
+    call = result["runtime_metadata"]["tool_call_id"]
+    cards = [row["tool_input"] for row in rows if row["type"] == "native_subagent"]
+    assert call and {card["tool_call_id"] for card in cards} == {call}
+    assert len({card["card_id"] for card in cards}) == 1
+    assert [(card["status"], card["native_turn_id"]) for card in cards] == [
+        ("unknown", None), ("running", "child-turn"), ("completed", "child-turn"),
+    ]
+
+
 async def test_root_terminal_retains_late_child_items_and_distinct_helper_outcomes(native_runtime, tmp_path):
     manager, database, session, _, _, _ = native_runtime
     receipt = await start_output(native_runtime)
@@ -93,8 +146,8 @@ async def test_root_terminal_retains_late_child_items_and_distinct_helper_outcom
     assert (await database.read_session_result(session.id, receipt["request_id"])).outcome.status == "success"
 
 
-async def test_multiple_receivers_rounds_stale_wait_and_duplicate_notifications(native_runtime, tmp_path):
-    manager, database, session, _, _, _ = native_runtime
+async def test_multiple_receivers_rounds_stale_wait_and_duplicate_notifications(native_runtime, tmp_path, request):
+    manager, database, session, _, _, events = native_runtime
     await start_output(native_runtime)
     spawn = {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
         "id": "spawn", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
@@ -108,13 +161,37 @@ async def test_multiple_receivers_rounds_stale_wait_and_duplicate_notifications(
         item("one", "first", "answer", "First answer"), child_end("one", "first"),
         child_start("one", "second"), old_wait_end, terminal())
     await wait_dispatch_idle(manager, session.id)
-    cards = [row["tool_input"] for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
+    rows = await database.load_messages(session.id)
+    cards = [row["tool_input"] for row in rows if row["type"] == "native_subagent"]
     latest = {card["card_id"]: card for card in cards}
     assert len(latest) == 3
     rounds = {card["native_turn_id"]: card for card in latest.values()}
     assert rounds["first"]["status"] == "completed"
     assert rounds["second"]["status"] == "interrupted"
     assert rounds["only"]["status"] == "interrupted"
+    spawned, = [row for row in rows if row["type"] == "tool_result" and row["tool_name"] == "spawnAgent"]
+    call = spawned["runtime_metadata"]["tool_call_id"]
+    assert call and rounds["first"]["tool_call_id"] == rounds["only"]["tool_call_id"] == call
+    assert rounds["second"]["tool_call_id"] is None
+    # Replay the actual live and HTTP representations of the same native
+    # settlement in ChatView. Its work association survives both views.
+    wire = event_view(next(event for event in events if event.get("seq") == spawned["seq"]))
+    snapshot = await get_session(manager, session.id, view="browser", _="")
+    saved = next(row for row in snapshot.messages if row.seq == spawned["seq"])
+    assert "tool" not in wire and saved.tool_name == "spawnAgent"
+    assert wire["runtime_metadata"]["tool_call_id"] == saved.runtime_metadata.tool_call_id == call
+    fixture = Path(__file__).parents[1] / "web/src/lib/browserProjectionReplay.json"
+    samples = json.loads(fixture.read_text())
+    # The UI supplies its own session, sequence and scope for this row.
+    sample = {
+        "event": {key: wire[key] for key in ("type", "tool_use_id", "output", "is_error", "tool_input")},
+        "message": saved.model_dump(mode="json", include={"type", "role", "tool_name", "tool_use_id", "content",
+                                                          "tool_input", "is_error"}),
+    }
+    if request.config.getoption("--update-ws-fixtures"):
+        samples["app_server_spawn_result"] = sample
+        fixture.write_text(json.dumps(samples, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    assert samples["app_server_spawn_result"] == sample
 
 
 async def test_card_eviction_preserves_all_native_items_and_retirement_observations(native_runtime, tmp_path):

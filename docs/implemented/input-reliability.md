@@ -6,10 +6,10 @@
 | --- | --- | --- |
 | 接纳、重复提交或显式恢复 | [回执](#receipts-and-results)、[HTTP/WS](#http-and-websocket)、[保存的输入](#saved-inputs) | Codex 写入证据见[首输入](#codex-native-input-evidence) |
 | 完成消费者或 Owner 失败接管 | [原请求完成](#原请求完成与失败交接) | 需要退出证明再读[原执行观察](#原执行的观察)及[Harness](harness-layer.md#execution-and-resources) |
-| 读取 App/委派回复正文 | [原请求结果](#原请求结果读取) | 原生 final 完整性归[Codex](codex-backend.md#root-completion-and-selected-answer) |
+| 读取 App/委派回复正文 | [原请求结果](#原请求结果读取) | 按需查[App 答复与刷新](app-agent-access.md#reply-selection-and-conversation-refresh)、[Codex 最终正文](codex-backend.md#root-completion-and-selected-answer)或[AGY 输入组](inline-steering.md#antigravity-acp-input-groups) |
 | 问题回答、到期或无人值守等待 | [问题结算](#问题结算)、[交互策略](#原工作交互策略与等待) | MCP 清理归[Harness](harness-layer.md#mcp-question-retirement)，原生写帧归[Codex](codex-backend.md#native-question-control) |
 | BG/Research/委派返回 | [公共返回接管](#公共返回接管) | 改来源材料、重试或恢复才读对应领域合同 |
-| compact | [原生维护输入](#native-compaction-requests) | 协议及效果证据归[Codex](codex-backend.md#native-compaction)或[Claude](harness-layer.md#claude-native-compaction) |
+| compact | [原生维护输入与 AGY 命令检查](#native-compaction-requests) | 其余协议及效果证据见[Codex](codex-backend.md#native-compaction)或[Claude](harness-layer.md#claude-native-compaction) |
 | 逐票清理模型历史、核对交接 | [票间交接](#ticket-handoffs) | 结票、独立 Vera 和批次验收归[逐票规程](../agents/issue-tracker.md#implement-tickets) |
 | 聊天或应用修改框刷新恢复 | [浏览器文本草稿](#browser-text-drafts) | App 回执及弹层寿命归[列表与视图合同](frontend-interaction-state.md#应用修改草稿与视图寿命)，聊天归[共享聊天稿](frontend-interaction-state.md#共享聊天文字与操作寿命) |
 
@@ -78,8 +78,14 @@ fields. Unknown results retain their draft, attachments and original ID for GET
 confirmation.
 
 Delivery evidence has its own `delivery_state`. An uncertain steer remains
-unknown even when the carrying request has a successful result. For ordinary
-single-input execution, the exact terminal and input settlement commit in one
+unknown even when the carrying request has a successful result. A completed
+ACP group answer can be read under its original opening even when the
+opening's delivery state is unknown. The result reader requires the saved
+opening response, the same attempt, root, connection and RPC, and the
+committed result and body references. Each steer still needs its own delivery
+evidence, and history installation and managed work consumption continue
+to use original input evidence. See [ACP input groups](inline-steering.md#antigravity-acp-input-groups).
+For ordinary single-input execution, the exact terminal and input settlement commit in one
 transaction. Notification failure cannot reverse a committed outcome.
 For ordinary Codex App Server, `native_inputs` separates accepted native steer
 from its carrier's business result. Accepted does not prove model processing,
@@ -104,6 +110,32 @@ Managed startup retirement and current-generation retirement keep their
 existing authority; hiding a saved input proves neither execution exit nor
 permission to dispatch.
 
+## Same-directory conversation handoff
+
+`GET /api/sessions/{session_id}/handoff-draft` builds an editable draft from
+saved evidence. A recovery notice can select the blocking request and attempt.
+The draft identifies the original goal, directory, evidence, changes, unresolved
+inputs and effects, next steps and gaps in the bounded read. Both session
+creation routes keep the reviewed source revision separate from the draft.
+Creating the new chat sends nothing to a model.
+
+Admission checks the human opening against the original source and destination.
+The original writer checks again in the transaction covering the first business
+write. It verifies current authorization, directory, the selected source revision
+and retirement of the original managed writers. A new attempt in the original
+conversation changes the revision even when the selected request is older.
+Managed startup can establish retirement of an earlier generation. Without
+that proof, the check needs evidence of the relevant process groups' exits.
+An active or retiring writer, a changed source or an incomplete check stops
+the write and leaves the draft recoverable. The check cannot establish the
+state of external writers or settle the original input's effects.
+
+After a lost admission receipt the browser checks the same client ID. Closing
+an unused ID records a refusal so a late submission cannot start work. A
+previously accepted ID returns its own outcome. The destination keeps its
+[opening binding](current-storage-format.md#json-facts-and-unknown-values)
+until confirmation of the matching human input.
+
 ## Ticket handoffs
 
 Octo 开始批次前调用 `mcp__ask_agent__begin_ticket_batch`。SessionOwner 把登记存在当前已授权的人类输入中，重复登记返回同一个原请求 ID。按逐票规程结票后，在同一聊天调用 `mcp__ask_agent__handoff`。首次传入票据中已记录的 `handoff_id`，以及含 `spec`、`accepted_ticket`、`candidate` 和 `next_work` 的 `pointers`。接到 `registered` 后结束原轮。新一轮只传原 ID 核对回执，收到 `started` 后按 ID 定位票中对应条目，记录确认，再从下一项工作、对应规格和固定候选开始。遇到依赖核对、检查证据复用、恢复或批次验收时读取相关前票证据。相同 ID 和登记材料对应同一输入，提示文字不参与新登记的身份比较。旧登记按保存的四个指针核对带参重试。浏览器的提交状态接口也可用 `handoff:<id>` 查询。
@@ -119,6 +151,8 @@ Octo 根据完整消息判断哪些要求及限定语一起适用、哪些可以
 SessionOwner 等原轮成功、旧 Harness 和读写资源退出，复核原人类请求及已确认的修改，再保存续办输入和清理边界。原聊天、工作目录和可见记录保留。Codex 新建原生线程，以该首输入的接纳凭证确认。Claude 新开进程，以新历史中匹配的消息 UUID 和正文确认。该执行查自己的原 ID 时，会短暂等待首输入证据落盘，超时保持 `unknown`。回放和历史失联恢复从所选范围内最后一次交接开始，其中保留当时的人类约束。
 
 Antigravity 的 ACP 原生接纳使用对应 `session/prompt` 响应。重叠输入还需要该输入的独立接纳证据，历史安装沿原输入核验。响应仍在途时，源端可以登记精确绑定到原执行和输入的 `handoff_intent`，工具返回 `registered` 和 `pending_validation`。原轮成功、依赖输入逐条获得原生接纳且旧写者退休后，Owner 复核当前授权和原文条款，再激活交接。Stop、失败、拒收、投递未知或授权变化会使待核验提案失效，保留原编号和原因。`begin_ticket_batch` 与 `finish_ticket_batch` 遇到仍在途的人工 steer 时提示等待。
+
+AGY 写点复核该次运行的资格修订。资格失效后，已证明未发的输入按原身份和顺序返回普通队列。Owner 保留同目录和仓库的已捕获 Git anchor，普通派发重新核对目录授权。可能已写或已关联原生响应的输入沿原 RPC、写序与授权证据结算。当前运行的资格独立于原组证据。配方观察覆盖工作目录、全部上级目录和全局配置。未验收的钩子、代理、插件、发现清单及配置入口须持续不存在，创建后恢复原状也会撤销本次尝试的引导资格。[轮内引导合同](inline-steering.md#current-capability-and-delivery)
 
 离线核验分别检查领域回执、在途意图及正式采纳记录。正式采纳仍须满足原
 输入、原执行和终态的证据条件。完整恢复保留原聊天中的证明、启动回执和
@@ -731,7 +765,8 @@ Stop 暂停队列并保留确定未写的输入，人工纠偏后仍由显式 Re
 BG 与命名委派终态在原请求、work、执行尝试、队列和配置均适用时可以轮内派发。
 Codex 使用指定活动轮的保证。AGY 的 `session_scoped` 目标须来自同时合格的原生引导和
 托管用途配方。Owner 在接纳与准备时检查用途，ACP writer 在实际写前再次核对原请求、
-尝试、连接及根 session。当前生产 AGY 配方的轮内引导与托管回传资格均未开放。
+尝试、连接及根 session。当前 [AGY 新建会话配方](inline-steering.md#current-capability-and-delivery)
+仅开放人工轮内引导。BG 与命名委派的托管回传仍走普通队列。
 
 机器正文供模型参考，沿已经绑定的运行及 Wiki 权限处理。原限制与活跃上下文相容时，
 两者保留原有可信人工正文和授权。需不同权限时，保存原身份并走独立输入。已登记批次
@@ -836,15 +871,72 @@ each possible send against its own request, attempt, native session, connection
 and RPC. The Owner uses the resulting assessment for the next use of that
 history. The current connection still has to confirm the native session.
 
-A definite non-send adds no replay risk. A matching terminal with proven exit
-and settled effects can qualify an ordinary completion, a refusal, a token
-limit or a confirmed Stop. A matched cancellation can resolve replay risk for
-that original opening while its delivery remains unknown. An unconfirmed
-compaction can qualify when its own command returned and the saved evidence
-rules out unsettled effects. This leaves the compaction's reported effect
-unchanged. Later successes and new input tokens cannot settle an independent
-older input or effect. Fork, rewind and handoff continue to require their own
-input and history evidence.
+A definite non-send adds no replay risk. A matching terminal can clear the
+risk with a proven exit, complete observations and recording, and settled
+effects. The protocol accepts `end_turn`, `max_tokens`, `max_turn_requests`,
+`refusal` and `cancelled`. Both budget limits and a refusal are native failures.
+The exit reader checks that any saved native status agrees with the
+disposition. Only `end_turn` can carry a final answer. Collection or
+installation can still fail after `end_turn`.
+A correlated refusal can acknowledge the sole opening. Overlapping inputs
+require independent evidence of acceptance, and fork, rewind and handoff
+require their own installation proof.
+
+### ACP group history installation
+
+The original input ledger records versioned digests of a qualified ACP prompt's
+exact text blocks and of its private input marker. Each commitment
+belongs to the original request, attempt, root, connection, opening RPC and
+write position. The ledger keeps the digest and the installation observation.
+Raw replay blocks and private markers stay out of diagnostics and copied input
+metadata.
+
+The first history replay can verify the opening and overlapping inputs in one
+`session/load`. The opening check still requires the original start of history.
+Each group member requires a complete, uniquely attributable replay in its
+original order and a correlated native response. The opening and preceding
+members must be consecutive among the user messages in that load. An unrelated
+or unaccounted user message ends the group's range. A recognizable member out
+of the original write order rules out group installation. The marker digest
+identifies those sightings even if an uncertain message boundary prevents
+reconstructing the complete input. A run of adjacent user
+chunks must use stable IDs throughout or consist entirely of exact prompt and
+marker pairs from original writes. A stable user message ID joins contiguous
+chunks. A repeated private marker invalidates uniqueness even when it appears
+in a run with uncertain boundaries. A marker can span chunks that may belong
+to the same message. Compaction limits independent opening
+proof to an opening completed before the first compaction observation.
+An observed order contradiction still rules out writing a group installation
+fact for that opening.
+An incomplete load or exhausted collection budgets leave affected members unknown.
+
+A confirmed fork, rewind or handoff can reuse saved observations or check
+unknown members of a completed original group on demand. A new check requires
+writer retirement and current authority over the original history and
+directory. The original requests and retained messages select the roots.
+Each root uses one close/load with an empty MCP server list under the
+operation's observation deadline. The source Owner retains each observer
+through retirement and evidence commit. Stop revokes observation for the
+rest of the reservation. Copying retains observations for the selected
+message prefix, including when the cut precedes the carrier terminal.
+Fork and handoff results report the requests whose installation remains
+unverified.
+Fork preview and draft reads use saved facts without loading native history.
+Installation observations carry no authority to repeat the original input.
+Ticket handoff continues to require independently accepted native inputs.
+
+An owner Stop or turn timeout can clear the risk of a sole opening with a
+matching cancellation response and no written steer. The original delivery
+stays unknown. Old manual Stop records can carry the cancellation only on
+the terminal. A timeout requires the matching response on the original input
+record. If the peer advertised `session/close`, a cancellation also needs
+its close acknowledgement to prove the observation boundary. Otherwise,
+the original reader must reach complete stdout EOF and the peer must exit
+with status zero. An incomplete observation, unsettled effect or incomplete
+recording leaves the risk open.
+An unconfirmed compaction can qualify when its own command returned and the
+saved evidence rules out unsettled effects. Later successes and fresh input
+tokens carry authority only for their own input.
 
 An older ordinary success can qualify from its original `end_turn` and
 matching terminal. When versioned, its terminal source must match the native
@@ -858,8 +950,10 @@ for this decision. A generic tool exit or a conflicting command ID leaves
 the launch unresolved, including when the saved command card displays an exit
 value under its original attribution rules. Standard native child
 observations use the original input scope and require a confirmed disposition
-without truncated observation. Child command
-launches still need exit evidence when the provider omits a work segment.
+without truncated observation. A confirmed child stop for either budget limit
+counts as failed. A saved legacy unknown disposition remains unresolved.
+Child command launches still need exit evidence when the provider omits a work
+segment.
 When a background start was committed under the original turn, its scoped ACP
 receipt must match the persisted task identity. A malformed or mismatched return binding
 leaves the effect uncertain when the saved execution origin still points to
@@ -884,15 +978,26 @@ leaving room for the shared SQLite transaction to finish. The read selects the
 currently installed native history before projecting terminal bodies. Valid
 tool and child metadata outside the selected request and attempt is excluded
 before decoding the audit.
-Exhausting a budget carries forward uncertain effects while leaving native
-chat available to resume.
+An exhausted read budget leaves the audit incomplete. The diagnostic reports
+the missing evidence and, when known, the blocking request and attempt.
+It does not establish a new unresolved effect.
 
 When a history carries unresolved risk, the Owner seals Octopus HTTP MCP
 admission for that attempt. The saved diagnostic and model instructions give
 the same scope, reason and recovery path. The chat remains available if the
-native session resumes. The diagnostic opens normal conversation creation with
-the same agent and working directory. A new human input can run while dispatch
+native session resumes. Native files and terminal operations keep their own
+authorization. The diagnostic opens a [same-directory handoff](#same-directory-conversation-handoff)
+with the same agent. A new human input can run while dispatch
 is paused, leaving earlier unknown delivery and paused automatic work in place.
+
+The earliest revision verified against the Antigravity 1.5.28 and 1.5.29
+steering group samples is `925ec271116ccc7cb88b843b0a6c5352382d2e85`.
+Its Reader and both Verifiers (offline and account layout) also handle the
+controlled group whose answer spans the opening response. The initial
+version 18 Verifiers reject the recorded steering contracts and the Reader reports
+`input_unconfirmed`. Before [publication or rollback](current-storage-format.md#publication-boundary),
+check the target against all retained facts, including history installation
+evidence and any same-directory handoff bindings awaiting their first write.
 
 ## Native compaction requests
 

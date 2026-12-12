@@ -14,17 +14,20 @@ Auth: same bearer token as every other API surface.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+import re
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
 from ..auth import verify_token
 from ..delegations import (
     DELEGATION_ADMISSION_HEADER,
+    DELEGATION_CALL_ID_HEADER,
+    DELEGATION_PRE_ADMISSION_STATUSES,
     DelegationError,
     DelegationPurpose,
-    TerminalDisposition,
+    DelegationResponse,
     delegation_manager,
 )
 from ..deps import ScopeUser, SessionMgr, resolve_principal
@@ -43,23 +46,6 @@ class StartDelegationRequest(BaseModel):
     files: list[str] | None = None
     purpose: DelegationPurpose = "consultation"
     caller_request_id: str | None = None
-
-
-class DelegationResponse(BaseModel):
-    delegation_id: str
-    sub_session_id: str
-    parent_session_id: str
-    target_agent_id: str
-    target_agent_name: str
-    request: str
-    work_id: str
-    state: Literal["running", "completed", "failed", "cancelled", "interrupted"]
-    created_at: str
-    finished_at: str | None
-    error: str | None
-    terminal_disposition: TerminalDisposition | None
-    terminal_delivery_error: str | None
-    recording_state: Literal["committed"]
 
 
 class CancelDelegationRequest(BaseModel):
@@ -87,6 +73,23 @@ class FollowUpDelegationRequest(BaseModel):
     caller_request_id: str | None = None
 
 
+def _admission_error(error: DelegationError, *, follow_up: bool = False) -> HTTPException:
+    code = error.status_code
+    headers = None
+    if error.admission_uncertain:
+        if code in DELEGATION_PRE_ADMISSION_STATUSES or (not follow_up and code in (404, 409)):
+            code = status.HTTP_503_SERVICE_UNAVAILABLE
+    elif follow_up and code in (404, 409):
+        headers = {DELEGATION_ADMISSION_HEADER: "rejected"}
+    return HTTPException(code, str(error), headers=headers)
+
+
+def _bind_admission_response(request: Request, response: Response) -> None:
+    call_id = request.headers.get(DELEGATION_CALL_ID_HEADER)
+    if call_id and re.fullmatch(r"[0-9a-f]{32}", call_id):
+        response.headers[DELEGATION_CALL_ID_HEADER] = call_id
+
+
 @router.post(
     "/{session_id}/delegations",
     status_code=status.HTTP_201_CREATED,
@@ -95,6 +98,8 @@ class FollowUpDelegationRequest(BaseModel):
 async def start_delegation(
     session_id: str,
     req: StartDelegationRequest,
+    request: Request,
+    response: Response,
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ) -> dict[str, Any]:
@@ -120,7 +125,8 @@ async def start_delegation(
             user_id=user_id,
         )
     except DelegationError as e:
-        raise HTTPException(e.status_code, str(e))
+        raise _admission_error(e) from e
+    _bind_admission_response(request, response)
     return rec.to_public_dict()
 
 
@@ -183,6 +189,8 @@ async def follow_up_delegation(
     session_id: str,
     delegation_id: str,
     req: FollowUpDelegationRequest,
+    request: Request,
+    response: Response,
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ) -> dict[str, Any]:
@@ -212,8 +220,8 @@ async def follow_up_delegation(
             user_id=user_id,
         )
     except DelegationError as e:
-        headers = {DELEGATION_ADMISSION_HEADER: "rejected"} if e.status_code in (404, 409) and not e.admission_uncertain else None
-        raise HTTPException(e.status_code, str(e), headers=headers) from e
+        raise _admission_error(e, follow_up=True) from e
+    _bind_admission_response(request, response)
     return rec.to_public_dict()
 
 

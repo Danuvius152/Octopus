@@ -127,10 +127,10 @@ Legacy progress without a saved `card_id` is broadcast over WebSocket and merged
 into the in-memory snapshot when a tool-call identity is available. Its tool
 call and result have their own transcript rows.
 
-The session keeps the last observation per card identity in memory, bounded to
-64 cards with oldest-first eviction, and the session snapshot
-(`GET /api/sessions/{id}`) carries them. The cache uses `card_id` when supplied
-and falls back to the canonical `tool_call_id`.
+The session snapshot (`GET /api/sessions/{id}`) carries the latest observations
+from a 64-entry, oldest-first cache. Entries belong to the original request
+and attempt. The cache uses the supplied work card ID or, for legacy live
+observations, the canonical tool call plus the receiver's task ID.
 A server restart loses this live cache. A missing card or server restart does not
 prove native success; request completion and resource retirement have their own
 [contract](input-reliability.md#原请求完成与失败交接).
@@ -141,7 +141,12 @@ once. Status rows do not copy prompt/summary bodies. Typed `runtime_metadata`
 carries request/attempt plus native thread/turn/item, root association, known
 parent and phase; turn observations have no invented item ID. A tool's optional
 `tool_call_id` remains independent provenance: plain native text does not acquire
-one. Tool consumers still require valid tool provenance.
+one. App Server gives a spawn item and the work it opens the same canonical
+call ID. The work card has its own identity and keeps it when the provider
+identifies the child turn. The child's bound thread and turn select collected
+text and details. A failed or interrupted spawn leaves an unbound receiver
+unconfirmed through retirement. An independently observed child turn can
+still bind the card and supply its own state.
 
 In ordinary Antigravity CLI sessions, an ACP sub-agent invocation without a
 bound child has a saved `native_subagent` observation. The card uses the
@@ -161,30 +166,35 @@ metadata retain their old interpretation; no ancestry is inferred from text.
 <a id="5-the-card"></a>
 ## The card
 
-Legacy cards are **keyed on the spawning tool call's id, never on its name**. The name
-is not stable: this CLI version advertises `Task` in its init event and then
-emits the call as `Agent`, and Codex's is `subagent:<tool>`. A card that
-matched names would have quietly stopped rendering on a CLI upgrade — the
-worst failure mode available, because everything else would keep working.
+The visible transcript has one entry per observed child work. A parent call is
+scoped to the session, original request and attempt, and canonical tool call
+ID. Each bound child keeps its own state and cache identity. Where a call
+opens multiple children, each child has its own card. Versioned work uses
+the original card reference. Legacy child transcripts use their complete root
+and child thread/turn association. Older observations with insufficient
+identity remain readable at their original location and can show their own
+summary.
 
-App Server renders one card for each observed child work round. Only the display
-projection hides child text from main chat; raw transcript rows, original seq,
-global high water and tool audit remain intact. Cards rebuild their summary from
-the collected child text with matching request/attempt/thread/turn. Historical
-pagination and realtime output use the same association. Cards share a derived
-index of the current saved message window. It groups status rows by card ID
-and collected items by work identity. The chat projection looks up snapshots
-by that same work identity. Live text deltas update the associated card's
-preview using the saved index. Unrelated cards retain their rendered output.
-If a window has child
-text or tools but lacks the older status row, its card remains unconfirmed. A typed live
-snapshot can supply a missing display anchor without inventing a stored seq;
-loading the original row deduplicates that anchor.
+Visible parent tool rows retain their audit controls. Legacy live helpers and
+verified ACP invocations can share the parent tool row. App Server work has its
+own transcript row, keyed by the work, with parent call evidence supplied from
+the verified tool row. That keeps the card mounted as audit rows arrive or a
+snapshot replaces live events. A live snapshot can supply a work entry before
+the saved card is loaded. Paging in the saved card keeps the entry's expansion
+and the user's selection in unchanged text. A window with only child output
+keeps its mounted row when the saved card or snapshot observation for that
+child turn arrives or the snapshot observation is evicted. During pagination
+the conversation view keeps expanded native work mounted until its reading
+position settles. The underlying transcript retains its original sequence
+and tool records.
 
-Legacy cards render where the spawning tool call sits in the transcript: the sub-agent's name, what it's doing right now, its token and
-tool counts as they climb, elapsed time, and — when it lands — the summary,
-collapsed to a few lines with the full text one click away. Failure says so
-with its reason rather than a chip that simply stops moving.
+Cards display the parent call's recorded return, the child's observed state
+and the coverage of any saved details. A return settles the tool call. Child
+completion needs an observation of the associated work. Ordinary AGY invocation
+cards with no bound child display unconfirmed work. A detail read anchors to
+a saved sequence and checks the returned work identity before displaying it.
+Collected child text and live previews use the same work association. Command
+cards continue to show their own exit and observation evidence.
 
 ### Saved App Server details
 
@@ -206,7 +216,11 @@ uses its native session identity. Older App Server records use their saved
 root and child threads and turns. A spawn observation can precede its child
 turn. The detail follows the binding saved for that work. Conflicting
 identities or duplicate sequences fail the query. A child body or tool row
-can supply its own saved reference. Archived sessions use the same reader.
+can supply its own saved reference. An open reader keeps a verified reference
+while it remains in the same window and identifies the same child work.
+When a snapshot withdraws that identity, the reader immediately retires its
+controls and outstanding reads. Refresh can select a newly available
+reference. Archived sessions use the same reader.
 
 ### ACP session trees
 
@@ -214,6 +228,10 @@ An ACP announcement binds a child to its original parent on that connection.
 A tool belongs to the outer session and its call ID. A tool's session reference
 stays with the tool record. Inter-session messages follow their own transcript
 identity and can replace or append content at the original display position.
+The shared browser preview budgets text and large blocks after preserving the
+message ID, mode, replacement flag, and sender and recipient identities.
+Explicit null clears a participant field. Invalid or oversized controls yield
+an unavailable preview with the saved reference when one exists.
 An open detail reader waits for the remaining saved pages before attaching a
 live append. Other live details can appear while those pages are unread.
 

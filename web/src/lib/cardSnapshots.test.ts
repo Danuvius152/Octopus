@@ -16,7 +16,7 @@ it("reuses the subagent collection across five equivalent complete snapshots", (
   const snapshot = { messages: [], dispatch_state: subagentDispatch, active_attempt: null, subagents: runs };
   applySessionSnapshot("s", structuredClone(snapshot));
   const first = useSessionStore.getState().subagents.s;
-  expect(Object.keys(first)).toEqual(["card", "second-card"]);
+  expect(Object.values(first).map((run) => run.card_id)).toEqual(["card", "second-card"]);
 
   for (let read = 0; read < 5; read++) {
     applySessionSnapshot("s", structuredClone(snapshot));
@@ -24,7 +24,7 @@ it("reuses the subagent collection across five equivalent complete snapshots", (
   }
 
   applySessionSnapshot("s", { ...snapshot, subagents: [...runs].reverse() });
-  expect(Object.keys(useSessionStore.getState().subagents.s)).toEqual(["second-card", "card"]);
+  expect(Object.values(useSessionStore.getState().subagents.s).map((run) => run.card_id)).toEqual(["second-card", "card"]);
 });
 
 it("publishes a subagent's terminal status from a complete snapshot", () => {

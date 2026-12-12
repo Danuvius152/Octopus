@@ -14,6 +14,7 @@ from server import process_groups
 from server.config import settings
 from server.db.schema import CURRENT_VERSION
 from server.harness import antigravity_acp
+from server.harness.antigravity_mcp import AntigravityAskSettings
 from server.harness.run import HarnessRun
 from server.mcp_identity import mint
 from server.process_groups import group_exists
@@ -44,7 +45,8 @@ async def test_acp_ask_routes_original_question_and_answer_over_mcp(acp_installa
             assert reply.status_code == 200, reply.text
             tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
             assert tail[-1]["content"]["status"] == "success", tail[-1]
-            assert any(event["type"] == "tool_result" and "Approved fixture answer" in event["output"] for event in tail)
+            assert any(event["type"] == "tool_patch" and "Approved fixture answer" in event["content"].get("raw_output", "")
+                       for event in tail)
             assert tail[-1]["content"]["final_answer"]["source"]["kind"] == "acp"
 
 
@@ -66,6 +68,15 @@ async def test_acp_native_ask_preserves_connection_budget_and_original_tool(
     monkeypatch.setenv("HOME", str(host))
     monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", ask_limit)
     monkeypatch.setattr(settings, "turn_max_seconds", overall_limit)
+    if ask_limit == 15:
+        materialize = AntigravityAskSettings.materialize
+
+        def materialize_prepared(launch, argv, **options):
+            # The private launcher owns a prepared executable independent of
+            # how the ordinary invocation's argument list is rendered.
+            return materialize(launch, [str(tmp_path / "unused-argv-entry"), *argv[1:]], **options)
+
+        monkeypatch.setattr(AntigravityAskSettings, "materialize", materialize_prepared)
     wrapper = tmp_path / "bwrap"
     wrapper.write_text(f"""#!{sys.executable}
 import os
@@ -76,7 +87,7 @@ arguments = sys.argv[1:]
 private_dir = arguments[arguments.index("--tmp-overlay") - 1]
 os.environ["OCTOPUS_TEST_AGY_PRIVATE_MCP"] = str(Path(private_dir) / "mcp_config.json")
 command = arguments[arguments.index("--") + 1:]
-command = command[command.index("--mounted") + 2:]
+command = command[command.index("--mounted") + 3:]
 assert Path(command[command.index("--gemini-dir") + 1]) / "config" == Path(arguments[arguments.index("--tmp-overlay") + 1])
 os.write(1, b"mounted\\n")
 os.execv(command[0], command)
@@ -94,7 +105,7 @@ os.execv(command[0], command)
         assert reply.status_code == 200, reply.text
         tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
         assert tail[-1]["content"]["status"] == "success"
-        assert any(event["type"] == "tool_result" and "One answer to the original tool" in event["output"]
+        assert any(event["type"] == "tool_patch" and "One answer to the original tool" in event["content"].get("raw_output", "")
                    for event in tail)
 
     config, = [entry for entry in _wire(work) if "private_mcp_path" in entry]
@@ -105,7 +116,9 @@ os.execv(command[0], command)
     assert not Path(config["private_mcp_path"]).exists()
 
 
-@pytest.mark.parametrize("ending", ["late_cleanup", "stop_launch", "replace_executable"])
+@pytest.mark.parametrize("ending", [
+    "late_cleanup", "stop_launch", "replace_executable", "application_deleted", "snapshot_not_mounted",
+])
 async def test_acp_private_ask_startup_retirement(acp_installation, tmp_path, monkeypatch, ending):
     boot, db, work, agent_id = acp_installation
     home = tmp_path / "host"
@@ -121,7 +134,10 @@ from pathlib import Path
 
 Path("mount-entered").touch()
 command = sys.argv[sys.argv.index("--") + 1:]
-command = command[command.index("--mounted") + 2:]
+if {ending == "snapshot_not_mounted"}:
+    # Run the mounted-side verifier without supplying the expected file mount.
+    os.execv(command[0], command)
+command = command[command.index("--mounted") + 3:]
 os.write(1, b"mounted\\n")
 os.execv(command[0], command)
 """)
@@ -177,6 +193,20 @@ os.execv(command[0], command)
     async with boot(managers.append) as (client, address), connect(address) as socket:
         manager, = managers
         sid = await _conversation(client, work, agent_id)
+        if ending == "application_deleted":
+            owner = (await db.get_agent(agent_id))["user_id"]
+            await db.save_application(app_id="mount-app", name="Mount app", app_dir=str(work), user_id=owner,
+                                      session_id=sid, created_at="2026-12-01", updated_at="2026-12-01")
+            confirm = AntigravityAskSettings.confirm_launch
+
+            async def delete_at_launch(launch, process, admit):
+                async def after_ready(permit):
+                    await db.set_application_deletion("mount-app", {"phase": "retiring", "keep_files": True})
+                    await admit(permit)
+
+                await confirm(launch, process, after_ready)
+
+            monkeypatch.setattr(AntigravityAskSettings, "confirm_launch", delete_at_launch)
         await _send(socket, sid, "private-start", "fixture response")
         second_turn = None
         try:
@@ -187,6 +217,8 @@ os.execv(command[0], command)
                 replacement.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath('replacement-ran').touch()\n")
                 replacement.chmod(0o700)
                 replacement.replace(binary)
+                release.touch()
+            elif ending in {"application_deleted", "snapshot_not_mounted"}:
                 release.touch()
             else:
                 assert await manager.interrupt(sid)
@@ -203,13 +235,18 @@ os.execv(command[0], command)
             frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")
                                    and event.get("session_id") == sid)
             terminal = frames[-1]["content"]
-            if ending == "replace_executable":
+            if ending in {"replace_executable", "snapshot_not_mounted"}:
                 assert terminal["status"] == "failed" and "executable changed before mount" in terminal["message"]
+                assert terminal["provider_code"] == "executable_changed"
+            elif ending == "application_deleted":
+                assert terminal["status"] == "failed" and terminal["provider_code"] == "configuration_changed"
+                assert "application no longer authorizes" in terminal["message"]
             else:
                 assert terminal["status"] == "interrupted"
             await manager.await_session_execution(sid, timeout=3)
             assert process.returncode is not None and not group_exists(process.pid)
-            assert not (work / "mount-entered").exists() and not (work / "replacement-ran").exists()
+            assert (work / "mount-entered").exists() == (ending == "snapshot_not_mounted")
+            assert not (work / "replacement-ran").exists()
             assert not [frame for frame in _wire(work) if frame.get("method") in {"session/new", "session/resume"}]
             assert db.health.cause is None and not manager.session_owner_failed(sid)
         finally:

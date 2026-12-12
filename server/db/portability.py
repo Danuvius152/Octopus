@@ -10,6 +10,7 @@ from pathlib import Path
 from ..crypto import decrypt
 from ..sqlite_schema import statements
 from ..storage_verification import (
+    verify_acp_history_installations,
     verify_agent_configurations,
     verify_main_layout_and_facts,
 )
@@ -25,8 +26,8 @@ _ACCOUNT_FILTERS = {
     "custom_connectors": _INSTALLED_KIND,
     "connector_oauth_clients": _INSTALLED_KIND,
 }
-# Chat exclusions include message-private Git baselines, pending revert writer
-# identities, and generated BG summaries.
+# Chat exclusions include ACP group answers and their input receipts,
+# message-private Git baselines, pending revert writer identities, and BG summaries.
 EXCLUDED = {"auth_tokens", "invites", "sessions", "messages", "schedules", "bg_tasks", "client_submissions",
             "research_jobs", "wiki_job_notifications", "message_runtime_relations", "message_relation_integrity",
             "message_relation_command_events"}
@@ -62,6 +63,7 @@ def verify_account_archive_rows(db: sqlite3.Connection, user_id: str) -> None:
 def read_account(source: sqlite3.Connection, user_id: str, *, key: str) -> dict[str, list[dict]]:
     """Validate and select current owned facts without creating any storage."""
     verify_main_layout_and_facts(source)
+    verify_acp_history_installations(source)
     tables = {row[0] for row in source.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
     if tables != _ACCOUNT_FILTERS.keys() | EXCLUDED:
         raise ValueError("Account migration classification must be updated for the current storage tables")

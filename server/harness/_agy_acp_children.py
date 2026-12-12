@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from ..acp_stop_reasons import ACP_CHILD_STOP_STATUS, PROMPT_STOP_REASONS
 from ..runtime_records import (
     AcpRecordSource,
     NativeWorkObservation,
@@ -15,12 +16,10 @@ from ..runtime_records import (
     NativeWorkStatus,
 )
 from ._agy_acp_codec import (
-    PROMPT_STOP_REASONS,
     AcpProtocolError,
     new_rpc_id,
     object_fields,
 )
-from .antigravity_output import ACP_CHILD_STOP_STATUS
 from .events import (
     EVENT_BUFFER_BYTES,
     EVENT_BUFFER_COUNT,
@@ -84,6 +83,10 @@ class AcpChild:
     additional: tuple[Path, ...] | Literal[False] | None = None
     _detail_loss: Literal["cropped", "stopped"] | None = None
     _truncation_reported: bool = False
+    # After collection stops no new details enter, but the bounded matchers
+    # and deferred tool settlements can still release dependent records.
+    lost_summaries: set[str] = field(default_factory=set)
+    lost_calls: set[str] = field(default_factory=set)
 
     @property
     def foreground_pending(self) -> bool:
@@ -100,6 +103,17 @@ class AcpChild:
     def record_detail_loss(self, *, stop: bool = True) -> None:
         if stop or self._detail_loss is None:
             self._detail_loss = "stopped" if stop else "cropped"
+
+    def reject_dependents(self, event: HarnessEvent) -> None:
+        if event.type == "native_compaction":
+            patch = event.raw
+            assert patch is not None
+            if "summary" in patch or patch["mode"] == "append":
+                self.lost_summaries.add(patch["compaction_id"])
+        elif event.tool_call_id is not None and (
+            event.type == "tool_use" or (event.tool_patch or {}).get("mode") == "snapshot"
+        ):
+            self.lost_calls.add(event.tool_call_id)
 
     def report_truncation(self, source: AcpRecordSource | None) -> HarnessEvent | None:
         if source is not None and self.presented and self.details_truncated and not self._truncation_reported:
@@ -172,8 +186,38 @@ class AcpChildren:
     def admit_details(self, child: AcpChild | None, events: list[HarnessEvent]) -> list[HarnessEvent]:
         if child is None or not events:
             return events
-        # Output admitted before a gap can still release a safe prefix.
+        # A released patch is independent of the text and tool batches on
+        # either side. Preserve their order and the prefix of each summary.
+        admitted = []
+        start = 0
+        for index, event in enumerate(events):
+            if event.type != "native_compaction":
+                continue
+            if index > start:
+                admitted.extend(self._admit_batch(child, events[start:index]))
+            start = index + 1
+            patch = event.raw
+            assert patch is not None
+            identifier = patch["compaction_id"]
+            # The internal gap marker describes the missing prefix and
+            # carries no continuation. Charge it without reopening the ID.
+            if (identifier in child.lost_summaries and patch["mode"] == "append"
+                    and patch["block"]["type"] != "summary_gap"):
+                continue
+            if self._admit_batch(child, [event]):
+                admitted.append(event)
+                if "summary" in patch:
+                    child.lost_summaries.discard(identifier)
+        if start < len(events):
+            admitted.extend(self._admit_batch(child, events[start:]))
+        return admitted
+
+    def _admit_batch(self, child: AcpChild, events: list[HarnessEvent]) -> list[HarnessEvent]:
+        if child.lost_calls:
+            events = [event for event in events if event.tool_call_id not in child.lost_calls]
         if not self._charge_details(child, len(events), sum(event_payload_size(event) for event in events)):
+            for event in events:
+                child.reject_dependents(event)
             return []
         for event in events:
             event.observation_budget = "work_detail"

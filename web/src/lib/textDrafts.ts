@@ -2,6 +2,7 @@ import { createStore } from "zustand/vanilla";
 import { useSessionStore } from "../stores/sessionStore";
 
 type Kind = "application" | "chat";
+type OpeningReceipt = { sessionId: string; clientId: string; text: string; fileIds: string[]; originalDraft: boolean };
 const records = new Map<string, TextDraft>();
 const prefix = "octopus.text-draft.v1:";
 const saveFailure = "Text draft could not be saved in this tab. Keep a copy before refreshing.";
@@ -11,6 +12,8 @@ const user = () => {
   return state.token ? state.identity?.user_id : null;
 };
 const storageKey = (owner: string, key: string) => prefix + JSON.stringify([owner, ...JSON.parse(key)]);
+const editedOpenings = (receipts: Record<string, OpeningReceipt>) =>
+  Object.fromEntries(Object.entries(receipts).map(([id, receipt]) => [id, { ...receipt, originalDraft: false }]));
 
 /** Clear all retired account entries, including Apps never opened this load. */
 function clearAccounts(except?: string) {
@@ -24,7 +27,8 @@ function clearAccounts(except?: string) {
 
 /** A record identity retires on account change or confirmed deletion. */
 export class TextDraft {
-  readonly store = createStore(() => ({ text: "", version: 0, saveError: null as string | null }));
+  readonly store = createStore(() => ({ text: "", version: 0, saveError: null as string | null,
+    openingReceipts: {} as Record<string, OpeningReceipt> }));
   private readonly key: string;
   private recoverable = true;
   constructor(key: string) { this.key = key; }
@@ -32,8 +36,34 @@ export class TextDraft {
   edit(text: string) {
     if (!this.current()) return;
     this.recoverable = true;
-    this.store.setState(state => ({ text, version: state.version + 1 }));
+    this.store.setState(state => ({ text, version: state.version + 1,
+      openingReceipts: editedOpenings(state.openingReceipts) }));
     this.save();
+  }
+  openingAttachmentsEdited() {
+    if (!this.current() || !Object.values(this.store.getState().openingReceipts).some(receipt => receipt.originalDraft)) return;
+    this.store.setState(state => ({ openingReceipts: editedOpenings(state.openingReceipts) }));
+    this.save();
+  }
+  rememberOpening(receipt: OpeningReceipt) {
+    if (!this.current()) return;
+    this.store.setState(state => ({ openingReceipts: { ...state.openingReceipts, [receipt.sessionId]: receipt } }));
+    this.save();
+  }
+  settleOpening(receipt: Pick<OpeningReceipt, "sessionId" | "clientId">, admitted: boolean): boolean {
+    const state = this.store.getState();
+    const original = state.openingReceipts[receipt.sessionId];
+    if (!this.current() || original?.clientId !== receipt.clientId) return false;
+    const openingReceipts = { ...state.openingReceipts };
+    delete openingReceipts[receipt.sessionId];
+    const consume = admitted && original.originalDraft && state.text === original.text;
+    this.store.setState(consume ? { text: "", version: state.version + 1, openingReceipts: editedOpenings(openingReceipts) }
+      : { openingReceipts });
+    this.save();
+    return consume;
+  }
+  private openingKey(owner: string) {
+    return storageKey(owner, JSON.stringify(["opening-receipts", ...JSON.parse(this.key)]));
   }
   restore() {
     const owner = user();
@@ -41,16 +71,21 @@ export class TextDraft {
     if (this.store.getState().version) { this.save(); return; }
     try {
       const text = sessionStorage.getItem(storageKey(owner, this.key)) ?? "";
-      this.store.setState({ text, saveError: cleanupError });
+      const saved: OpeningReceipt[] = JSON.parse(sessionStorage.getItem(this.openingKey(owner)) ?? "[]");
+      this.store.setState({ text, openingReceipts: Object.fromEntries(saved.map(receipt => [receipt.sessionId, receipt])),
+        saveError: cleanupError });
     } catch { this.store.setState({ saveError: saveFailure }); }
   }
   private save() {
     const owner = user();
     if (!owner || !this.current()) return;
     try {
-      const key = storageKey(owner, this.key), { text } = this.store.getState();
+      const key = storageKey(owner, this.key), { text, openingReceipts } = this.store.getState();
       if (this.recoverable && text) sessionStorage.setItem(key, text);
       else sessionStorage.removeItem(key);
+      const receipts = Object.values(openingReceipts);
+      if (receipts.length) sessionStorage.setItem(this.openingKey(owner), JSON.stringify(receipts));
+      else sessionStorage.removeItem(this.openingKey(owner));
       this.store.setState({ saveError: cleanupError });
     } catch { this.store.setState({ saveError: saveFailure }); }
   }

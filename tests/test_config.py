@@ -80,7 +80,7 @@ def test_antigravity_wrapper_round_trips_through_service_environment(tmp_path, m
 
 
 @pytest.mark.parametrize(("global_limit", "backend_limit", "backend", "expected"), [
-    (None, None, "antigravity-cli", (900, 300, "profile")),
+    (None, None, "antigravity-cli", (1800, 300, "profile")),
     (None, None, "codex", (300, None, "default")),
     (300, None, "antigravity-cli", (300, None, "global")),
     (0, None, "antigravity-cli", (0, None, "global")),

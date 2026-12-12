@@ -42,7 +42,14 @@ from .runtime_records import (
     VersionedFinalAnswerRef,
     has_versioned_record,
 )
-from .session_operations import CompactResult, OperationKind, TicketSupplementStatus
+from .session_operations import (
+    CompactResult,
+    ConversationHandoffSource,
+    OperationKind,
+    ResumeEvidence,
+    ResumeRisk,
+    TicketSupplementStatus,
+)
 
 
 class SessionStatus(str, Enum):
@@ -103,10 +110,18 @@ class CreateAgentSessionRequest(BaseModel):
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, min_length=1, max_length=32)
     service_tier: Literal["default", "fast"] | None = None
+    handoff_source: ConversationHandoffSource | None = None
 
 
 class CreateSessionRequest(CreateAgentSessionRequest):
     agent_id: str = Field(min_length=1)
+
+
+class ConversationHandoffDraft(BaseModel):
+    source: ConversationHandoffSource
+    working_dir: str
+    prompt: str
+    acp_history_unverified: list[str] | None = None
 
 
 class SessionUpdate(BaseModel):
@@ -203,6 +218,7 @@ class SessionInfo(BaseModel):
     backend: BackendKind = BackendKind.claude_code
     defaults_source: SessionDefaultsSource | None = None
     configuration_version: int
+    handoff_source: ConversationHandoffSource | None = None
     has_inputs: bool | None = None
     # Per-session override; null selects the saved default source.
     model: str | None = None
@@ -247,6 +263,7 @@ class SessionInfo(BaseModel):
     fork_prefilled_prompt: str | None = None
     fork_revert_record: ForkRevertRecord | None = None
     fork_is_full_copy: bool = False
+    acp_history_unverified: list[str] | None = None
     # Hidden from the default `GET /api/sessions` list; surfaced only
     # when the caller passes `?include_archived=true` (or for individual
     # GETs by id, which always work). The `/archive` flow sets this;
@@ -284,6 +301,11 @@ class TurnRecovery(BaseModel):
     attempt: int | None = None
     maximum: int | None = None
     delay: float | None = None
+    risk: ResumeRisk | None = None
+    blocking_request_id: str | None = None
+    blocking_attempt_id: str | None = None
+    missing_evidence: tuple[ResumeEvidence, ...] = ()
+    read_budget_exceeded: bool = False
 
 
 class FinalAnswerRef(BaseModel):
@@ -303,6 +325,20 @@ class FinalAnswerRef(BaseModel):
         return value
 
 
+IdlePolicySource = Literal["backend", "global", "profile", "default"]
+WatchdogReason = Literal["idle", "overall"]
+
+
+class TurnWatchdogTimeout(BaseModel):
+    reason: WatchdogReason
+    limit_seconds: float
+    idle_policy_source: IdlePolicySource | None = None
+    cancel_requested: bool = Field(default=False, description="The watchdog requested local cancellation of this attempt.")
+    native_cancel_observed: bool = Field(default=False, description="An attributed native terminal reported cancellation.")
+    retirement: Literal["proven", "failed", "unconfirmed"] | None = Field(
+        default=None, description="Original backend retirement evidence. Null means no attempt is associated.")
+
+
 class TurnOutcome(BaseModel):
     kind: Literal["outcome"] = "outcome"
     operation: OperationKind = "message"
@@ -310,7 +346,9 @@ class TurnOutcome(BaseModel):
     status: Literal["success", "failed", "interrupted"]
     message: str | None = None
     code: str | None = None
+    watchdog: TurnWatchdogTimeout | None = Field(default=None, exclude_if=lambda value: value is None)
     provider_code: str | None = None
+    error_details: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     recovery: dict[str, int] = Field(default_factory=dict)
     recording_integrity: Literal["complete", "incomplete"] = "complete"
     recording_issues: dict[str, int] = Field(default_factory=dict)
@@ -718,7 +756,10 @@ class DispatchQueueItem(BaseModel):
 
 class IdleWarning(BaseModel):
     attempt_id: str
-    after_seconds: int
+    after_seconds: int = Field(description="The attempt's soft warning threshold.")
+    idle_seconds: int = Field(description="Elapsed idle seconds when the warning was issued.")
+    idle_limit_seconds: int
+    idle_policy_source: IdlePolicySource
     in_flight: str | None
 
 
@@ -828,8 +869,11 @@ class ThinkingPreviewInput(BaseModel):
     thinking_block_id: NativeId
 
 
+THINKING_PREVIEW_CHARS = 16 * 1024
+
+
 class ThinkingPreview(BaseModel):
-    content: str = Field(max_length=16 * 1024)
+    content: str = Field(max_length=THINKING_PREVIEW_CHARS)
     tool_input: ThinkingPreviewInput
     runtime_metadata: RuntimeNonTextMetadata
 

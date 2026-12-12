@@ -383,8 +383,16 @@ budget for confirmed required parts and the minimum cost of outstanding
 choices. It picks a check that fits the remaining byte and request budget. A
 branch's remaining parts enter the preflight once the choice is confirmed.
 Actual decoded byte lengths consume the budget even if a branch produces no
-text. The initial
-`format=full` JSON response supplies the MIME tree. Each required external GET
+text.
+
+The initial `format=full` GET streams at most 1 MiB of successful response
+data into the JSON buffer. This covers both alternatives, headers, MIME
+structure, base64url expansion and even inline data that selection will skip.
+The reader requests identity encoding, rejects other successful encodings and
+closes the stream on the first chunk that would exceed the limit. A capacity
+error ends the read without another download. HTTP errors retain their status
+and retry policy even when the bounded diagnostic preview cannot be decoded.
+Each required external GET
 obtains a fresh host token and streams a bounded JSON response. HTTP status
 and retry headers are handled before reading its data. The existing three
 attempts per resource allow up to 15 provider HTTP attempts across the message

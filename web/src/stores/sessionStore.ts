@@ -9,7 +9,7 @@ import type { QuestionDraft } from "../lib/questionDrafts";
 import type { AcpFormInfo } from "../lib/acpForms";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { readActiveAttempt, readDispatchState, type ActiveAttempt, type DispatchState } from "../lib/sessionDispatch";
-import { nativeItemKey, thinkingItemKey } from "../lib/nativeOutput";
+import { nativeItemKey, subagentCacheKey, thinkingItemKey } from "../lib/nativeOutput";
 import { readAttemptIdentity, sameAttempt, type AttemptIdentity } from "../lib/toolIdentity";
 import { readContextState, type ContextState } from "../lib/sessionContext";
 import { reconcileVersionedAnswers, validVersionedText } from "../lib/versionedAnswer";
@@ -207,8 +207,15 @@ export interface Message {
   tool_raw_input?: unknown;
   tool_raw_output?: unknown;
   tool_content?: unknown[];
+  tool_output_capture?: Record<string, unknown>;
   tool_records?: Message[];
   tool_output_message?: Message;
+  /** Display projection of helper entries attached to a visible parent tool. */
+  helper_cards?: Message[];
+  /** Parent audit evidence for a work entry with its own transcript row. */
+  helper_parent?: Message;
+  helper_work?: string;
+  helper_mount_key?: string;
   runtime_metadata?: RuntimeMetadata | null;
   is_error?: boolean;
   session_id?: string;
@@ -1491,7 +1498,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   subagents: {},
   upsertSubagent: (sessionId, run) =>
     set((s) => {
-      const key = run.card_id || run.tool_call_id;
+      const key = subagentCacheKey(run);
       if (!key) return s;
       const forSession = s.subagents[sessionId] || {};
       const prev = forSession[key];
@@ -1523,10 +1530,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   setSubagents: (sessionId, runs, baseline, advanceOnly) =>
     set((s) => {
       const current = s.subagents[sessionId];
-      const merged = mergeCardSnapshot(runs.filter((r) => r.card_id || r.tool_call_id), Object.values(current ?? {}),
-        baseline === undefined ? undefined : Object.values(baseline), (r) => (r.card_id || r.tool_call_id)!,
+      const merged = mergeCardSnapshot(runs.filter((r) => subagentCacheKey(r)), Object.values(current ?? {}),
+        baseline === undefined ? undefined : Object.values(baseline), (r) => subagentCacheKey(r)!,
         subagentUpdates, (r) => r.status === "running", advanceOnly);
-      const next = Object.fromEntries(merged.slice(-64).map((r) => [(r.card_id || r.tool_call_id)!, r]));
+      const next = Object.fromEntries(merged.slice(-64).map((r) => [subagentCacheKey(r)!, r]));
       // Compare after merging event provenance. Keep the observed rows when
       // an equivalent snapshot only inherits their existing markers.
       if (current && sameJsonValue(Object.entries(current), Object.entries(next))) return s;

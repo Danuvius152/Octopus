@@ -3,15 +3,15 @@ import katex from "katex";
 import { bgTaskOutputLine } from "../lib/bgTaskOutput";
 import { isConfirmingBackgroundCompletion } from "../lib/hydrateSession";
 import { backgroundResultMessage } from "../lib/injectedTurns";
-import { isNativeChild, nativeAnswer, nativeCardState, nativeChatMessages, nativeItemKey, nativeWorkKey, nativeWorkPreviews } from "../lib/nativeOutput";
-import { readAttemptIdentity, readRuntimeMetadata, sameAttempt } from "../lib/toolIdentity";
+import { isNativeChild, nativeAnswer, nativeCardId, nativeCardKey, nativeCardState, nativeChatMessages, nativeItemKey, nativeWorkKey, nativeWorkPreviews } from "../lib/nativeOutput";
+import { readAttemptIdentity, sameAttempt } from "../lib/toolIdentity";
 import { streamingTranscriptSource, type BgTask, type Message, type SubagentRun, type useSessionStore } from "../stores/sessionStore";
 import type { RuntimeMetadata } from "../api";
 import { clippedMathmlSelector, formulaBodySelector, formulaProbeOptions, projectMarkdownOutput } from "./chatMarkdown";
 import { bgTaskCardClass, bgTaskOutputClass, bgTaskSummaryClass, bgTaskSummaryDetails } from "./bgTaskSummary";
 import {
   toolResultCardClass, toolResultHeaderClass, toolResultIconClass, toolResultLabelClass,
-  toolResultPresentation, toolResultPreviewClass,
+  toolResultPresentation, toolResultPreviewClass, usesSavedAcpOutput,
 } from "./toolResultPresentation";
 
 type SessionState = ReturnType<typeof useSessionStore.getState>;
@@ -39,6 +39,7 @@ interface HelperOutputChange {
 export interface PendingTranscriptOutput {
   live: Map<string, LiveOutputChange>;
   saved: Map<number, SavedOutputChange>;
+  awaitingToolOutput: Set<number>;
   helpers: Map<string, HelperOutputChange>;
   background: Map<string, LiveOutputChange>;
 }
@@ -51,14 +52,14 @@ const EMPTY_ROWS: Message[] = [];
 type SavedHelpers = Record<string, SubagentRun>;
 const EMPTY_HELPERS: SavedHelpers = {};
 
-interface HelperOutputOwner { work: string; id: string; native: boolean }
 interface ChatProjection {
   activeRequest: string | null | undefined;
   rows: Message[];
 }
 interface ChatProjectionIndex {
   positions: Map<Message, number>;
-  helpers: Map<string, HelperOutputOwner & { index: number }>;
+  helpers: Map<string, { row: Message; index: number; key: string }>;
+  toolResults: Map<number, { index: number; result: Message }>;
 }
 
 // Rendering and paused-output tracking share the projection for the same
@@ -101,41 +102,31 @@ export function matchTranscriptTransfers(sid: string, state: SessionState, befor
   return transfers;
 }
 
-export function legacyHelperWork(toolCallId?: string | null) {
-  return toolCallId ? JSON.stringify(["tool", toolCallId]) : undefined;
-}
-
-function helperOutputOwner(row: Message): HelperOutputOwner | undefined {
-  if (row.type === "native_subagent" && typeof row.tool_input?.card_id === "string") {
-    const work = nativeWorkKey(row.runtime_metadata, row.tool_input.native_thread_id, row.tool_input.native_turn_id);
-    return work ? { work, id: row.tool_input.card_id, native: true } : undefined;
-  }
-  const id = row.type === "tool_use" ? readRuntimeMetadata(row.runtime_metadata)?.tool_call_id : undefined;
-  return id ? { work: legacyHelperWork(id)!, id, native: false } : undefined;
-}
-
 export function chatProjectionIndex(rows: Message[]): ChatProjectionIndex {
   const cached = projectionIndexes.get(rows);
   if (cached) return cached;
   const positions = new Map<Message, number>();
   const helpers: ChatProjectionIndex["helpers"] = new Map();
+  const toolResults: ChatProjectionIndex["toolResults"] = new Map();
   rows.forEach((row, index) => {
     if (!positions.has(row)) positions.set(row, index);
-    const owner = helperOutputOwner(row);
-    if (owner && !helpers.has(owner.work)) helpers.set(owner.work, { ...owner, index });
+    const indexHelper = (card: Message) => {
+      const key = nativeCardKey(card);
+      if (!key || helpers.has(key)) return;
+      const owner = { row: card, index, key };
+      helpers.set(key, owner);
+      const work = card.helper_work ?? nativeWorkKey(card.runtime_metadata, card.tool_input?.native_thread_id,
+        card.tool_input?.native_turn_id);
+      if (work && !helpers.has(work)) helpers.set(work, owner);
+    };
+    if (row.type === "native_subagent") indexHelper(row);
+    row.helper_cards?.forEach(indexHelper);
+    const result = row.tool_output_message;
+    if (result?.seq !== undefined) toolResults.set(result.seq, { index, result });
   });
-  const indexed = { positions, helpers };
+  const indexed = { positions, helpers, toolResults };
   projectionIndexes.set(rows, indexed);
   return indexed;
-}
-
-export function isLegacyHelperAnchor(rows: Message[], row: Message): boolean {
-  if (row.type !== "tool_use") return false;
-  const owner = helperOutputOwner(row);
-  if (!owner) return false;
-  const index = chatProjectionIndex(rows);
-  const position = index.positions.get(row);
-  return position !== undefined && index.helpers.get(owner.work)?.index === position;
 }
 
 function backgroundOutputHasBody(change: LiveOutputChange) {
@@ -274,39 +265,49 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
   };
   if (cards !== oldCards) for (const [id, card] of Object.entries(cards ?? {})) {
     if (!card.summary || card.summary === oldCards?.[id]?.summary) continue;
-    if (card.card_id) noteHelper(card.runtime_metadata);
-    else {
-      const work = legacyHelperWork(card.tool_call_id);
-      if (work) affectedHelpers.add(work);
-    }
+    affectedHelpers.add(id);
   }
   if (oldRows !== rows && rows) {
     const known = new Set(oldRows?.map((message) => message.seq));
     const oldest = before.oldestSeq[sid] ?? ((before.lastAppliedSeq[sid] ?? -1) + 1);
+    let projection: ChatProjectionIndex | undefined;
+    const awaiting = new Set<number>();
     for (const message of rows) {
-      if (message.seq === undefined || message.seq < oldest || known.has(message.seq)) continue;
+      const seq = message.seq;
+      if (seq === undefined || seq < oldest || known.has(seq) && !pending.awaitingToolOutput.has(seq)) continue;
       if (message.type === "tool_result") {
         if (isNativeChild(message.runtime_metadata)) continue;
-        const { preview, errored, savedPath } = toolResultPresentation(message);
-        if (toolPreviewHasText(preview) || errored || savedPath?.trim()) pending.saved.set(message.seq, { message, previous: "" });
+        const patchBacked = usesSavedAcpOutput(message);
+        const result = patchBacked ? (projection ??= chatProjectionIndex(
+          chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id),
+        )).toolResults.get(seq)?.result ?? message : message;
+        const { preview, unavailable, errored, savedPath } = toolResultPresentation(result);
+        if ((!unavailable && toolPreviewHasText(preview)) || errored || savedPath?.trim()) {
+          pending.saved.set(seq, { message: result, previous: "" });
+        } else if (patchBacked) {
+          // This settlement arrived during the pause. Its first readable
+          // output may arrive at the same sequence through saved context.
+          awaiting.add(seq);
+        }
         continue;
       }
       if (!message.content?.trim()) continue;
       if (message.role === "user" && message.type === "text" && backgroundResultMessage(message)?.summary.trim()) {
-        pending.saved.set(message.seq, { message, previous: "" });
+        pending.saved.set(seq, { message, previous: "" });
         continue;
       }
       if (message.role !== "assistant" || message.type !== "text") continue;
       if (isNativeChild(message.runtime_metadata)) {
-        newHelperRows.add(message.seq);
+        newHelperRows.add(seq);
         noteHelper(message.runtime_metadata);
         continue;
       }
       const key = nativeItemKey(message.runtime_metadata) ?? "";
       const transfer = transfers.get(key);
       const previous = transfer?.message === message ? pending.live.get(key)?.previous ?? transfer.previous : "";
-      if (message.content !== previous) pending.saved.set(message.seq, { message, previous });
+      if (message.content !== previous) pending.saved.set(seq, { message, previous });
     }
+    pending.awaitingToolOutput = awaiting;
   }
   const live = (key: string, previous: string | undefined, text: string | undefined) => {
     if (text === previous) return;
@@ -326,15 +327,16 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
   }
   if (!affectedHelpers.size) return backgroundChanged;
   const { helpers } = chatProjectionIndex(chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id));
+  const changedOwners: ChatProjectionIndex["helpers"] = new Map();
+  for (const identity of affectedHelpers) {
+    const owner = helpers.get(identity);
+    if (owner) changedOwners.set(owner.key, owner);
+    else pending.helpers.delete(identity);
+  }
   let helperOutputChanged = false;
-  for (const work of affectedHelpers) {
-    const owner = helpers.get(work);
-    if (!owner) {
-      pending.helpers.delete(work);
-      continue;
-    }
-    const { id } = owner;
-    const card = owner.native ? nativeCardState(rows ?? EMPTY_ROWS, id, cards?.[id]) : cards?.[id];
+  for (const [work, owner] of changedOwners) {
+    const id = nativeCardId(owner.row);
+    const card = id ? nativeCardState(rows ?? EMPTY_ROWS, id, cards?.[work], work) : cards?.[work];
     const answer = card && nativeAnswer(card, nativeWorkPreviews(items,
       nativeWorkKey(card.runtime_metadata, card.native_thread_id, card.native_turn_id)), rows ?? EMPTY_ROWS);
     const awaiting = pending.helpers.get(work)?.previousByPart;
@@ -356,7 +358,7 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
         }
       } else if (part.source === "summary") {
         key = "summary";
-        previous = awaiting?.get(key) ?? oldCards?.[id]?.summary ?? "";
+        previous = awaiting?.get(key) ?? oldCards?.[work]?.summary ?? "";
       }
       if (key && previous !== undefined) {
         const { start, end } = changedCharacters(part.text, previous);

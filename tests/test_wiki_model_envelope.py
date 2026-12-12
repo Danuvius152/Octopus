@@ -88,13 +88,15 @@ async def test_mounted_wiki_keeps_the_final_result_budget():
     lease = "mounted-wiki-lease"
     try:
         owner, _ = await create_account(db)
-        register_run(lease, session, owner["id"], None, input_gate=admission)
+        register_run(lease, session, owner["id"], None, input_gate=admission,
+                     input_routes=frozenset({("/mcp/wiki/mcp", None)}))
         async with mcp_http.lifespan(app, servers), AsyncClient(
             transport=ASGITransport(app=app), base_url="http://127.0.0.1:8001",
             headers={"Accept": "application/json, text/event-stream"},
         ) as client:
             async def call(arguments, *, run_lease_id=None, expected_status=200):
-                bearer = mint(session, user_id=owner["id"], run_lease_id=run_lease_id)
+                bearer = mint(session, user_id=owner["id"], run_lease_id=run_lease_id,
+                              transport_only=run_lease_id is not None)
                 response = await asyncio.wait_for(client.post("/mcp/wiki/mcp", json={
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {"name": "oversized", "arguments": arguments},

@@ -37,6 +37,10 @@ creation transaction; the Registry publishes only the completed ledger. The Regi
 接受一个权威存储故障中断本代全部会话的代价，以减少失信后多处在线恢复。
 业务冲突、正常取消、认证失败和通知断线仍按各自语义处理，不泛化为 fatal。
 
+可选读取的预算耗尽只中断当前读取。事务移除本次 SQLite 进度回调后，连接
+可继续服务后续查询和写入。历史读取、浏览器投影、消息关系和离线核验共享
+记录解码及静态后端元数据，不需要初始化原生运行时。
+
 ## 格式演进与资料保全
 
 演进以实际可用的完整资料为基线，保全账户、知识、文件、密钥、归属和仍有效的
@@ -276,6 +280,16 @@ new backup root or historical backfill. Existing session JSON, API projection
 and complete backup retain the original value. Creation, verification and
 uncertain effects belong to [safe rewind](session-rewind.md#the-one-revert-we-offer-file-edits-via-git).
 
+For a [same-directory handoff](input-reliability.md#same-directory-conversation-handoff),
+`sessions.fork_metadata.handoff_source` binds the original session, optional
+request and attempt IDs and a SHA-256 revision. Full inspection rejects
+malformed or self-referential bindings. The reviewed source travels in the
+human opening's `client_submissions.payload.handoff_source`. Terminal settlement
+and startup recovery clear the destination binding only for its own confirmed
+human opening with the same source session and revision. Closing an unused
+client ID writes a withdrawn `handoff_admission_closed` receipt without an
+input payload or execution.
+
 The private `fork_metadata.rewind_worktree_id` holds the reserved directory's
 device and inode until the first input consumes the preparation metadata.
 Confirmed application file removal can also release the binding of retained
@@ -397,6 +411,46 @@ after the receiving ticket starts. Older entries can omit the offset.
 The Owner checks ownership and exact offsets against the confirmed input and
 applies the selected scope at the receiving boundary. Earlier selections
 without validated offsets are returned for reselection from the full original.
+
+ACP prompt installation evidence uses `client_submissions.payload.acp_history_installation`.
+Its versioned record binds the content digest, private marker digest and observation to the original
+opening and member RPCs, native root, connection, attempt and write position.
+The installer and offline verifier require matching original native records.
+An absent observation leaves installation unknown. The submission and archive
+readers reject ambiguous duplicate installation declarations as evidence.
+The additive payload leaves the physical format and native delivery facts
+unchanged.
+
+User history in a fork or typed transcript carries
+`tool_input.acp_history_observation` with kind `antigravity_history_installation`,
+version, original session, request, attempt and observed installation state.
+Readers recognize the kind before requiring unambiguous JSON. Ordinary legacy
+fields of the same name retain their original meaning. Full backup and account
+export read the original bytes and strictly check recognizable declarations,
+including declarations in UTF-8, UTF-16 and UTF-32 objects preceded by damaged
+bytes. Wide encoding recovery compares alignments of the same outer delimiter.
+When the container is damaged, the parsed JSON prefix and intact field names
+help select the alignment, even if the first value is damaged.
+A byte-order mark in a field value, open array or nested container preserves
+the original scope, including after damaged separators. A matching delimiter
+closes its nearest open container and any unclosed children. An unmatched
+closing delimiter leaves the open containers and pending field intact.
+A byte-order mark on a distinct encoding or alignment
+can frame another object after a damaged prefix. Recovery scans from the start
+of that byte alignment to preserve any earlier container in the same encoding.
+For a damaged quote outside those scopes, BOM-framed JSON syntax
+that extends beyond the quote can establish a new document boundary.
+Legacy fields
+without a recognizable declaration stay outside this observation check.
+Versioned observations are valid only for Antigravity history. Fork validates the stored observation
+before deriving its copy from the original group ledger. During paginated export,
+the carrier terminal must be within the captured message watermark.
+The projection contains neither the
+digest nor the private marker. It remains readable after source deletion and
+does not participate in execution admission. Fork and Portal summaries keep
+the request IDs still unverified in `fork_metadata.acp_history_unverified`.
+The receiving ticket keeps its source report in the handoff input payload
+under the same key. [History installation contract](input-reliability.md#acp-group-history-installation)
 
 Antigravity stores `handoff_intent`, `handoff_start` and `ticket_instruction_intent`
 in existing `client_submissions.payload` JSON. The intent identifies the source
@@ -529,15 +583,46 @@ content. Its original call and the row's `seq` determine where it applies.
 A call begins with exactly one tool-use row or complete typed snapshot. At most
 one result can settle that call. History and full storage inspection check the
 same opening, settlement and source relationships.
-The ACP adapter interprets omission and null as retaining the latest name,
-raw input and raw output. It forwards actual changes in their original JSON
-types. A provided content array replaces the previous array, including an
-empty array. Patches and file observations retain the original invocation
-after completion and carry no receipt. The session writer assigns the
+ACP omission retains the latest name, raw input and raw output. Native null
+retains an earlier value, and the first explicit raw output null can record
+that no body was supplied. A provided content array replaces the previous
+array, including an empty array. Patches and file observations retain the
+original invocation after completion. The session writer assigns the
 sequence before sending the committed observation to browsers.
-An ACP result records whether its original body came from raw output or
-content. The browser keeps the completion fact and uses the current folded
-content when that array supplies the result body.
+The ACP adapter saves the display body in typed patches after redaction.
+Plain read, search and edit output uses a 64 KiB ASCII JSON budget per output
+field, and command log text uses 8 KiB per output field. Structured command
+evidence, diff paths and resource links keep their fields and are subject to
+the whole event budget. An unnamed invocation with a native command output
+envelope can show a bounded provisional log. For a shortened preview, the
+call index retains and charges the exact redacted observation until tool
+identification or call retirement. A confirmed connector publishes that
+observation. A confirmed native command uses the bounded log. Exhausting
+index capacity reports the existing collection limit.
+Equivalent raw output and content blocks share the same body. If later raw
+output replaces it, the still-current content keeps its original block order
+and budget from its own observation. First classification also applies its
+budget to the current raw output and content, and the patch records that new
+projection. The patch's `tool_input.output_capture` records the state and
+the received and omitted character counts for captured text. A change in
+these counts advances the field even when the saved text is identical.
+The browser folds this information with the field that supplied the body,
+including openings that have an output patch when a turn is stopped.
+An ACP settlement records the status, the body source and any independently
+verified MCP receipt. The corresponding patches supply its folded display
+body. Older settlements with their own bodies remain readable.
+Receipt candidates come from the separate, redacted raw and content
+observations before display folding. A replacement changes its field's
+receipt evidence. Updates to the tool's kind alone preserve both fields'
+evidence. Incomplete inspection, conflicting receipts and oversized receipt
+IDs can leave verification unresolved while the body follows the normal
+display projection. A successful call with unresolved identity can defer
+settlement while it has evidence of an MCP invocation or a representable
+receipt candidate. Once deferred, it waits until identity resolution or
+the original collection cutoff. Field replacements still update the
+evidence that the single settlement presents to the HTTP gate. The cutoff
+settles any remaining status without a receipt. A capacity rejection retains
+the previous accepted observation and any pending settlement.
 Versioned record JSON requires unique object keys, finite numbers and complete
 original input for an anchor. History and storage inspection use the same
 JSON version markers and compare member names in full.
@@ -597,8 +682,40 @@ When the terminal selects text that was initially observed as progress, the
 terminal transaction checks those original rows and changes their purpose.
 The acknowledgment publishes the selected references and original outcome.
 Reconfirming a terminal checks the saved runtime source alongside its body and
-original input context. Retained legacy records keep their original source
-shape. Codex native tools and work observations keep their native source
+original input context. ACP group answers use the same versioned reference
+with the root connection and opening RPC retained in the source. The terminal
+identifies the possible writes and effective tail for verification against
+the independent set of writes from the retained submissions or their copied
+evidence for that attempt. Native receipts and linked correction rows
+identify the original request and attempt. Correction rows also identify
+the opening RPC. Readers and verification check carrier ownership and the
+complete set of copied receipts. A failed group
+terminal that declares an opening source also records the original application
+session. An Owner-bound versioned declaration still requires its source
+metadata when other fields are lost. A copy can validate its opening RPC
+and source after the original session has been removed.
+Full database backup retains the answer and receipts. Forks verify
+their copied receipts. The typed transcript importer marks a scoped terminal
+after checking its full opening identity against the sources retained for that
+request and attempt. Readers locate correction rows by their opening RPC or
+retained member identity as well as by request and attempt, and check the
+complete link. A saved opening terminal bounds later reuse of its RPC. The
+typed importer checks retained member IDs against the terminal's member list,
+then keeps those IDs in the historical correction link while removing execution
+fields. Each known member ID identifies one correction row within its group,
+including a group whose terminal records a failure without an answer list.
+Historical typed transcripts may lack these IDs. A recorded ID must be a
+nonempty string. Readers check the same member list and index recoverable identity
+claims under every applicable owner, including when an unrelated value exceeds
+the decoder's limits. A terminal selecting the damaged evidence must reject
+it. Cold reads retain an independently proved failed outcome and report
+an invalid reference when member validation fails. Cold reads, history, typed
+export pages and verification check the same retained sources. A page indexes
+evidence for its terminals once, then
+checks each terminal against its own prefix inside the snapshot. Import
+provenance follows a later history copy. Account archives exclude both the
+chat records and their input receipts. Retained legacy records keep their original
+source shape. Codex native tools and work observations keep their native source
 fields. Fork and lost-history replay project the final saved tool fields at
 the original opening sequence within their selected history boundary. When
 the opening falls outside the lost-history window, a visible settlement can
@@ -816,6 +933,13 @@ ownership. Inspect committed data, including WAL, against the complete admitted
 source and candidate declarations. The candidate's read-only verifier checks
 structure, integrity, foreign keys and typed retained facts; a matching marker
 alone is insufficient.
+
+A rollback target must also understand the retained records' semantics.
+Check group answer references, history installation evidence and any
+pending conversation handoff bindings with that target's readers and
+offline verifier. An older reader can accept a layout while selecting the
+wrong result or omitting a first-write check. Preserve the current data
+and recover forward when the target cannot honor those facts.
 
 Candidate publication and complete restore validate every retained Agent using
 the persisted configuration rules shared by Agent writes and reads. The

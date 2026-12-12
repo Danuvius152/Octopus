@@ -43,7 +43,8 @@ it("loads dispatch pause on selection and keeps a newer live snapshot", async ()
 
 it("applies the same warning with a null work label from REST and WebSocket", async () => {
   const warned = { ...snapshot(), active_request_id: "request", active_operation: "message",
-    idle_warning: { attempt_id: "attempt", after_seconds: 300, in_flight: null } };
+    idle_warning: { attempt_id: "attempt", after_seconds: 300, idle_seconds: 301,
+      idle_limit_seconds: 1800, idle_policy_source: "profile", in_flight: null } };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(
     new URL(url, window.location.origin).pathname.endsWith("/api/sessions/selected") ? {
       id: "selected", messages: [], dispatch_state: warned,

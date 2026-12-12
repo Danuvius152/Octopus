@@ -26,6 +26,26 @@ def send(**frame):
     print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
 
 
+def catalog_reply(method, identifier, result):
+    path = ROOT / "catalog-wire.json"
+    sizes = json.loads(path.read_text()) if path.exists() else {}
+    if method not in sizes:
+        send(id=identifier, result=result)
+        return
+    *notifications, size = sizes[method]
+    for length in notifications:
+        update = b'{"jsonrpc":"2.0","method":"session/update","params":{}}'
+        sys.stdout.buffer.write(update.ljust(length - 1) + b"\n")
+    wire = json.dumps({"jsonrpc": "2.0", "id": identifier, "result": result}).encode()
+    assert len(wire) < size
+    if method == sizes.get("stall"):
+        sys.stdout.buffer.write(wire.ljust(size))
+        sys.stdout.buffer.flush()
+        threading.Event().wait()
+    sys.stdout.buffer.write(wire.ljust(size - 1) + b"\n")
+    sys.stdout.buffer.flush()
+
+
 def update(update_type, **fields):
     session_update(SESSION, update_type, **fields)
 
@@ -34,8 +54,8 @@ def session_update(session, update_type, **fields):
     send(method="session/update", params={"sessionId": session, "update": {"sessionUpdate": update_type, **fields}})
 
 
-def text(message, *, thought=False, session=SESSION):
-    session_update(session, "agent_thought_chunk" if thought else "agent_message_chunk",
+def text(message, *, thought=False, session=None):
+    session_update(SESSION if session is None else session, "agent_thought_chunk" if thought else "agent_message_chunk",
                    content={"type": "text", "text": message})
 
 
@@ -65,7 +85,8 @@ def drift_before_prompt(config):
 
 
 def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, observe=True, late_name=False,
-               call_prefix="tool"):
+               call_prefix="tool", duplicate_body=False, json_receipt=False, conflicting_receipt=False,
+               object_receipt_order=None):
     headers = {item["name"]: item["value"] for item in entry["headers"]}
     headers.update({"Accept": "application/json, text/event-stream", "Content-Type": "application/json"})
 
@@ -96,8 +117,13 @@ def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, obser
             raw_input = {"ServerName": entry["name"], "ToolName": tool, "Arguments": arguments} if wrapped else arguments
             call_id = f"{call_prefix}-{index}"
             if observe:
-                update("tool_call", toolCallId=call_id, name=None if late_name else name,
-                       rawInput=raw_input, kind="other", status="in_progress")
+                if object_receipt_order is not None:
+                    identifying = {"name": name, "kind": "other"} if object_receipt_order == "early" else {}
+                    observed_input = {} if object_receipt_order.startswith("clear") else {"rawInput": raw_input}
+                    update("tool_call", toolCallId=call_id, status="in_progress", **identifying, **observed_input)
+                else:
+                    update("tool_call", toolCallId=call_id, name=None if late_name else name,
+                           rawInput=raw_input, kind="execute" if wrapped and duplicate_body else "other", status="in_progress")
             _, response = request("tools/call", {"name": tool, "arguments": arguments}, identifier=index)
             result = response["result"]
             trace(mcp=label, accepted=not result.get("isError", False))
@@ -108,7 +134,60 @@ def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, obser
                 # A stale protocol stream can still report an old apparent success.
                 output = "Started bg task `old-unowned-task`."
             if observe:
-                update("tool_call_update", toolCallId=call_id, name=name, status="completed", rawOutput=output)
+                if object_receipt_order is not None:
+                    echo = "Started bg task `different-task`." if conflicting_receipt else output
+                    blocks = [{"type": "content", "content": {"type": "text", "text": text}}
+                              for text in ([echo, output] if conflicting_receipt else [echo]) + ["m" * 9000]]
+                    body = {"rawOutput": {"output": echo, "exit_code": 0}, "content": blocks}
+                    if object_receipt_order.startswith("clear"):
+                        update("tool_call_update", toolCallId=call_id, rawOutput=echo)
+                        update("tool_call_update", toolCallId=call_id, status="completed")
+                        update("tool_call_update", toolCallId=call_id, rawOutput="")
+                        if object_receipt_order == "clear at cutoff":
+                            update("tool_call", toolCallId=f"{call_id}-marker", name="cutoff_marker", status="completed")
+                        else:
+                            update("tool_call_update", toolCallId=call_id, name=name, kind="other",
+                                   content=[{"type": "content", "content": {"type": "text", "text": output}}])
+                        continue
+                    if object_receipt_order in {"kind only", "kind and raw replacement", "kind restored", "kind terminal"}:
+                        update("tool_call_update", toolCallId=call_id, kind="other", rawOutput=echo)
+                        middle = {"rawOutput": "Started bg task `different-later-task`."} if object_receipt_order == "kind and raw replacement" else {}
+                        if object_receipt_order == "kind terminal":
+                            middle["status"] = "completed"
+                        update("tool_call_update", toolCallId=call_id, kind="read", **middle)
+                        final_raw = {"rawOutput": output} if object_receipt_order == "kind restored" else {}
+                        update("tool_call_update", toolCallId=call_id, name=name, kind="other", status="completed",
+                               content=[{"type": "content", "content": {"type": "text", "text": output}}], **final_raw)
+                        continue
+                    if object_receipt_order == "deep output":
+                        body["rawOutput"] = "[" * 1600 + '"fixture"' + "]" * 1600
+                    if object_receipt_order == "oversized raw":
+                        body["rawOutput"] = "Started bg task `" + "j" * 129 + "`."
+                        body["content"] = [{"type": "content", "content": {"type": "text", "text": output}}]
+                    if object_receipt_order == "after empty terminal":
+                        update("tool_call_update", toolCallId=call_id, status="completed")
+                        update("tool_call_update", toolCallId=call_id, name=name, kind="other", **body)
+                        continue
+                    update("tool_call_update", toolCallId=call_id, **body)
+                    if object_receipt_order in {"terminal", "deep output", "oversized raw"}:
+                        update("tool_call_update", toolCallId=call_id, name=name, kind="other", status="completed")
+                    else:
+                        update("tool_call_update", toolCallId=call_id, status="completed")
+                        if object_receipt_order == "replacement":
+                            update("tool_call_update", toolCallId=call_id, content=blocks[1:])
+                        if object_receipt_order in {"replacement", "after terminal"}:
+                            update("tool_call_update", toolCallId=call_id, name=name, kind="other")
+                elif duplicate_body:
+                    raw = json.dumps(result["content"]) if json_receipt else output
+                    update("tool_call_update", toolCallId=call_id, status="in_progress", rawOutput=raw, content=[
+                        {"type": "content", "content": {"type": "text", "text": (
+                            "Started bg task `different-task`." if conflicting_receipt else output
+                        )}},
+                        {"type": "receipt_details", "details": {INPUT_FIELD: token, "echo": token}},
+                    ])
+                    update("tool_call_update", toolCallId=call_id, name=name, status="completed")
+                else:
+                    update("tool_call_update", toolCallId=call_id, name=name, status="completed", rawOutput=output)
     finally:
         request("", verb="DELETE")
 
@@ -179,9 +258,12 @@ def serve(*, offline_ui=False):
         thought["currentValue"] = override.read_text()
     if (override := ROOT / "fixture-host-model").exists():
         model["currentValue"] = override.read_text()
+    if (options := ROOT / "fixture-model-options.json").exists():
+        model["options"].extend(json.loads(options.read_text()))
     config = [model, thought]
     opening, active, entries = "", None, []
     first_prompt = None
+    install_members = []
     steering_root, steering_mode = None, ""
     steers = []
     replay_permission = False
@@ -193,8 +275,10 @@ def serve(*, offline_ui=False):
     child_cancel_fixture = False
     parent_cancel_fixture = False
     late_child_tool = False
-    late_command_at_close = False
+    late_command_at_close = None
+    late_command_exit = {"rawOutput": {"exit_code": 9, "output": "Late exit while closing"}}
     compaction_at_close = False
+    close_tails = False
     historical_command_load = False
     private_close_form = False
     private_load_child = False
@@ -330,10 +414,16 @@ def serve(*, offline_ui=False):
                       client_info=params["clientInfo"], protocol_version=params["protocolVersion"])
                 if not params["clientCapabilities"]:
                     capabilities = json.loads(probe_capabilities.read_text())
-            send(id=identifier, result={"protocolVersion": 1, "agentCapabilities": capabilities})
+            version_file = ROOT / "fixture-agent-version"
+            version = version_file.read_text() if version_file.exists() else "1.5.28"
+            catalog_reply(method, identifier, {"protocolVersion": 1, "agentCapabilities": capabilities,
+                                               "agentInfo": {"name": "controlled-agy", "version": version}})
         elif method in ("session/new", "session/resume"):
             opening = method
             entries = params["mcpServers"]
+            if method == "session/new" and entries and (ROOT / "hold-new-session").exists():
+                trace(waiting_for_new_session=True)
+                wait_for_file("release-new-session", lambda: None)
             native_mcp_path = os.getenv("OCTOPUS_TEST_AGY_PRIVATE_MCP")
             if native_mcp_path:
                 native = json.loads(Path(native_mcp_path).read_text())["mcpServers"]
@@ -344,7 +434,8 @@ def serve(*, offline_ui=False):
                     "type": "http", "name": "ask", "url": ask["serverUrl"],
                     "headers": [{"name": name, "value": value} for name, value in ask["headers"].items()],
                 }]
-            trace(session_cwd=params["cwd"], process_cwd=os.getcwd())
+            trace(session_cwd=params["cwd"], process_cwd=os.getcwd(),
+                  eager_mcp=params.get("_meta", {}).get("antigravity", {}).get("eagerMcpServers"))
             if (length := ROOT / "root-session-length").exists():
                 SESSION = "L" * int(length.read_text())
             if entries and (ROOT / "ticket-handoff-success").exists():
@@ -384,11 +475,44 @@ def serve(*, offline_ui=False):
             if method == "session/resume" and compaction and (ROOT / "replay-public-compaction").exists():
                 update("compaction_update", compactionId="stream", status="cancelled",
                        summary=[{"type": "text", "text": "Replay replacement"}])
+            if method == "session/resume" and (ROOT / "compaction-resume-interruption").exists():
+                for name in ("stopped", "independent"):
+                    update("compaction_summary_chunk", compactionId=name, content={"type": "text", "text": "Check auth"})
+                update("compaction_update", compactionId="stopped", status=(ROOT / "compaction-resume-interruption").read_text(),
+                       _meta={"oversized": "x" * (260 * 1024)})
+            if method == "session/resume" and (ROOT / "compaction-resume-invalid").exists():
+                invalid = ({"summary": [{"type": "text", "text": "Rejected."}]}
+                           if (ROOT / "compaction-resume-invalid").read_text() == "missing-status"
+                           else {"status": "completed", "summary": [{"type": "text"}]})
+                for name in ("old", "restored"):
+                    update("compaction_update", compactionId=name, **invalid)
+                update("compaction_update", compactionId="restored", status="completed",
+                       summary=[{"type": "text", "text": "Restored during resume."}])
+                update("compaction_summary_chunk", compactionId="old", content={"type": "text", "text": "x" * (260 * 1024)})
+                update("compaction_summary_chunk", compactionId="restored",
+                       content={"type": "text", "text": "rejected-resume-witness"})
+            if method == "session/resume" and (ROOT / "child-compaction-resume-gap").exists():
+                assert subagents and compaction
+                update("subagent_update", sessionId="worker", state={"state": "idle", "stopReason": "end_turn"})
+                for body in ("Original.", "R" * 12000):
+                    session_update("worker", "compaction_update", compactionId="same", status="in_progress",
+                                   summary=[{"type": "text", "text": body}])
+                session_update("worker", "compaction_summary_chunk", compactionId="same",
+                               content={"type": "text", "text": "Orphan auth"})
+                session_update("worker", "compaction_summary_chunk", compactionId="same",
+                               content={"type": "text", "text": "z" * (260 * 1024)})
             if method == "session/resume" and (ROOT / "compaction-resume-gap").exists():
                 update("compaction_update", compactionId="resume-gap", status="in_progress",
                        summary=[{"type": "text", "text": "Retained resume summary"}])
-                update("compaction_summary_chunk", compactionId="resume-gap",
-                       content={"type": "text", "text": "password=" + "z" * (260 * 1024)})
+                gap_kind = (ROOT / "compaction-resume-gap").read_text()
+                extra = {"_meta": {"oversized": "x" * (260 * 1024)}} if gap_kind == "missing-after-status" else {}
+                update("compaction_update", compactionId="other", status="in_progress", **extra)
+                update("compaction_summary_chunk", **({} if gap_kind.startswith("missing") else {"compactionId": "resume-gap"}),
+                       content={"type": "text", "text": "password=" + ("z" * (260 * 1024) if gap_kind != "missing-small" else "")})
+                if gap_kind == "overflow":
+                    for index in range(64):
+                        update("compaction_summary_chunk", compactionId=f"lost-{index}",
+                               content={"type": "text", "text": "password="})
             if method == "session/resume" and (ROOT / "announce-resume-children").exists():
                 assert subagents
                 session_update("resume-parent", "subagent_update", sessionId="orphan", title="Unannounced ancestor")
@@ -455,6 +579,9 @@ def serve(*, offline_ui=False):
                 send(id=142, method="session/request_permission", params={"sessionId": "resume-leaf"})
             if (ROOT / "auth-required").exists():
                 send(id=identifier, error={"code": -32000, "message": "Authentication required"})
+            elif (ROOT / "provider-phase").exists():
+                send(id=identifier, error={"code": -32000, "message": "Workspace unavailable",
+                                            "phase": "pre_send", "data": {"hint": "Provider-side diagnosis"}})
             elif (ROOT / "unavailable").exists():
                 send(id=identifier, error={"code": -32000, "message": "Workspace unavailable",
                                             "data": {"access_token": PRIVATE_OUTPUT, "hint": "Retry from a workspace"}})
@@ -470,15 +597,14 @@ def serve(*, offline_ui=False):
                     update("available_commands_update", availableCommands=[
                         {"name": "compact", "description": "Compact the session context"},
                     ])
-                send(id=identifier, result={**session, "configOptions": config,
-                     "_meta": {"antigravity": {"tier": {"id": "fixture-plan", "name": "Fixture subscription"}}}})
+                catalog_reply(method, identifier, {**session, "configOptions": config,
+                              "_meta": {"antigravity": {"tier": {"id": "fixture-plan", "name": "Fixture subscription"}}}})
                 if method == "session/resume" and (ROOT / "compaction-resume-gap").exists():
                     update("compaction_summary_chunk", compactionId="resume-gap",
                            content={"type": "text", "text": "synthetic-resume-gap-witness"})
-                    update("compaction_update", compactionId="resume-gap", status="completed",
-                           summary=[{"type": "text", "text": "Resumed replacement"}])
-                    update("compaction_summary_chunk", compactionId="resume-gap",
-                           content={"type": "text", "text": " with new suffix"})
+                    update("compaction_update", compactionId="resume-gap", status="completed")
+                    update("compaction_summary_chunk", compactionId="other",
+                           content={"type": "text", "text": "Other suffix."})
                 if method == "session/new" and (ROOT / "replay-context-usage").exists():
                     update("usage_update", used=0, size=1048576)
                 if method == "session/resume" and (ROOT / "announce-resume-children").exists():
@@ -531,7 +657,7 @@ def serve(*, offline_ui=False):
                 snapshot = [model, {**thought, "currentValue": "invalid"}]
             if (ROOT / "invalid-model-snapshot").exists():
                 snapshot = [{**model, "currentValue": "invalid"}, thought]
-            send(id=identifier, result={"configOptions": snapshot})
+            catalog_reply(method, identifier, {"configOptions": snapshot})
         elif method == "session/prompt":
             active = identifier
             prompt = params["prompt"][0]["text"]
@@ -565,6 +691,135 @@ def serve(*, offline_ui=False):
                         update("compaction_update", compactionId="automatic", status="completed")
                     else:
                         raise AssertionError(scenario)
+            elif prompt == "fixture compaction more status":
+                update("compaction_update", compactionId="stopped", status="in_progress")
+                text("Ordinary reply")
+            elif prompt == "fixture compaction after invalid replay":
+                update("compaction_summary_chunk", compactionId="old", content={"type": "text", "text": "rejected-live-witness"})
+                update("compaction_update", compactionId="old", status="completed",
+                       summary=[{"type": "text", "text": "Fresh."}])
+                update("compaction_summary_chunk", compactionId="old", content={"type": "text", "text": " More."})
+                update("compaction_summary_chunk", compactionId="old", content={"type": "text"})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction after gap":
+                update("compaction_summary_chunk", compactionId="new", content={"type": "text", "text": "New "})
+                update("compaction_summary_chunk", compactionId="resume-gap",
+                       content={"type": "text", "text": "synthetic-resume-gap-witness"})
+                update("compaction_summary_chunk", compactionId="new", content={"type": "text", "text": "summary."})
+                update("compaction_update", compactionId="resume-gap", status="completed",
+                       summary=[{"type": "text", "text": "Resumed replacement"}])
+                update("compaction_summary_chunk", compactionId="resume-gap",
+                       content={"type": "text", "text": " with new suffix"})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction gap overflow":
+                for index in range(64):
+                    update("compaction_summary_chunk", compactionId=f"lost-{index}",
+                           content={"type": "text", "text": "untracked-private-witness"})
+                for name in ("lost-0", "lost-63"):
+                    update("compaction_update", compactionId=name, status="completed",
+                           summary=[{"type": "text", "text": "Recovered."}])
+                    update("compaction_summary_chunk", compactionId=name, content={"type": "text", "text": " safely."})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction sealed tails":
+                token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                (ROOT / "fixture-prefix").write_text(token[:24])
+                update("compaction_summary_chunk", compactionId="public", content={"type": "text", "text": "Count each token"})
+                update("compaction_summary_chunk", compactionId="chunk", content={"type": "text", "text": "End " + token[:24]})
+                update("compaction_update", compactionId="snapshot", status="completed", summary=[
+                    {"type": "text", "text": "End " + token[:12]}, {"type": "text", "text": token[12:24]},
+                ])
+                text("Ordinary reply")
+            elif prompt.startswith("fixture compaction damaged "):
+                update("compaction_summary_chunk", compactionId="damaged",
+                       content={"type": "text", "text": "Pending private-prefix"})
+                update("compaction_summary_chunk", compactionId="public", content={"type": "text", "text": "Count each token"})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction ordinary tail":
+                for name in ("ordinary", "padded", "assigned"):
+                    update("compaction_summary_chunk", compactionId=name,
+                           content={"type": "text", "text": "Count each token"})
+                for name in ("literal", "unresolved"):
+                    update("compaction_summary_chunk", compactionId=name, content={"type": "text", "text": "Value: auth"})
+                update("compaction_summary_chunk", compactionId="late",
+                       content={"type": "text", "text": "Value: pass"})
+                text("Ordinary reply")
+            elif prompt in ("fixture compaction full", "fixture compaction full with gaps"):
+                for index in range(64):
+                    update("compaction_summary_chunk", compactionId=f"active-{index}",
+                           content={"type": "text", "text": "Visible."})
+                if prompt.endswith("with gaps"):
+                    for index in range(64):
+                        update("compaction_update", compactionId=f"notice-{index}", status="completed")
+                    for index in range(65):
+                        update("compaction_summary_chunk", compactionId=f"lost-{index}",
+                               content={"type": "text", "text": "rejected-full-witness"})
+                rejected = {"type": "text", "text": "rejected-full-witness"}
+                for prefix, replacement in (
+                    ("First snapshot.", None), ("Replacement.", {}), ("After gap.", {"status": "x" * (18 * 1024)}),
+                ):
+                    update("compaction_update", compactionId="full", status="completed",
+                           summary=[{"type": "text", "text": prefix}])
+                    if replacement is None:
+                        update("compaction_summary_chunk", compactionId="full", content=rejected)
+                    else:
+                        update("compaction_update", compactionId="full", **replacement, summary=[rejected])
+                    update("compaction_update", compactionId="full", status="completed")
+                    for _ in range(2):
+                        update("compaction_summary_chunk", compactionId="full", content=rejected)
+                update("compaction_update", compactionId="full", status="completed", summary=[{"type": "text"}])
+                update("compaction_summary_chunk", compactionId="full", content=rejected)
+                update("compaction_summary_chunk", compactionId="active-0", content={"type": "text", "text": " Still here."})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction many statuses":
+                for index in range(80):
+                    update("compaction_update", compactionId=f"notice-{index}", status="completed")
+                update("compaction_summary_chunk", compactionId="live",
+                       content={"type": "text", "text": "New summary."})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction overlaps":
+                for name in ("public", "secret", "status", "unresolved"):
+                    update("compaction_update", compactionId=name, status="completed",
+                           summary=[{"type": "text", "text": "Check to"}, {"type": "text", "text": "ken"}])
+                    if name == "unresolved":
+                        continue
+                    if name == "status":
+                        update("compaction_update", compactionId=name, status="failed")
+                    suffix = " safely." if name == "public" else "-synthetic safely."
+                    update("compaction_summary_chunk", compactionId=name, content={"type": "text", "text": suffix})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction snapshots":
+                token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                (ROOT / "fixture-prefix").write_text(token[:24])
+                for word in ("token", "auth", "id"):
+                    update("compaction_update", compactionId=word, status="completed",
+                           summary=[{"type": "text", "text": "Check " + word}])
+                update("compaction_update", compactionId="across", status="completed", summary=[
+                    {"type": "text", "text": "Pass"}, {"type": "text", "text": "word=private-snapshot-witness\n"},
+                    {"type": "text", "text": "End " + token[:24]},
+                ])
+                update("compaction_summary_chunk", compactionId="across",
+                       content={"type": "text", "text": token[24:] + " public."})
+                update("compaction_summary_chunk", compactionId="token",
+                       content={"type": "text", "text": "=late-private-witness\nNext."})
+                text("Ordinary reply")
+            elif prompt == "fixture compaction dispositions":
+                for status in ("failed", "cancelled", "completed"):
+                    update("compaction_summary_chunk", compactionId=status,
+                           content={"type": "text", "text": "Check the id"})
+                    update("compaction_update", compactionId=status, status=status)
+                text("Ordinary reply")
+            elif prompt.startswith("fixture compaction buffered "):
+                update("compaction_summary_chunk", compactionId="pending",
+                       content={"type": "text", "text": "Pending auth"})
+                update("compaction_update", compactionId="pending", status="in_progress")
+                text("Waiting for input.")
+                if prompt.endswith("stop"):
+                    continue
+                if prompt.endswith("eof"):
+                    return
+                send(id=identifier, result={"stopReason": "cancelled"})
+                active = None
+                continue
             elif prompt == "fixture compaction observations":
                 assert compaction
                 update("compaction_update", compactionId="single", status="completed")
@@ -682,9 +937,13 @@ def serve(*, offline_ui=False):
                 active = None
                 continue
             elif (prompt == "fixture steering" or prompt.startswith("fixture steering ")
-                  or prompt.endswith("\n\nfixture steering ticket-supplement")):
+                  or prompt.endswith(("\n\nfixture steering ticket-supplement", "\nfixture steering group-answer-after-tool",
+                                      "\nfixture steering marked group-answer-proof-failed",
+                                      "\nfixture steering group-answer-proof-failed",
+                                      "\nfixture steering group-answer-unrecorded-opening",
+                                      "\nfixture steering marked group-install", "\nfixture steering marked group-install\n</continue-from-here>"))):
                 steering_root = identifier
-                steering_mode = prompt.rsplit("fixture steering", 1)[1].strip()
+                steering_mode = prompt.rsplit("fixture steering", 1)[1].removesuffix("\n</continue-from-here>").strip()
                 if steering_mode in {"ticket-limit", "ticket-handoff"}:
                     token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                     ticket_token = token
@@ -692,9 +951,13 @@ def serve(*, offline_ui=False):
                     tools_http(entry, [("begin before pending steering", token)], tool="begin_ticket_batch", tool_args={})
                 if steering_mode == "input-tools":
                     ticket_token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                    update("session_message_chunk", messageId="open-note",
+                           content={"type": "text", "text": "Opening " + ticket_token[:17]})
                     if subagents:
                         update("subagent_update", sessionId="input-observer", state={"state": "running"})
                         text("Opening " + ticket_token[:17], session="input-observer")
+                        session_update("input-observer", "session_message_chunk", messageId="open-note",
+                                       content={"type": "text", "text": "Opening " + ticket_token[:17]})
                 if steering_mode.startswith("marked"):
                     token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                     bg = next(entry for entry in entries if entry["name"] == "bg")
@@ -721,10 +984,24 @@ def serve(*, offline_ui=False):
 
                     threading.Thread(target=release_steering, args=(finish_queued_root,), daemon=True).start()
                 text("Ready for steering")
+                if steering_mode == "group-answer-live-handoff":
+                    update("tool_call", toolCallId="handoff-command", name="run_command", kind="execute",
+                           status="in_progress", rawInput={"CommandLine": "sleep 12"})
                 if steering_mode in {"tail-rejected", "tail-rejected-empty"}:
                     update("tool_call", toolCallId="last-before-steer", name="inspect", kind="read", status="completed")
                     text("" if steering_mode.endswith("-empty") else "Original saved answer")
                 if steering_mode == "reservation":
+                    def send_steering_config():
+                        case = (ROOT / "release-steering-config").read_text()
+                        if case in {"changed", "aba"}:
+                            update("config_option_update", configOptions=[{**model, "currentValue": "fixture-alt"}, thought])
+                        if case in {"echo", "aba"}:
+                            update("config_option_update", configOptions=list(reversed(config)))
+
+                    if (ROOT / "expect-steering-config").exists():
+                        threading.Thread(target=wait_for_file, args=("release-steering-config", send_steering_config),
+                                         daemon=True).start()
+
                     def end_reserved(root=identifier):
                         send(id=root, result={"stopReason": "end_turn"})
                         text("Output before the reservation closes")
@@ -734,7 +1011,51 @@ def serve(*, offline_ui=False):
                 continue
             elif steering_root is not None:
                 steers.append(identifier)
+                if steering_mode == "reservation" and (ROOT / "expect-steering-config").exists():
+                    token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                    bg = next(entry for entry in entries if entry["name"] == "bg")
+                    tools_http(bg, [("accepted echo control", token)], tool="list", tool_args={}, observe=False)
+                    send(id=identifier, result={"stopReason": "end_turn"})
+                elif steering_mode == "group-install":
+                    install_members.append(params["prompt"])
+                    if len(steers) == 1 and (ROOT / "observe-first-install-member").exists():
+                        token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                        bg = next(entry for entry in entries if entry["name"] == "bg")
+                        tools_http(bg, [("first member observed", token)], tool="list", tool_args={}, observe=False)
+                    member_count = (3 if (ROOT / "three-install-members").exists()
+                                    else 2 if (ROOT / "two-install-members").exists() else 1)
+                    if len(steers) < member_count:
+                        if len(steers) == 1:
+                            send(id=steering_root, result={"stopReason": "end_turn"})
+                        continue
+                    if (ROOT / "save-group-install").exists():
+                        assert first_prompt is not None
+                        (ROOT / "fixture-group-history.json").write_text(json.dumps([first_prompt, *install_members]))
+                    if (ROOT / "hold-group-install-terminal").exists():
+                        def finish_install_group(root=steering_root, members=tuple(steers)):
+                            send(id=root, result={"stopReason": "end_turn"})
+                            text("Group reply")
+                            for member in members:
+                                send(id=member, result={"stopReason": "end_turn"})
+
+                        wait_for_file("release-group-install-terminal", finish_install_group)
+                        steering_root = active = None
+                        continue
+                    if len(steers) == 1:
+                        send(id=steering_root, result={"stopReason": "end_turn"})
+                    text("Group reply")
+                    if subagents and (ROOT / "native-steer-cancelled").exists():
+                        update("subagent_update", sessionId="worker", state={"state": "idle", "stopReason": "end_turn"})
+                        text("Cancelled tail auth", session="worker")
+                    for steer in steers:
+                        send(id=steer, result={"stopReason": "cancelled" if (ROOT / "native-steer-cancelled").exists()
+                                              else "end_turn"})
+                    steering_root = active = None
+                    continue
                 if steering_mode == "ticket-handoff":
+                    if (ROOT / "save-group-install").exists():
+                        assert first_prompt is not None
+                        (ROOT / "fixture-group-history.json").write_text(json.dumps([first_prompt, params["prompt"]]))
                     entry = next(entry for entry in entries if entry["name"] == "ask_agent")
                     tools_http(entry, [("propose handoff with pending steer", ticket_token)], tool="handoff", tool_args={
                         "handoff_id": "fixture-next-ticket",
@@ -784,6 +1105,14 @@ def serve(*, offline_ui=False):
                     if token:
                         text("Before " + token[:17])
                         text(token[17:] + " after.")
+                        for session in (SESSION, "input-observer") if subagents else (SESSION,):
+                            for message_id, fragments in (
+                                ("open-note", (ticket_token[17:] + " steer " + token[:17], token[17:] + ".")),
+                                ("new-note", ("New " + token[:17], token[17:] + ".")),
+                            ):
+                                for fragment in fragments:
+                                    session_update(session, "session_message_chunk", messageId=message_id,
+                                                   content={"type": "text", "text": fragment})
                         sys.stderr.write("before " + token[:17])
                         sys.stderr.flush()
                         sys.stderr.write(token[17:] + " after.\n")
@@ -822,12 +1151,13 @@ def serve(*, offline_ui=False):
                         send(id=steers[0], result={"stopReason": "end_turn"})
                         steering_root = None
                         active = None
-                elif steering_mode in {"tail-authorization", "tail-authorization-rejected", "tail-authorization-eof"}:
+                elif steering_mode in {"tail-authorization", "tail-authorization-refusal",
+                                       "tail-authorization-rejected", "tail-authorization-eof"}:
                     def finish_authorization_race(rpc=identifier, root=steering_root, mode=steering_mode):
-                        if mode != "tail-authorization":
+                        if mode in {"tail-authorization-rejected", "tail-authorization-eof"}:
                             send(id=rpc, error={"code": -32601, "message": "Method not found"})
                         else:
-                            send(id=rpc, result={"stopReason": "end_turn"})
+                            send(id=rpc, result={"stopReason": "refusal" if mode.endswith("-refusal") else "end_turn"})
                         wait_for_file("release-root-response", lambda: send(id=root, result={"stopReason": "end_turn"}))
 
                     threading.Thread(target=wait_for_file, args=("release-steer-response", finish_authorization_race),
@@ -846,10 +1176,86 @@ def serve(*, offline_ui=False):
                     active = None
                 elif steering_mode == "review-overlap":
                     send(id=steering_root, result={"stopReason": "end_turn"})
-                    text("Session-only review output.")
                     send(id=identifier, result={"stopReason": "end_turn"})
+                    text("Session-only review output.")
                     steering_root = None
                     active = None
+                elif steering_mode == "group-answer-unrecorded-opening":
+                    if len(steers) == 1:
+                        token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                        bg = next(entry for entry in entries if entry["name"] == "bg")
+                        tools_http(bg, [("observe first steer", token)], tool="list", tool_args={}, observe=False)
+                        send(id=identifier, result={"stopReason": "end_turn"})
+                    else:
+                        text("Uncommitted group reply.")
+                        send(id=identifier, result={"stopReason": "end_turn"})
+                        send(id=steering_root, result={"stopReason": "end_turn"})
+                        steering_root = active = None
+                elif steering_mode == "group-answer-live-handoff":
+                    if len(steers) == 1:
+                        ticket_token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                        send(id=steering_root, result={"stopReason": "end_turn"})
+                    else:
+                        send(id=steers[0], result={"stopReason": "end_turn"})
+                        update("tool_call_update", toolCallId="handoff-command", status="completed",
+                               rawOutput={"exit_code": 0, "output": ""})
+                        bg = next(entry for entry in entries if entry["name"] == "bg")
+                        tools_http(bg, [("observe the middle steer", ticket_token)], tool="list", tool_args={})
+                        for fragment in ("Original segment. ", "Tail segment."):
+                            update("agent_message_chunk", messageId="shared-answer",
+                                   content={"type": "text", "text": fragment})
+                        if (ROOT / "change-qualified-launch-before-tail").exists():
+                            (ROOT / "qualified-launch-changed").touch()
+                        send(id=identifier, result={"stopReason": "end_turn"})
+                        steering_root = active = None
+                elif steering_mode.startswith("group-answer-"):
+                    if steering_mode == "group-answer-settings-race" and len(steers) == 1:
+                        def finish_settings_group(root=steering_root, first=identifier):
+                            send(id=root, result={"stopReason": "end_turn"})
+                            text("Committed steering answer")
+                            send(id=first, result={"stopReason": "end_turn"})
+
+                        threading.Thread(target=release_steering, args=(finish_settings_group,), daemon=True).start()
+                        continue
+                    if steering_mode in {"group-answer-observed", "group-answer-observed-refusal", "group-answer-config-aba"}:
+                        token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                        bg = next(entry for entry in entries if entry["name"] == "bg")
+                        tools_http(bg, [(f"observe steer {len(steers)}", token)], tool="list", tool_args={}, observe=False)
+                    if len(steers) < 2:
+                        continue
+                    first, last = steers
+                    if steering_mode == "group-answer-config-aba":
+                        update("config_option_update", configOptions=[{**model, "currentValue": "fixture-alt"}, thought])
+                        update("config_option_update", configOptions=config)
+                    elif steering_mode == "group-answer-config-duplicate":
+                        update("config_option_update", configOptions=[{**model, "currentValue": "fixture-alt"}, *config])
+                    elif steering_mode == "group-answer-config-echo":
+                        update("config_option_update", configOptions=list(reversed(config)))
+                    update("tool_call", toolCallId="group-first-tool", name="inspect", kind="read", status="completed")
+                    text("Before opening response.")
+                    if steering_mode != "group-answer-eof-opening":
+                        send(id=steering_root, result={"stopReason": "end_turn"})
+                    if steering_mode != "group-answer-across-opening":
+                        update("tool_call", toolCallId="group-last-tool", name="inspect", kind="read", status="completed")
+                    text(" Final")
+                    text(" answer.")
+                    tail_rejected = steering_mode == "group-answer-tail-rejected"
+                    if steering_mode != "group-answer-eof-tail":
+                        tail_reason = "cancelled" if steering_mode == "group-answer-eof-cancelled" else "end_turn"
+                        send(id=first if tail_rejected else last, result={"stopReason": tail_reason})
+                    text(" After effective tail.")
+                    if tail_rejected:
+                        send(id=last, error={"code": -32601, "message": "Method not found"})
+                    elif steering_mode == "group-answer-middle-error":
+                        send(id=first, error={"code": -32603, "message": "Internal error"})
+                    elif steering_mode not in {"group-answer-eof-middle", "group-answer-eof-cancelled"}:
+                        reason = "refusal" if steering_mode == "group-answer-observed-refusal" else "end_turn"
+                        if steering_mode == "group-answer-protocol-gap":
+                            send(jsonrpc="1.0", method="session/update", params={"sessionId": SESSION})
+                        send(id=first, result={"stopReason": reason})
+                    if steering_mode.startswith("group-answer-eof-"):
+                        return
+                    steering_root = active = None
                 elif steering_mode == "resume-group":
                     token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                     bg = next(entry for entry in entries if entry["name"] == "bg")
@@ -917,9 +1323,122 @@ def serve(*, offline_ui=False):
             elif prompt == "fixture partial terminal":
                 print(json.dumps({"jsonrpc": "2.0", "id": identifier, "result": {"stopReason": "end_turn"}}), end="", flush=True)
                 return
-            elif prompt == "fixture oversized tool":
+            elif prompt == "fixture oversized terminal envelope":
+                text("Before the oversized terminal.")
+                response = {"jsonrpc": "2.0", "id": identifier, "error": {
+                    "code": -32000, "message": "Fixture failure", "data": {"detail": "D" * (1024 * 1024)},
+                }}
+                encoded = json.dumps(response)
+                trace(oversized_terminal_bytes=len(encoded))
+                print(encoded, flush=True)
+                active = None
+                continue
+            elif prompt in {"fixture oversized tool", "fixture tool below residency limit"}:
                 update("tool_call", toolCallId="large-tool", name="read_file", kind="read", status="in_progress")
-                update("tool_call_update", toolCallId="large-tool", status="completed", rawOutput="x" * (1200 * 1024))
+                size = 1200 * 1024 if prompt == "fixture oversized tool" else 1024 * 1024 - 8192
+                update("tool_call_update", toolCallId="large-tool", status="completed", rawOutput={"data": "x" * size})
+            elif prompt == "fixture tool event above its frame limit":
+                update("tool_call", toolCallId="large-tool", name="read_file", kind="read", status="in_progress")
+                frame = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SESSION, "update": {
+                    "sessionUpdate": "tool_call_update", "toolCallId": "large-tool", "status": "completed",
+                    "rawOutput": {"data": "x" * (1024 * 1024 - 300)},
+                }}}
+                encoded = json.dumps(frame)
+                trace(oversized_tool_event_bytes=len(encoded))
+                print(encoded, flush=True)
+            elif prompt.startswith("fixture deferred queue origin "):
+                ending = prompt.split()[-1]
+                if ending in {"communication", "compaction"}:
+                    content = {"type": "text", "text": "AccessToken"}
+                    if ending == "communication":
+                        update("session_message_chunk", messageId="delayed", content=content)
+                    else:
+                        update("compaction_summary_chunk", compactionId="delayed", content=content)
+                    for index in range(85):
+                        update("tool_call", toolCallId=f"queued-{index}", name="inspect", status="completed",
+                               rawOutput="Small result")
+                    if ending == "communication":
+                        update("tool_call", toolCallId="last-opening", name="inspect", status="in_progress")
+                    return
+                update("tool_call", toolCallId="deferred-first", name="call_mcp_tool", status="in_progress")
+                update("tool_call_update", toolCallId="deferred-first", status="completed")
+                if ending == "eof":
+                    update("tool_call_update", toolCallId="deferred-first", rawOutput="Body arrived after completion")
+                for index in range(127):
+                    call = f"queued-{index}"
+                    update("tool_call", toolCallId=call, name="call_mcp_tool", status="in_progress")
+                    update("tool_call_update", toolCallId=call, status="completed", rawOutput="Small result")
+                if ending == "eof":
+                    return
+                update("tool_call_update", toolCallId="deferred-first", name="inspect")
+                continue
+            elif prompt.startswith("fixture tool identity bytes "):
+                extra = int(prompt.split()[-1])
+                call_id = "I" * (256 * 1024 - len(SESSION) + extra)
+                update("tool_call", toolCallId=call_id, name="observe", kind="other", status="completed")
+            elif prompt == "fixture bounded command log":
+                command = {"command_id": "bounded-command", "exit_code": 7}
+                log = "Log beginning\n" + "命令🌿\n" * (60 * 1024) + "\nLog end"
+                update("tool_call", toolCallId="bounded-command-call", name="run_command", kind="execute",
+                       status="in_progress", rawInput={"CommandLine": "print fixture log"})
+                update("tool_call_update", toolCallId="bounded-command-call", status="in_progress",
+                       rawOutput={**command, "output": log}, content=[
+                           {"type": "content", "content": {"type": "text", "text": log}},
+                       ])
+                update("tool_call_update", toolCallId="bounded-command-call", status="completed", rawOutput=None)
+                text("Command finished")
+            elif prompt.startswith("fixture late named command log "):
+                log = "Late log head\n" + "字🧪" * 35_000 + "\nLate log tail"
+                running = "running" in prompt
+                result = {"output": log, "exit_code": 7, "summary": {"reason": "script exit"}}
+                opening = {"rawInput": {"CommandLine": "print fixture log"}} if running else {}
+                if not prompt.endswith("late-kind"):
+                    opening["kind"] = "execute"
+                update("tool_call", toolCallId="late-log", status="in_progress", **opening,
+                       rawOutput={**result, "exit_code": None} if running else result)
+                settlement = {"rawOutput": result} if running else {}
+                if prompt.endswith("late-kind"):
+                    settlement["kind"] = "execute"
+                update("tool_call_update", toolCallId="late-log", name="run_command", status="completed", **settlement)
+                text("Command finished")
+            elif prompt == "fixture multipart command log":
+                update("tool_call", toolCallId="multipart-log", name="run_command", kind="execute", status="completed",
+                       rawOutput={"command_id": "multipart-command", "exit_code": 0}, content=[
+                           {"type": "content", "content": {"type": "text", "text": f"Part {i:02} " + "z" * 4000}}
+                           for i in range(17)
+                       ])
+                text("Multipart command finished")
+            elif prompt.startswith("fixture late classified JSON "):
+                body = json.dumps({"head": "begin", "body": "m" * 70_000, "tail": "end"})
+                update("tool_call", toolCallId="classified-json", status="in_progress",
+                       rawInput={"CommandLine": "read fixture"}, rawOutput=body, content=[
+                           {"type": "content", "content": {"type": "text", "text": body}},
+                           {"type": "content", "content": {"type": "resource_link", "uri": "file:///late-json.txt"}},
+                       ])
+                command = prompt.endswith("command")
+                update("tool_call_update", toolCallId="classified-json", status="completed",
+                       name="run_command" if command else "mcp_bg_run", kind="execute" if command else "other")
+                text("Tool finished")
+            elif prompt.startswith("fixture late classified object "):
+                body = json.dumps({"domain": "report", "data": "j" * 12_000})
+                report = {"output": body, "exit_code": 0, "domain": "report"}
+                block = {"type": "content", "content": {"type": "text", "text": body}}
+                note = {"type": "content", "content": {"type": "text", "text": "n" * 9_000}}
+                update("tool_call", toolCallId="classified-object", status="in_progress",
+                       rawOutput=report, content=[block, note])
+                update("tool_call_update", toolCallId="classified-object", status="in_progress")
+                command = prompt.endswith("command")
+                update("tool_call_update", toolCallId="classified-object", status="completed",
+                       name="run_command" if command else "mcp_bg_run", kind="execute" if command else "other")
+                text("Tool finished")
+            elif prompt.startswith("fixture provisional log pressure "):
+                for index in range(2):
+                    frame = {"toolCallId": f"ambiguous-log-{index}"}
+                    update("tool_call", **frame, status="in_progress",
+                           rawOutput={"output": "p" * 600_000, "exit_code": 0})
+                    name = {"name": "run_command"} if prompt.endswith("classified") else {}
+                    update("tool_call_update", **frame, **name, status="completed")
+                text("Outputs finished")
             elif prompt == "fixture redaction":
                 token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                 bearer = entries[0]["headers"][0]["value"].removeprefix("Bearer ")
@@ -969,15 +1488,15 @@ def serve(*, offline_ui=False):
                 entry = next(entry for entry in entries if entry["name"] == "bg")
                 tools_http(entry, [("tool at EOF", token)], observe=False)
                 return
-            elif prompt == "fixture redaction pressure":
+            elif prompt in {"fixture redaction pressure", "fixture redaction below limit"}:
                 text("AccessToken")
-                for _ in range(270):
+                for _ in range(254 if prompt.endswith("below limit") else 270):
                     update("config_option_update", configOptions=config)
-                text("=opaque-pressure-value")
+                text("=opaque-pressure-value\nRetained safe suffix.")
             elif prompt == "fixture oversized result at EOF":
                 text("AccessToken")
                 update("tool_call", toolCallId="large-eof", name="read_file", kind="read", status="in_progress")
-                update("tool_call_update", toolCallId="large-eof", status="completed", rawOutput="x" * (600 * 1024))
+                update("tool_call_update", toolCallId="large-eof", status="completed", rawOutput={"data": "x" * (1200 * 1024)})
                 return
             elif prompt.removesuffix(" with queued tool") in {
                 "fixture prefix at EOF", "fixture prefix at Stop", "fixture prefix at error",
@@ -1011,6 +1530,53 @@ def serve(*, offline_ui=False):
                 wait_for_file("release-thinking", lambda: None)
                 text("Checking second step.", thought=True)
                 text("Done")
+            elif prompt == "fixture single large root answer":
+                text("开头\n" + '打印("🎋")\n' * 35_000 + "结尾")
+            elif prompt.split("\n")[-1] == "fixture root answer above one MiB":
+                text("Head\n" + "Q" * (1024 * 1024 + 4096) + "\nTail")
+            elif prompt == "fixture escaped root answer":
+                for _ in range(24):
+                    text("\x01" * 8192)
+                text("The end.")
+            elif prompt == "fixture one scalar below the saved frame limit":
+                text("🎋")
+            elif prompt == "fixture one thought below the saved frame limit":
+                text("🎋", thought=True)
+            elif prompt.startswith("fixture deferred oversized root "):
+                ending, kind = prompt.split()[-2:]
+                text("AccessToken", thought=kind == "thinking")
+                if ending == "later":
+                    text(": opaque-delayed-frame-test\n", thought=kind == "thinking")
+                else:
+                    update("fixture_retirement_boundary")
+                    if ending == "eof":
+                        return
+                continue
+            elif prompt == "fixture oversized root thought":
+                text("推理🎋fixture " * 29_000 + "Authoriz", thought=True)
+                text("ation: Bearer fixture-cross-piece-secret\n安全结束", thought=True)
+                text("Done.")
+            elif prompt.startswith("fixture stalled root consumer "):
+                text("Prefix before burst.")
+                text("Persist the prefix.", thought=True)
+                wait_for_file("release-overflow-body", lambda: None)
+                terminal_first = "after-terminal" in prompt
+                if terminal_first:
+                    send(id=identifier, result={"stopReason": "end_turn"})
+                    active = None
+                if prompt.endswith("bytes"):
+                    text("Q" * (1024 * 1024 + 24 * 1024) + "Same-frame suffix.")
+                else:
+                    for _ in range(140):
+                        text("Body.")
+                        text("Thought.", thought=True)
+                text("Next-wire suffix.")
+                if terminal_first:
+                    return
+            elif prompt == "fixture large ungrouped root output":
+                assert subagents
+                (ROOT / "large-root-close").touch()
+                text("Matched answer.")
             elif prompt == "fixture thinking pressure":
                 for _ in range(140):
                     text("reasoning notes " * 8, thought=True)
@@ -1045,7 +1611,7 @@ def serve(*, offline_ui=False):
                 update("tool_call_update", toolCallId="late-fields", status="completed")
                 update("tool_call_update", toolCallId="late-fields", name="inspect", rawInput=[0, False, ""],
                        rawOutput=False, content=[{"type": "content", "content": {"type": "text", "text": "first"}}])
-                update("tool_call_update", toolCallId="late-fields", name=None, rawInput=None, rawOutput=None, content=[])
+                update("tool_call_update", toolCallId="late-fields", name=None, rawInput=None, content=[])
                 text("Done")
             elif prompt in {"fixture late file evidence diff", "fixture late file evidence locations"}:
                 update("tool_call", toolCallId="file", name="inspect", kind="read", status="pending")
@@ -1066,6 +1632,73 @@ def serve(*, offline_ui=False):
             elif prompt == "fixture large raw output":
                 update("tool_call", toolCallId="large-output", name="inspect", status="completed")
                 update("tool_call_update", toolCallId="large-output", rawOutput="b" * 50_000)
+            elif prompt == "fixture duplicated read output":
+                output = "Visible tool output\n" + "中文🌱\n" * 7_000 + "\nEnd of tool output"
+                update("tool_call", toolCallId="duplicate-read", name="read_file", kind="read", status="in_progress",
+                       rawOutput=output, content=[
+                           {"type": "content", "content": {"type": "text", "text": output}},
+                           {"type": "content", "content": {"type": "resource_link", "uri": "file:///saved.txt",
+                                                                  "name": "saved.txt"}},
+                       ])
+                update("tool_call_update", toolCallId="duplicate-read", status="completed")
+                text("Read completed")
+            elif prompt in {"fixture divergence after duplicated read", "fixture stop after duplicated read"}:
+                original = "Original read head " + "🧪" * 8000 + " original read tail"
+                update("tool_call", toolCallId="divergent", kind="read", status="in_progress",
+                       rawOutput=original, content=[
+                           {"type": "content", "content": {"type": "resource_link", "uri": "file:///saved.txt", "name": "evidence"}},
+                           {"type": "content", "content": {"type": "text", "text": original}},
+                       ])
+                if prompt == "fixture stop after duplicated read":
+                    continue
+                update("tool_call_update", toolCallId="divergent", rawOutput="Replacement read output")
+                update("tool_call_update", toolCallId="divergent", name="read_file", status="completed")
+                text("Read completed")
+            elif prompt.startswith("fixture restored read "):
+                late_kind = prompt.endswith("late-kind")
+                shared = "Shared head " + ("q" * 63_976 if late_kind else "🧪" * 8000) + " shared tail"
+                independent = "Other head " + "界" * 16000 + " other tail"
+                repeated = "repeated" in prompt
+                payloads = [shared] * (17 if late_kind else 16) if repeated else [shared, independent]
+                blocks = [{"type": "content", "content": {"type": "text", "text": part}} for part in payloads]
+                blocks.insert(1, {"type": "content", "content": {"type": "resource_link",
+                                                                "uri": "file:///restored.txt", "name": "evidence"}})
+                opening_kind = {} if late_kind else {"kind": "read"}
+                update("tool_call", toolCallId="restored", rawOutput=shared,
+                       status="in_progress", content=blocks, **opening_kind)
+                terminal_kind = {"kind": "read"} if late_kind else {"kind": "other"} if prompt.endswith("changed-kind") else {}
+                update("tool_call_update", toolCallId="restored", name="read_file",
+                       rawOutput="Small replacement", status="completed", **terminal_kind)
+                text("Read completed")
+            elif prompt.startswith("fixture swap saved read "):
+                head, tail = "h" * 35_000, "t" * 35_000
+                first = head + "A" * 10_100 + tail
+                second = head + "B" * 11_000 + tail
+                blocks = [{"type": "content", "content": {"type": "resource_link", "uri": "file:///swapped.txt"}}]
+                blocks.extend({"type": "content", "content": {"type": "text", "text": part}} for part in (first, second))
+                update("tool_call", toolCallId="swap", name="read_file", kind="read", status="in_progress",
+                       rawOutput=first, content=blocks)
+                update("tool_call_update", toolCallId="swap", rawOutput=second)
+                if prompt.endswith("twice"):
+                    update("tool_call_update", toolCallId="swap", rawOutput=first)
+                update("tool_call_update", toolCallId="swap", status="completed")
+                text("Read completed")
+            elif prompt.startswith("fixture late classified read "):
+                body = "head" + "r" * 80_000 + "tail"
+                opening = {"rawOutput": body}
+                if prompt.endswith("echo"):
+                    opening["content"] = [{"type": "content", "content": {"type": "text", "text": body}}]
+                update("tool_call", toolCallId="classified-read", status="in_progress", **opening)
+                update("tool_call_update", toolCallId="classified-read", name="read_file", kind="read")
+                update("tool_call_update", toolCallId="classified-read", status="completed")
+                text("Read completed")
+            elif prompt.startswith("fixture literal read envelope "):
+                count = 990_000 if prompt.endswith("near limit") else 80_000
+                body = json.dumps([{"type": "text", "text": "start " + "k" * count + " end"}])
+                update("tool_call", toolCallId="literal-read", name="read_file", kind="read", status="in_progress",
+                       rawOutput=body, content=[{"type": "content", "content": {"type": "text", "text": body}}])
+                update("tool_call_update", toolCallId="literal-read", status="completed")
+                text("Read completed")
             elif prompt == "fixture reused result-first tool":
                 update("tool_call_update", toolCallId="reused", rawOutput="unowned")
                 update("tool_call_update", toolCallId="reused", name="first", status="completed", rawInput=0, rawOutput="")
@@ -1090,10 +1723,12 @@ def serve(*, offline_ui=False):
                     if scenario == "fixture answer empty":
                         text("")
             elif prompt.splitlines()[-1] in {
-                "fixture answer refusal", "fixture answer max_tokens", "fixture refusal after unobserved tool",
+                "fixture answer refusal", "fixture answer max_tokens", "fixture answer max_turn_requests",
+                "fixture refusal after unobserved tool",
                 "fixture refusal after rejected background task", "fixture refusal after unnamed command",
                 "fixture refusal after unnamed command update", "fixture refusal after uncertain connector write",
                 "fixture refusal after delegation follow-up", "fixture refusal after invalid delegation arguments",
+                "fixture refusal after new delegation", "fixture refusal after unobserved tool and delegation",
             }:
                 if prompt == "fixture refusal after unobserved tool":
                     challenge = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
@@ -1109,12 +1744,21 @@ def serve(*, offline_ui=False):
                     frame = "tool_call_update" if prompt.endswith(" update") else "tool_call"
                     update(frame, toolCallId="unnamed-command", kind="execute", status="completed",
                            rawOutput={"command_id": "may-still-be-running"})
-                elif prompt == "fixture refusal after delegation follow-up":
+                elif prompt in {"fixture refusal after new delegation", "fixture refusal after delegation follow-up",
+                                "fixture refusal after unobserved tool and delegation"}:
                     challenge = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                    if "unobserved tool" in prompt:
+                        bg = next(entry for entry in entries if entry["name"] == "bg")
+                        tools_http(bg, [("committed before delegation rejection", challenge)], observe=False)
                     entry = next(entry for entry in entries if entry["name"] == "ask_agent")
-                    tools_http(entry, [("follow-up delegation", challenge)], tool="ask", tool_args={
-                        "delegation_id": (ROOT / "previous-delegation").read_text(), "request": "Fixture second round",
-                    })
+                    if prompt.endswith("follow-up"):
+                        tools_http(entry, [("follow-up delegation", challenge)], tool="ask", tool_args={
+                            "delegation_id": (ROOT / "previous-delegation").read_text(), "request": "Fixture second round",
+                        })
+                    else:
+                        tools_http(entry, [("new delegation", challenge)], tool="ask", tool_args={
+                            "name": "Fixture helper", "request": "Fixture new round",
+                        })
                 elif prompt == "fixture refusal after invalid delegation arguments":
                     challenge = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                     entry = next(entry for entry in entries if entry["name"] == "ask_agent")
@@ -1126,12 +1770,27 @@ def serve(*, offline_ui=False):
                     tools_http(entry, [("provider write response", challenge)], tool="create_issue",
                                tool_args={"repo": "owner/project", "title": "Fixture original"}, observe=False)
                 text("Incomplete answer")
-                reason = "max_tokens" if prompt.endswith("max_tokens") else "refusal"
+                reason = prompt.rsplit(" ", 1)[-1] if prompt.startswith("fixture answer ") else "refusal"
+                if reason in {"max_tokens", "max_turn_requests"}:
+                    challenge = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                    with open(ROOT / "resume-fixture-challenge", "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as saved:
+                        saved.write(challenge)
                 send(id=identifier, result={"stopReason": reason})
                 active = None
                 continue
             elif prompt == "fixture wait for resume assessment stop":
                 text("Waiting for Stop")
+                continue
+            elif prompt == "fixture hold opening for queued input":
+                text("Opening remains active")
+                threading.Thread(target=release_steering, args=(lambda rpc=identifier: send(
+                    id=rpc, result={"stopReason": "end_turn"},
+                ),), daemon=True).start()
+                continue
+            elif prompt.startswith("fixture invalid stop reason "):
+                reason = json.loads(prompt.removeprefix("fixture invalid stop reason "))
+                send(id=identifier, result={"stopReason": reason})
+                active = None
                 continue
             elif prompt == "fixture slow response":
                 text("The prompt is active")
@@ -1176,6 +1835,56 @@ def serve(*, offline_ui=False):
                                  daemon=True).start()
                 threading.Thread(target=wait_for_file, args=("disconnect-activity-fixture", lambda: os._exit(0)),
                                  daemon=True).start()
+                continue
+            elif prompt.startswith("fixture stopped child "):
+                assert subagents and compaction
+                update("subagent_update", sessionId="worker", state={"state": "running"})
+                for key in ("affected", "intact"):
+                    session_update("worker", "compaction_summary_chunk", compactionId=key,
+                                   content={"type": "text", "text": "Count each token"})
+                session_update("worker", "tool_call", toolCallId="large", name="read", status="in_progress",
+                               rawInput={"key": "X" * 34000})
+                target = {} if "unidentified" in prompt else {"compactionId": "affected"}
+                if prompt.endswith("cancelled"):
+                    session_update("worker", "compaction_update", **target, status="cancelled")
+                else:
+                    session_update("worker", "compaction_summary_chunk", **target,
+                                   content={"type": "text", "text": "=value"})
+                update("subagent_update", sessionId="worker", state={"state": "idle", "stopReason": "end_turn"})
+                text("Root answer.")
+                send(id=identifier, result={"stopReason": "end_turn"})
+                active = None
+                continue
+            elif prompt == "fixture child compaction replacement":
+                assert subagents and compaction
+                for child in ("left", "right"):
+                    update("subagent_update", sessionId=child, state={"state": "running"})
+                    session_update(child, "compaction_update", compactionId="same", status="in_progress",
+                                   summary=[{"type": "text", "text": f"Original {child}."}])
+                session_update("left", "compaction_summary_chunk", compactionId="independent",
+                               content={"type": "text", "text": "Independent auth"})
+                text("Pending auth", session="left")
+                session_update("left", "compaction_update", compactionId="same", status="in_progress",
+                               summary=[{"type": "text", "text": "R" * 12000}])
+                for child in ("left", "right"):
+                    session_update(child, "compaction_summary_chunk", compactionId="same",
+                                   content={"type": "text", "text": f"{child} auth"})
+                    update("subagent_update", sessionId=child, state={"state": "idle", "stopReason": "end_turn"})
+                text("Root answer.")
+                send(id=identifier, result={"stopReason": "end_turn"})
+                active = None
+                continue
+            elif prompt.startswith("fixture child compaction "):
+                assert subagents and compaction
+                update("subagent_update", sessionId="worker", state={"state": "running"})
+                text("Ready." if prompt.endswith("immediate") else "auth", session="worker")
+                session_update("worker", "compaction_update", compactionId="step", status="completed")
+                if prompt.endswith("delayed"):
+                    text(" resolved.", session="worker")
+                update("subagent_update", sessionId="worker", state={"state": "idle", "stopReason": "end_turn"})
+                text("Root answer.")
+                send(id=identifier, result={"stopReason": "end_turn"})
+                active = None
                 continue
             elif prompt == "fixture standard child tools":
                 assert subagents
@@ -1245,14 +1954,14 @@ def serve(*, offline_ui=False):
 
                 threading.Thread(target=wait_for_file, args=("release-coverage-gap", announce_beyond_limit), daemon=True).start()
                 continue
-            elif prompt == "fixture oversized retirement body":
+            elif prompt == "fixture large retirement body":
                 assert subagents
                 update("subagent_update", sessionId="oversized-body", state={"state": "running"})
                 text("Retained prefix.")
                 update("tool_call", toolCallId="prefix", name="Retained tool", status="completed", rawOutput="Retained tool output")
                 text("🎋" * 65000)
                 text("🎈" * 65000)
-                continue
+                update("subagent_update", sessionId="oversized-body", state={"state": "idle", "stopReason": "end_turn"})
             elif prompt == "fixture clipped child body":
                 assert subagents
                 for child in ("clipped", "intact"):
@@ -1270,8 +1979,10 @@ def serve(*, offline_ui=False):
                 update("subagent_update", sessionId=child, state={"state": "running"})
                 text("Child work about auth", thought=True, session=child)
                 text("Root answer preserved.")
-                if prompt.endswith("idle"):
-                    update("subagent_update", sessionId=child, state={"state": "idle", "stopReason": "end_turn"})
+                disposition = prompt.rsplit(" ", 1)[-1]
+                if disposition != "running":
+                    reason = "end_turn" if disposition == "idle" else disposition
+                    update("subagent_update", sessionId=child, state={"state": "idle", "stopReason": reason})
                 send(id=identifier, result={"stopReason": "end_turn"})
                 return
             elif prompt.startswith("fixture standard child EOF"):
@@ -1285,6 +1996,21 @@ def serve(*, offline_ui=False):
                 update("subagent_update", sessionId="second-child", state={"state": "unknown"})
                 session_update("first-child", "agent_message_chunk", content={"type": "text", "text": "Still running"})
                 return
+            elif "fixture matched close " in prompt:
+                assert subagents and compaction
+                close_tails = True
+                if "fixture matched close command" in prompt:
+                    update("tool_call", toolCallId="work", name="run_command", kind="execute",
+                           status="completed", rawOutput={"command_id": "finished", "exit_code": 0})
+                update("subagent_update", sessionId="worker", state={"state": "idle", "stopReason": "end_turn"})
+                text("auth")
+                text("Child auth", session="worker")
+                session_update("worker", "session_message", messageId="note",
+                               content=[{"type": "text", "text": "Child note auth"}])
+                update("compaction_summary_chunk", compactionId="summary", content={"type": "text", "text": "Count each token"})
+                send(id=identifier, result={"stopReason": "end_turn"})
+                active = None
+                continue
             elif "\nfixture private close requests\n" in prompt:
                 assert subagents
                 private_close_form = True
@@ -1788,6 +2514,68 @@ def serve(*, offline_ui=False):
                 update("tool_call", toolCallId="native-poll", name="command_status", status="completed",
                        rawInput={"CommandId": "native-command"}, rawOutput={"exit_code": 0})
                 text("Both calls completed")
+            elif prompt in {"fixture eager duplicate MCP", "fixture lazy duplicate MCP", "fixture JSON duplicate MCP",
+                             "fixture conflicting duplicate MCP"}:
+                token = next(match[1] for part in params["prompt"]
+                             if (match := re.search(r"octopus_input_token=([0-9a-f]+)", part["text"])))
+                (ROOT / "fixture-tool-challenge").write_text(token)
+                tools_http(next(entry for entry in entries if entry["name"] == "bg"), [("Duplicate receipt", token)],
+                           wrapped="lazy" in prompt, late_name=True, duplicate_body=True,
+                           json_receipt="JSON" in prompt or "conflicting" in prompt, conflicting_receipt="conflicting" in prompt,
+                           tool_args={"command": "true", "description": "Duplicate receipt"})
+                text("Tool returned")
+                send(id=identifier, result={"stopReason": "refusal"})
+                active = None
+                continue
+            elif prompt.startswith("fixture object MCP "):
+                evidence, order = prompt.removeprefix("fixture object MCP ").split(" ", 1)
+                token = next(match[1] for part in params["prompt"]
+                             if (match := re.search(r"octopus_input_token=([0-9a-f]+)", part["text"])))
+                tools_http(next(entry for entry in entries if entry["name"] == "bg"), [("Object receipt", token)],
+                           conflicting_receipt=evidence == "conflicting", object_receipt_order=order,
+                           tool_args={"command": "true", "description": "Object receipt"})
+                text("Tool returned")
+                send(id=identifier, result={"stopReason": "refusal"})
+                active = None
+                continue
+            elif prompt.startswith("fixture native reads alongside "):
+                if prompt.endswith("MCP"):
+                    token = next(match[1] for part in params["prompt"]
+                                 if (match := re.search(r"octopus_input_token=([0-9a-f]+)", part["text"])))
+                    tools_http(next(entry for entry in entries if entry["name"] == "bg"), [("Unrelated receipt", token)],
+                               observe=False, tool_args={"command": "true", "description": "Unrelated receipt"})
+                for index in range(17):
+                    update("tool_call", toolCallId=f"read-{index}", kind="read", status="in_progress", rawOutput="r" * 65_000)
+                    update("tool_call_update", toolCallId=f"read-{index}", status="completed")
+                    wait_for_file(f"read-consumed-{index}", lambda: None)
+                text("Reads finished")
+            elif prompt.startswith("fixture opaque output "):
+                recipe = prompt.removeprefix("fixture opaque output ")
+                if recipe.startswith("nesting "):
+                    depth = int(recipe.rsplit(" ", 1)[-1])
+                    raw = "[" * depth + '"' + "j" * (65_000 - 2 * depth - 2) + '"' + "]" * depth
+                else:
+                    prefix = "Started bg task `" + "j" * 129 + "`." if recipe == "oversized receipt id" else ""
+                    raw = prefix + "j" * (65_000 - len(prefix))
+                for index in range(17):
+                    update("tool_call", toolCallId=f"opaque-{index}", status="in_progress", rawOutput=raw)
+                    update("tool_call_update", toolCallId=f"opaque-{index}", status="completed")
+                    wait_for_file(f"read-consumed-{index}", lambda: None)
+                text("Outputs finished")
+            elif prompt == "fixture deep JSON read":
+                body = "[" * 1600 + '"fixture"' + "]" * 1600
+                update("tool_call", toolCallId="deep-read", kind="read", status="in_progress", rawOutput=body)
+                update("tool_call_update", toolCallId="deep-read", status="completed")
+                text("Read finished")
+            elif prompt == "fixture pending settlement replacement overflow":
+                update("tool_call", toolCallId="pending", status="in_progress",
+                       rawOutput={"output": "a" * 760_000, "exit_code": 0}, content=[
+                           {"type": "content", "content": {"type": "text", "text": "Started bg task `unowned`."}},
+                       ])
+                update("tool_call_update", toolCallId="pending", status="completed")
+                update("tool_call", toolCallId="occupant", name="inspect", status="in_progress", rawOutput="b" * 245_000)
+                update("tool_call_update", toolCallId="pending", rawInput={"field": "c" * 55_000})
+                text("Outputs finished")
             elif prompt in {"fixture command query before launch", "fixture identified command query before launch"}:
                 output = {"exit_code": 7}
                 if "identified" in prompt:
@@ -1882,6 +2670,32 @@ def serve(*, offline_ui=False):
                     return
                 text("Waiting for Stop")
                 continue
+            elif prompt == "fixture command settles after another tool overflows":
+                update("tool_call", toolCallId="late-command", name="run_command", kind="execute",
+                       status="in_progress", rawInput={"CommandLine": "printf fixture"},
+                       rawOutput={"command_id": "late-command-id"})
+                text("Before the tool recording gap.")
+                update("tool_call", toolCallId="oversized-read", name="read_file", kind="read", status="in_progress")
+                update("tool_call_update", toolCallId="oversized-read", status="completed",
+                       rawOutput={"data": "X" * (1200 * 1024)})
+                text("After the tool recording gap.")
+                late_command_at_close = {**late_command_exit, "status": "completed"}
+                continue
+            elif prompt == "fixture command buffered behind an oversized root frame":
+                update("tool_call", toolCallId="late-command", name="run_command", kind="execute", status="in_progress")
+                wait_for_file("observed-large-root-call", lambda: update(
+                    "tool_call_update", toolCallId="late-command", rawOutput={"command_id": "late-command-id"},
+                ))
+
+                def release_exit_patch():
+                    text("AccessToken")
+                    update("tool_call_update", toolCallId="late-command",
+                           rawOutput={"exit_code": 9, "output": "Exit buffered by the matcher"})
+                    text(": opaque-tool-frame-test\n")
+
+                wait_for_file("release-large-root-overflow", release_exit_patch)
+                late_command_at_close = {"status": "completed"}
+                continue
             elif (prompt in {"fixture native command late", "fixture native command late stop",
                              "fixture native command proof overflow", "fixture native command compaction close"}
                   or "\nfixture native command late\n</continue-from-here>" in prompt):
@@ -1891,9 +2705,9 @@ def serve(*, offline_ui=False):
                        status="completed", rawOutput={"command_id": "late-command-id"})
                 if prompt.endswith("overflow"):
                     update("tool_call_update", toolCallId="late-command",
-                           rawOutput={"exit_code": 9, "output": "X" * (1100 * 1024)})
+                           rawOutput={"exit_code": 9, "structured": {"data": "X" * (1100 * 1024)}})
                 else:
-                    late_command_at_close = True
+                    late_command_at_close = late_command_exit
                 text("Root answer before close")
                 if prompt.endswith("stop"):
                     continue
@@ -1980,6 +2794,9 @@ def serve(*, offline_ui=False):
                         "name": "Vera", "purpose": "ticket_review", "request": "Fixture review awaits release",
                     })
                 text("Waiting for the receiving ACP response")
+                if (ROOT / "ticket-receiving-steer").exists():
+                    steering_root, steering_mode = identifier, "group-install"
+                    continue
                 outcome = ROOT / "ticket-opening-outcome"
                 if (ROOT / "ticket-handoff-finish-opening").exists():
                     if outcome.exists() and outcome.read_text() == "reject":
@@ -2014,7 +2831,10 @@ def serve(*, offline_ui=False):
                     bg = next(entry for entry in entries if entry["name"] == "bg")
                     tools_http(bg, [("review opening", token)], tool="list", tool_args={}, observe=False)
                     steering_root = identifier
-                    steering_mode = "tail-rejected" if (ROOT / "ticket-vera-rejected-steer").exists() else "review-overlap"
+                    if (ROOT / "ticket-vera-group-answer").exists():
+                        steering_mode = "group-answer-after-tool"
+                    else:
+                        steering_mode = "tail-rejected" if (ROOT / "ticket-vera-rejected-steer").exists() else "review-overlap"
                     (ROOT / "ticket-vera-steer-ready").touch()
                     continue
                 threading.Thread(target=wait_for_file, args=("ticket-release-vera", lambda rpc=identifier: send(
@@ -2081,6 +2901,9 @@ def serve(*, offline_ui=False):
             active = None
         elif method == "session/cancel":
             assert identifier is None
+            if (ROOT / "cancel-without-response").exists():
+                (ROOT / "cancel-without-response").unlink()
+                continue
             if parent_cancel_fixture and params["sessionId"] == SESSION:
                 update("subagent_update", sessionId="parent-awaited", state={"state": "idle", "stopReason": "cancelled"})
                 send(id=active, result={"stopReason": "cancelled"})
@@ -2101,8 +2924,9 @@ def serve(*, offline_ui=False):
             if steering_root is not None:
                 if steering_mode == "tail-authorization-eof":
                     return
-                if steering_mode == "tail-rejected-stop":
-                    send(id=steering_root, result={"stopReason": "end_turn"})
+                if steering_mode in {"tail-rejected-stop", "tail-rejected-cancelled"}:
+                    reason = "cancelled" if steering_mode.endswith("-cancelled") else "end_turn"
+                    send(id=steering_root, result={"stopReason": reason})
                     for rpc in steers:
                         send(id=rpc, error={"code": -32601, "message": "Method not found"})
                     steering_root = active = None
@@ -2117,14 +2941,22 @@ def serve(*, offline_ui=False):
             elif active is not None:
                 send(id=active, result={"stopReason": "cancelled"})
                 active = None
+                if (ROOT / "eof-without-close").exists():
+                    (ROOT / "eof-without-close").unlink()
+                    sys.exit(1)
         elif method == "session/load":
-            trace(load_cwd=params["cwd"], process_cwd=os.getcwd())
+            trace(load_cwd=params["cwd"], process_cwd=os.getcwd(), load_mcp_servers=params["mcpServers"])
             assert params["sessionId"] == SESSION
+            if (ROOT / "history-load-eof").exists():
+                sys.exit(0)
             if (ROOT / "hold-load-response").exists():
                 continue
             if (ROOT / "refuse-load").exists():
                 send(id=identifier, error={"code": -32002, "message": "Fixture history could not be loaded"})
                 continue
+            persisted = ROOT / "fixture-group-history.json"
+            if first_prompt is None and persisted.exists():
+                first_prompt, *install_members = json.loads(persisted.read_text())
             assert first_prompt is not None
             scenario_file = ROOT / "replay-scenario"
             scenario = scenario_file.read_text() if scenario_file.exists() else ""
@@ -2136,8 +2968,90 @@ def serve(*, offline_ui=False):
             elif scenario == "adjacent-user":
                 body = first_prompt[0]["text"]
                 blocks = [{"type": "text", "text": part} for part in (body[:-1], body[-1:])] + first_prompt[1:]
+            group_case = (ROOT / "group-install-case").read_text() if (ROOT / "group-install-case").exists() else ""
+            earlier_tail_cases = {"earlier-tail", "earlier-tail-mixed", "earlier-tail-split"}
+            order_cases = earlier_tail_cases | {"later-tail-split", "reverse-members-compacted"}
+
+            def split_tail(member):
+                body, marker = member
+                update("user_message_chunk", messageId="split-tail", content=body)
+                text_part = marker["text"]
+                middle = len(text_part) // 2
+                for fragment in (text_part[:middle], text_part[middle:]):
+                    update("user_message_chunk", content={"type": "text", "text": fragment})
+                text("Earlier reply separates the split replay run")
+
+            if group_case in earlier_tail_cases:
+                assert len(install_members) == 2
+                tail = install_members.pop()
+                if group_case == "earlier-tail-split":
+                    split_tail(tail)
+                else:
+                    for block in tail:
+                        update("user_message_chunk", messageId="earlier-tail", content=block)
+                if group_case == "earlier-tail-mixed":
+                    update("user_message_chunk", content={"type": "text", "text": "A tail with uncertain ownership"})
+                    text("Earlier reply separates the ambiguous replay run")
+            if group_case in {"reverse", "missing-opening"}:
+                blocks = []
+            if group_case == "compact-before-opening":
+                update("compaction_update", compactionId="before-opening", status="completed")
             for block in blocks:
-                update("user_message_chunk", content=block)
+                fields = ({"messageId": "original-opening"} if group_case in {
+                    "opening-trailing-id", "mixed-id", "split-id",
+                } | order_cases else {})
+                update("user_message_chunk", content=block, **fields)
+            if group_case == "opening-trailing-id":
+                update("user_message_chunk", messageId="original-opening",
+                       content={"type": "text", "text": "Unexpected tail in the same opening message"})
+            if group_case == "mixed-id":
+                update("user_message_chunk", content={"type": "text", "text": "Tail without an ID"})
+            if group_case in {"member-prefix", "split-unkeyed", "extra-unkeyed-pair"}:
+                text("Earlier root reply separates replay messages")
+            if group_case == "extra-unkeyed-pair" and first_prompt:
+                update("user_message_chunk", content={"type": "text", "text": "Unrelated prefix"})
+                update("user_message_chunk", content={**first_prompt[-1], "text": re.sub(
+                    r"[0-9a-f]{48}", "a" * 48, first_prompt[-1]["text"],
+                )})
+            if group_case == "member-prefix":
+                update("user_message_chunk", content={"type": "text", "text": "Unexpected member prefix"})
+            if group_case == "private-error" and install_members:
+                private = install_members[0][1]["text"]
+                print(private, file=sys.stderr, flush=True)
+                send(id=identifier, error={"code": -32002, "message": private, "data": install_members})
+                continue
+            if group_case != "probe5c":
+                members = install_members * 2 if group_case == "duplicate-replay" else install_members
+                if group_case == "reverse-members-compacted":
+                    members = list(reversed(members))
+                tail = None
+                if group_case == "later-tail-split":
+                    assert len(members) == 3
+                    members = members.copy()
+                    tail = members.pop()
+                for order, member in enumerate(members):
+                    if tail is not None and order == 1:
+                        text("Reply after the opening and first correction")
+                        split_tail(tail)
+                    if group_case in {"split-id", "split-unkeyed"} | order_cases:
+                        for block in member:
+                            body = block["text"]
+                            fields = {"messageId": f"member-{order}"} if group_case != "split-unkeyed" else {}
+                            for chunk in (body[:5], body[5:]):
+                                update("user_message_chunk", content={"type": "text", "text": chunk}, **fields)
+                    else:
+                        for block in member:
+                            update("user_message_chunk", content=block)
+            if group_case == "ambiguous-repeat" and install_members:
+                text("Root response separates the repeated member")
+                for block in install_members[0]:
+                    update("user_message_chunk", messageId="repeat-steer", content=block)
+                update("user_message_chunk", content={"type": "text", "text": "Tail of uncertain ownership"})
+            if group_case == "reverse":
+                for block in first_prompt:
+                    update("user_message_chunk", content=block)
+            if group_case in {"compacted", "reverse-members-compacted"}:
+                update("compaction_update", compactionId="fixture-covered-history", status="completed")
             private_compaction = compaction and (ROOT / "private-compaction-replay").exists()
             if private_compaction:
                 trace(private_compaction_replay=True)
@@ -2190,16 +3104,59 @@ def serve(*, offline_ui=False):
                     session_update("loaded-leaf", "agent_message_chunk",
                                    content={"type": "text", "text": body})
         elif method == "session/close":
+            if close_tails:
+                close_tails = False
+                send(id="unrelated-close", result={})
+                update("session_message", messageId="note", content=[{"type": "text", "text": "Root note auth"}])
+                session_update("worker", "compaction_update", compactionId="summary", status="completed")
+                if first_prompt and first_prompt[0]["text"] == "fixture matched close damaged":
+                    print('{"jsonrpc":', flush=True)
+                send(id=identifier, result={})
+                send(id=identifier, result={})
+                text("Post-close root.")
+                text("Post-close child.", session="worker")
+                session_update("worker", "session_message", messageId="late",
+                               content=[{"type": "text", "text": "Post-close note."}])
+                session_update("worker", "tool_call", toolCallId="late", name="Post-close tool", status="completed")
+                update("compaction_summary_chunk", compactionId="summary",
+                       content={"type": "text", "text": "Post-close summary."})
+                continue
+            if first_prompt and first_prompt[0]["text"] == "fixture compaction damaged truncated":
+                print('{"jsonrpc":', end="", flush=True)
+                return
+            if first_prompt and first_prompt[0]["text"] == "fixture compaction damaged after-close":
+                send(id=identifier, result={})
+                print('{"jsonrpc":', end="", flush=True)
+                return
+            if first_prompt and first_prompt[0]["text"] == "fixture compaction damaged refused":
+                send(id=identifier, error={"code": -32601, "message": "Close unavailable"})
+                send(id=identifier, result={})
+                return
+            if first_prompt and first_prompt[0]["text"] == "fixture compaction ordinary tail":
+                for name in ("padded", "assigned", "literal", "unresolved"):
+                    update("compaction_summary_chunk", compactionId=name, content={"type": "text", "text": " "})
+                update("compaction_summary_chunk", compactionId="assigned",
+                       content={"type": "text", "text": "=late-assigned-witness\nVisible."})
+                update("compaction_summary_chunk", compactionId="literal",
+                       content={"type": "text", "text": "late-literal-witness\nVisible."})
+                update("compaction_summary_chunk", compactionId="late",
+                       content={"type": "text", "text": "word=late-close-witness\nVisible."})
+            if (ROOT / "eof-before-close").exists():
+                (ROOT / "eof-before-close").unlink()
+                sys.exit(1)
+            if (ROOT / "large-root-close").exists():
+                text("Late output.\n" + "L" * (1024 * 1024 + 4096) + "\nLate end.")
+            if (ROOT / "release-overflow-body").exists():
+                text("Close-wire suffix.")
             closes_opening = first_prompt and "Replacement question" in first_prompt[0]["text"] and (
                 ROOT / "private-compaction-replay").exists()
             if closes_opening:
                 update("compaction_summary_chunk", compactionId="before-private-load",
                        content={"type": "text", "text": "synthetic-close-continuation\nLive compaction while closing"})
                 update("compaction_update", compactionId="before-private-load", status="completed")
-            if late_command_at_close:
-                late_command_at_close = False
-                update("tool_call_update", toolCallId="late-command",
-                       rawOutput={"exit_code": 9, "output": "Late exit while closing"})
+            if late_command_at_close is not None:
+                update("tool_call_update", toolCallId="late-command", **late_command_at_close)
+                late_command_at_close = None
             if compaction_at_close:
                 assert compaction
                 text("\napi_k")
@@ -2232,7 +3189,7 @@ def serve(*, offline_ui=False):
                 for block in first_prompt:
                     update("user_message_chunk", content=block)
                 text("Fixture replay must stay private")
-            send(id=identifier, result={})
+            catalog_reply(method, identifier, {})
             if compaction_at_close:
                 update("compaction_summary_chunk", compactionId="closing",
                        content={"type": "text", "text": "Unexpected post-close summary"})
@@ -2243,10 +3200,18 @@ def serve(*, offline_ui=False):
 
 def models():
     trace(method="models")
+    if (ROOT / "stall-cli-models").exists():
+        threading.Event().wait()
+    if (ROOT / "oversized-cli-models").exists():
+        print(json.dumps({"response": "fixture-low\t" + "L" * (512 * 1024)}))
+        return
     print(json.dumps({"response": "fixture-low\tFixture (Light)\nfixture-alt\tAlternative"}))
 
 
 def main(*, offline_ui=False):
+    global SESSION
+    if (ROOT / "native-root-id").exists():
+        SESSION = (ROOT / "native-root-id").read_text()
     if sys.argv[1:] == ["--worker"]:
         time.sleep(30)
     elif sys.argv[1:] == ["--version"]:

@@ -27,6 +27,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from ..backend_metadata import BACKEND_CREDENTIAL_STYLES
 from ..context_models import (
     ContextObservation,
     ContextObservationKind,
@@ -760,11 +761,35 @@ class ClaudeDriver(StreamJsonDriver):
         # This is observation of the original input, never another request.
         return self._finish_context()
 
+    @staticmethod
+    def _failure_diagnostic(io: DriverHost, obj: dict[str, Any]) -> str | None:
+        errors = obj.get("errors")
+        if isinstance(errors, list):
+            if message := io.format_diagnostic(error for error in errors if isinstance(error, str)):
+                return message
+        result = obj.get("result")
+        return io.format_diagnostic((result,)) if isinstance(result, str) else None
+
     def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
         out = self.receive(obj, connection=io.connection)
-        if out.end_of_stream and self._observation is not None:
+        if not out.end_of_stream:
+            return out
+        if self._observation is not None:
+            # Seal the native arrival before spending collection time on display.
             hold = any(event.type == "result" and not event.is_error for event in out.events)
             io.finish_process_attempt(self._observation, hold=hold)
+        for event in out.events:
+            if event.type == "error" and event.content:
+                # A rejected api_retry can arrive before the first input write.
+                # Preserve the parser's 401 explanation for classification.
+                event.classification_text = event.content
+                event.content = io.format_diagnostic((event.content,))
+            elif (event.type == "result" and event.is_error and self._observation is not None
+                  and self._compact_command is None):
+                # Cleaning display text can join words that the original
+                # frame never presented as a credential rejection.
+                event.classification_text = ""
+                event.content = self._failure_diagnostic(io, obj)
         return out
 
     def _init_session(self, obj: dict[str, Any], supplied: set[str] | None) -> ParseOutput | None:
@@ -1267,10 +1292,10 @@ class ClaudeEventParser(EventParser):
         "API error: 401" so `is_auth_error` matches it.
         """
         status = obj.get("error_status")
-        reason = str(obj.get("error") or "").strip()
-        if status != 401 and reason != "authentication_failed":
+        reason = str(obj.get("error") or "")
+        if status != 401 and reason.strip() != "authentication_failed":
             return ParseOutput()
-        detail = f" ({reason})" if reason else ""
+        detail = f" ({reason})" if reason.strip() else ""
         return ParseOutput(
             events=[
                 HarnessEvent(
@@ -1624,7 +1649,7 @@ CLAUDE_CODE = RuntimeProfile(
     backend="claude-code",
     binary="claude",
     tools_prompt=_OCTOPUS_SYSTEM_PROMPT,
-    credential_style="env_secret",
+    credential_style=BACKEND_CREDENTIAL_STYLES["claude-code"],
     premature_exit_recovery=True,
     requires_native_answer_source=True,
     auth_error_patterns=_CLAUDE_AUTH_ERROR_PATTERNS,

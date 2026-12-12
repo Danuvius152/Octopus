@@ -139,10 +139,10 @@ it("reconnects both domain lists and loaded archives without another change noti
   } finally { hook.unmount(); }
 });
 
-it("keeps a newer idle observation when the reconnect's running snapshot arrives late", async () => {
+it("keeps newer status and steering capability when the reconnect snapshot arrives late", async () => {
   Socket.reset(0);
   vi.stubGlobal("WebSocket", Socket);
-  const running = { id: "s", name: "Session", status: "running", archived: false } as SessionInfo;
+  const running = { id: "s", name: "Session", status: "running", archived: false, can_steer: true } as SessionInfo;
   useSessionStore.setState({ token: "session-bearer", accountGeneration: useSessionStore.getState().accountGeneration + 1,
     activeSessionId: null, dispatchGeneration: "service", connected: false });
   useSessionStore.setState({ sessions: [running] });
@@ -153,11 +153,12 @@ it("keeps a newer idle observation when the reconnect's running snapshot arrives
   try {
     const socket = Socket.instances[0];
     await act(async () => { socket.readyState = 1; socket.onopen?.(); });
-    act(() => socket.onmessage?.({ data: JSON.stringify({ type: "status", session_id: "s", status: "idle" }) }));
+    act(() => socket.onmessage?.({ data: JSON.stringify({ type: "status", session_id: "s", status: "idle", can_steer: false }) }));
     await act(async () => { replies[0](Response.json([running])); });
     expect(useSessionStore.getState().sessions[0].status).toBe("idle");
+    expect(useSessionStore.getState().sessions[0].can_steer).toBe(false);
     expect(replies).toHaveLength(2);
-    await act(async () => { replies[1](Response.json([{ ...running, status: "idle" }])); });
+    await act(async () => { replies[1](Response.json([{ ...running, status: "idle", can_steer: false }])); });
     expect(useSessionStore.getState().sessions[0].status).toBe("idle");
   } finally { hook.unmount(); }
 });

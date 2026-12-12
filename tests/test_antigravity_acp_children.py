@@ -34,6 +34,192 @@ from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
 
 
+def _child_driver(*, resumed=True):
+    run = get_harness(BACKEND).create_run()
+    driver = run._driver
+    assert isinstance(driver, AntigravityDriver)
+    driver._session_id, driver._resumed, driver._standard_children = "root", resumed, True
+
+    def update(session, kind, **fields):
+        params = {"sessionId": session, "update": {"sessionUpdate": kind, **fields}}
+        return driver.receive_frame(run, {"jsonrpc": "2.0", "method": "session/update", "params": params})
+
+    return run, driver, update
+
+
+@pytest.mark.parametrize("prompt_prepared", [False, True])
+def test_child_compaction_before_input_publishes_a_full_card_outside_the_text_matcher(prompt_prepared):
+    from server.harness.events import (
+        EVENT_BUFFER_BYTES,
+        WORK_OBSERVATION_LIMIT,
+        event_payload_size,
+    )
+
+    _, driver, update = _child_driver(resumed=False)
+    if prompt_prepared:
+        driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+
+    # The announcement precedes the opening write. Only the compaction
+    # introduces this work to the consumer.
+    assert not update("root", "subagent_update", sessionId="child", title="🌱" * 1024, description="🍁" * 1024).events
+    output = update("child", "compaction_update", compactionId="first", status="completed")
+    assert output.activity is False
+    anchor, patch = output.events
+    assert event_payload_size(anchor) > EVENT_BUFFER_BYTES // WORK_OBSERVATION_LIMIT
+    assert (anchor.type, anchor.observation_budget) == ("subagent", "work_anchor")
+    assert (patch.type, patch.observation_budget) == ("native_compaction", "work_detail")
+    assert patch.observation_work == anchor.observation_work and not anchor.work_observation.truncated
+
+
+@pytest.mark.parametrize("release,expected", [
+    ("immediate", ["Ready.", "step"]),
+    ("delayed", ["auth", "step", " resolved."]),
+    ("retirement", ["auth", "step"]),
+])
+async def test_acp_child_compaction_charged_once_in_wire_order(acp_installation, monkeypatch, release, expected):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(_agy_acp_children, "_DETAIL_COUNT", len(expected))
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "summary", f"fixture child compaction {release}")
+        assert frames[-1]["content"]["status"] == "success", frames
+        cards = [frame for frame in frames if frame.get("task_id") == "worker"]
+        rows = await db.load_messages(sid)
+        details = [row for row in rows if row["type"] in {"text", "native_compaction"}
+                   and (row.get("runtime_metadata") or {}).get("record", {}).get("work", {}).get("card_id") == cards[0]["card_id"]]
+        assert [row["content"] if row["type"] == "text" else row["content"]["compaction_id"] for row in details] == expected
+        assert all(cards[0]["seq"] < row["seq"] < cards[-1]["seq"] for row in details)
+        assert not cards[-1]["runtime_metadata"]["record"]["observation"]["truncated"]
+
+
+async def test_acp_rejected_child_replacement_never_attaches_its_tail_to_an_old_summary(acp_installation, monkeypatch):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    # Two cards can share an ID. Only the replacement exceeds the detail allowance.
+    monkeypatch.setattr(_agy_acp_children, "_DETAIL_BYTES", 9000)
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "replace", "fixture child compaction replacement")
+        assert frames[-1]["content"]["status"] == "success"
+        saved = await db.load_messages(sid)
+        patches = [(row["runtime_metadata"]["record"]["source"]["session_id"], row["content"])
+                   for row in saved if row["type"] == "native_compaction"]
+        assert [(child, p["summary"][0]["text"]) for child, p in patches if "summary" in p] == [
+            ("left", "Original left."), ("right", "Original right."),
+        ]
+        # The lost replacement affects neither the other ID on this card
+        # nor the same ID on the other card. Both have clean prompt tails.
+        assert sorted((child, p["compaction_id"], p["block"]["text"]) for child, p in patches
+                      if p["mode"] == "append" and p["block"].get("text")) == [
+            ("left", "independent", "Independent auth"), ("right", "same", "right auth"),
+        ]
+        assert [row["content"] for row in saved if row["type"] == "text" and row["content"].startswith("Pending")] == [
+            "Pending auth",
+        ]
+        cards = {frame["task_id"]: frame["runtime_metadata"]["record"]["observation"]
+                 for frame in frames if frame["type"] == "subagent"}
+        assert cards["left"]["truncated"] and not cards["right"]["truncated"]
+
+
+@pytest.mark.parametrize("tool", ["read", "call_mcp_tool"])
+async def test_compaction_cannot_split_a_rejected_child_tool_from_its_result(monkeypatch, tool):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(_agy_acp_children, "_DETAIL_BYTES", 9000)
+    run, driver, update = _child_driver()
+    update("root", "subagent_update", sessionId="worker", state={"state": "running"})
+    assert not update("worker", "agent_message_chunk", content={"type": "text", "text": "auth"}).events
+    assert not update("worker", "tool_call", toolCallId="big", name=tool, status="in_progress", rawInput={"key": "L" * 11000}).events
+    assert not update("worker", "compaction_update", compactionId="small", status="completed").events
+    assert not update("worker", "tool_call_update", toolCallId="big", status="completed", rawOutput="done").events
+    tail = driver.connection_eof(run, clean=True).events
+    assert [event.type for event in tail] == ["native_compaction"]
+
+
+@pytest.mark.parametrize("rejected", ["chunk", "tool"])
+async def test_full_child_matcher_keeps_only_independent_tails(rejected):
+    from server.harness.events import EVENT_BUFFER_COUNT, WORK_OBSERVATION_LIMIT
+
+    run, driver, update = _child_driver()
+    update("root", "subagent_update", sessionId="worker", state={"state": "running"})
+    update("worker", "compaction_update", compactionId="same", status="in_progress",
+           summary=[{"type": "text", "text": "Original."}])
+    update("worker", "compaction_summary_chunk", compactionId="other", content={"type": "text", "text": "Other auth"})
+    assert not update("worker", "agent_message_chunk", content={"type": "text", "text": "auth"}).events
+    pending = EVENT_BUFFER_COUNT // WORK_OBSERVATION_LIMIT - 1
+    for index in range(pending):
+        assert not update("worker", "compaction_update", compactionId=f"s{index}", status="completed").events
+    if rejected == "chunk":
+        assert not update("worker", "compaction_summary_chunk", compactionId="same",
+                          content={"type": "text", "text": "First auth"}).events
+        released = update("worker", "compaction_summary_chunk", compactionId="same",
+                          content={"type": "text", "text": " ok token"}).events
+    else:
+        released = update("worker", "tool_call", toolCallId="pending", name="call_mcp_tool",
+                          status="completed", rawOutput="done").events
+    assert [e.raw["compaction_id"] for e in released if e.type == "native_compaction"] == [f"s{i}" for i in range(pending)]
+    assert any(e.type == "subagent" and e.work_observation.truncated for e in released)
+    tail = driver.connection_eof(run, clean=True).events
+    assert [event.type for event in tail] == ["native_compaction"]
+    assert tail[0].raw["compaction_id"] == "other" and tail[0].raw["block"]["text"] == "Other [redacted]"
+
+
+@pytest.mark.parametrize("lost,affected,intact", [
+    ("cancelled", "[redacted]", "token"),
+    ("chunk", "[redacted]", "token"),
+    ("unidentified cancelled", "token", "token"),
+    ("unidentified chunk", "[redacted]", "[redacted]"),
+])
+async def test_stopped_child_preserves_completion_evidence_by_summary(acp_installation, monkeypatch, lost, affected, intact):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "gap", f"fixture stopped child {lost}")
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(frame.get("method") == "session/close" for frame in _wire(work))
+        cards = [frame for frame in frames if frame.get("task_id") == "worker"]
+        assert cards[-1]["runtime_metadata"]["record"]["observation"]["truncated"]
+        saved = await db.load_messages(sid)
+        patches = [row["content"] for row in saved if row["type"] == "native_compaction"]
+        assert [(p["compaction_id"], p["block"]["text"]) for p in patches if p["block"]["text"]] == [
+            ("affected", f"Count each {affected}"), ("intact", f"Count each {intact}"),
+        ]
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+async def test_resume_retains_child_summary_gap_after_rejected_replacement(acp_installation, monkeypatch, slots):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(_agy_acp_children, "_DETAIL_BYTES", 9000)
+    monkeypatch.setattr(_agy_acp_children, "_DETAIL_COUNT", slots)
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "first", "Hello"))[-1]["content"]["status"] == "success"
+        (work / "child-compaction-resume-gap").touch()
+        frames = await _turn(address, sid, "resume", "Hello again")
+        assert frames[-1]["content"]["status"] == "success"
+        live = [frame for frame in frames if frame["type"] == "native_compaction"]
+        assert all(frame["runtime_metadata"]["record"]["source"]["session_id"] == "worker" for frame in live)
+        patches = [frame["content"] for frame in live]
+        expected = [("same", "update", True), ("same", "append", True)]
+        assert [(p["compaction_id"], p["mode"], p["during_resume"]) for p in patches] == expected[:slots]
+        assert patches[0]["summary"][0]["text"] == "Original."
+        if slots == 2:
+            assert patches[1]["block"]["type"] == "summary_gap"
+        assert "Orphan" not in str(frames)
+    async with boot(mcp=False) as (client, _):
+        rows = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [row["content"] for row in rows if row["type"] == "native_compaction"] == patches
+
+
 async def test_acp_standard_children_keep_shared_tool_ids_in_their_original_details(acp_installation, monkeypatch):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
     boot, db, work, agent_id = acp_installation
@@ -48,7 +234,8 @@ async def test_acp_standard_children_keep_shared_tool_ids_in_their_original_deta
         assert cards.keys() == {"first-child", "second-child"}
         assert all(event["name"] == child for child, event in cards.items())
 
-        results = {event["output"]: event["tool_use_id"] for event in frames if event["type"] == "tool_result"}
+        results = {event["content"]["raw_output"]: event["tool_use_id"] for event in frames if event["type"] == "tool_patch"
+                   and event["content"].get("raw_output") in {"root result", "first result", "second result"}}
         assert results.keys() == {"root result", "first result", "second result"}
         assert len(set(results.values())) == 3
         saved = await db.load_messages(sid)
@@ -77,7 +264,9 @@ async def test_acp_standard_children_keep_shared_tool_ids_in_their_original_deta
                 page = response.json()
                 rows.extend(page["messages"])
             assert all(row["runtime_metadata"]["record"]["source"]["kind"] == "acp" for row in rows)
-            assert [row["content"] for row in rows if row["type"] == "tool_result"] == [output]
+            assert any(row["type"] == "tool_patch" and row["content"].get("raw_output") == output for row in rows)
+            result, = [row for row in rows if row["type"] == "tool_result"]
+            assert result["tool_use_id"] == results[output] and not result["is_error"]
             if child == "first-child":
                 assert any(row["type"] == "tool_patch" and row["content"].get("raw_output") == "late first detail" for row in rows)
 
@@ -102,7 +291,8 @@ async def test_acp_resume_promotes_announced_ancestry_on_the_matching_response(a
         record = leaf["runtime_metadata"]["record"]
         assert record["source"]["parent_session_id"] == "resume-parent"
         assert record["work"]["parent_card_id"] == parent["card_id"]
-        assert any(event.get("output") == "Resumed child output" for event in frames)
+        assert any(event["type"] == "tool_patch" and event["content"].get("raw_output") == "Resumed child output"
+                   for event in frames)
         response = await client.get(f"/api/sessions/{sid}/native-details/{leaf['seq']}")
         assert response.status_code == 200, response.text
         detail = response.json()
@@ -127,7 +317,9 @@ async def test_acp_resume_promotes_announced_ancestry_on_the_matching_response(a
         stage.unlink()
         frames = await _turn(address, sid, "restored", "fixture resumed child")
         assert frames[-1]["content"]["status"] == "success"
-        assert all(event["type"] != "subagent" and event.get("output") != "Resumed child output" for event in frames)
+        assert not any(event["type"] == "subagent" or
+                       event["type"] == "tool_patch" and event["content"].get("raw_output") == "Resumed child output"
+                       for event in frames)
 
 
 async def test_acp_optional_cancel_stops_only_the_current_declared_child(acp_installation, monkeypatch):
@@ -179,8 +371,10 @@ async def test_acp_session_communication_and_tool_reference_keep_separate_observ
         frames = await _turn(address, sid, "communication", "fixture child communication")
         assert frames[-1]["content"]["status"] == "success"
         card = next(event for event in frames if event["type"] == "subagent" and event["name"] == "Recipient")
-        tools = [event for event in frames if event["type"] == "tool_use" and event["tool"] == "invoke_subagent"]
-        assert [event["input"]["_acp"]["content"] for event in tools] == [[{"type": "session", "sessionId": "message-child"}]]
+        tool, = [event for event in frames if event["type"] == "tool_use" and event["tool"] == "invoke_subagent"]
+        updates = [event["content"]["content"] for event in frames if event["type"] == "tool_patch"
+                   and event["tool_use_id"] == tool["tool_use_id"] and "content" in event["content"]]
+        assert updates == [[{"type": "session", "sessionId": "message-child"}]]
         response = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
         assert response.status_code == 200, response.text
         messages = response.json()["messages"]
@@ -275,7 +469,7 @@ async def test_acp_child_announcements_preserve_root_queue_capacity(acp_peer, mo
         ]
         assert any(event.type == "text" and event.content == "Independent root answer after announcements." for event in frames)
         assert frames[-1].type == "result" and not frames[-1].is_error
-        assert [event.content for event in frames if event.type == "tool_result"] == [
+        assert [(event.tool_patch or {}).get("raw_output") for event in frames if event.type == "tool_patch"] == [
             f"Independent tool {index}" for index in range(70)
         ]
         cards = [event.work_observation for event in frames if event.work_observation is not None]
@@ -838,7 +1032,8 @@ async def test_acp_optional_child_tool_flood_preserves_root_tool_and_child_permi
         sid = await _conversation(client, work, agent_id)
         frames = await _turn(address, sid, "tool-flood", "fixture optional child tool flood")
         assert frames[-1]["content"]["status"] == "success"
-        assert any(frame.get("output") == "Root tool after the flood" for frame in frames)
+        assert any(frame["type"] == "tool_patch" and frame["content"].get("raw_output") == "Root tool after the flood"
+                   for frame in frames)
         card = next(frame for frame in frames if frame.get("task_id") == "tool-flood")
         response = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
         assert response.status_code == 200, response.text
@@ -909,6 +1104,56 @@ async def test_acp_private_load_publishes_changed_labels_after_original_close(ac
         assert (detail["name"], detail["description"], detail["status"]) == ("Current", "", "completed")
 
 
+@pytest.mark.parametrize("phase", ["replay", "retirement"])
+@pytest.mark.parametrize("tool", ["plain", "command"])
+async def test_matched_close_drains_original_streams_once(acp_installation, monkeypatch, phase, tool):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        if phase == "replay":
+            assert (await _turn(address, sid, "opening", "Old input"))[-1]["content"]["status"] == "success"
+            sid = await _rewind_at_latest_user(client, db, sid)
+        frames = await _turn(address, sid, "close", f"fixture matched close {tool}")
+        terminal = frames[-1]
+        assert terminal["content"]["status"] == "success", terminal
+        methods = [frame.get("method") for frame in _wire(work)]
+        assert methods.count("session/load") == int(phase == "replay")
+        assert any(row.get("tool") == "run_command" for row in frames) == (tool == "command")
+        assert (await db.read_session_result(sid, terminal["request_id"])).reply_text() == "auth"
+        rows = await db.load_messages(sid)
+        assert "Post-close" not in str(rows) and "Post-close" not in str(frames)
+        closed, = [frame["seq"] for frame in frames if frame.get("task_id") == "worker"
+                   and frame["runtime_metadata"]["record"]["observation"]["observation_status"] == "closed"]
+        bodies = [row for row in rows if row["type"] == "text" and row["role"] != "user"]
+        assert sorted(row["content"] for row in bodies) == ["Child auth", "Child note auth", "Root note auth", "auth"]
+        patches = [row for row in rows if row["type"] == "native_compaction"]
+        assert [row["content"] for row in patches] == [frame["content"] for frame in frames if frame["type"] == "native_compaction"]
+        assert [row["content"]["block"]["text"] for row in patches if row["content"]["mode"] == "append"] == [
+            "", "Count each token",
+        ]
+        assert [row["content"]["status"] for row in patches if row["content"]["mode"] == "update"] == ["completed"]
+        assert all(row["seq"] < closed for row in [*bodies, *patches])
+
+
+async def test_matched_close_after_bad_frame_masks_unresolved_tails(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(settings, "auth_token", "auth-synthetic-rest")
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "damaged", "fixture matched close damaged")
+        terminal = await db.get_committed_terminal(sid, frames[-1]["request_id"])
+        assert terminal["recording_issues"]["native_protocol_failed"] == 1
+        bodies = [frame["content"] for frame in frames if frame["type"] == "assistant_text"]
+        assert sorted(bodies) == ["Child [redacted]", "Child note [redacted]", "Root note [redacted]", "[redacted]"]
+        assert "Post-close" not in str(frames)
+    async with boot(mcp=False) as (client, _):
+        rows = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [row["content"] for row in rows if row["type"] == "text" and row["role"] != "user"] == bodies
+        assert "Post-close" not in str(rows)
+
+
 @pytest.mark.parametrize("limited", [False, True])
 async def test_acp_private_close_charges_child_tails_before_load(acp_installation, monkeypatch, limited):
     from server.harness import _agy_acp_children
@@ -971,7 +1216,7 @@ async def test_acp_child_presentation_uses_the_serialized_original_scope(acp_ins
         cards = [frame for frame in frames if frame["type"] == "subagent"]
         assert {frame["task_id"] for frame in cards} == {"first-child", "second-child"}
         assert not gaps
-        assert any(frame.get("output") == "root result" for frame in frames)
+        assert any(frame["type"] == "tool_patch" and frame["content"].get("raw_output") == "root result" for frame in frames)
 
 
 def test_acp_oversized_child_scope_reports_coverage_and_retains_control_association():
@@ -1150,11 +1395,13 @@ async def test_acp_resume_reserves_root_records_and_saves_root_communication_gap
             (work / "resume-small-tool-opening").touch()
         frames = await _turn(address, sid, "resume-flood", "fixture resumed child")
         assert frames[-1]["content"]["status"] == "success"
-        assert any(frame.get("output") == "Recovered root tool" for frame in frames)
+        assert any(frame["type"] == "tool_patch" and frame["content"].get("raw_output") == "Recovered root tool"
+                   for frame in frames)
         rows = await db.load_messages(sid)
         snapshots = [row for row in rows if row.get("tool_name") == "Recovered complete snapshot"]
         assert [row["type"] for row in snapshots] == ["tool_patch", "tool_result"]
-        assert snapshots[1]["content"] == "Small final result"
+        assert snapshots[0]["content"]["raw_output"] == "Small final result"
+        assert snapshots[1]["is_error"] is False
         assert (await db.read_session_result(sid, frames[-1]["request_id"])).reply_text() == (
             "Resume response begins. Resumed root output"
         )
@@ -1236,11 +1483,20 @@ async def test_acp_resume_root_redaction_preserves_context_across_a_staging_gap(
 @pytest.mark.parametrize("phase", ["before", "after"], ids=["before-ack", "after-ack"])
 async def test_acp_resume_exhausted_root_matcher_fails_before_writing_new_input(acp_installation, monkeypatch, phase):
     original = antigravity_acp.AcpOutputRedactor
+    receive = AntigravityDriver._receive_update
+    rejected_positions = []
 
     def bounded_redactor(secrets, **limits):
         return original(secrets, **{"max_bytes": 2048, **limits})
 
+    def observe_update(self, io, params, **kwargs):
+        content = params["update"].get("content")
+        if isinstance(content, dict) and content.get("text") == " https://" + "A" * 2048:
+            rejected_positions.append(io.stdout_frame_position)
+        return receive(self, io, params, **kwargs)
+
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(AntigravityDriver, "_receive_update", observe_update)
     boot, db, work, agent_id = acp_installation
     async with boot() as (client, address):
         sid = await _conversation(client, work, agent_id)
@@ -1255,6 +1511,9 @@ async def test_acp_resume_exhausted_root_matcher_fails_before_writing_new_input(
         rows = await db.load_messages(sid)
         evidence = json.dumps([frames, rows])
         assert "native_output_overflow" in evidence
+        position, = rejected_positions
+        location, = [item for item in frames[-1]["content"]["recording_locations"] if item["kind"] == "native_output_overflow"]
+        assert (location["line"], location["wire_bytes"]) == (position.line, position.wire_bytes)
         assert "synthetic-root-resume-" not in evidence
         assert all(event.get("prompt") != prompt for event in _wire(work))
 

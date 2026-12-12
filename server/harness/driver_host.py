@@ -2,23 +2,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from ..submission_models import NativeInputEvidence
-from .events import HarnessEvent, NativeQuestionRef
+from ..submission_models import AcpHistoryInstallation, NativeInputEvidence
+from .events import HarnessEvent, NativeFramePosition, NativeQuestionRef
 
 if TYPE_CHECKING:
     import asyncio
 
+    from .antigravity_execution import AcpConfigObservation
     from .model_settings import NativeModelDefaults, NativeModelEvidence
-    from .profile import ParseOutput
+    from .profile import ParseOutput, PreparedExecutable
 
 
 @dataclass(frozen=True, eq=False)
 class HostConnection:
     run_lease_id: str
+
+
+@dataclass(frozen=True)
+class DirectAcpLaunch:
+    pid: int
+    arguments: tuple[str, ...]
+    home: str
+    auto_updates_disabled: bool
+    config_observation: AcpConfigObservation | None = None
+    verify_login_view: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -81,7 +92,8 @@ class NativeReplyPlan:
 
 
 class NativeInputRecorder(Protocol):
-    async def __call__(self, evidence: NativeInputEvidence, *, only_if_reserved: bool = False) -> None: ...
+    async def __call__(self, evidence: NativeInputEvidence, *, only_if_reserved: bool = False,
+                       history: AcpHistoryInstallation | None = None) -> None: ...
 
 
 class DriverHost(Protocol):
@@ -114,6 +126,8 @@ class DriverHost(Protocol):
     @property
     def protocol_stream_intact(self) -> bool: ...
 
+    def steering_changed(self) -> None: ...
+
     @property
     def has_completion_owner(self) -> bool: ...
 
@@ -143,7 +157,9 @@ class DriverHost(Protocol):
         verify: Callable[[], None] | None = None,
     ) -> None: ...
 
-    async def write_retirement_control(self, connection: HostConnection, data: bytes) -> None: ...
+    async def write_retirement_control(
+        self, connection: HostConnection, data: bytes, *, on_write: Callable[[], None] | None = None,
+    ) -> None: ...
 
     async def write_question(self, request: NativeRequest, data: bytes, ref: NativeQuestionRef) -> None: ...
 
@@ -183,6 +199,11 @@ class DriverHost(Protocol):
     @property
     def needs_input_history_proof(self) -> bool: ...
 
+    @property
+    def verifies_handoff_input_group(self) -> bool: ...
+
+    async def record_handoff_input_group(self, root: str, members: dict[str, AcpHistoryInstallation]) -> None: ...
+
     def require_live_input_history_commit(self) -> None: ...
 
     async def record_installed_input(self, *, deadline: float | None = None) -> None: ...
@@ -191,10 +212,18 @@ class DriverHost(Protocol):
 
     async def discover_native_defaults(self, working_dir: str) -> NativeModelEvidence | None: ...
 
-    def verify_model_revision(self, working_dir: str) -> None: ...
+    def verify_execution_binding(self, working_dir: str) -> Hashable | None: ...
+
+    @property
+    def prepared_executable(self) -> PreparedExecutable | None: ...
+
+    @property
+    def direct_acp_launch(self) -> DirectAcpLaunch | None: ...
 
     @property
     def mcp_input_available(self) -> bool: ...
+
+    def recognizes_mcp_input_challenge(self, challenge: object) -> bool: ...
 
     @property
     def mcp_opening_input_observed(self) -> bool: ...
@@ -224,7 +253,18 @@ class DriverHost(Protocol):
 
     def format_exception(self, error: BaseException) -> str: ...
 
-    def note_protocol_issue(self, kind: str, line: str, *, error: Exception) -> None: ...
+    def format_diagnostic(self, parts: Iterable[str]) -> str | None: ...
+
+    @property
+    def stdout_frame_position(self) -> NativeFramePosition: ...
+
+    @property
+    def collection_error(self) -> HarnessEvent | None: ...
+
+    @property
+    def output_overflow_after_matched_terminal(self) -> bool: ...
+
+    def note_protocol_issue(self, kind: str, line: str, *, error: Exception | None = None) -> None: ...
 
     def fail_stream(self, code: str, detail: str, *, context: dict[str, Any] | None = None) -> None: ...
 

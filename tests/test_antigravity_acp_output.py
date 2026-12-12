@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,8 +15,10 @@ from server.harness import (
     antigravity_acp,
     get_harness,
 )
+from server.process_groups import group_exists
 from server.session_results import LiveReply
 from server.showme_ai import resolve_showme_reference
+from server.storage_verification import verify_main
 from tests.accounts import create_account
 from tests.agy_acp_support import (
     BACKEND,
@@ -323,6 +327,326 @@ async def test_browser_tool_patch_preview_preserves_which_fields_changed(acp_ins
         assert fetched.status_code == 200 and fetched.json()["content"]["raw_output"] == "b" * 50_000
 
 
+async def test_acp_saves_one_bounded_read_body_when_terminal_update_omits_output(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "bounded-read", "fixture duplicated read output")
+        assert frames[-1]["content"]["status"] == "success"
+        result = await db.read_session_result(sid, frames[-1]["request_id"])
+        assert result.reply_text() == "Read completed"
+        live, = [row for row in frames if row["type"] == "tool_patch"]
+        capture = live["tool_input"]["output_capture"]["raw_output"]
+        assert capture["state"] == "head_tail" and capture["received_chars"] == 28_039
+        assert capture["omitted_chars"] > 0
+    async with boot(mcp=False) as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        records = exported.json()["messages"]
+        assert exported.text.count("Visible tool output") == 1
+        patch, = [row for row in records if row["type"] == "tool_patch"]
+        assert patch["tool_input"]["output_capture"]["raw_output"] == capture
+        body = patch["content"]["raw_output"]
+        assert len(json.dumps(body, ensure_ascii=True)) <= 64 * 1024
+        assert "Visible tool output" in body and body.endswith("End of tool output")
+        link, = patch["content"]["content"]
+        assert link["content"]["uri"] == "file:///saved.txt"
+        settlement, = [row for row in records if row["type"] == "tool_result"]
+        assert settlement["is_error"] is False
+        page = await client.get(f"/api/sessions/{sid}/messages", params={
+            "view": "browser", "before_seq": settlement["seq"] + 1, "limit": 1,
+        })
+        assert page.status_code == 200, page.text
+        saved, = page.json()["messages"]
+        update, = [row for row in saved["tool_context"] if row["seq"] == patch["seq"]]
+        detail = await client.get(update["detail_ref"], params={"view": "browser"})
+        assert detail.status_code == 200 and detail.json()["content"] == patch["content"]
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+            verify_main(stored)
+
+
+async def test_acp_read_keeps_the_prior_content_when_late_named_raw_output_changes(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "divergent", "fixture divergence after duplicated read")
+        assert frames[-1]["content"]["status"] == "success"
+        rows = await db.load_messages(sid)
+        first, latest = [row for row in rows if row["type"] == "tool_patch" and "raw_output" in row["content"]]
+        assert len(json.dumps(first["content"]["raw_output"], ensure_ascii=True)) <= 64 * 1024
+        assert [entry["content"]["type"] for entry in first["content"]["content"]] == ["resource_link"]
+        assert latest["content"]["raw_output"] == "Replacement read output"
+        link, text = latest["content"]["content"]
+        assert link["content"]["uri"] == "file:///saved.txt"
+        assert "Original read head" in text["content"]["text"] and text["content"]["text"].endswith("original read tail")
+        assert latest["tool_input"]["output_capture"]["content"]["state"] == "head_tail"
+
+
+async def test_acp_stopped_read_keeps_its_saved_capture_without_a_tool_settlement(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "read-before-stop", "fixture stop after duplicated read")
+        received = await _events(socket, lambda event: event["type"] == "tool_patch")
+        assert received[-1]["tool_input"]["output_capture"]["raw_output"]["state"] == "head_tail"
+        await _stop(socket, sid, received)
+        terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        assert terminal["content"]["status"] == "interrupted"
+    async with boot(mcp=False) as (client, _):
+        rows = await db.load_messages(sid)
+        patch, = [row for row in rows if row["type"] == "tool_patch"]
+        assert not any(row["type"] == "tool_result" for row in rows)
+        detail = await client.get(f"/api/sessions/{sid}/messages/{patch['seq']}?view=browser")
+        saved = detail.json()["content"]
+        assert detail.status_code == 200 and saved["raw_output"].endswith("original read tail")
+        assert [entry["content"]["uri"] for entry in saved["content"]] == ["file:///saved.txt"]
+
+
+@pytest.mark.parametrize("shape", ["mixed", "repeated", "repeated changed-kind", "repeated late-kind"])
+async def test_acp_restores_shared_blocks_within_the_saved_content_budget(acp_installation, shape):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "restored-read", f"fixture restored read {shape}")
+        assert frames[-1]["content"]["status"] == "success", frames[-1]
+        assert len([row for row in frames if row["type"] == "tool_result"]) == 1
+    async with boot(mcp=False) as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        patches = [row for row in exported.json()["messages"] if row["type"] == "tool_patch"]
+        assert len(patches) == 2
+        latest = patches[-1]["content"]
+        assert latest["raw_output"] == "Small replacement"
+        blocks = [block["content"] for block in latest["content"]]
+        assert blocks[1]["uri"] == "file:///restored.txt"
+        late_kind = shape.endswith("late-kind")
+        shared = ("Shared head ", " shared tail", "q" if late_kind else "🧪")
+        other = ("Other head ", " other tail", "界")
+        repeated = shape.startswith("repeated")
+        expected_edges = [shared] * (17 if late_kind else 16) if repeated else [shared, other]
+        bodies = [block["text"] for block in blocks if block["type"] == "text"]
+        assert len(bodies) == len(expected_edges)
+        retained = 0
+        for body, (head, tail, repeated_char) in zip(bodies, expected_edges, strict=True):
+            assert head in body and body.endswith(tail)
+            retained += len(head + tail) + body.count(repeated_char)
+        assert sum(len(json.dumps(body, ensure_ascii=True)) - 2 for body in bodies) <= 64 * 1024
+        capture = patches[-1]["tool_input"]["output_capture"]["content"]
+        expected_count = 1_088_000 if late_kind else 128_384 if repeated else 24_046
+        assert capture["received_chars"] == expected_count
+        assert capture["omitted_chars"] == capture["received_chars"] - retained > 0
+        assert patches[-1]["tool_input"]["_acp"]["ambiguous_paths"] is shape.endswith("changed-kind")
+
+
+@pytest.mark.parametrize(("swap", "counts"), [("once", [81_000, 80_100]), ("twice", [81_000, 80_100, 81_000])])
+async def test_acp_rewrites_capture_when_the_saved_content_body_is_unchanged(acp_installation, swap, counts):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "swap-read", f"fixture swap saved read {swap}")
+        assert frames[-1]["content"]["status"] == "success"
+    async with boot(mcp=False) as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        rows = exported.json()["messages"]
+        patches = [row for row in rows if row["type"] == "tool_patch" and "content" in row["content"]]
+        captures = [row["tool_input"]["output_capture"]["content"] for row in patches]
+        assert [item["received_chars"] for item in captures] == counts
+        assert [item["omitted_chars"] for item in captures] == [count - 65_294 for count in counts]
+        assert all(row["content"]["content"] == patches[0]["content"]["content"] for row in patches)
+        assert patches[0]["content"]["content"][0]["content"]["uri"] == "file:///swapped.txt"
+        settlement, = [row for row in rows if row["type"] == "tool_result"]
+        page = await client.get(f"/api/sessions/{sid}/messages", params={
+            "view": "browser", "before_seq": settlement["seq"] + 1, "limit": 1,
+        })
+        assert page.status_code == 200, page.text
+        (saved,) = page.json()["messages"]
+        last = next(row for row in saved["tool_context"] if row["seq"] == patches[-1]["seq"])
+        assert last["tool_input"]["output_capture"]["content"] == captures[-1]
+
+
+@pytest.mark.parametrize("tool", ["eager connector", "command"])
+async def test_acp_keeps_unclassified_json_whole_until_the_tool_name_arrives(acp_installation, tool):
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "classified-json", f"fixture late classified JSON {tool}")
+        assert frames[-1]["content"]["status"] == "success"
+    async with boot() as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        rows = exported.json()["messages"]
+        opening, latest = [row for row in rows if row["type"] == "tool_patch"]
+        parsed = json.loads(opening["content"]["raw_output"])
+        assert parsed == {"head": "begin", "body": "m" * 70_000, "tail": "end"}
+        assert opening["content"]["content"] == [
+            {"type": "content", "content": {"type": "resource_link", "uri": "file:///late-json.txt"}},
+        ]
+        if tool == "command":
+            assert latest["content"]["name"] == "run_command"
+            assert len(json.dumps(latest["content"]["raw_output"], ensure_ascii=True)) <= 8192
+            assert latest["tool_input"]["output_capture"]["raw_output"]["state"] == "head_tail"
+        else:
+            assert latest["content"] == {"mode": "update", "name": "mcp__bg__run"}
+
+
+@pytest.mark.parametrize("output", ["raw only", "raw with echo"])
+async def test_acp_first_read_classification_bounds_the_saved_raw_body_without_retransmission(acp_installation, output):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "classified-read", f"fixture late classified read {output}")
+        assert frames[-1]["content"]["status"] == "success"
+    async with boot(mcp=False) as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        rows = exported.json()["messages"]
+        opening, latest = [row for row in rows if row["type"] == "tool_patch" and "raw_output" in row["content"]]
+        assert len(opening["content"]["raw_output"]) == 80_008
+        body = latest["content"]["raw_output"]
+        assert "head" in body and body.endswith("tail") and len(json.dumps(body, ensure_ascii=True)) <= 64 * 1024
+        expected = latest["tool_input"]["output_capture"]["raw_output"]
+        assert expected["received_chars"] == 80_008 and expected["omitted_chars"] == 80_000 - body.count("r")
+        assert "content" not in latest["content"]
+        (settlement,) = [row for row in rows if row["type"] == "tool_result"]
+        page = await client.get(f"/api/sessions/{sid}/messages", params={
+            "view": "browser", "before_seq": settlement["seq"] + 1, "limit": 1,
+        })
+        assert page.status_code == 200, page.text
+        (saved,) = page.json()["messages"]
+        sources = [row for row in saved["tool_context"] if row["type"] == "tool_patch"]
+        last = next(row for row in sources if row["seq"] == latest["seq"])
+        assert last["tool_input"]["output_capture"]["raw_output"] == expected
+        assert all(row["seq"] != opening["seq"] for row in sources) or output.endswith("echo")
+
+
+@pytest.mark.parametrize("tool", ["eager connector", "command"])
+async def test_acp_preserves_provisional_object_output_for_the_final_tool_identity(acp_installation, tool):
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "classified-object", f"fixture late classified object {tool}")
+        assert frames[-1]["content"]["status"] == "success"
+    async with boot() as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        rows = exported.json()["messages"]
+        opening, final = [row for row in rows if row["type"] == "tool_patch"]
+        assert len(json.dumps(opening["content"]["raw_output"]["output"], ensure_ascii=True)) <= 8192
+        assert opening["tool_input"]["output_capture"]["raw_output"]["state"] == "head_tail"
+        if tool == "command":
+            assert final["content"] == {"mode": "update", "name": "run_command"}
+        else:
+            assert final["content"]["name"] == "mcp__bg__run"
+            output = final["content"]["raw_output"]
+            assert output["domain"] == "report" and output["exit_code"] == 0
+            assert json.loads(output["output"]) == {"domain": "report", "data": "j" * 12_000}
+            assert [block["content"]["text"] for block in final["content"]["content"]] == ["n" * 9_000]
+            assert "output_capture" not in final["tool_input"]
+
+
+@pytest.mark.parametrize("classification", ["waiting", "classified"])
+async def test_acp_charges_retained_provisional_output_until_the_tool_is_classified(acp_installation, classification):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "log-pressure", f"fixture provisional log pressure {classification}")
+        if classification == "classified":
+            assert frames[-1]["content"]["status"] == "success"
+            assert len([row for row in frames if row["type"] == "tool_result"]) == 2
+        else:
+            assert frames[-1]["content"]["status"] == "failed"
+            assert any(row.get("code") == "native_output_overflow" for row in frames)
+
+
+async def _paced_tool_turn(address, work, sid, prompt):
+    async with connect(address) as socket:
+        await _send(socket, sid, "paced-tools", prompt)
+        frames = []
+        for index in range(17):
+            frames.extend(await _events(socket, lambda row: row["type"] == "tool_patch" or row.get("terminal")))
+            if frames[-1].get("terminal"):
+                break
+            (work / f"read-consumed-{index}").touch()
+        if not frames[-1].get("terminal"):
+            frames.extend(await _events(socket, lambda row: bool(row.get("terminal"))))
+    return frames
+
+
+def _assert_paced_settlements(frames):
+    assert frames[-1]["content"]["status"] == "success"
+    openings = [row for row in frames if row["type"] == "tool_use"]
+    results = [row for row in frames if row["type"] == "tool_result"]
+    assert len(openings) == len(results) == 17
+    for opening, result, following in zip(openings, results, openings[1:] + frames[-1:], strict=True):
+        assert opening["seq"] < result["seq"] < following["seq"]
+
+
+@pytest.mark.parametrize("concurrent_effect", ["no effect", "MCP"])
+async def test_acp_settles_unnamed_reads_independently_of_other_http_effects(acp_installation, concurrent_effect):
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _paced_tool_turn(address, work, sid, f"fixture native reads alongside {concurrent_effect}")
+    _assert_paced_settlements(frames)
+
+
+@pytest.mark.parametrize("recipe", ["nesting 2", "nesting 40", "plain", "oversized receipt id"])
+async def test_acp_opaque_output_does_not_delay_unnamed_tool_settlement(acp_installation, recipe):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _paced_tool_turn(address, work, sid, f"fixture opaque output {recipe}")
+    _assert_paced_settlements(frames)
+
+
+async def test_acp_keeps_deep_json_as_literal_read_output(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "deep-read", "fixture deep JSON read")
+        assert frames[-1]["content"]["status"] == "success"
+        (patch,) = [row for row in await db.load_messages(sid) if row["type"] == "tool_patch"]
+        assert patch["content"]["raw_output"] == "[" * 1600 + '"fixture"' + "]" * 1600
+        assert len([row for row in frames if row["type"] == "tool_result"]) == 1
+
+
+async def test_acp_keeps_an_observed_settlement_when_an_index_replacement_exceeds_capacity(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "replace-overflow", "fixture pending settlement replacement overflow")
+        assert frames[-1]["content"]["status"] == "failed"
+        assert any(row.get("code") == "native_output_overflow" for row in frames)
+        rows = await db.load_messages(sid)
+        pending = next(row for row in rows if row["type"] == "tool_use")
+        (result,) = [row for row in rows if row["type"] == "tool_result" and
+                     row["runtime_metadata"]["tool_call_id"] == pending["runtime_metadata"]["tool_call_id"]]
+        assert result["tool_input"]["_acp"]["status"] == "completed"
+        assert result["runtime_metadata"].get("receipt") is None
+
+
+@pytest.mark.parametrize("size", ["ordinary", "near limit"])
+async def test_acp_bounds_literal_file_text_that_looks_like_a_serialized_envelope(acp_installation, size):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "literal-read", f"fixture literal read envelope {size}")
+        assert frames[-1]["content"]["status"] == "success", frames[-1]
+        assert len([row for row in frames if row["type"] == "tool_result"]) == 1
+    async with boot(mcp=False) as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        (saved,) = [row for row in exported.json()["messages"] if row["type"] == "tool_patch"]
+        patch = saved["content"]
+        assert patch["content"] == []
+        body = patch["raw_output"]
+        assert '{"type": "text", "text": "start ' in body and body.endswith(' end"}]')
+        assert len(json.dumps(body, ensure_ascii=True)) <= 64 * 1024
+        capture = saved["tool_input"]["output_capture"]["raw_output"]
+        assert capture["state"] == "head_tail" and capture["omitted_chars"] > 0
+
+
 async def test_complete_result_first_and_reused_tool_ids_keep_distinct_invocations(acp_installation):
     boot, _, work, agent_id = acp_installation
     async with boot(mcp=False) as (client, address):
@@ -364,6 +688,170 @@ async def test_showme_resolver_keeps_file_evidence_from_the_saved_late_tool_upda
         response = await client.post(f"/api/sessions/{sid}/showme/resolve", json={"text": json.dumps(result.path)})
         assert response.status_code == 200, response.text
         assert response.json()["target"] == {"path": str(path)}
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [
+    ("fixture single large root answer", "开头\n" + '打印("🎋")\n' * 35_000 + "结尾"),
+    ("fixture root answer above one MiB", "Head\n" + "Q" * (1024 * 1024 + 4096) + "\nTail"),
+    ("fixture escaped root answer", "\x01" * (24 * 8192) + "The end."),
+], ids=["unicode", "above-one-mib", "aggregated-escapes"])
+async def test_acp_saves_every_fragment_of_a_large_root_answer(acp_installation, prompt, expected):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "large-answer", prompt)
+        terminal = frames[-1]
+        assert terminal["content"]["status"] == "success", terminal
+        assert terminal["content"]["recording_integrity"] == "complete"
+        result = await db.read_session_result(sid, terminal["request_id"])
+        assert "".join(result.fragments) == expected
+        saved = [frame for frame in frames if frame["type"] == "assistant_text"]
+        assert len(saved) > 1
+        assert [frame["seq"] for frame in saved] == list(result.message_seqs)
+        visible = []
+        for frame in saved:
+            if frame["body_state"] == "preview":
+                detail = await client.get(frame["detail_ref"])
+                assert detail.status_code == 200
+                visible.append(detail.json()["content"])
+            else:
+                visible.append(frame["content"])
+        assert "".join(visible) == expected
+
+
+async def test_acp_saves_large_unattributed_root_tail_without_extending_the_matched_reply(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "late-large", "fixture large ungrouped root output")
+        terminal = frames[-1]
+        assert terminal["content"]["status"] == "success", terminal
+        assert terminal["content"]["recording_integrity"] == "complete"
+        result = await db.read_session_result(sid, terminal["request_id"])
+        assert result.fragments == ("Matched answer.",)
+        history = await db.load_messages(sid)
+        tail = [row for row in history if row["role"] == "assistant" and row["type"] == "text"
+                and row["seq"] not in result.message_seqs]
+        assert len(tail) > 1
+        assert "".join(row["content"] for row in tail) == "Late output.\n" + "L" * (1024 * 1024 + 4096) + "\nLate end."
+
+
+async def test_acp_seals_and_redacts_large_root_thinking(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "large-thought", "fixture oversized root thought")
+        assert frames[-1]["content"]["status"] == "success", frames[-1]
+        assert frames[-1]["content"]["recording_integrity"] == "complete"
+        history = await db.load_messages(sid)
+        sealed = [row for row in history if row["type"] == "thinking"]
+        assert len(sealed) > 1
+        # Even without SQLite progress, required events fit the shared queue.
+        # The separate pressure cases hold writes until capacity is exceeded.
+        expected = "推理🎋fixture " * 29_000 + "[redacted]\n安全结束"
+        assert "".join(row["content"] for row in sealed) == expected
+        assert all(len(row["content"].encode()) <= 16 * 1024 for row in sealed)
+        texts_by_block = {row["tool_input"]["thinking_block_id"]: row["content"] for row in sealed}
+        previews = [frame for frame in frames if frame["type"] == "assistant_thinking_delta"]
+        assert previews
+        assert all(len(frame["content"].encode()) <= 16 * 1024 for frame in previews)
+        assert all(texts_by_block[frame["tool_input"]["thinking_block_id"]].startswith(frame["content"])
+                   for frame in previews)
+        assert "fixture-cross-piece-secret" not in json.dumps([frames, history])
+
+
+@pytest.mark.parametrize(("capacity", "terminal_first", "forced_cutoff", "earlier_error"), [
+    ("bytes", False, False, False), ("count", False, False, False), ("bytes", True, False, False),
+    ("bytes", False, True, False), ("bytes", True, True, False), ("bytes", True, True, True),
+], ids=["bytes", "count", "bytes-after-terminal", "bytes-at-cutoff", "bytes-after-terminal-at-cutoff",
+        "bytes-after-terminal-at-cutoff-with-earlier-error"])
+async def test_acp_overflow_preserves_a_contiguous_saved_root_prefix(
+    acp_installation, monkeypatch, capacity, terminal_first, forced_cutoff, earlier_error,
+):
+    from server.harness import run as run_module
+
+    boot, db, work, agent_id = acp_installation
+    append = db.append_message
+    fail = run_module.HarnessRun.fail_stream
+    saving, release, overflow = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    frozen = asyncio.Event()
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+
+    async def hold_first_answer(**fields):
+        if fields["role"] == "assistant" and fields["type"] == "text" and fields["content"] == "Prefix before burst.":
+            saving.set()
+            await release.wait()
+        await append(**fields)
+
+    def observe_overflow(self, code, detail, *, context=None):
+        if code == "native_output_overflow" and earlier_error:
+            fail(self, "native_collection_incomplete", "Fixture earlier collection error")
+        fail(self, code, detail, context=context)
+        if code == "native_output_overflow":
+            overflow.set()
+
+    monkeypatch.setattr(db, "append_message", hold_first_answer)
+    monkeypatch.setattr(run_module.HarnessRun, "fail_stream", observe_overflow)
+    if forced_cutoff:
+        emit, freeze = run_module.HarnessRun.emit_event, run_module.HarnessRun._freeze_retirement_prefix
+
+        async def pause_rejected_batch(self, event):
+            await emit(self, event)
+            if overflow.is_set() and not frozen.is_set():
+                await frozen.wait()
+
+        def observe_freeze(self):
+            pending = self._pending_driver_batch
+            freeze(self)
+            if pending is not None and overflow.is_set():
+                frozen.set()
+
+        monkeypatch.setattr(run_module, "_NATIVE_COLLECTION_GRACE", .05)
+        monkeypatch.setattr(run_module.HarnessRun, "emit_event", pause_rejected_batch)
+        monkeypatch.setattr(run_module.HarnessRun, "_freeze_retirement_prefix", observe_freeze)
+
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            phase = "after-terminal " if terminal_first else ""
+            await _send(socket, sid, "overflow", f"fixture stalled root consumer {phase}{capacity}")
+            try:
+                await asyncio.wait_for(saving.wait(), 4)
+                (work / "release-overflow-body").touch()
+                await asyncio.wait_for(overflow.wait(), 4)
+                if forced_cutoff:
+                    await asyncio.wait_for(frozen.wait(), 4)
+            finally:
+                release.set()
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        terminal = frames[-1]["content"]
+        assert terminal["recording_integrity"] == "incomplete" and terminal["status"] == "failed"
+        location, = [item for item in terminal["recording_locations"] if item["kind"] == "native_output_overflow"]
+        assert location["capacity"] == f"queue_{capacity}"
+        assert location["event_bytes"] <= 1024 * 1024
+        assert location["native_terminal_before_overflow"] is terminal_first
+        assert location["native_terminal_before_first_error"] is terminal_first
+        assert location["first_collection_error"] == (
+            "native_collection_incomplete" if earlier_error else "native_output_overflow"
+        )
+        if terminal_first:
+            assert terminal["native_status"] == "completed"
+            assert terminal["native_stop_reason"] == "end_turn"
+            result = await db.read_session_result(sid, frames[-1]["request_id"])
+            assert result.fragments == ("Prefix before burst.",)
+        if capacity == "bytes":
+            assert location["queue_bytes"] <= location["limit_bytes"] < location["queue_bytes"] + location["event_bytes"]
+        else:
+            assert location["queue_count"] == location["limit_count"]
+        overflow_error, = [frame for frame in frames if frame.get("code") == location["first_collection_error"]]
+        assert frames.index(overflow_error) < len(frames) - 1
+        messages = await db.load_messages(sid)
+        body = "".join(row["content"] for row in messages if row["role"] == "assistant" and row["type"] == "text")
+        assert body.startswith("Prefix before burst.")
+        assert "suffix." not in body
+        prompt_frame, = [item for item in _wire(work) if "prompt" in item]
+        assert not group_exists(prompt_frame["pid"])
 
 
 async def test_acp_thinking_chunks_publish_and_seal_one_saved_block(acp_installation):

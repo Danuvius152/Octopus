@@ -10,7 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from ._agy_mcp_config import (
@@ -20,11 +20,16 @@ from ._agy_mcp_config import (
     LAUNCH_READY,
     MIGRATION_REQUIRED,
     config_revision,
-    file_revision,
 )
+from .antigravity_execution import executable_changed
 from .events import HarnessDeadlineExceeded, HarnessPreparationError
 from .managed_process import ManagedExecutionTimeout, ManagedProcesses
-from .profile import MCP_ANSWER_GRACE_SECONDS, McpServerEntry, TurnContext
+from .profile import (
+    MCP_ANSWER_GRACE_SECONDS,
+    McpServerEntry,
+    PreparedExecutable,
+    TurnContext,
+)
 
 _NATIVE_CONNECTION_TIMEOUT = 300
 _SETTINGS_PREPARATION_TIMEOUT = 15.0
@@ -100,18 +105,18 @@ class AntigravityAskSettings:
                 raise HarnessDeadlineExceeded("The original turn deadline passed") from error
             raise HarnessPreparationError("Antigravity MCP settings preparation timed out.", error_code=_UNAVAILABLE) from error
 
-    def materialize(self, argv: list[str], *, working_dir: str) -> list[str]:
+    def materialize(self, argv: list[str], *, working_dir: str, executable: PreparedExecutable | None = None) -> list[str]:
         wrapper = shutil.which(self._wrapper)
         if wrapper is None:
             raise HarnessPreparationError("The configured Antigravity MCP mount helper is unavailable.",
                                           error_code=_UNAVAILABLE)
+        if executable is None:
+            raise executable_changed(before_mount=True)
         try:
             if self._prepared is None or self._prepare_by is None:
                 raise ValueError("the Antigravity MCP settings were not prepared")
             native_dir, config = self._prepared
             work = Path(working_dir).resolve()
-            executable = Path(argv[0]).resolve(strict=True)
-            executable_revision = file_revision(executable.stat())
             self._directory = tempfile.TemporaryDirectory(prefix="octopus-agy-mcp-")
             private_root = Path(self._directory.name)
             gemini_dir = private_root / "gemini"
@@ -120,8 +125,8 @@ class AntigravityAskSettings:
             guard = private_root / "guard.json"
             _write_private_json(guard, {
                 "directory": str(native_dir), "cwd": str(work), "revision": config_revision(config),
-                "deadline": self._prepare_by, "executable": str(executable),
-                "executable_revision": executable_revision,
+                "deadline": self._prepare_by, "executable": executable.path,
+                "executable_revision": executable.revision,
             })
             overlay = private_root / "overlay"
             overlay.mkdir(mode=0o700)
@@ -146,26 +151,31 @@ class AntigravityAskSettings:
         return [sys.executable, "-I", str(_SETTINGS_CHECK), str(guard),
                 wrapper, "--dev-bind", "/", "/", "--overlay-src", str(native_dir),
                 "--overlay-src", str(overlay), "--tmp-overlay", str(gemini_dir / "config"),
-                "--", str(executable), *argv[1:], "--gemini-dir", str(gemini_dir), "--app-data-dir", app_data]
+                "--", executable.path, *argv[1:], "--gemini-dir", str(gemini_dir), "--app-data-dir", app_data]
 
-    async def confirm_launch(self, process: asyncio.subprocess.Process, admit: Callable[[], None]) -> None:
+    async def confirm_launch(self, process: asyncio.subprocess.Process,
+                             admit: Callable[[Callable[[], None]], Awaitable[None]]) -> None:
         assert self._prepare_by is not None and process.stdout is not None and process.stdin is not None
         try:
             async with asyncio.timeout_at(self._prepare_by):
                 ready = await process.stdout.readline()
                 if ready == EXECUTABLE_CHANGED:
-                    raise HarnessPreparationError("The selected Antigravity executable changed before mount.",
-                                                  error_code="configuration_changed")
+                    raise executable_changed(before_mount=True)
                 if ready == MIGRATION_REQUIRED:
                     raise HarnessPreparationError(_MIGRATION_MESSAGE, error_code=_UNAVAILABLE)
                 if ready != LAUNCH_READY:
                     raise HarnessPreparationError("Antigravity MCP settings changed before mount or could not be verified.",
                                                   error_code=_UNAVAILABLE)
-                if time.monotonic() >= self._prepare_by:
-                    raise TimeoutError
-                admit()
-                process.stdin.write(LAUNCH_PERMIT)
+                def write_permit() -> None:
+                    assert self._prepare_by is not None and process.stdin is not None
+                    if time.monotonic() >= self._prepare_by:
+                        raise TimeoutError
+                    process.stdin.write(LAUNCH_PERMIT)
+
+                await admit(write_permit)
                 mounted = await process.stdout.readline()
+                if mounted == EXECUTABLE_CHANGED:
+                    raise executable_changed(before_mount=True)
                 if mounted == MIGRATION_REQUIRED:
                     raise HarnessPreparationError(_MIGRATION_MESSAGE, error_code=_UNAVAILABLE)
                 if mounted != LAUNCH_MOUNTED:

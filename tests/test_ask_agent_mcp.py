@@ -8,10 +8,31 @@ import httpx
 import pytest
 from mcp.server.fastmcp import Context
 
-from server.delegations import DELEGATION_ADMISSION_HEADER
+from server.delegations import DELEGATION_ADMISSION_HEADER, DELEGATION_CALL_ID_HEADER
 from server.harness.tool_identity import decode_receipt
 from server.mcp_identity import observe_call_effect
 from server.mcp_servers.ask_agent import ask_agent
+
+
+def _successful_reply(status, request_headers, **fields):
+    body = {
+        "delegation_id": "d1",
+        "sub_session_id": "d1",
+        "parent_session_id": "s",
+        "target_agent_id": "agent-1",
+        "target_agent_name": "Vera",
+        "request": "r",
+        "work_id": "work-01",
+        "state": "running",
+        "created_at": "2026-12-11T00:00:00+00:00",
+        "finished_at": None,
+        "error": None,
+        "terminal_disposition": None,
+        "terminal_delivery_error": None,
+        "recording_state": "committed",
+        **fields,
+    }
+    return httpx.Response(status, json=body, headers={DELEGATION_CALL_ID_HEADER: request_headers[DELEGATION_CALL_ID_HEADER]})
 
 
 def _call(tool: str, **kwargs):
@@ -80,24 +101,13 @@ async def test_ask_agent_success(monkeypatch):
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
     posted: dict = {}
 
-    class FakeResp:
-        status_code = 201
-        text = ""
-
-        def json(self):
-            return {
-                "delegation_id": "abcd1234",
-                "sub_session_id": "abcd1234",
-                "target_agent_name": "Vera",
-                "work_id": "first-work",
-                "state": "running",
-            }
-
     async def fake_post(self, url, *, json, headers):
         posted["url"] = url
         posted["body"] = json
         posted["headers"] = headers
-        return FakeResp()
+        return _successful_reply(201, headers,
+            delegation_id="abcd1234", sub_session_id="abcd1234", work_id="first-work", request="review the dashboard",
+        )
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
 
@@ -131,16 +141,9 @@ async def test_ask_agent_omits_files_when_none(monkeypatch):
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
     posted: dict = {}
 
-    class FakeResp:
-        status_code = 201
-        text = ""
-
-        def json(self):
-            return {"delegation_id": "id", "target_agent_name": "Vera", "work_id": "work-01", "state": "running"}
-
     async def fake_post(self, url, *, json, headers):  # noqa: ARG001
         posted["body"] = json
-        return FakeResp()
+        return _successful_reply(201, headers)
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     await ask_agent(ctx=Context(), name="Vera", request="r")
@@ -229,12 +232,13 @@ async def test_ask_agent_preserves_terminal_work_receipt(monkeypatch, mode, stat
     monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
     monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
-    response = httpx.Response(status, json={
-        "delegation_id": "d1", "target_agent_name": "Vera", "work_id": "work-02",
-        "state": state, "error": reason, "terminal_disposition": "stopped",
-        "terminal_delivery_error": "Parent work closed before delivery",
-    })
-    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=response))
+    async def fake_post(self, url, *, json, headers):
+        return _successful_reply(
+            status, headers, work_id="work-02", state=state, error=reason, terminal_disposition="stopped",
+            terminal_delivery_error="Parent work closed before delivery",
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
 
     with observe_call_effect() as effect:
         out = await ask_agent(ctx=Context(), request="r", **mode)
@@ -249,6 +253,28 @@ async def test_ask_agent_preserves_terminal_work_receipt(monkeypatch, mode, stat
     assert "review passed" not in out.lower()
     receipt = decode_receipt("mcp__ask_agent__ask", out, False)
     assert receipt and receipt.delegation_id == "d1" and receipt.work_id == "work-02"
+
+
+@pytest.mark.parametrize("invalid_fields", [
+    {"parent_session_id": "another-parent"}, {"sub_session_id": "another-child"},
+    {"delegation_id": "another-child", "sub_session_id": "another-child"},
+    {"work_id": "unknown"}, {"work_id": " "}, {"work_id": 123},
+    {"state": "unknown"}, {"recording_state": "unconfirmed"}, {"request": "unrelated brief"},
+])
+async def test_ask_agent_retains_unknown_for_inconsistent_success_receipt(monkeypatch, invalid_fields):
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    async def fake_post(self, url, *, json, headers):
+        return _successful_reply(200, headers, **invalid_fields)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    with observe_call_effect() as effect:
+        out = await ask_agent(ctx=Context(), delegation_id="d1", request="r")
+
+    assert effect.outcome == "unknown" and "is unconfirmed" in out
+    assert decode_receipt("mcp__ask_agent__ask", out, False) is None
 
 
 # ---------------------------------------------------------------------------
@@ -333,21 +359,12 @@ async def test_ask_agent_continue_routes_to_follow_up_endpoint(monkeypatch):
     monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
     posted: dict = {}
 
-    class R:
-        status_code = 200
-
-        def json(self):
-            return {
-                "delegation_id": "d1",
-                "target_agent_name": "Vera",
-                "work_id": "second-work",
-                "state": "running",
-            }
-
     async def fake_post(self, url, *, json, headers):  # noqa: ARG001
         posted["url"] = url
         posted["body"] = json
-        return R()
+        return _successful_reply(
+            200, headers, work_id="second-work", request="round 2", target_agent_name="Vera. work_id=display-only.\nReviewer",
+        )
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     out = await ask_agent(

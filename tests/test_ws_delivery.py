@@ -104,7 +104,8 @@ async def test_dispatch_cleared_during_socket_authorization_keeps_the_queued_not
     monkeypatch.setattr(deps, "resolve_socket_access", hold_access)
     try:
         async with connection(manager, bearer) as browser:
-            warning = IdleWarning(attempt_id="original", after_seconds=300, in_flight=None)
+            warning = IdleWarning(attempt_id="original", after_seconds=300, idle_seconds=300,
+                                  idle_limit_seconds=1800, idle_policy_source="profile", in_flight=None)
             owner.runtime._set_idle_warning(warning)
             original = manager.dispatch_snapshot(session.id)
             await asyncio.wait_for(entered.wait(), 2)

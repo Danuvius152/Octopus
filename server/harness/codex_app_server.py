@@ -84,6 +84,7 @@ def turn_start_params(prompt: str, thread_id: str, request_id: str,
 _METRICS_CLOSE_GRACE = 1.0
 _METRICS_PENDING_COUNT = 256
 _METRICS_PENDING_BYTES = 1024 * 1024
+_INTERRUPT_RPC_ID = "octopus:interrupt"
 _REQUIRED_FEATURES = {"features.fast_mode": True, "features.wake_on_agent_messages": False, "features.goals": False,
                 "features.sleep_tool": False, "features.unbounded_connection_retries": False, "features.multi_agent": True,
                 "features.multi_agent_v2.enabled": True, "features.multi_agent_v2.wait_agent_enabled": True}
@@ -272,6 +273,8 @@ class AppServerDriver(RunDriver):
         self._buffer: list[tuple[dict[str, Any], NativeRequest | None]] = []
         self._buffer_bytes = 0
         self._terminal: str | None = None
+        self._interrupt_target: tuple[str, str] | None = None
+        self._interrupt_acknowledged = False
         self._terminal_error: dict[str, Any] | None = None
         self._summary_finals: dict[str, str] = {}
         # Retain original evidence after a waiter times out or is cancelled;
@@ -999,6 +1002,17 @@ class AppServerDriver(RunDriver):
         if "method" not in obj:
             if not isinstance(identifier, str):
                 return ParseOutput()  # This connection issues only string RPC ids.
+            if identifier == _INTERRUPT_RPC_ID:
+                if self._interrupt_target is not None:
+                    # A rejected interrupt and an independently interrupted
+                    # root are separate native facts. Never bind the latter
+                    # to a control request that the backend rejected.
+                    if "error" in obj:
+                        self._interrupt_target = None
+                        self._interrupt_acknowledged = False
+                    elif isinstance(obj.get("result"), dict):
+                        self._interrupt_acknowledged = True
+                return ParseOutput(activity=False)
             waiting = self._rpc.waiting(identifier)
             steer = self._steers.get(identifier)
             if steer is not None:
@@ -1264,6 +1278,7 @@ class AppServerDriver(RunDriver):
             if previous is not None and previous.complete is not None:
                 return ParseOutput(activity=False)
         item = params.get("item") or {}
+        spawn_call_id = None
         if method in {"item/started", "item/completed"}:
             if not isinstance(item.get("id"), str) or not item["id"]:
                 raise NativeProtocolError("Native item has no identity")
@@ -1289,6 +1304,15 @@ class AppServerDriver(RunDriver):
                 observed = previous or ItemObservation(item["type"])
                 observed.complete = digest
                 self._items[key] = observed
+            if item["type"] == "collabAgentToolCall" and item.get("tool") in {"spawnAgent", "spawn_agent"}:
+                if observed.operation not in {None, "spawnAgent", "spawn_agent"}:
+                    raise NativeProtocolError("Conflicting native spawn operation")
+                # The opening, settlement and any receiver observations
+                # share the canonical call assigned to this exact item.
+                observed.spawn_call_id = observed.spawn_call_id or uuid.uuid4().hex
+                spawn_call_id = observed.spawn_call_id
+            elif observed.spawn_call_id is not None:
+                raise NativeProtocolError("Conflicting native spawn operation")
             self._items_changed.set()
         if len(self._items) > 16384:
             raise NativeProtocolError("Native item identity capacity exceeded")
@@ -1320,13 +1344,14 @@ class AppServerDriver(RunDriver):
             if event.tool_use_id:
                 event.host_tool_key = (self._input.input_id, self._input.attempt_id, source.thread_id,
                                        source.turn_id, source.item_id)
+                event.tool_call_id = spawn_call_id
             if event.type == "text":
                 if source.thread_id != source.root_thread_id:
                     event.text_purpose = "child"
                 elif root_output and source.phase == "final_answer":
                     event.text_purpose = "root_final"
                     event.answer_group = 0
-        observations = self._output.observe(method, params)
+        observations = self._output.observe(method, params, spawn_call_id=spawn_call_id)
         output.events.extend(observations)
         if observer is not None and self._output.contains_turn(params["threadId"], turn_id):
             observer.start_live()
@@ -1451,13 +1476,25 @@ class AppServerDriver(RunDriver):
             constraints[item["id"]] = digest
         self._summary_finals.update(constraints)
 
+    @property
+    def native_cancel_observed(self) -> bool:
+        return (self._interrupt_acknowledged and self._input is not None and self._terminal == "interrupted"
+                and self._interrupt_target == (self._input.thread_id, self._input.turn_id))
+
     async def interrupt(self, io: DriverHost) -> None:
         connection = io.connection
         if connection is None:
             return
-        if self._input is not None and self._input.turn_id and not self._terminal:
-            await io.write_retirement_control(connection, (json.dumps({"id": "octopus:interrupt", "method": "turn/interrupt",
-                "params": {"threadId": self._input.thread_id, "turnId": self._input.turn_id}}) + "\n").encode())
+        if self._input is not None and self._input.thread_id and self._input.turn_id and not self._terminal:
+            thread_id, turn_id = self._input.thread_id, self._input.turn_id
+
+            def written() -> None:
+                if self._terminal is None:
+                    self._interrupt_target = (thread_id, turn_id)
+
+            await io.write_retirement_control(connection, _encode_frame(
+                _INTERRUPT_RPC_ID, "turn/interrupt", {"threadId": thread_id, "turnId": turn_id},
+            ), on_write=written)
         if self._pending_root_commands():
             # EOF removes the native notification subscriber before killing its
             # background terminals. Clean while the original reader is attached;

@@ -209,6 +209,36 @@ it("keeps an Antigravity selection pending until the provider confirms the targe
   await waitFor(() => expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled());
 });
 
+it("shows the Antigravity capacity issue once and verifies the same draft on retry", async () => {
+  const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "backend" as const };
+  useSessionStore.setState({ sessions: [opened], backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+  const error = "Antigravity model catalog exceeded the 4190208-byte ACP frame limit.";
+  fetchMock.mockImplementation(async (input: string) => {
+    const query = new URL(input, window.location.origin).searchParams;
+    const model = JSON.parse(query.get("preview") ?? "{}").settings?.model ?? "model-a";
+    const failed = model === "model-b" && !query.has("refresh");
+    return json({
+      models: catalog.models.map(({ id, name }) => ({ id, name, reasoning_effort_support: failed ? "unknown" : "unsupported" })),
+      models_verified: !failed, catalog_error: failed ? error : null,
+      effective_configuration: {
+        model: { value: model, source: "session" }, reasoning_effort: { value: null, source: "host" },
+        credential_id: { value: null, source: "host" }, service_tier: { value: null, source: "host" },
+        issue: failed ? { field: "model", message: `antigravity-cli: model from session override. ${error} Edit session /model settings.` } : null,
+      },
+    });
+  });
+  render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />);
+  const model = await screen.findByLabelText("Model");
+  await waitFor(() => expect(model).toBeEnabled());
+  fireEvent.change(model, { target: { value: "model-b" } });
+  expect(await screen.findByRole("alert")).toHaveTextContent(error);
+  expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Retry catalog" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled());
+  expect(model).toHaveValue("model-b");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it("ignores a late Antigravity effort preview when the user clears the same field", async () => {
   const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "agent" as const };
   const switched = { id: "agent1", name: "Assistant", backend: "codex", model: "codex-model",
@@ -769,6 +799,28 @@ it("starts a new conversation in the original directory with the same engine", a
     credential_id: null, reasoning_effort: null, service_tier: null,
   });
   expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
+});
+
+it("reviews saved evidence before preparing an editable handoff through normal creation", async () => {
+  const source = { session_id: session.id, request_id: "original", attempt_id: "attempt", revision: "a".repeat(64) };
+  fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+    if (String(url) === `/api/sessions/${session.id}/handoff-draft?request_id=original&attempt_id=attempt`) {
+      return json({ source, working_dir: session.working_dir, prompt: "Review the original file change" });
+    }
+    if (init?.method === "POST") return json({ detail: "Observed handoff creation" }, 409);
+    return json(catalog);
+  });
+  render(<ModelPickerDialog session={session} open createInSameDirectory onOpenChange={vi.fn()}
+    handoffSelection={{ request_id: "original", attempt_id: "attempt" }} />);
+  fireEvent.click(screen.getByRole("button", { name: "Prepare handoff draft" }));
+  fireEvent.click(await screen.findByText("Review handoff draft"));
+  expect(screen.getByText("Review the original file change")).toBeVisible();
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "New session with Codex" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Observed handoff creation");
+  const write = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
+  expect(write?.[0]).toBe("/api/agents/agent1/sessions");
+  expect(JSON.parse(String(write?.[1].body))).toMatchObject({ working_dir: "/tmp", handoff_source: source });
 });
 
 it("repairs an incompatible inherited credential and effort in one request", async () => {

@@ -72,6 +72,94 @@ def test_unversioned_reply_extension_keeps_its_legacy_browser_projection():
     assert record_view(saved).tool_input == {"native_response_evidence": extension}
 
 
+def test_minimal_acp_message_preview_preserves_patch_controls():
+    from server.browser_messages import message_view
+    from server.models import MessageContent, MessageRole
+
+    metadata = {"request_id": "request", "attempt_id": "attempt",
+                "record": {"version": 1, "source": {"kind": "acp", "session_id": "child", "root_session_id": "root"}}}
+    controls = {"message_id": "child-message", "mode": "patch", "replace_content": True,
+                "sender_session_id": "sender", "recipient_session_id": "child",
+                "sender_message_id": None, "recipient_message_id": "previous"}
+    message = MessageContent(role=MessageRole.system, type="text", seq=1, runtime_metadata=metadata,
+        content="replacement " * 100, tool_input={"acp_session_message": {
+            **controls, "blocks": [{"type": "resource", "resource": {"uri": "file:///summary", "text": "x" * 2048}}],
+        }})
+    shown = message_view("session", message, minimal=True)
+    assert shown.type == "text" and shown.body_state == "preview"
+    assert shown.detail_ref == "/api/sessions/session/messages/1"
+    assert shown.runtime_metadata == message.runtime_metadata
+    assert shown.tool_input == {"acp_session_message": controls}
+    assert shown.content.startswith("replacement ") and shown.content.endswith("…")
+
+
+@pytest.mark.parametrize(("mode", "control_padding", "unavailable"), [
+    ("patch", 64_000, False),
+    ("patch", 66_000, True),
+    ("append", 0, True),
+])
+def test_acp_message_controls_take_precedence_over_optional_preview(mode, control_padding, unavailable):
+    from server.browser_messages import MESSAGE_BYTES, event_view, message_view
+    from server.models import MessageContent, MessageRole
+
+    metadata = {"request_id": "request", "attempt_id": "attempt",
+                "record": {"version": 1, "source": {"kind": "acp", "session_id": "root", "root_session_id": "root"}}}
+    controls = {"message_id": "message", "mode": mode, "replace_content": True,
+                "recipient_session_id": None, "extension": "x" * control_padding}
+    body = "bounded preview " * 2_000
+    inputs = {"acp_session_message": {**controls, "blocks": [{"type": "image", "data": "y" * 450}]}}
+    message = MessageContent(role=MessageRole.system, type="text", seq=1, runtime_metadata=metadata,
+                             content=body, tool_input=inputs)
+    shown = message_view("session", message).model_dump()
+    live = event_view({"type": "assistant_text", "seq": 1, "session_id": "session",
+                       "content": body, "tool_input": inputs, "runtime_metadata": metadata})
+    assert wire_size(shown) <= MESSAGE_BYTES
+    assert shown["identity_unavailable"] == live["identity_unavailable"] == unavailable
+    if unavailable:
+        assert shown["type"] == "notice" and live["type"] == "browser_unavailable"
+    else:
+        assert shown["tool_input"] == live["tool_input"] == {"acp_session_message": controls}
+        assert shown["content"] == live["content"] and shown["content"].endswith("…")
+
+
+async def test_large_acp_message_keeps_patch_controls_in_browser_reads_and_typed_import(export_runtime):
+    db, _, session, client, _, _ = export_runtime
+    session.backend = "antigravity-cli"
+    await db.update_session_field(session.id, backend=session.backend)
+    metadata = {"request_id": "request", "attempt_id": "attempt", "record": {"version": 1,
+        "source": {"kind": "acp", "session_id": "child", "root_session_id": "root"}, "work": {"card_id": "card"}}}
+    controls = {"message_id": "child-message", "mode": "patch", "replace_content": True,
+                "sender_session_id": "root", "recipient_session_id": "child",
+                "sender_message_id": None, "recipient_message_id": "previous"}
+    complete = {"acp_session_message": {**controls, "blocks": [
+        {"type": "resource", "resource": {"uri": "file:///note", "text": "x" * 20_000}},
+    ]}}
+    await db.append_message(session.id, 0, "system", "native_subagent", None, runtime_metadata=metadata,
+                            tool_input={"task_id": "child", "card_id": "card", "status": "unknown"})
+    await db.append_message(session.id, 1, "system", "text", "Replacement", runtime_metadata=metadata,
+                            tool_input=complete)
+    base = f"/api/sessions/{session.id}"
+    exported = await client.get(base + "/message-export")
+    assert exported.status_code == 200, exported.text
+    restored = await client.post("/api/sessions/import", json={"name": "Restored ACP patch",
+        "backend": session.backend, "working_dir": session.working_dir, "agent_id": session.agent_id,
+        "typed_transcript": True, "messages": exported.json()["messages"]})
+    assert restored.status_code == 201, restored.text
+    imported = f"/api/sessions/{restored.json()['id']}"
+    for url in (f"{base}?view=browser", f"{base}/messages?before_seq=2&view=browser",
+                f"{base}/native-details/0?view=browser", f"{imported}?view=browser"):
+        response = await client.get(url)
+        assert response.status_code == 200, response.text
+        row, = [row for row in response.json()["messages"] if row["type"] == "text"]
+        assert row["role"] == "system" and row["content"] == "Replacement"
+        assert row["tool_input"] == {"acp_session_message": controls}
+        assert row["body_state"] == "preview" and row["detail_ref"]
+        assert row["runtime_metadata"]["record"]["source"]["session_id"] == "child"
+        detail = await client.get(row["detail_ref"], params={"view": "browser"})
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["tool_input"] == complete
+
+
 def test_equal_width_tool_previews_for_browser_replay(request):
     from server.browser_messages import page_view
     from server.models import (

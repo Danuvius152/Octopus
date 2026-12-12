@@ -101,9 +101,31 @@ async def test_native_idle_continuation_uses_the_configured_logical_budget(nativ
     inject(tmp_path, item(ROOT, "turn-1", "progress", "Accepted before idle"))
     completion = await asyncio.wait_for(receipt.wait(), 5)
     assert completion.outcome.status == "failed" and completion.outcome.code == "turn_timeout"
+    assert completion.outcome.watchdog.native_cancel_observed
+    assert completion.outcome.watchdog.retirement == "proven"
     assert len(starts) == 1 + budget and completion.outcome.recovery["idle"] == budget
     assert len((tmp_path / "native-business.jsonl").read_text().splitlines()) == 1 + budget
     assert await receipt.execution.wait_resources() == ("proven",) * (1 + budget)
+
+
+@pytest.mark.parametrize("interrupt_reply", ["rejected", "unacknowledged"])
+async def test_root_interrupt_without_cancel_ack_does_not_prove_cancellation(
+    native_runtime, monkeypatch, interrupt_reply,
+):
+    manager, database, session, mode, starts, _ = native_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", .5)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
+    mode[0] = f"control_interrupt_{interrupt_reply}"
+    receipt = await manager.start_message(session.id, "Run until the original idle limit")
+    completion = await asyncio.wait_for(receipt.wait(), 5)
+    assert completion.outcome.code == "turn_timeout"
+    saved = await database.read_session_result(session.id, receipt.request_id)
+    watchdog = saved.outcome.watchdog
+    assert saved.outcome.native_status == "interrupted"
+    assert watchdog.cancel_requested and watchdog.retirement == "proven"
+    assert watchdog.native_cancel_observed is False
+    assert "The backend reported cancellation." not in saved.outcome.message
+    assert len(starts) == 1
 
 
 @pytest.mark.parametrize("noise", ["root_nonretry", "child_error", "child_terminal", "ended_child_retry"])

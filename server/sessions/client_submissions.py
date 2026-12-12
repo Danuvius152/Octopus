@@ -7,20 +7,27 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from ..attachments import AttachmentUnavailable, validate_message_attachments
+from ..conversation_handoff import HANDOFF_REFUSALS
+from ..execution_inputs import (
+    ExecutionHumanInputs,
+    confirmed_execution_from_inputs,
+    saved_context,
+)
 from ..service_health import ServiceUnavailable
-from ..session_operations import TicketExecutionBinding, adopted_ticket_batch
+from ..session_operations import (
+    HANDOFF_ADMISSION_CLOSED,
+    ConversationHandoffSource,
+)
 from ..submission_models import (
     ClientSubmissionStatus,
     CompactInProgress,
     InputAdmissionNotReady,
-    bound_execution_input,
     decode_native_input,
 )
 from .runtime_types import PreviousWriterUnconfirmed, QuotaExceeded
@@ -28,10 +35,10 @@ from .runtime_types import PreviousWriterUnconfirmed, QuotaExceeded
 if TYPE_CHECKING:
     from ..database import Database
     from ..db.transaction import Transaction
-    from ..knowledge import AdmittedRequest, KnowledgeContext
+    from ..knowledge import KnowledgeContext
     from ..submission_models import ClientSubmissionRequest
     from . import SessionManager
-    from .base import PendingInput, SessionRequest
+    from .base import PendingInput, SessionManagerBase, SessionRequest
     from .submission import SubmissionReceipt
 
 logger = logging.getLogger(__name__)
@@ -44,71 +51,9 @@ def input_digest(payload: dict[str, Any]) -> str:
     value = {key: payload[key] for key in ("content", "attachment_ids", "wiki_mode")}
     if payload.get("recovery_of_client_id"):
         value["recovery_of_client_id"] = payload["recovery_of_client_id"]
+    if payload.get("handoff_source"):
+        value["handoff_source"] = payload["handoff_source"]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def saved_context(session_id: str, row: dict[str, Any]) -> KnowledgeContext | None:
-    """Read the committed execution contract without reinterpreting raw controls."""
-    from ..knowledge import decode_context
-
-    payload = row["payload"]
-    context = decode_context(payload.get("knowledge")) if payload else None
-    if (context is None or context.trusted_request != payload.get("trusted_request")
-            or context.mode == "read" and context.maintenance.may_submit):
-        return None
-    # Owned background work retains its original caller's origin; a direct
-    # human input owns its own recorded context, including a batch amendment.
-    if payload.get("source") == "human" and (
-            context.origin.session_id != session_id or context.origin.request_id != row["request_id"]):
-        return None
-    return context
-
-
-@dataclass(frozen=True)
-class ExecutionHumanInputs:
-    original: KnowledgeContext
-    effective: KnowledgeContext
-    primary: tuple[int, AdmittedRequest] | None
-    steers: list[tuple[int, AdmittedRequest]]
-    adopted_for: str | None
-    progress_only: bool
-
-
-def _bound_human_input(session_id: str, user_id: str | None, row: dict[str, Any],
-                       *, steered: bool, proposal: TicketExecutionBinding | None) -> tuple[int, AdmittedRequest] | None:
-    """Bind a human submission to the matching user message in its execution."""
-    from ..knowledge import AdmittedRequest, RequestRef, decode_context
-
-    payload, receipt = row["payload"], row["receipt"]
-    if (not isinstance(payload, dict) or payload.get("source") != "human"
-            or not isinstance(receipt, dict) or receipt.get("accepted") is not True
-            or receipt.get("disposition") != ("steered" if steered else "accepted")):
-        return None
-    pending = proposal is not None and pending_proposal_input(row, proposal, "steer" if steered else "start")
-    if not pending and row["delivery_state"] not in ({"confirmed"} if steered else {"none", "confirmed"}):
-        return None
-    entries = row["native_inputs"]
-    if entries and not pending:
-        kind = "steer" if steered else "start"
-        if row["delivery_state"] != "confirmed" or any(item["state"] == "unknown" for item in entries) or not any(
-                item["state"] == "accepted" and item["kind"] == kind and item["input_id"] == row["request_id"] for item in entries):
-            return None
-    context = saved_context(session_id, row)
-    metadata = row["tool_input"]
-    request = metadata.get("request_context") if isinstance(metadata, dict) else None
-    if (context is None or context.origin.user_id != user_id or not isinstance(request, dict)
-            or request.get("request_id") != row["request_id"] or request.get("source") != "human"
-            or request.get("work_id") != payload.get("work_id") or payload["operation"]["kind"] != "message"
-            or row["content"] != payload["operation"]["content"] or not isinstance(row["seq"], int)
-            or context.trusted_request != row["content"]):
-        return None
-    if not steered and decode_context(json.dumps(request.get("knowledge"))) != context:
-        return None
-    return row["seq"], AdmittedRequest(RequestRef(session_id, row["request_id"], user_id), context, payload.get("work_id"))
-
-
-def pending_proposal_input(row: dict[str, Any], binding: TicketExecutionBinding, kind: str) -> bool:
-    return row["delivery_state"] == "unknown" and bound_execution_input(row, binding, kind, "unknown") is not None
 
 
 async def execution_context(database: Database, session_id: str, original_row: dict[str, Any]) -> KnowledgeContext | None:
@@ -131,71 +76,6 @@ async def confirmed_execution(database: Database, session_id: str, request_id: s
         return None
     return (confirmed_execution_from_inputs(session_id, snapshot, require_terminal=require_terminal)
             if snapshot is not None else None)
-
-
-def confirmed_execution_from_inputs(session_id: str, snapshot: dict[str, Any], *,
-                                    require_terminal: bool) -> ExecutionHumanInputs | None:
-    return _execution_human_inputs(session_id, snapshot, require_terminal=require_terminal, proposal=None)
-
-
-def ticket_proposal_inputs(session_id: str, snapshot: dict[str, Any],
-                           binding: TicketExecutionBinding) -> ExecutionHumanInputs | None:
-    """Read exact live inputs for a proposal that still needs terminal validation."""
-    return _execution_human_inputs(session_id, snapshot, require_terminal=False, proposal=binding)
-
-
-def _execution_human_inputs(session_id: str, snapshot: dict[str, Any], *, require_terminal: bool,
-                            proposal: TicketExecutionBinding | None) -> ExecutionHumanInputs | None:
-    from ..knowledge import decode_context, revise
-
-    try:
-        original, owner = snapshot["original"], snapshot["owner"]
-        if not isinstance(original["payload"], dict):
-            return None
-        context = saved_context(session_id, original)
-        if (context is None or context.origin.user_id != owner or (require_terminal and original["terminal"] is None)
-                or original["delivery_state"] == "unknown" and (
-                    proposal is None or not pending_proposal_input(original, proposal, "start"))
-                or original["execution_owner"] != original["request_id"]):
-            return None
-        base = context
-        primary_row = snapshot["primary"]
-        primary = (_bound_human_input(session_id, owner, primary_row, steered=False, proposal=proposal)
-                   if primary_row is not None else None)
-        seen = set()
-        steers: list[tuple[int, AdmittedRequest]] = []
-        for inline in snapshot["inputs"]:
-            payload, receipt = inline["payload"], inline["receipt"]
-            if (not isinstance(payload, dict)
-                    or not isinstance(receipt, dict) or receipt.get("accepted") is not True
-                    or receipt.get("disposition") != "steered"):
-                return None
-            if payload.get("return_attempt_id") is not None:
-                # The decoded managed member belongs to the carrier's input
-                # history. It contributes no human instruction or authority.
-                continue
-            if payload.get("source") != "human":
-                return None
-            delivery = inline["delivery_state"]
-            if delivery == "none":
-                continue  # The durable unknown marker precedes any frame send.
-            if inline["request_id"] in seen:
-                return None
-            seen.add(inline["request_id"])
-            member = _bound_human_input(session_id, owner, inline, steered=True, proposal=proposal)
-            if member is None:
-                return None
-            _, admitted = member
-            merged = decode_context(json.dumps(inline["tool_input"]["request_context"].get("knowledge")))
-            expected = revise(context, admitted, {"prompt": admitted.context.trusted_request}, human=True)
-            if merged is None or merged != expected:
-                return None
-            context = merged
-            steers.append(member)
-        return ExecutionHumanInputs(base, context, primary, steers, adopted_ticket_batch(original["payload"]),
-                                    original["payload"].get("ticket_batch_progress_only", False))
-    except (KeyError, TypeError, ValueError):
-        return None
 
 
 def _files(session_id: str, identifiers: list[str], *, user_id: str) -> list[dict[str, Any]]:
@@ -242,6 +122,10 @@ async def load_pending_input(manager: SessionManager, session_id: str, pending: 
         return_handoff_parent=payload.get("return_handoff_parent"),
         ticket_batch_candidate_for=payload.get("ticket_batch_candidate_for"),
         return_attempt_id=payload.get("return_attempt_id"),
+        handoff_source=(ConversationHandoffSource.model_validate(payload["handoff_source"])
+                        if "handoff_source" in payload else None),
+        handoff_client_id=row["client_id"] if "handoff_source" in payload else None,
+        git_anchor=pending.git_anchor,
     )
 
 
@@ -255,9 +139,9 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
         decode_native_input(evidence).inline_owner == owner for evidence in row["native_inputs"]
     )):
         terminal = None
-    if terminal is not None and row["delivery_state"] != "unknown" and not (
-        row["native_inputs"] and row["delivery_state"] == "none"
-    ):
+    withdrawn_opening = state == "withdrawn" and bool((row["payload"] or {}).get("handoff_source"))
+    unsent = row["delivery_state"] == "none" and (row["native_inputs"] or withdrawn_opening)
+    if terminal is not None and row["delivery_state"] != "unknown" and not unsent:
         state = "done"
     receipt = row["receipt"]
     result = {"session_id": session_id, "client_request_id": row["client_id"], "request_id": row["request_id"],
@@ -286,8 +170,10 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
     elif receipt is None and terminal is None and state not in {"withdrawn", "rejected"}:
         result.update(accepted=False, state="unknown", code="admission_unknown",
                       message="Admission is not yet confirmed. Confirm this same submission identity before sending new work.")
-    elif state == "withdrawn":
-        result["message"] = ("This compaction was withdrawn before execution. It will not run again automatically."
+    elif state == "withdrawn" and row["reason_code"] != HANDOFF_ADMISSION_CLOSED:
+        refusal = HANDOFF_REFUSALS.get(row["reason_code"])
+        result["message"] = (str(refusal()) if refusal is not None else
+                             "This compaction was withdrawn before execution. It will not run again automatically."
                              if result["operation"] == "compact" else
                              "This retained input has no verifiable request context. Review the original record; it cannot be recovered."
                              if context is None else
@@ -329,6 +215,7 @@ async def submit_client_operation(manager: SessionManager, session_id: str,
         wiki_mode=explicit_mode(operation.content, operation.wiki_mode),
         recovery_of_client_id=request.recovery_of_client_id,
         expected_backend=expected_backend,
+        handoff_source=request.handoff_source,
     )
 
 
@@ -361,7 +248,8 @@ async def _submit_client_input(manager: SessionManager, session_id: str, client_
                     return {**base, "accepted": False, "disposition": receipt.disposition, "message": closed_message}
                 row = await database.get_client_submission(session_id, client_id)
                 assert row is not None
-        if row["payload_sha256"] != digest:
+        closed = row["payload"] is None and row["reason_code"] == HANDOFF_ADMISSION_CLOSED
+        if not closed and row["payload_sha256"] != digest:
             return {**base, "accepted": False, "code": "submission_conflict",
                     "message": "This submission identity already belongs to different input."}
         status = ClientSubmissionStatus.model_validate(status_from_row(session_id, row))
@@ -390,15 +278,18 @@ async def submit_client_compact(
 
 async def submit_client_message(manager: SessionManager, session_id: str, content: str, attachment_ids: list[str],
                                 client_id: str, *, wiki_mode: str | None,
-                                expected_backend: str | None = None, recovery_of_client_id: str | None = None) -> dict[str, Any]:
+                                expected_backend: str | None = None, recovery_of_client_id: str | None = None,
+                                handoff_source: ConversationHandoffSource | None = None) -> dict[str, Any]:
     payload: dict[str, Any] = {"content": content, "attachment_ids": attachment_ids, "wiki_mode": wiki_mode}
     if recovery_of_client_id:
         payload["recovery_of_client_id"] = recovery_of_client_id
+    if handoff_source:
+        payload["handoff_source"] = handoff_source.model_dump()
     return await _submit_client_input(
         manager, session_id, client_id, input_digest(payload),
         partial(manager.start_message, session_id, content, attachment_ids=attachment_ids, steerable=True,
             client_request_id=client_id, recovery_of_client_id=recovery_of_client_id,
-            wiki_mode=wiki_mode, expected_backend=expected_backend),
+            wiki_mode=wiki_mode, expected_backend=expected_backend, handoff_source=handoff_source),
         closed_message="This conversation is closed to new messages. Your message was not accepted.",
     )
 
@@ -421,7 +312,7 @@ async def validate_claimed_attachments(manager: SessionManager, session_id: str,
                 raise AttachmentUnavailable("Required attachments changed after this input was accepted. Restore the input and re-upload the complete files.")
 
 
-async def require_retired_writers(manager: SessionManager, session_id: str) -> None:
+async def require_retired_writers(manager: SessionManagerBase, session_id: str) -> None:
     from ..execution_identity import process_group_exited
     for row in await manager.input_database().uncertain_submission_writers(session_id):
         if row["execution_generation"] in manager._retired_dispatch_generations:

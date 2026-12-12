@@ -37,6 +37,12 @@ dependency controls account-token resolution in both paths without setting the
 global manager. Both retain real token resolution from the header, query or App
 cookie. `CurrentUser` requires an active account bearer and returns the account;
 `ScopeUser` returns its ID and also accepts an authorized signed MCP scope.
+For runs with an MCP input gate, the transport bearer and the host tool's
+REST callback bearer sign distinct purposes over the same scope. REST accepts
+only the callback signature. The gated MCP mount accepts only the transport
+signature and binds that purpose to transport ownership through cleanup.
+Runs without an input gate and standalone diagnostics retain the original
+signature format.
 Malformed/revoked tokens and disabled accounts remain refused.
 
 Account authentication selects the bearer once, in header → query → App-cookie

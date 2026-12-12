@@ -208,8 +208,23 @@ can complete the already established task card. Conflicting tool results can be
 saved through the original connection from held idle through the next write.
 These records do not carry attempt identity or count as live activity.
 
-Host timestamps a validated attempt end before publication. The Owner
-checks the actual write and collection completion times against the overall
+For an ordinary Claude root failure accepted for the current attempt, the driver
+keeps readable strings from `errors` in order, falling back to a string `result`.
+The run masks its captured credentials in each field and checks the cleaned,
+joined text again before limiting the diagnostic to 2,000 characters plus an
+ellipsis for truncated text. An accepted `api_retry` authentication error gets
+the same protection even before the first input write.
+The Owner uses the original frame for [failure classification](harness-transient-retry.md#three-dispositions-for-a-failed-turn).
+Display cleanup cannot trigger credential rejection or a retry. A retry records
+the safe attempt diagnostic. At settlement the Owner combines any recovery
+guidance with that attempt's diagnostic once, using the generic failure message
+when both are absent. Completion, the WebSocket terminal and saved history share
+the resulting `TurnOutcome.message`. Late results on a held connection or before
+the next write cannot supply it. Successful results identify already saved
+answers, and [manual compaction](#claude-native-compaction) has its own rules.
+
+The host timestamps a validated attempt end before formatting or publishing
+diagnostics. The Owner checks actual write and collection times against the overall
 deadline and the finite collection deadline. A history proof scans at most
 the final 96 MiB of the captured regular JSONL file. It still needs an exact
 session, opening UUID and saved message match. The Run signals a cancelled
@@ -304,6 +319,32 @@ correlated managed tool receipts, and unsettled native observations. The
 Owner uses the original terminal transaction to save this evidence after exit
 is proven. The [history recovery assessment](input-reliability.md#antigravity-history-recovery)
 uses the original submission and terminal for the next admission.
+
+The Antigravity execution binding captures the directory identity, executable,
+effective user, project settings, host settings and login material. Each
+supported configuration file is limited to 1 MiB. A metadata change triggers
+a bounded check of the file. An atomic rewrite can pass with the same path,
+mode, ownership and bytes. Appearance, disappearance or a different executable
+invalidates the prepared input. The [steering recipe](inline-steering.md#current-capability-and-delivery)
+has additional continuity requirements.
+
+After asynchronous preparation, the Owner holds a SQLite write transaction
+from the account, credential and application checks through the synchronous
+stdin write for every Antigravity prompt, including steering. Only the opening
+checks a pending conversation handoff. The transaction can defer cancellation
+while waiting for SQLite. The Owner checks for that cancellation immediately
+before issuing a private launch permit or writing a business frame, even
+during failure takeover while the original Run is still live.
+
+The original writer checks the directory, execution binding, current options
+and target at the write boundary. It marks possible delivery and calls stdin
+without yielding between those operations. The transaction ends before drain.
+Cancellation during commit comes after the write. As with a partial write or
+lost settlement, delivery stays uncertain until independent evidence settles
+it. A `pre_send` refusal names the failed check. The Owner offers a safe retry
+only after closing admission and reading durable proof that the original
+attempt never sent the input.
+
 Domain wrappers report a pre-write rejection or an unconfirmed effect inside
 the original HTTP call. Connector write failures and lost local write responses
 can leave an effect unknown even when the SDK returns a result. Managed launch
@@ -354,15 +395,17 @@ including content and any retained raw data. Identity normalization precedes
 admission; queued fields do not change, and reclamation/dequeue subtract the
 original charged size. This is a payload budget rather than an RSS bound.
 
-Only multiplexed `text_delta` is disposable: it is admitted when both limits
-allow it and otherwise omitted, including a single oversized delta in an empty
-queue. A necessary event that already fits leaves queued previews alone. When it
-does not fit, Run synchronously removes all queued deltas in one stable pass and
-rechecks capacity, preserving the order and source of every necessary event.
-There is no tail concatenation or incremental string-growth accounting. One legal
-oversized necessary event may still occupy an empty queue under the native line
-limit; further necessary events cannot expand the budget indefinitely. Complete
-text/final, tools, questions, control and structured receipts are necessary.
+Multiplexed `text_delta` and `thinking_delta` previews share the same admission
+rules. Run omits either preview when it would exceed the count or byte limit,
+even for a single oversized preview in an empty queue. A necessary event that
+fits leaves queued previews alone. Under pressure, Run removes both kinds of
+preview from the affected allowance in one stable pass and rechecks capacity.
+It preserves the order and source of every necessary event, including
+persistent text and thinking records, final answers, tools, questions, control
+and structured receipts. There is no tail concatenation or incremental
+string-growth accounting. One legal oversized necessary event may occupy an
+empty queue under the native line limit only for a driver without a strict
+event budget.
 
 The ACP driver admits up to 32 work cards per run using the serialized shapes
 of their required observations. When presentation reaches that allowance, the
@@ -384,7 +427,10 @@ Resume stages tool and message activity independently of optional detail.
 For root communications with missing body fragments, matching resume success
 masks any undecided staged suffix. Later appends stay out of the transcript
 until a valid whole-message replacement establishes that message's redaction
-context. If the bounded index of root message gaps overflows, this condition
+context. Before writing a new input challenge, the Driver registers it with
+the open root and child message redactors in place so they keep their
+undecided suffixes. New message streams and whole-message replacements inherit
+the current secrets. If the bounded index of root message gaps overflows, this condition
 applies to all root communications. Empty ordinary text and empty text appends
 use no staging allowance. Loss during staging or projection updates coverage
 on the original card through a required observation. The accepted prefix stays
@@ -402,8 +448,12 @@ patch discards its queued dependent appends. Other messages retain their own
 prefix and tail. Compaction summary replacements and later chunks share a
 bounded matcher for the same native session and compaction ID. A replacement
 masks its undecided tail in the saved snapshot while the matcher retains its
-context. A missing fragment or a replacement with an invalid status pauses
-appends until the next valid replacement.
+context. Status-only updates preserve the pending summary. Completion releases
+an ordinary tail when that stream has complete coverage. Cancellation, failure
+or a broken stream masks uncertain text. A missing fragment or a replacement
+with an invalid status pauses appends until the next valid replacement.
+Each gap is reported once for the affected prefix. A notice without an ID
+can affect prior streams in that session. A new live ID starts independently.
 Status and identity still publish when optional metadata exceeds the budget.
 The compaction matcher remains active across prompt settlement. It closes
 with the original observation stream, including the matching Rewind close
@@ -440,6 +490,15 @@ after a rebind. The driver validates the required state before admitting labels
 from the same announcement. The handoff reserves their capacity separately. Optional work
 detail pressure leaves room for work states, root records and original protocol
 replies when the consumer is stalled.
+
+Antigravity ACP enforces the 1 MiB limit even for a single necessary event
+in an empty queue. Large root answers and thinking pass through a continuous
+matcher in Unicode slices. The driver counts JSON escapes and envelope fields
+as it frames previews and saved text. The ordered answer references include
+every saved fragment. Structured objects and arrays retain replacement
+semantics. An exhausted event, queue, tool or redaction budget preserves
+the accepted prefix, marks recording incomplete and reports
+`native_output_overflow` with the capacity, measurements and terminal order.
 
 Antigravity ACP checks normalized frame size before holding observations
 behind undecided text. The driver stages at most 256 events and 1 MiB while
@@ -492,6 +551,14 @@ driver cancellation still runs when the wire-control deadline has expired.
 Native collection identity remains after execution admission closes, until the
 original reader/proof cleanup ends. Raw pipe drain is not a saved complete-item
 prefix.
+
+ACP retirement cancels and joins response tasks waiting on MCP input
+authorization before waiting for input proofs. EOF before the collection cutoff
+can settle an observed prompt response on the original attempt. At the cutoff,
+the Driver synchronously seals unresolved steer responses and requests task
+cancellation. A late EOF or a task waiting on the output lock leaves the input
+at its last recorded state. Process exit and collection completeness have
+separate proofs.
 
 App Server root terminal leaves the product stream open for the same reader's
 bounded shutdown prefix. Execution authority closes immediately; original
@@ -600,7 +667,17 @@ FastAPI 同步 API 继续使用默认线程池。等待本机 HTTP 的 MCP worke
 调用重复响应。真实 MCP→HTTP→同步路由回归覆盖满容量回环、普通 API 推进、
 跨 namespace 上限和两种取消窗口。
 
-Antigravity ACP 的 `tools/list` 在可见工具的 schema 中将本轮输入令牌声明为必填。
+Antigravity ACP 的 Run 在启动前把实际装配的 HTTP 路径及连接器安装 ID 成对绑定到
+输入门所在的租约，包含通过私有中继提供的 ask。每次请求由服务端按挂载点和签名
+中的安装 ID 核对，未装配的组合在 MCP 初始化或工具派发前被拒。空清单不授予
+任何路由。发给 ACP 的凭据只用于 MCP 传输。服务端工具用相同身份另签 REST
+回调凭据，不能用它初始化或清理该传输。输入门封闭后继续区分签名用途。
+退役后只有原签名用途和身份匹配的凭据能删除自己建立的传输连接。
+
+Harness 与后台任务在启动子进程前移除环境中的 `OCTOPUS_MASTER_KEY`。
+此限制防止签名密钥随环境传递，同一主机账号对文件和进程的访问边界保持不变。
+
+`tools/list` 在可见工具的 schema 中将本轮输入令牌声明为必填。
 `tools/call` 先核验令牌和本轮授权，再移除令牌，由原 namespace 的 SDK handler
 派发。输入授权遇到可恢复的数据库锁超时时返回工具错误，工具体不会执行。
 工具返回值仍经过原有的结果处理，例如 Wiki 的文本字节上限。
@@ -823,6 +900,9 @@ remain the behavior checks; the seam does not replace them.
 `tests/test_harness_core.py`, `tests/test_harness_claude.py`,
 `tests/test_harness_codex.py`, `tests/test_harness_flow_control.py` and
 `tests/test_harness_authorization_stop.py` exercise these boundaries.
+`tests/test_claude_diagnostic_ownership.py` checks failure classification,
+credential masking and the original outcome through a controlled process,
+the browser socket and SQLite history.
 `tests/test_installation_drain.py` follows a timed-out or twice-cancelled one-shot
 through a refused quiesce, its late real process exit and successful quiesce;
 failed private-settings or exit proof remains a blocker.

@@ -118,7 +118,7 @@ it.each(["same page", "older page"])("does not inherit invocation provenance acr
     runtime_metadata: { request_id: "request", attempt_id: "other" },
     tool_input: { ...first.tool_input, name: "Current helper" } };
   useSessionStore.getState().setMessages("session", mode === "same page" ? [first, second] : [second]);
-  render(<NativeSubagentCard sessionId="session" cardId="legacy" />);
+  render(<NativeSubagentCard sessionId="session" row={second} />);
   if (mode === "older page") act(() => useSessionStore.getState().setMessages("session", [first, second]));
   fireEvent.click(screen.getByRole("button", { name: /Current helper.*unconfirmed/ }));
   expect(screen.queryByText(/Local transcript supplement is unavailable/)).not.toBeInTheDocument();

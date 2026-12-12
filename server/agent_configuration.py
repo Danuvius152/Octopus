@@ -9,7 +9,7 @@ from typing import Any, NoReturn, TypeGuard
 
 from pydantic import ValidationError
 
-from .harness import has_backend
+from .backend_metadata import BACKEND_CREDENTIAL_STYLES
 from .models import SubagentDefinition
 from .session_operations import is_utf8_text
 
@@ -50,7 +50,7 @@ def _is_json_value(value: object) -> bool:
 
 def _validate_field(agent_id: str, field: str, value: Any) -> None:
     if field == "backend":
-        valid = _is_utf8_text(value) and bool(value) and has_backend(value)
+        valid = _is_utf8_text(value) and value in BACKEND_CREDENTIAL_STYLES
     elif field == "mcp_servers":
         valid = isinstance(value, list) and all(_is_utf8_text(name) for name in value)
     elif field == "subagents":

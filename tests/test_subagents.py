@@ -309,6 +309,31 @@ def test_codex_collab_calls_are_also_real_tool_calls():
     results = [e for e in events if e.type == "tool_result"]
     assert results[-1].content == "./notes.txt"
 
+    failed = parser.parse({**CODEX_RUN[-1], "item": {**CODEX_RUN[-1]["item"], "status": "failed"}}).events
+    assert next(event for event in failed if event.type == "tool_result").is_error
+
+
+async def test_snapshot_keeps_multiple_codex_receivers_from_one_parent_call(client):
+    from server.session_manager import SessionManager, session_manager
+
+    agent = (await client.get("/api/agents")).json()[0]
+    made = await client.post("/api/sessions", json={"name": "Multiple receivers", "agent_id": agent["id"]})
+    assert made.status_code == 201, made.text
+    sid = made.json()["id"]
+    item = CODEX_RUN[1]["item"]
+    opened = {**CODEX_RUN[1], "item": {**item, "receiver_thread_ids": ["left", "right"],
+        "agents_states": {"left": {"status": "running"}, "right": {"status": "running"}}}}
+    updates = _subagent_events(CodexEventParser(), [CODEX_RUN[0], opened], tracker=ToolIdentityTracker())
+    assert {update.task_id for update in updates} == {"left", "right"}
+    for update in updates:
+        SessionManager._record_subagent(session_manager.sessions[sid], update)
+    response = await client.get(f"/api/sessions/{sid}?view=browser")
+    assert response.status_code == 200, response.text
+    children = response.json()["subagents"]
+    assert {child["task_id"] for child in children} == {"left", "right"}
+    assert {child["runtime_metadata"]["attempt_id"] for child in children} == {"attempt"}
+    assert len({child["runtime_metadata"]["tool_call_id"] for child in children}) == 1
+
 
 def test_codex_late_child_result_keeps_original_spawn_after_many_agents():
     parser = CodexEventParser()

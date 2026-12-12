@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from importlib.metadata import version
 from typing import Any
 
+from ..acp_stop_reasons import acp_prompt_stop
+
 FRAME_LIMIT = 4 * 1024 * 1024 - 4096
 
 
@@ -20,11 +22,16 @@ AUTH_MESSAGES = {
     "please sign in to view available models",
     "authentication required",
 }
-PROMPT_STOP_REASONS = ("end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled")
 
 
 class AcpProtocolError(RuntimeError):
     pass
+
+
+def prompt_stop_reason(value: object) -> str:
+    if not isinstance(value, str) or acp_prompt_stop(value) is None:
+        raise AcpProtocolError("ACP PromptResponse has an invalid stopReason")
+    return value
 
 
 class AcpRpcError(AcpProtocolError):

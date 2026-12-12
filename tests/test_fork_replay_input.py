@@ -52,6 +52,8 @@ async def test_deadline_while_reading_fork_replay_records_before_read_returns(na
             while (saved := await db.get_committed_terminal(child.id, receipt.request_id)) is None:
                 await asyncio.sleep(.01)
         assert saved["code"] == "turn_timeout" and len(starts) == builds_before_request
+        assert saved["watchdog"] == {"reason": "overall", "limit_seconds": .5, "idle_policy_source": None,
+                                     "cancel_requested": False, "native_cancel_observed": False, "retirement": None}
         assert receipt.execution.driver_state == "pending"
     finally:
         release.set()

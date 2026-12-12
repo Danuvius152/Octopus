@@ -4,6 +4,14 @@ import type { components } from "../api/contracts";
 
 type HttpSubmissionReceipt = ClientSubmissionStatus | components["schemas"]["ClientSubmissionRefusal"];
 
+export class SubmissionReceiptUnavailable extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`Submission confirmation failed (${status}).`);
+    this.status = status;
+  }
+}
+
 /** One HTTP receipt observation, including its body; timeout never resends work. */
 export async function readSubmission(url: string, init: RequestInit,
   original: { sessionId: string; clientId: string; operation: "message" | "compact" }): Promise<SubmissionReply> {
@@ -19,7 +27,7 @@ export async function readSubmission(url: string, init: RequestInit,
     return await Promise.race([cancelled, (async () => {
       controller.signal.throwIfAborted();
       const response = await accountFetch(url, { ...init, signal: controller.signal });
-      if (!response.ok) throw new Error(`Submission confirmation failed (${response.status}).`);
+      if (!response.ok) throw new SubmissionReceiptUnavailable(response.status);
       const receipt = await response.json() as HttpSubmissionReceipt | null;
       if (!receipt || receipt.session_id !== original.sessionId || receipt.client_request_id !== original.clientId ||
           typeof receipt.accepted !== "boolean" ||

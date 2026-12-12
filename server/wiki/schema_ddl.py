@@ -119,7 +119,6 @@ def create(db) -> None:
         search_index,
         source_bindings,
     )
-    from .jobs import WikiJobs
 
     if not db.in_transaction:
         raise ValueError("Wiki layout creation requires the preparation transaction")
@@ -130,7 +129,18 @@ def create(db) -> None:
     protocols.initialize(db)
     db.execute("INSERT INTO wiki_protocols VALUES('registration_config',1)")
     db.execute("INSERT INTO wiki_protocols VALUES('maintenance_inputs',1)")
-    WikiJobs.initialize_ledger(db)
+    # Both registration and offline verification need the ledger before its dependents.
+    db.execute("""CREATE TABLE "jobs" (
+          id TEXT UNIQUE NOT NULL,request_key TEXT UNIQUE NOT NULL,payload_hash TEXT NOT NULL,
+          payload TEXT NOT NULL,status TEXT NOT NULL,items TEXT NOT NULL,error TEXT,
+          session_id TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
+          attempt_errors TEXT NOT NULL DEFAULT '{}',
+          admission_sequence INTEGER PRIMARY KEY AUTOINCREMENT
+        )""")
+    db.execute("""CREATE TABLE job_requests (
+          request_key TEXT PRIMARY KEY,request_hash TEXT NOT NULL,job_id TEXT NOT NULL
+        )""")
+    db.execute("INSERT INTO wiki_protocols VALUES('maintenance_jobs',1)")
     source_bindings.initialize(db)
     search_index.initialize(db)
     materials.initialize(db)

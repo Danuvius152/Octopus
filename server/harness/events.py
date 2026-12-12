@@ -15,7 +15,13 @@ from typing import Any, Literal
 
 from ..context_models import ContextObservation
 from ..credential_use import CredentialUse
-from ..runtime_records import NativeWorkObservation, NativeWorkRef, RecordSource
+from ..models import ToolReceipt
+from ..runtime_records import (
+    AcpAnswerGroup,
+    NativeWorkObservation,
+    NativeWorkRef,
+    RecordSource,
+)
 
 # Bound both retained object overhead and serialized output payload.
 EVENT_BUFFER_COUNT = 256
@@ -78,6 +84,14 @@ class HarnessPreparationError(RuntimeError):
         super().__init__(message)
         self.error_code = error_code
         self.error_details = error_details
+
+    @staticmethod
+    def pre_send(message: str, code: str) -> HarnessPreSendError:
+        return HarnessPreSendError(message, error_code=code)
+
+
+class HarnessPreSendError(HarnessPreparationError):
+    """A locally classified refusal at the original input's write boundary."""
 
 
 class HarnessDeadlineExceeded(RuntimeError):
@@ -221,8 +235,23 @@ class ChildToolCall:
     state_targets: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class NativeFramePosition:
+    line: int
+    wire_bytes: int
+
+
+@dataclass(slots=True, kw_only=True)
+class _EventProvenance:
+    """Keep internal source evidence outside the serialized event dictionary."""
+
+    frame_position: NativeFramePosition | None = field(default=None, repr=False, compare=False)
+    # Override display content for classification. Empty means raw evidence alone.
+    classification_text: str | None = field(default=None, repr=False)
+
+
 @dataclass
-class HarnessEvent:
+class HarnessEvent(_EventProvenance):
     """Normalized event emitted by any harness run.
 
     The vocabulary mirrors what session_manager already broadcasts on WS,
@@ -284,6 +313,22 @@ class HarnessEvent:
     # Provider error payload, interpreted by the driver and retained as a
     # diagnostic even when the business outcome was selected before it arrived.
     error_details: dict[str, Any] | None = field(default=None, repr=False)
+
+
+@dataclass(kw_only=True)
+class AcpToolSettlement(HarnessEvent):
+    """Carry evidence for the tracker when the output lives in a tool patch."""
+
+    receipt_candidate: ToolReceipt | None = field(default=None, repr=False)
+
+
+@dataclass
+class AcpPromptResult(HarnessEvent):
+    """A matched ACP prompt result subject to the original input proof."""
+
+    group_answer_start: int | None = field(default=None, kw_only=True, repr=False)
+    answer_group_proof: AcpAnswerGroup | None = field(default=None, kw_only=True, repr=False)
+    group_responses_incomplete: bool = field(default=False, kw_only=True, repr=False)
 
 
 def event_payload_size(event: HarnessEvent) -> int:

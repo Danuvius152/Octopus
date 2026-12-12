@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from json.encoder import encode_basestring_ascii
 
 from ..diagnostics import COOKIE_HEADER_NAME, COOKIE_HEADER_VALUE, URL_USERINFO_PATTERN
 from .events import (
@@ -21,6 +23,7 @@ _SENSITIVE_NAMES = (
     "password", "client secret", "secret", "token",
 )
 _SENSITIVE_FIELDS = {name.replace(" ", "") for name in _SENSITIVE_NAMES}
+_FIELD_WORDS = {word for name in _SENSITIVE_NAMES for word in name.split()}
 _FIELD = r"\b(?:" + "|".join(name.replace(" ", "[-_ ]?") for name in _SENSITIVE_NAMES) + ")"
 _FIELD_END = r"""[ \t"']*"""
 _MARKERS = (
@@ -54,6 +57,10 @@ _OMITTED_TEXT_CHARS = 2048
 
 def sensitive_field(name: str) -> bool:
     return re.sub(r"[-_\s]", "", name).casefold() in _SENSITIVE_FIELDS
+
+
+def json_text_bytes(text: str) -> int:
+    return len(encode_basestring_ascii(text)) - 2
 
 
 @dataclass
@@ -90,6 +97,7 @@ class _Fragment:
     frame: AcpTextFrame | None = None
     final_piece: bool = True
     retain: bool = True
+    text_overhead: int | None = None
 
     def publish(self, output: list[HarnessEvent]) -> None:
         visible = "".join(self.visible)
@@ -122,6 +130,7 @@ class AcpOutputRedactor:
         self._value_start: str | None = None
         self._value: re.Pattern[str] | None = None
         self._quote = ""
+        self.rejection: dict[str, int] | None = None
 
     def _set_secrets(self, secrets: tuple[str, ...]) -> None:
         self._secrets = tuple(sorted(set(secrets) - {""}, key=len, reverse=True))
@@ -133,20 +142,54 @@ class AcpOutputRedactor:
 
     def feed(
         self, event: HarnessEvent, *, frame: AcpTextFrame | None = None, final_piece: bool = True,
-        retain: bool = True,
+        retain: bool = True, text_overhead: int | None = None,
     ) -> list[HarnessEvent] | None:
-        size = event_payload_size(event)
+        size = (event_payload_size(event) if text_overhead is None
+                else text_overhead + json_text_bytes(event.content or ""))
         if len(self._queue) >= self._max_events or self._bytes + size > self._max_bytes:
+            self.rejection = {
+                "redactor_count": len(self._queue), "redactor_bytes": self._bytes,
+                "incoming_event_bytes": size, "limit_count": self._max_events, "limit_bytes": self._max_bytes,
+            }
             return None
         if event.type in _TEXT_TYPES:
             assert event.content
             self._pending += event.content
-        self._queue.append(_Fragment(event, size, frame=frame, final_piece=final_piece, retain=retain))
+        self._queue.append(_Fragment(event, size, frame=frame, final_piece=final_piece, retain=retain,
+                                     text_overhead=text_overhead))
         self._bytes += size
         return self._drain()
 
     def seal_answer(self) -> None:
         self._pending_before_seal = len(self._pending)
+
+    @property
+    def has_literal_prefix(self) -> bool:
+        return self._literal_start(self._pending, 0) < len(self._pending)
+
+    def _public_summary_label(self, *, closed: bool) -> bool:
+        if self._value_start is not None or self._value is not None:
+            return False
+        # Only the label must be inside the prompt. Padding may arrive
+        # during retirement and still participates in credential matching.
+        label = self._pending.rstrip(" \t\"'")
+        if label.lower() not in _PREFIXES or (closed and len(label) > self._pending_before_seal):
+            return False
+        literal = self._literal_start(self._pending, 0)
+        if literal == len(self._pending):
+            return True
+        # Only at verified closure can the final letter of a whole field
+        # word (e.g. "id") coincide with a random credential's first letter.
+        # Standalone prefixes and longer overlaps stay masked.
+        return closed and self._pending.lower() in _FIELD_WORDS and literal == len(self._pending) - 1
+
+    def snapshot_tail(self, *, completed: bool) -> list[HarnessEvent]:
+        """Project a whole summary without consuming its context for later appends."""
+        return deepcopy(self).finish(complete=completed and self._public_summary_label(closed=False))
+
+    def finish_summary(self, *, prompt_complete: bool) -> list[HarnessEvent]:
+        """Close only a public label wholly inside the sealed prompt."""
+        return self.finish(complete=prompt_complete and self._public_summary_label(closed=True))
 
     def scan_omitted_text(self, text: str) -> Iterator[list[HarnessEvent] | None]:
         """Advance across omitted text under the same bound on either side of resume."""
@@ -191,13 +234,17 @@ class AcpOutputRedactor:
             self._queue.popleft()
             self._bytes -= fragment.size
 
-    def _uncertain_start(self, text: str, start: int) -> int:
+    def _literal_start(self, text: str, start: int) -> int:
         boundary = len(text)
         for secret in self._secrets:
             for size in range(min(len(text) - start, len(secret) - 1), len(text) - boundary, -1):
                 if secret.startswith(text[-size:]):
                     boundary = len(text) - size
                     break
+        return boundary
+
+    def _uncertain_start(self, text: str, start: int) -> int:
+        boundary = self._literal_start(text, start)
         if marker := _OPEN_MARKER.search(text, start):
             boundary = min(boundary, marker.start())
         for size in range(min(len(text) - start, _PREFIX_LENGTH), len(text) - boundary, -1):
@@ -287,7 +334,8 @@ class AcpOutputRedactor:
                 event = fragment.event
                 assert event.content
                 fragment.event = replace(event, content=event.content[fragment.offset:])
-                size = event_payload_size(fragment.event)
+                size = (event_payload_size(fragment.event) if fragment.text_overhead is None
+                        else fragment.text_overhead + json_text_bytes(fragment.event.content or ""))
                 self._bytes += size - fragment.size
                 fragment.size = size
                 fragment.offset = 0

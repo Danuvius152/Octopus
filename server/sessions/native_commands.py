@@ -6,7 +6,7 @@ import secrets
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 
-from ..harness.antigravity_output import (
+from ..antigravity_output import (
     ACP_COMMAND_CARD_NAME,
     ACP_UNNAMED_TOOL,
     AcpCommandCall,

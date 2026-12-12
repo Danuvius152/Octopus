@@ -11,6 +11,7 @@ import os
 import sqlite3
 import subprocess
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -316,16 +317,14 @@ async def test_fork_unknown_parent(manager):
 @pytest.mark.asyncio
 async def test_fork_backend_not_supported(manager, monkeypatch):
     parent = await _seed_parent(manager, backend="codex")
-
-    class _NoFork:
-        can_fork = False
-
-    monkeypatch.setattr(owner_runtime, "get_harness", lambda b: _NoFork())
+    harness = get_harness(parent.backend)
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, can_fork=False))
     with pytest.raises(BackendForkNotSupported):
         await manager.fork_session(parent.id, 0)
     # No half-created row.
     rows = await manager.db.load_sessions(include_archived=True)
     assert not any(r["origin"] == "fork" for r in rows)
+    assert not parent._forking
 
 
 # ------------------------------------------------------------------ live-work refusal

@@ -38,46 +38,72 @@ from ..models import (
     TurnOutcome,
 )
 from ..runtime_record_reads import (
+    ACP_GROUP_SUBMISSIONS_SQL,
     FACT_COLUMNS,
     AcpExitOpeningMissing,
+    AcpGroupEvidence,
+    AcpGroupObservations,
     RuntimeFact,
     RuntimeHistory,
     RuntimeRecordError,
     RuntimeRecordReadBudgetExceeded,
     SavedToolContext,
     VersionedTerminal,
+    acp_group_failure,
+    acp_group_input_issue,
+    acp_group_message_evidence_query,
+    acp_group_source,
     acp_invocation_tools_query,
     acp_resume_audit_query,
     acp_resume_exits_query,
     acp_resume_inputs_query,
+    acp_steer_link,
     answer_bodies_query,
     answer_fragments,
+    blocks_acp_steer_result,
+    claims_acp_group_record,
+    claims_acp_input_group,
     claims_acp_resume_exit,
     command_launch_facts_query,
+    decode_acp_group_user_input,
+    decode_acp_history_observation,
+    decode_copied_result_input,
     decode_message_runtime_fields,
+    decode_terminal_input,
     has_native_response_evidence,
     history_message,
     inspect_runtime_fact,
     inspect_runtime_relation,
     inspect_runtime_terminal,
     is_versioned_runtime_fields,
+    matches_acp_group_links,
     previous_acp_delegation_query,
     proved_acp_invocation_cards,
+    read_acp_input_group,
     read_saved_terminal,
     related_facts_query,
     runtime_fact_row,
     saved_terminal_outcome,
+    supports_acp_history,
     unbound_invocation_scope,
     validate_acp_exit_group,
+    validate_acp_history_observation,
+    validate_acp_input_group,
     validate_acp_resume_exit_terminal,
     validate_native_response_terminal,
 )
 from ..runtime_records import (
+    AcpInputGroup,
     AcpResumeExit,
     VersionedFinalAnswerRef,
     has_versioned_record,
 )
-from ..session_operations import ResumeAssessment, validate_compact_effect
+from ..session_operations import (
+    HANDOFF_ADMISSION_CLOSED,
+    ConversationHandoffSource,
+    ResumeAssessment,
+    validate_compact_effect,
+)
 from ..session_results import (
     SessionResult,
     committed_versioned_result,
@@ -86,10 +112,16 @@ from ..session_results import (
     validate_imported_legacy_answers,
 )
 from ..submission_models import (
+    AcpHistoryInstallation,
+    AcpHistoryMember,
+    AcpHistoryObservation,
     AcpNativeInputEvidence,
     ResumeAuditScope,
     ResumeInputProof,
     SavedResumeInput,
+    decode_native_input,
+    read_acp_history_installation,
+    require_acp_history_group,
 )
 from .agents import require_agent_not_deleting
 from .applications import (
@@ -107,6 +139,7 @@ from .client_submissions import (
     INDEPENDENT_HUMAN_INPUT,
     ClientSubmissionsMixin,
     _withdraw_unsent_handoff,
+    consume_confirmed_conversation_openings,
     ticket_review_stage,
 )
 from .delegation_evidence import (
@@ -151,6 +184,7 @@ class TerminalCommit:
     ticket_batch_id: str | None
     answer_promotions: tuple[int, ...] = ()
     schedule_withdrawn: bool = False
+    conversation_opening_confirmed: bool = False
 
 
 _HANDOFF_INPUT = ("role='user' AND type='text' AND CASE WHEN json_valid(tool_input) "
@@ -254,7 +288,9 @@ def prepare_imported_message_rows(
         validate_imported_legacy_answers(rows, typed_backend)
     elif any(has_versioned_record(message.type, message.content, message.runtime_metadata.model_dump()
                                   if message.runtime_metadata is not None else None)
+             or claims_acp_group_record(message.type, message.terminal_request_id, message.tool_input)
              or claims_acp_resume_exit(message.type, message.terminal_request_id, message.tool_input)
+             or claims_acp_input_group(message.type, message.terminal_request_id, message.tool_input)
              or has_versioned_form_record(message.type, message.tool_input)
              or message.type == "result" and has_native_response_evidence(message.tool_input) for message in history):
         raise RuntimeRecordError("versioned_history_requires_typed_transcript")
@@ -267,7 +303,7 @@ def prepare_imported_message_rows(
                 type=message.type,
                 content=message.model_dump(include={"content"})["content"] if message.type == "tool_patch" else message.content,
                 tool_name=message.tool_name,
-                tool_input=_typed_import_tool_input(message) if typed_backend is not None else message.tool_input,
+                tool_input=_typed_import_tool_input(message, typed_backend) if typed_backend is not None else message.tool_input,
                 tool_use_id=message.tool_use_id,
                 is_error=message.is_error,
                 session_id_ref=message.session_id,
@@ -286,11 +322,25 @@ def prepare_imported_message_rows(
         raise SessionImportContentError("Cannot encode imported message rows") from error
 
 
-def _typed_import_tool_input(message: MessageContent) -> dict[str, Any] | None:
+def _typed_import_tool_input(message: MessageContent, backend: str) -> dict[str, Any] | None:
     inputs, content = message.tool_input, message.content
-    if message.terminal_request_id is None or not isinstance(content, dict) or (
-        content.get("operation") != "compact" and content.get("compact") is None
+    if message.terminal_request_id is None or not isinstance(content, dict):
+        return inputs
+    # Only this import can mark a scoped group terminal as coming from a
+    # transcript without submission receipts. A later copy retains the mark.
+    if inputs is not None:
+        inputs = {key: value for key, value in inputs.items()
+                  if key not in {"imported_acp_answer_group", "imported_acp_input_group"}}
+    if claims_acp_input_group(message.type, message.terminal_request_id, inputs):
+        inputs = {**(inputs or {}), "imported_acp_input_group": True}
+    metadata = message.runtime_metadata.model_dump() if message.runtime_metadata is not None else None
+    if backend == BackendKind.antigravity_cli and (
+        has_versioned_record("result", content, metadata) or claims_acp_group_record("result", message.terminal_request_id, inputs)
     ):
+        terminal = inspect_runtime_terminal(message.model_dump(), backend)
+        if terminal.acp_answer_group is not None or acp_group_failure(terminal):
+            return {**(inputs or {}), "imported_acp_answer_group": True}
+    if content.get("operation") != "compact" and content.get("compact") is None:
         return inputs
     try:
         outcome = TurnOutcome.model_validate(content)
@@ -320,6 +370,11 @@ _SESSION_PROJECTION = ",".join(f"s.{column}" for column in _SESSION_COLUMNS) + (
     f"FROM client_submissions i WHERE i.session_id=s.id AND {INDEPENDENT_HUMAN_INPUT} "
     "ORDER BY i.rowid DESC LIMIT 1)"
 )
+# An explicit close of an unused ID reserves the receipt, not an input.
+# Legacy rows without an input payload still count toward conversation use.
+_HAS_ADMITTED_INPUT = (
+    "EXISTS(SELECT 1 FROM client_submissions WHERE session_id=s.id AND (payload IS NOT NULL OR reason_code IS NOT ?))"
+)
 _UNRETIRED_REVERT = (
     "origin='fork' AND fork_status='reverting' AND "
     "COALESCE(CASE WHEN json_valid(fork_metadata) "
@@ -344,11 +399,23 @@ def transcript_result_content(message_type: str, content: Any, terminal_request_
     return content
 
 
-def _decode_message(row: Any) -> dict[str, Any]:
-    content, runtime_metadata, tool_input = decode_message_runtime_fields(row[2], row[3], row[14], row[5], terminal_request_id=row[16])
-    if row[2] == "result" and row[16] is not None and isinstance(tool_input, dict) and "imported_compact" in tool_input:
-        tool_input.pop("imported_compact")
-        tool_input = tool_input or None
+def _public_message_input(kind: str, terminal_request_id: str | None, tool_input: Any) -> Any:
+    controls = {"imported_compact", "imported_acp_answer_group", "imported_acp_input_group"}
+    if (kind == "result" and terminal_request_id is not None and isinstance(tool_input, dict)
+            and controls.intersection(tool_input)):
+        tool_input.pop("imported_compact", None)
+        tool_input.pop("imported_acp_answer_group", None)
+        tool_input.pop("imported_acp_input_group", None)
+        return tool_input or None
+    return tool_input
+
+
+def _decode_message(row: Any, *, retain_import_provenance: bool = False) -> dict[str, Any]:
+    content, runtime_metadata, tool_input = decode_message_runtime_fields(
+        row[2], row[3], row[14], row[5], terminal_request_id=row[16], role=row[1],
+    )
+    if not retain_import_provenance:
+        tool_input = _public_message_input(row[2], row[16], tool_input)
     if (isinstance(runtime_metadata, dict) and runtime_metadata.get("record") is None
             and "compact_copy_request_id" in runtime_metadata):
         runtime_metadata.pop("compact_copy_request_id")
@@ -373,14 +440,41 @@ def _decode_message(row: Any) -> dict[str, Any]:
 
 def _validate_runtime_transcript(messages: Iterable[dict[str, Any]], backend: str) -> None:
     history = RuntimeHistory()
+    observations = AcpGroupObservations()
+    group_terminals: list[VersionedTerminal] = []
     for row in messages:
-        if has_versioned_record(row["type"], row["content"], row.get("runtime_metadata")):
-            history.add(inspect_runtime_fact(row, backend, validate_resume_exit=True))
+        if row["type"] == "result":
+            read_acp_input_group(row, backend)
+        if row["role"] == "user" and row["type"] == "text":
+            validate_acp_history_observation(row["tool_input"], backend)
+            if (link := acp_steer_link(row["seq"], row["tool_input"])) is not None:
+                observations.add_link(link)
+        if (has_versioned_record(row["type"], row["content"], row.get("runtime_metadata"))
+                or claims_acp_group_record(row["type"], row.get("terminal_request_id"), row["tool_input"])):
+            if row["type"] == "result":
+                terminal = inspect_runtime_terminal(row, backend)
+                if terminal.invalid_reference:
+                    raise RuntimeRecordError()
+                validate_acp_resume_exit_terminal(row, backend, parsed=terminal)
+                if terminal.acp_group_owner_session_id is not None:
+                    group_terminals.append(terminal)
+                observations.add_source(terminal.fact.seq, terminal.fact.metadata, terminal=True)
+                history.add(terminal.fact)
+            else:
+                fact = inspect_runtime_fact(row, backend)
+                observations.add_source(fact.seq, fact.metadata)
+                history.add(fact)
             continue
         validate_acp_resume_exit_terminal(row, backend)
         if row["type"] == "result":
             validate_native_response_terminal(row, backend)
     history.check(history.facts.values())
+    for terminal in group_terminals:
+        links = observations.opening_links(terminal)
+        if not observations.matches_source(terminal.fact) or not observations.matches_links(terminal.fact, links):
+            raise RuntimeRecordError("invalid_acp_group_opening_source")
+        if not matches_acp_group_links(terminal, links):
+            raise RuntimeRecordError("invalid_acp_group_member")
 
 
 async def _read_resume_command_audits(
@@ -438,39 +532,141 @@ async def _previous_delegation_receipts(
 
 async def _read_acp_resume_exits(
     tx: Transaction, session_id: str, native_id: str, expired: Callable[[], int],
-) -> dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None]]:
+) -> dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None, AcpInputGroup | None]] | ResumeAssessment:
     """Read each current terminal and its original group once, even with missing inputs."""
     exits = await tx.execute(*acp_resume_exits_query(session_id, native_id))
-    terminals: dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None]] = {}
+    terminals: dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None, AcpInputGroup | None]] = {}
     try:
         while batch := await exits.fetchmany(64):
             for within_budget, opening, steers, *saved_terminal in batch:
                 if not within_budget or expired():
                     raise OptionalReadBudgetExceeded()
                 terminal = None
+                group = None
                 try:
                     terminal = runtime_fact_row(saved_terminal)
                     exit = validate_acp_resume_exit_terminal(terminal, "antigravity-cli")
-                    if exit is not None:
+                    group = read_acp_input_group(terminal, "antigravity-cli")
+                    if group is not None:
+                        if (group.owner_session_id, group.root_session_id) != (session_id, native_id):
+                            raise RuntimeRecordError()
+                        validate_acp_input_group(group, exit, terminal, opening, steers)
+                    elif exit is not None:
                         validate_acp_exit_group(exit, terminal, session_id, opening, steers)
                 except AcpExitOpeningMissing:
-                    raise
+                    assert terminal is not None  # A checked terminal was passed to the group validator.
+                    return ResumeAssessment(native_id, "input_unconfirmed", terminal["terminal_request_id"],
+                                            terminal["tool_input"]["attempt_context"]["attempt_id"], ("input_delivery",))
                 except (ValueError, TypeError, RecursionError):
-                    exit = None
-                terminals[saved_terminal[-1]] = terminal, exit
+                    exit = group = None
+                terminals[saved_terminal[-1]] = terminal, exit, group
     finally:
         await exits.close()
     return terminals
 
 
+async def _read_acp_history_members(
+    tx: Transaction, session_id: str, root: str, after_seq: int | None, expired: Callable[[], int],
+) -> dict[str, AcpHistoryMember] | None:
+    terminals = await _read_acp_resume_exits(tx, session_id, root, expired)
+    if isinstance(terminals, ResumeAssessment):
+        return None
+    selected = {input_id: (terminal, group) for owner, (terminal, _, group) in terminals.items()
+                if terminal is not None and group is not None
+                for input_id in (owner, *group.steer_writes)}
+    if not selected:
+        return {}
+    rows = await tx.fetch_all(
+        "SELECT i.request_id,i.execution_owner,i.payload,i.native_inputs,EXISTS("
+        "SELECT 1 FROM messages m WHERE m.session_id=i.session_id AND m.role='user' AND m.type='text' "
+        "AND m.seq<=? AND CASE WHEN json_valid(m.tool_input) "
+        "THEN json_extract(m.tool_input,'$.request_context.request_id')=i.request_id END) "
+        "FROM client_submissions i WHERE i.session_id=? AND i.request_id IN (SELECT value FROM json_each(?))",
+        (after_seq, session_id, json.dumps(list(selected))),
+    )
+    members: dict[str, AcpHistoryMember] = {}
+    for input_id, owner, payload, raw_native, retained in rows:
+        if expired():
+            raise OptionalReadBudgetExceeded()
+        terminal, group = selected[input_id]
+        if owner != terminal["terminal_request_id"]:
+            continue
+        evidence = _original_group_history_input(input_id, owner, terminal, group, payload, raw_native)
+        if evidence is None:
+            continue
+        item, installation = evidence
+        members[input_id] = AcpHistoryMember(
+            owner, installation, bool(retained) or after_seq is None, item.stop_reason is not None,
+        )
+    return members
+
+
+def _original_group_history_input(
+    input_id: str, owner: str, terminal: dict[str, Any], group: AcpInputGroup, payload: str, raw_native: str,
+) -> tuple[AcpNativeInputEvidence, AcpHistoryInstallation | None] | None:
+    attempt = terminal["tool_input"]["attempt_context"]["attempt_id"]
+    entries = [decode_native_input(raw) for raw in json.loads(raw_native)]
+    inputs = [item for item in entries if isinstance(item, AcpNativeInputEvidence) and item.attempt_id == attempt
+              and item.input_id == input_id and (item.owner_request_id or item.input_id) == owner
+              and item.state in {"accepted", "unknown"} and item.steer_contract == group.contract
+              and (item.thread_id, item.connection_generation) == (group.root_session_id, group.connection_generation)
+              and (item.kind == "start" and item.rpc_id == group.rpc_id
+                   or item.kind == "steer" and item.rpc_id != group.rpc_id
+                   and group.steer_writes.get(input_id) == item.write_order)]
+    if len(inputs) != 1:
+        return None
+    installation = read_acp_history_installation(payload, entries)
+    if installation is not None:
+        require_acp_history_group(installation, group, attempt, inputs[0])
+    return inputs[0], installation
+
+
+async def _project_acp_history(
+    tx: Transaction, session_id: str, inputs: dict[int, dict[str, Any]], *, backend: str, through_id: int | None = None,
+) -> dict[int, dict[str, Any]]:
+    requests = {fields["request_context"]["request_id"]: seq for seq, fields in inputs.items()
+                if isinstance(fields.get("request_context"), dict)
+                and isinstance(fields["request_context"].get("request_id"), str)}
+    if not requests:
+        return {}
+    originals = await tx.fetch_all(
+        "SELECT request_id,execution_owner,payload,native_inputs FROM client_submissions WHERE session_id=? "
+        "AND request_id IN (SELECT value FROM json_each(?)) AND execution_owner IS NOT NULL",
+        (session_id, json.dumps(list(requests))),
+    )
+    if not originals:
+        return {}
+    terminals = (runtime_fact_row(row) for row in await tx.fetch_all(
+        f"SELECT {FACT_COLUMNS} FROM messages m WHERE m.session_id=? AND m.terminal_request_id IN (SELECT value FROM json_each(?)) "
+        "AND (? IS NULL OR m.id<=?) "
+        "AND CASE WHEN json_valid(m.tool_input) THEN json_type(m.tool_input,'$.acp_input_group')='object' END",
+        (session_id, json.dumps(list({row[1] for row in originals})), through_id, through_id),
+    ))
+    groups = {terminal["terminal_request_id"]: (terminal, group) for terminal in terminals
+              if (group := read_acp_input_group(terminal, backend)) is not None and group.owner_session_id == session_id}
+    projected = {}
+    for input_id, owner, payload, native in originals:
+        if owner not in groups:
+            continue
+        terminal, group = groups[owner]
+        if (evidence := _original_group_history_input(input_id, owner, terminal, group, payload, native)) is not None:
+            item, installation = evidence
+            seq = requests[input_id]
+            observation = AcpHistoryObservation(
+                version=1, source_session_id=session_id, request_id=input_id, attempt_id=item.attempt_id,
+                state=installation.state if installation is not None else "unknown",
+            )
+            projected[seq] = inputs[seq] | {"acp_history_observation": observation.model_dump()}
+    return projected
+
+
 async def _assess_resume_snapshot(
     tx: Transaction, session_id: str, native_id: str, proof: ResumeInputProof, expired: Callable[[], int],
 ) -> ResumeAssessment:
-    try:
-        terminals = await _read_acp_resume_exits(tx, session_id, native_id, expired)
-    except AcpExitOpeningMissing:
-        return ResumeAssessment(native_id, "input_unconfirmed")
-    invalid_exits = any(exit is None for _, exit in terminals.values())
+    terminals = await _read_acp_resume_exits(tx, session_id, native_id, expired)
+    if isinstance(terminals, ResumeAssessment):
+        return terminals
+    invalid_exit = next((request for request, (_, exit, _) in terminals.items() if exit is None), None)
     entries = await tx.execute(*acp_resume_inputs_query(session_id, native_id, proof.transport, terminals))
     legacy_attempts: list[ResumeAuditScope] = []
     ordered_inputs: set[tuple[str, str, int]] = set()
@@ -483,22 +679,24 @@ async def _assess_resume_snapshot(
                 try:
                     input_fact = AcpNativeInputEvidence.model_validate_json(value)
                 except (ValueError, TypeError, RecursionError):
-                    return ResumeAssessment(native_id, "input_unconfirmed")
+                    return ResumeAssessment(native_id, "input_unconfirmed", terminal_owner or request,
+                                            missing_evidence=("input_delivery",))
                 slot = input_fact.ordered_slot
                 if slot is not None:
                     if slot in ordered_inputs:
-                        return ResumeAssessment(native_id, "input_unconfirmed")
+                        return ResumeAssessment(native_id, "input_unconfirmed", input_fact.owner_request_id or request,
+                                                input_fact.attempt_id, ("input_delivery",))
                     ordered_inputs.add(slot)
                 if terminal_owner is not None and terminal_owner not in terminals:
                     try:
                         terminal = runtime_fact_row(saved_terminal)
                     except (ValueError, TypeError, RecursionError):
                         terminal = None
-                    terminals[terminal_owner] = terminal, None
-                terminal, exit = terminals.get(terminal_owner, (None, None))
+                    terminals[terminal_owner] = terminal, None, None
+                terminal, exit, group = terminals.get(terminal_owner, (None, None, None))
                 candidate = proof.assess(native_id, SavedResumeInput(
                     request_id=request, operation=operation, delivery_state=delivery, installation_required=bool(installation),
-                    input=input_fact, terminal=terminal, resume_exit=exit,
+                    input=input_fact, terminal=terminal, resume_exit=exit, input_group=group,
                 ))
                 if isinstance(candidate, ResumeAuditScope):
                     legacy_attempts.append(candidate)
@@ -510,8 +708,8 @@ async def _assess_resume_snapshot(
         await entries.close()
     if expired():
         raise OptionalReadBudgetExceeded()
-    if invalid_exits:
-        return ResumeAssessment(native_id, "input_unconfirmed")
+    if invalid_exit is not None:
+        return ResumeAssessment(native_id, "input_unconfirmed", invalid_exit, missing_evidence=("input_delivery",))
     audits = await _read_resume_command_audits(tx, session_id, legacy_attempts, expired)
     if not legacy_attempts:
         return ResumeAssessment(native_id)
@@ -520,7 +718,7 @@ async def _assess_resume_snapshot(
     try:
         delegation_starts, unattributed = await read_delegation_admissions(tx, session_id, requests)
     except (ValueError, RecursionError):
-        return ResumeAssessment(native_id, "effects_unconfirmed")
+        return ResumeAssessment(native_id, "effects_unconfirmed", missing_evidence=("effect_settlement",))
     for scope, audit in zip(legacy_attempts, audits, strict=True):
         if expired():
             raise OptionalReadBudgetExceeded()
@@ -533,7 +731,17 @@ async def _assess_resume_snapshot(
         unattributed.difference_update(await _previous_delegation_receipts(tx, session_id, native_id, unattributed, expired))
     if expired():
         raise OptionalReadBudgetExceeded()
-    return ResumeAssessment(native_id, "effects_unconfirmed" if unattributed else None)
+    if unattributed:
+        return ResumeAssessment(native_id, "effects_unconfirmed", missing_evidence=("effect_settlement",))
+    return ResumeAssessment(native_id)
+
+
+async def _read_acp_group_evidence(
+    tx: Transaction, session_id: str, terminal_seq: int, through_id: int | None = None,
+) -> tuple[list[Any], list[Any]]:
+    messages = await tx.fetch_all(*acp_group_message_evidence_query(session_id, terminal_seq, through_id))
+    submissions = await tx.fetch_all(ACP_GROUP_SUBMISSIONS_SQL, (session_id,))
+    return messages, submissions
 
 
 async def _read_history_rows(
@@ -545,16 +753,20 @@ async def _read_history_rows(
 ) -> list[dict[str, Any]]:
     await require_message_relations(tx)
     try:
-        messages = [_decode_message(row) for row in rows]
+        messages = [_decode_message(row, retain_import_provenance=True) for row in rows]
     except (ValueError, TypeError, RecursionError):
         raise RuntimeRecordError() from None
     versioned = []
     response_terminals = []
+    history_observations = []
     for message in messages:
         if has_versioned_record(message["type"], message["content"], message["runtime_metadata"]):
             versioned.append(message)
         elif message["type"] == "result" and has_native_response_evidence(message["tool_input"]):
             response_terminals.append(message)
+        if (message["role"] == "user" and message["type"] == "text"
+                and isinstance(message["tool_input"], dict) and "acp_history_observation" in message["tool_input"]):
+            history_observations.append(message["tool_input"])
     invocation_cards: dict[tuple[str, str, str], list[int]] = {}
     if acp_invocations is not None:
         for message in messages:
@@ -564,14 +776,39 @@ async def _read_history_rows(
                 scope = unbound_invocation_scope(history_message(message))
                 if scope is not None:
                     invocation_cards.setdefault(scope, []).append(message["seq"])
-    if versioned or response_terminals or invocation_cards:
+    if versioned or response_terminals or invocation_cards or history_observations:
         binding = await tx.fetch_one("SELECT backend FROM sessions WHERE id=?", (session_id,))
         backend = binding[0] if binding is not None else ""
         for message in response_terminals:
             validate_native_response_terminal(message, backend)
+        for fields in history_observations:
+            validate_acp_history_observation(fields, backend)
     if versioned:
         history = RuntimeHistory()
-        page = [inspect_runtime_fact(message, backend) for message in versioned]
+        page: list[RuntimeFact] = []
+        group_terminals: list[VersionedTerminal] = []
+        for message in versioned:
+            if message["type"] != "result":
+                page.append(inspect_runtime_fact(message, backend))
+                continue
+            terminal = inspect_runtime_terminal(message, backend)
+            if terminal.invalid_reference:
+                raise RuntimeRecordError()
+            if terminal.acp_group_owner_session_id is not None:
+                group_terminals.append(terminal)
+            page.append(terminal.fact)
+        if group_terminals:
+            raw_evidence = await _read_acp_group_evidence(tx, session_id, max(t.fact.seq for t in group_terminals), through_id)
+            try:
+                evidence = AcpGroupEvidence(*raw_evidence)
+                for terminal in group_terminals:
+                    issue = acp_group_input_issue(terminal, session_id, evidence)
+                    if issue is not None:
+                        raise RuntimeRecordError("input_unconfirmed" if issue == "opening" else "answer_reference_invalid")
+            except RuntimeRecordError:
+                raise
+            except (ValueError, TypeError, KeyError, RecursionError):
+                raise RuntimeRecordError() from None
         for fact in page:
             history.add(fact)
         body_seqs = {seq for fact in page if fact.answer is not None
@@ -603,8 +840,9 @@ async def _read_history_rows(
     if acp_invocations is not None and invocation_cards and backend == BackendKind.antigravity_cli:
         evidence = await tx.fetch_all(*acp_invocation_tools_query(session_id, invocation_cards, through_id))
         acp_invocations.update(proved_acp_invocation_cards(evidence, invocation_cards))
-    if not include_terminal_identity:
-        for message in messages:
+    for message in messages:
+        message["tool_input"] = _public_message_input(message["type"], message["terminal_request_id"], message["tool_input"])
+        if not include_terminal_identity:
             message.pop("terminal_request_id")
     return messages
 
@@ -682,9 +920,28 @@ class ForkMessageSnapshot:
     def messages(self) -> list[dict[str, Any]]:
         return [_decode_message(row) for row in self.rows]
 
+    @property
+    def acp_history_unverified(self) -> list[str] | None:
+        observations = [observation for row in self.rows
+                        if row[1:3] == ("user", "text") and row[5] is not None
+                        and (observation := decode_acp_history_observation(row[5])) is not None]
+        return sorted({observation.request_id for observation in observations if observation.state == "unknown"}) if observations else None
+
     def validate(self, backend: str) -> None:
-        _validate_runtime_transcript((_decode_message(row) for row in self.rows
-                                      if is_versioned_runtime_fields(row[2], row[3], row[14])), backend)
+        def relevant_rows() -> Iterable[dict[str, Any]]:
+            for row in self.rows:
+                if is_versioned_runtime_fields(row[2], row[3], row[14], row[5], terminal_request_id=row[16]):
+                    yield _decode_message(row)
+                elif (row[2] == "result" and row[16] is not None
+                      and claims_acp_input_group(row[2], row[16], decode_terminal_input(row[5], terminal_request_id=row[16]))):
+                    yield _decode_message(row)
+                elif row[1:3] == ("user", "text") and row[5] is not None:
+                    # Only the user envelope can bear a steer link. The text
+                    # body and attachments stay in the original snapshot.
+                    yield {"seq": row[0], "role": row[1], "type": row[2],
+                           "tool_input": decode_acp_group_user_input(row[5]), "content": None}
+
+        _validate_runtime_transcript(relevant_rows(), backend)
 
 
 async def has_duplicate_message_sequences(tx: Transaction, session_id: str) -> bool:
@@ -721,7 +978,7 @@ async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int
         "m.created_at,CASE WHEN m.type='result' AND i.request_id IS NOT NULL "
         "THEN json_set(COALESCE(m.runtime_metadata,'{}'),'$.compact_copy_request_id',i.request_id) "
         "ELSE m.runtime_metadata END,m.git_ignored_baseline,m.terminal_request_id,"
-        "m.type='result' AND i.request_id IS NOT NULL FROM messages m "
+        "m.type='result' AND i.request_id IS NOT NULL,m.tool_input FROM messages m "
         "LEFT JOIN client_submissions i ON i.session_id=m.session_id AND i.request_id=CASE "
         "WHEN m.role='user' AND m.type='text' THEN json_extract(m.tool_input,'$.request_context.request_id') "
         "WHEN m.role='system' AND m.type='result' THEN m.terminal_request_id END "
@@ -742,7 +999,18 @@ async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int
     # changes tool_input, which only participates in native card relations.
     rewritten = {r[0]: (r[0], r[2], r[16], r[4], r[14], r[5], r[3]) for r in rows if r[17]}
     relations = await snapshot_fork_relations(tx, parent_id, after_seq, rewritten)
-    return ForkMessageSnapshot(parent_id, after_seq, tuple(tuple(row[:-1]) for row in rows), relations)
+    binding = await tx.fetch_one("SELECT backend FROM sessions WHERE id=?", (parent_id,))
+    backend = binding[0] if binding is not None else ""
+    for row in rows:
+        if row[1:3] == ("user", "text") and row[18] is not None:
+            decode_acp_history_observation(row[18], backend)
+    projection = (await _project_acp_history(tx, parent_id, {
+        row[0]: fields
+        for row in rows if row[1:3] == ("user", "text") and row[5] is not None
+        and isinstance(fields := decode_acp_group_user_input(row[5]), dict)
+    }, backend=backend) if supports_acp_history(backend) else {})
+    frozen = tuple((*row[:5], json.dumps(projection[row[0]]) if row[0] in projection else row[5], *row[6:17]) for row in rows)
+    return ForkMessageSnapshot(parent_id, after_seq, frozen, relations)
 
 # A persisted round is usable only through its actual surviving relationship.
 # IS also matches the pre-account installation's NULL owner exactly.
@@ -765,6 +1033,14 @@ class SessionRelation:
 
 class DelegationWorkPending(Exception):
     """A newly admitted input prevents the candidate from sealing its work."""
+
+
+@dataclass(frozen=True)
+class _SavedResultHead:
+    backend: str
+    request_id: str
+    row: Any
+    delivery_unknown: bool
 
 
 async def delegation_consumption(
@@ -801,7 +1077,7 @@ async def insert_session(tx: Transaction, record: dict[str, Any]) -> None:
     await require_agent_not_deleting(tx, record.get("agent_id"))
     columns = ("id", "name", "working_dir", "created_at", "claude_session_id", "credential_id",
                "agent_id", "origin", "backend", "parent_session_id", "delegation_request", "app_id", "user_id",
-               "defaults_source", "model", "reasoning_effort", "service_tier")
+               "defaults_source", "model", "reasoning_effort", "service_tier", "fork_metadata")
     await tx.execute(
         f"INSERT INTO sessions ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
         tuple(record.get(column, "agent") if column == "defaults_source" else record.get(column) for column in columns),
@@ -832,6 +1108,7 @@ class SessionsMixin(DatabaseBase):
 
     async def read_message_detail(
         self, session_id: str, user_id: str | None, seq: int, *, tool_context: SavedToolContext | None = None,
+        include_terminal_identity: bool = False,
     ) -> MessageContent:
         """Authorize and resolve the original sequence within one read snapshot."""
         async with self.transaction(write=False) as tx:
@@ -845,7 +1122,8 @@ class SessionsMixin(DatabaseBase):
                 raise MessageExportError("not_found")
             if len(rows) != 1:
                 raise MessageExportError("duplicate_message_sequences")
-            return history_message((await _read_history_rows(tx, session_id, list(rows), tool_context=tool_context))[0])
+            return history_message((await _read_history_rows(tx, session_id, list(rows), tool_context=tool_context,
+                                                            include_terminal_identity=include_terminal_identity))[0])
 
     async def get_request_missing_decisions(self, session_id: str, request_id: str) -> list[str]:
         """Original question resolutions, without inventing a new request outcome."""
@@ -883,9 +1161,8 @@ class SessionsMixin(DatabaseBase):
         self, user_id: str | None = None, *, session_id: str | None = None,
     ) -> set[str]:
         """Read admission and message presence together for a list or one conversation."""
-        clauses = ["(EXISTS(SELECT 1 FROM messages WHERE session_id=s.id) "
-                   "OR EXISTS(SELECT 1 FROM client_submissions WHERE session_id=s.id))"]
-        params = []
+        clauses = [f"(EXISTS(SELECT 1 FROM messages WHERE session_id=s.id) OR {_HAS_ADMITTED_INPUT})"]
+        params = [HANDOFF_ADMISSION_CLOSED]
         if session_id is not None:
             clauses.append("s.id = ?")
             params.append(session_id)
@@ -934,7 +1211,7 @@ class SessionsMixin(DatabaseBase):
                 async with tx.optional_read(0.75) as expired:
                     return await _assess_resume_snapshot(tx, session_id, native_id, proof, expired)
             except OptionalReadBudgetExceeded:
-                return ResumeAssessment(native_id, "effects_unconfirmed")
+                return ResumeAssessment(native_id, read_budget_exceeded=True, missing_evidence=("completed_audit",))
 
     async def get_session_binding(self, session_id: str) -> dict[str, Any] | None:
         """Relationship lookup for installed sessions; compare the exact owner."""
@@ -1080,8 +1357,14 @@ class SessionsMixin(DatabaseBase):
         reasoning_effort: str | None = None,
         service_tier: str | None = None,
         verify_configuration: Callable[[], None] | None = None,
+        fork_metadata: str | None = None,
+        handoff_source: ConversationHandoffSource | None = None,
     ) -> None:
         async with self.transaction(write=True, before_commit=verify_configuration) as tx:
+            if handoff_source is not None:
+                from ..conversation_handoff import require_handoff_source
+
+                await require_handoff_source(tx, handoff_source, user_id, working_dir)
             if app_id is not None:
                 app = await tx.fetch_one("SELECT deletion FROM applications WHERE id=? AND user_id IS ?", (app_id, user_id))
                 if app is not None and app[0] is not None:
@@ -1092,7 +1375,7 @@ class SessionsMixin(DatabaseBase):
                 origin=origin, backend=backend, parent_session_id=parent_session_id,
                 delegation_request=delegation_request, app_id=app_id, user_id=user_id,
                 defaults_source=defaults_source, model=model,
-                reasoning_effort=reasoning_effort, service_tier=service_tier,
+                reasoning_effort=reasoning_effort, service_tier=service_tier, fork_metadata=fork_metadata,
             ))
 
     async def install_session_history(
@@ -1146,14 +1429,43 @@ class SessionsMixin(DatabaseBase):
             await asyncio.to_thread(snapshot.validate, binding[0])
         return snapshot
 
-    async def session_input_history(self, session_id: str, request_id: str) -> tuple[str | None, bool, str | None]:
+    async def read_acp_history_members(
+        self, session_id: str, root: str, after_seq: int | None,
+    ) -> dict[str, AcpHistoryMember] | None:
+        """Read the original group and the member ledger under the same snapshot."""
+        try:
+            async with self.transaction(write=False) as tx, tx.optional_read(0.2) as expired:
+                return await _read_acp_history_members(tx, session_id, root, after_seq, expired)
+        except OptionalReadBudgetExceeded:
+            return None
+
+    async def retained_acp_history_roots(self, session_id: str, through_seq: int) -> list[str]:
+        """Find carrier roots for actual original user messages retained at the cut."""
+        try:
+            async with self.transaction(write=False) as tx, tx.optional_read(0.2):
+                rows = await tx.fetch_all(
+                    "SELECT json_extract(t.tool_input,'$.acp_input_group.root_session_id') AS root "
+                    "FROM messages u JOIN client_submissions i ON i.session_id=u.session_id AND i.request_id="
+                    "CASE WHEN json_valid(u.tool_input) THEN json_extract(u.tool_input,'$.request_context.request_id') END "
+                    "JOIN messages t ON t.session_id=i.session_id AND t.terminal_request_id=i.execution_owner "
+                    "WHERE u.session_id=? AND u.role='user' AND u.type='text' AND u.seq<=? AND "
+                    "CASE WHEN json_valid(t.tool_input) THEN "
+                    "json_type(t.tool_input,'$.acp_input_group.root_session_id')='text' END "
+                    "GROUP BY root ORDER BY max(u.seq) DESC", (session_id, through_seq),
+                )
+                return [row[0] for row in rows]
+        except OptionalReadBudgetExceeded:
+            return []
+
+    async def session_input_history(self, session_id: str, request_id: str, *,
+                                    check_replay: bool = True) -> tuple[str | None, bool, str | None]:
         """Read continuation and replay together before constructing another input."""
         async with self.transaction(write=False) as tx:
             row = await tx.fetch_one("SELECT claude_session_id,fork_needs_replay,fork_metadata FROM sessions WHERE id=?",
                                      (session_id,))
             if row is None:
                 raise ValueError("The input session no longer exists")
-            if row[1]:
+            if check_replay and row[1]:
                 uncertain = await tx.fetch_one(
                     "SELECT request_id FROM client_submissions WHERE session_id=? AND request_id<>? AND ("
                     "delivery_state<>'none' OR EXISTS(SELECT 1 FROM json_each(native_inputs) "
@@ -1311,10 +1623,9 @@ class SessionsMixin(DatabaseBase):
         async with self.transaction(write=False) as tx:
             rows = await tx.fetch_all(
                 f"SELECT {_SESSION_PROJECTION}, COUNT(m.id), COALESCE(MAX(m.seq) + 1, 0), "
-                "COUNT(m.id) - COUNT(DISTINCT m.seq), "
-                "EXISTS(SELECT 1 FROM client_submissions WHERE session_id=s.id) FROM sessions s "
+                f"COUNT(m.id) - COUNT(DISTINCT m.seq), {_HAS_ADMITTED_INPUT} FROM sessions s "
                 "LEFT JOIN messages m ON m.session_id = s.id WHERE " + " AND ".join(clauses) +
-                " GROUP BY s.rowid ORDER BY s.rowid", params,
+                " GROUP BY s.rowid ORDER BY s.rowid", [HANDOFF_ADMISSION_CLOSED, *params],
             )
         return [{**_decode_session(row[:-4]), "message_count": row[-4],
                  "next_message_seq": row[-3], "duplicate_seqs": row[-2], "has_inputs": bool(row[-1])} for row in rows]
@@ -1602,6 +1913,9 @@ class SessionsMixin(DatabaseBase):
 
     async def record_terminal(self, *, request_id: str, restore_unsent_handoff: bool = False,
                               schedule_stop_reason: str | None = None,
+                              conversation_opening: bool = False,
+                              conversation_opening_withdrawal: str | None = None,
+                              conversation_opening_unsent: bool = False,
                               attempt_id: str | None = None, execution_generation: str | None = None,
                               answer_promotions: dict[int, dict[str, Any]] | None = None,
                               **message: Any) -> TerminalCommit:
@@ -1691,20 +2005,34 @@ class SessionsMixin(DatabaseBase):
                             raise ValueError("terminal record conflict")
             # This request's ordinary input and terminal are one committed
             # fact. Notification and resource retirement cannot split them.
+            if conversation_opening_unsent:
+                # The local writer refused before its first frame, after the
+                # send intent committed. Settle that intent with its outcome.
+                await tx.execute(
+                    "UPDATE client_submissions SET delivery_state='none' WHERE session_id=? AND request_id=? "
+                    "AND execution_generation=? AND execution_owner=request_id AND execution_state='running' "
+                    "AND delivery_state='unknown' AND reason_code='input_history_unconfirmed' "
+                    "AND json_type(payload,'$.handoff_source')='object' "
+                    "AND json_array_length(native_inputs)=0",
+                    (session_id, request_id, execution_generation),
+                )
             schedule_unsent = ("delivery_state='none' AND json_array_length(native_inputs)>0 "
                                "AND json_extract(payload,'$.source')='schedule'")
             settled_input = await tx.fetch_one(
                 "UPDATE client_submissions SET execution_state=CASE WHEN delivery_state='unknown' THEN 'unknown' "
-                "WHEN delivery_state='none' AND json_array_length(native_inputs)>0 THEN 'withdrawn' ELSE 'done' END,execution_owner=?,"
+                "WHEN delivery_state='none' AND (json_array_length(native_inputs)>0 OR ? IS NOT NULL) "
+                "THEN 'withdrawn' ELSE 'done' END,execution_owner=?,"
                 f"withdrawn_at=CASE WHEN {schedule_unsent} THEN ? ELSE withdrawn_at END,"
                 "reason_code=CASE WHEN delivery_state='unknown' THEN reason_code "
-                f"WHEN {schedule_unsent} THEN ? ELSE NULL END,"
+                f"WHEN {schedule_unsent} THEN ? ELSE ? END,"
                 "state_version=state_version+1,updated_at=? "
                 "WHERE session_id=? AND request_id=? AND execution_state IN ('pending','running') "
                 "AND (execution_owner IS NULL OR execution_owner=?) "
                 "RETURNING execution_state='withdrawn' AND withdrawn_at IS NOT NULL",
-                (request_id, message["created_at"], schedule_stop_reason, message["created_at"], session_id, request_id, request_id),
+                (conversation_opening_withdrawal, request_id, message["created_at"], schedule_stop_reason,
+                 conversation_opening_withdrawal, message["created_at"], session_id, request_id, request_id),
             )
+            opening_confirmed = conversation_opening and await consume_confirmed_conversation_openings(tx, session_id, request_id)
             await tx.execute(
                 f"UPDATE client_submissions AS i SET execution_state={ACP_INLINE_TERMINAL_STATE},"
                 "reason_code=CASE WHEN delivery_state='unknown' THEN reason_code ELSE NULL END,"
@@ -1714,7 +2042,8 @@ class SessionsMixin(DatabaseBase):
                 (message["created_at"], session_id, request_id),
             )
             return TerminalCommit(restored_history, content, instruction.batch_id if instruction is not None else None,
-                                  promoted_seqs, schedule_withdrawn=bool(settled_input and settled_input[0]))
+                                  promoted_seqs, schedule_withdrawn=bool(settled_input and settled_input[0]),
+                                  conversation_opening_confirmed=opening_confirmed)
 
     async def get_session_owner(self, session_id: str) -> str | None:
         """Resolve an event's owner even after its session leaves the live map."""
@@ -1770,67 +2099,100 @@ class SessionsMixin(DatabaseBase):
     @staticmethod
     async def _saved_result_head(
         tx: Transaction, session_id: str, input_request_id: str,
-    ) -> SessionResult | tuple[str, str, Any]:
+    ) -> SessionResult | _SavedResultHead:
         binding = await tx.fetch_one("SELECT backend FROM sessions WHERE id=?", (session_id,))
         if binding is None:
             return SessionResult(input_request_id, input_request_id, missing="session_missing")
+        acp = binding[0] == BackendKind.antigravity_cli
         original = await tx.fetch_one(
-            "SELECT execution_owner,delivery_state FROM client_submissions WHERE session_id=? AND request_id=?",
-            (session_id, input_request_id),
+            "SELECT execution_owner,delivery_state,"
+            "CASE WHEN ? AND delivery_state='confirmed' AND execution_owner<>request_id "
+            "THEN native_inputs END FROM client_submissions WHERE session_id=? AND request_id=?",
+            (acp, session_id, input_request_id),
         )
         if original is None:
             copied = await tx.fetch_one(
                 "SELECT json_extract(tool_input,'$.copied_input') FROM messages "
                 "WHERE session_id=? AND role='user' AND type='text' "
-                "AND json_extract(tool_input,'$.request_context.request_id')=?",
-                (session_id, input_request_id),
+                "AND CASE WHEN json_valid(tool_input) THEN json_extract(tool_input,'$.request_context.request_id')=? END "
+                "ORDER BY CASE WHEN ? AND json_extract(tool_input,'$.copied_input.request_id')=? "
+                "THEN 0 ELSE 1 END LIMIT 1",
+                (session_id, input_request_id, acp, input_request_id),
             )
             if copied and copied[0] is not None:
-                evidence = json.loads(copied[0])
-                if (not isinstance(evidence, dict) or evidence.get("request_id") != input_request_id
-                        or evidence.get("delivery_state") not in {"none", "confirmed", "unknown"}):
+                evidence = decode_copied_result_input(copied[0], input_request_id)
+                if evidence is None:
                     return SessionResult(input_request_id, input_request_id, missing="input_unconfirmed")
-                original = (evidence.get("execution_owner"), evidence["delivery_state"])
+                owner, delivery = evidence.get("execution_owner"), evidence["delivery_state"]
+                native_inputs = (json.dumps(evidence.get("native_inputs"))
+                                 if acp and owner not in (None, input_request_id)
+                                 and delivery == "confirmed" else None)
+                original = (owner, delivery, native_inputs)
         request_id = input_request_id
+        delivery_unknown = False
         if original is not None:
-            if original[1] == "unknown" or original[0] not in (None, input_request_id) and original[1] != "confirmed":
-                return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
-            request_id = original[0] or input_request_id
+            owner, delivery, native_inputs = original
+            if owner not in (None, input_request_id):
+                if delivery != "confirmed":
+                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
+                if native_inputs is not None and blocks_acp_steer_result(native_inputs, input_request_id, owner):
+                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
+                if acp and await tx.fetch_one("""
+                    SELECT 1 FROM messages WHERE session_id=? AND role='user' AND type='text'
+                    AND CASE WHEN json_valid(tool_input) THEN
+                        json_extract(tool_input,'$.request_context.request_id')=?
+                        AND (json_type(tool_input,'$.native_steer_group')='object'
+                             OR json_type(tool_input,'$.native_steer')='true') END
+                    LIMIT 1
+                """, (session_id, input_request_id)) is not None:
+                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
+            delivery_unknown = delivery == "unknown"
+            request_id = owner or input_request_id
         raw = await tx.fetch_one(
             f"SELECT {FACT_COLUMNS},m.cost FROM messages m "
             "WHERE m.session_id=? AND m.terminal_request_id=? AND m.type='result'",
             (session_id, request_id),
         )
         if raw is None:
-            return SessionResult(input_request_id, request_id, missing="terminal_missing")
-        return binding[0], request_id, raw
+            return SessionResult(input_request_id, request_id,
+                                 missing="input_unconfirmed" if delivery_unknown else "terminal_missing")
+        return _SavedResultHead(binding[0], request_id, raw, delivery_unknown)
 
     @staticmethod
     def _decode_result_head(
-        input_request_id: str, backend: str, request_id: str, raw: Any,
+        input_request_id: str, head: _SavedResultHead,
     ) -> SessionResult | VersionedTerminal:
+        request_id = head.request_id
         try:
-            terminal = read_saved_terminal(raw, backend)
+            terminal = read_saved_terminal(head.row, head.backend)
             if isinstance(terminal, VersionedTerminal):
-                return terminal
-            return legacy_terminal_result(input_request_id, request_id, terminal)
+                if acp_group_source(terminal.fact.record.source) and input_request_id != request_id:
+                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
+                if not head.delivery_unknown or terminal.acp_answer_group is not None or acp_group_failure(terminal):
+                    return terminal
+            elif not head.delivery_unknown:
+                return legacy_terminal_result(input_request_id, request_id, terminal)
+            return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
         except (ValueError, TypeError, RecursionError):
             return SessionResult(input_request_id, request_id, missing="answer_reference_invalid")
 
     async def read_session_result(self, session_id: str, input_request_id: str) -> SessionResult:
-        """Decode outside SQLite, then prove the same terminal in the body snapshot."""
+        """Decode outside SQLite, then prove the same terminal in the evidence snapshot."""
         async with self.transaction(write=False) as tx:
             head = await self._saved_result_head(tx, session_id, input_request_id)
         if isinstance(head, SessionResult):
             return head
-        _, request_id, raw = head
-        terminal = await asyncio.to_thread(self._decode_result_head, input_request_id, *head)
+        request_id, raw = head.request_id, head.row
+        terminal = await asyncio.to_thread(self._decode_result_head, input_request_id, head)
+        scoped_group = isinstance(terminal, VersionedTerminal) and (
+            terminal.acp_answer_group is not None or acp_group_failure(terminal)
+        )
         seqs: list[int] | None
         if isinstance(terminal, VersionedTerminal):
             answer = terminal.fact.answer
-            if answer is None or not answer.message_seqs:
+            seqs = answer.message_seqs if answer is not None else []
+            if not seqs and not scoped_group:
                 return committed_versioned_result(input_request_id, terminal, raw[7], ())
-            seqs = answer.message_seqs
         else:
             if terminal.outcome is None or terminal.missing:
                 return terminal
@@ -1847,7 +2209,19 @@ class SessionsMixin(DatabaseBase):
                 return SessionResult(input_request_id, request_id, missing="terminal_changed")
             rows = (await tx.fetch_all(*query) if query is not None
                     else await self._request_message_rows(tx, session_id, request_id, include_terminal=False))
+            group_evidence = (await _read_acp_group_evidence(tx, session_id, terminal.fact.seq)
+                              if isinstance(terminal, VersionedTerminal) and scoped_group else None)
         if isinstance(terminal, VersionedTerminal):
+            if group_evidence is not None:
+                try:
+                    evidence = await asyncio.to_thread(AcpGroupEvidence, *group_evidence)
+                    issue = await asyncio.to_thread(acp_group_input_issue, terminal, session_id, evidence)
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    issue = "opening"
+                if issue == "opening":
+                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
+                if issue is not None:
+                    terminal = replace(terminal, invalid_reference=True)
             return await asyncio.to_thread(committed_versioned_result, input_request_id, terminal, raw[7], rows)
         return await asyncio.to_thread(self._project_saved_legacy, terminal, raw[0], rows, query is not None)
 
@@ -1940,8 +2314,17 @@ class SessionsMixin(DatabaseBase):
                 query += " AND seq>?"
                 parameters.append(after_seq)
             rows = await tx.fetch_all(query + " ORDER BY seq, id LIMIT ?", (*parameters, limit + 1))
-            messages = [history_message(row) for row in await _read_history_rows(
-                tx, session_id, list(rows[:limit]), through_id=snapshot.through_id, include_terminal_identity=True)]
+            facts = await _read_history_rows(
+                tx, session_id, list(rows[:limit]), through_id=snapshot.through_id, include_terminal_identity=True)
+            if supports_acp_history(snapshot.backend):
+                projected = await _project_acp_history(tx, session_id, {
+                    row["seq"]: row["tool_input"] for row in facts
+                    if row["role"] == "user" and row["type"] == "text" and isinstance(row["tool_input"], dict)
+                }, backend=snapshot.backend, through_id=snapshot.through_id)
+                for row in facts:
+                    if row["seq"] in projected:
+                        row["tool_input"] = projected[row["seq"]]
+            messages = [history_message(row) for row in facts]
             more = len(rows) > limit
             return MessageExportPage(
                 snapshot=snapshot, messages=messages, has_more=more,

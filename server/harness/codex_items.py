@@ -12,6 +12,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from ..runtime_output_capture import capture_bounded_text
 from .codex import _mcp_result_text
 from .events import HarnessEvent
 from .profile import ParseOutput
@@ -21,42 +22,6 @@ from .profile import ParseOutput
 IMAGE_BYTES = 32 * 1024 * 1024
 NATIVE_LINE_BYTES: int = ((IMAGE_BYTES + 2) // 3) * 4 + 4 * 1024 * 1024
 TEXT_FRAME_BYTES = 4 * 1024 * 1024
-COMMAND_OUTPUT_BYTES = 8192
-COMMAND_OUTPUT_NOTICE = "[输出已缩短：仅保存收到输出的头尾，中间未归档；以下不是完整日志。]\n"
-COMMAND_OUTPUT_SEPARATOR = "\n[... 中段已省略 ...]\n"
-
-
-def _output_edge(text: str, budget: int, *, tail: bool = False) -> str:
-    """Longest character-boundary edge within an ASCII JSON payload budget."""
-    low, high = 0, min(len(text), budget)
-    while low < high:
-        count = (low + high + 1) // 2
-        part = text[-count:] if tail else text[:count]
-        if len(json.dumps(part, ensure_ascii=True)) - 2 <= budget:
-            low = count
-        else:
-            high = count - 1
-    return (text[-low:] if tail else text[:low]) if low else ""
-
-
-def _command_output(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    if "aggregatedOutput" not in item:
-        return "", {"state": "absent"}
-    text = item["aggregatedOutput"]
-    if text is None:
-        return "", {"state": "null"}
-    # A character costs at least one byte. Never serialize a huge input just
-    # to discover it cannot fit; all subsequent searches stay budget-bounded.
-    if len(text) <= COMMAND_OUTPUT_BYTES - 2 and len(json.dumps(text, ensure_ascii=True)) <= COMMAND_OUTPUT_BYTES:
-        return text, {"state": "inline", "received_chars": len(text), "omitted_chars": 0}
-    payload = COMMAND_OUTPUT_BYTES - len(json.dumps(COMMAND_OUTPUT_NOTICE + COMMAND_OUTPUT_SEPARATOR, ensure_ascii=True))
-    head = _output_edge(text, payload // 2)
-    tail = _output_edge(text, payload - payload // 2, tail=True)
-    content = COMMAND_OUTPUT_NOTICE + head + COMMAND_OUTPUT_SEPARATOR + tail
-    omitted = len(text) - len(head) - len(tail)
-    if len(json.dumps(content, ensure_ascii=True)) > COMMAND_OUTPUT_BYTES or omitted <= 0:
-        raise ValueError("Invalid bounded native command output")
-    return content, {"state": "head_tail", "received_chars": len(text), "omitted_chars": omitted}
 
 
 def completion_required(item: dict[str, Any]) -> bool:
@@ -79,6 +44,7 @@ class ItemObservation:
     kind: str
     start: tuple[bool, str | None, str | None] | None = None
     complete: str | None = None
+    spawn_call_id: str | None = None
 
     @property
     def required(self) -> bool:
@@ -316,7 +282,7 @@ def item_events(method: str, params: dict[str, Any]) -> ParseOutput:
         tool_input = {"command": item.get("command"), "native_item": native_item}
         content = ""
         if not started:
-            content, capture = _command_output(item)
+            content, capture = capture_bounded_text(item, "aggregatedOutput")
             tool_input = {"native_item": native_item, "output_capture": capture}
         failed |= item.get("exitCode") not in (0, None)
     elif kind == "mcpToolCall":

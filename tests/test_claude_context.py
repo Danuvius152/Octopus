@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,7 +13,11 @@ from server.applications import ApplicationManager
 from server.config import settings
 from server.harness.run import HarnessRun
 from server.mcp_identity import McpScope, scope_is_live
-from server.routers.sessions import get_session, get_submission_status
+from server.routers.sessions import (
+    get_handoff_draft,
+    get_session,
+    get_submission_status,
+)
 from server.session_results import LiveReply
 from server.sessions import SessionManager, owner_runtime
 from server.sessions.client_submissions import submit_client_message
@@ -36,6 +41,188 @@ def terminal(input_id, models=None, *, reply=None):
         **({"result": reply} if reply is not None else {}),
         "user_message_uuid": input_id, "modelUsage": models if models is not None else {
             "wrong-first": {"contextWindow": 1000000}, MODEL: {"contextWindow": 200000}}}
+
+
+async def test_claude_opening_uses_the_original_installed_user_record(claude_runtime, tmp_path):
+    manager, _, original, _, _ = claude_runtime
+    (tmp_path / "claude-fresh-ids.json").write_text(json.dumps(["source-claude", "handoff-claude"]))
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"save_input_history": True}))
+    await (await manager.start_message(original.id, "Original goal")).wait()
+    await wait_dispatch_idle(manager, original.id)
+    await manager.stop_all_held_processes()
+    draft = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+    target = await manager.create_session(original.agent_id, "Reviewed handoff", str(tmp_path), backend="claude-code",
+                                          handoff_source=draft.source)
+    opening = await submit_client_message(manager, target.id, "Edited opening", [], "opening", wiki_mode=None,
+                                          handoff_source=draft.source)
+    assert opening["accepted"], opening
+    assert (await inputs(tmp_path, 2))[-1]["input"]["message"]["content"] == "Edited opening"
+    await wait_dispatch_idle(manager, target.id)
+    receipt = await get_submission_status(manager, target.id, "opening", user_id=target.user_id)
+    assert receipt["execution"]["delivery_state"] == "confirmed"
+    assert receipt["outcome"]["status"] == "success"
+    assert (await get_session(manager, target.id, user_id=target.user_id)).handoff_source is None
+
+
+@pytest.mark.parametrize("action", ["revoke", "stop"])
+async def test_claude_handoff_rejected_before_write_can_recover_the_original_id(claude_runtime, tmp_path, monkeypatch, action):
+    manager, database, original, _, _ = claude_runtime
+    (tmp_path / "claude-fresh-ids.json").write_text(json.dumps(["source", "refused", "recovered"]))
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"save_input_history": True}))
+    await (await manager.start_message(original.id, "Original goal")).wait()
+    await wait_dispatch_idle(manager, original.id)
+    await manager.stop_all_held_processes()
+    draft = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+    target = await manager.create_session(original.agent_id, "Reviewed handoff", str(tmp_path), backend="claude-code",
+                                          handoff_source=draft.source)
+    reached_guard, release_guard = asyncio.Event(), asyncio.Event()
+    bind = HarnessRun.bind_business_write
+
+    def pause_first_guard(run, guard):
+        async def hold_before_first_frame(write):
+            reached_guard.set()
+            await release_guard.wait()
+            await guard(write)
+
+        bind(run, hold_before_first_frame if guard is not None else None)
+
+    monkeypatch.setattr(HarnessRun, "bind_business_write", pause_first_guard)
+    edited = "Keep my reviewed opening"
+    opening = await submit_client_message(manager, target.id, edited, [], "first-opening", wiki_mode=None,
+                                          handoff_source=draft.source)
+    assert opening["accepted"], opening
+    try:
+        await asyncio.wait_for(reached_guard.wait(), 5)
+        run = target._run.backend
+        assert run is not None and run.process_group_id is not None
+        sent_intent = await get_submission_status(manager, target.id, "first-opening", user_id=target.user_id)
+        assert sent_intent["execution"]["delivery_state"] == "unknown"
+        if action == "stop":
+            assert await manager.interrupt(target.id)
+        else:
+            async with database.transaction(write=True) as tx:
+                await tx.execute("UPDATE users SET extra_roots='[]' WHERE id=?", (target.user_id,))
+    finally:
+        release_guard.set()
+    await wait_dispatch_idle(manager, target.id)
+    await asyncio.wait_for(run.wait_retirement(), 5)
+    receipt = await get_submission_status(manager, target.id, "first-opening", user_id=target.user_id)
+    assert receipt["execution"]["delivery_state"] == "none"
+    assert receipt["execution"]["state"] == "withdrawn"
+    assert receipt["execution"]["reason_code"] == ("handoff_opening_unsent" if action == "stop" else "handoff_authority_changed")
+    assert receipt["outcome"]["status"] == ("interrupted" if action == "stop" else "failed")
+    assert receipt["execution"]["recoverable_input"] is True and receipt["input"]["content"] == edited
+    assert len(await inputs(tmp_path, 1)) == 1
+
+    if action == "revoke":
+        async with database.transaction(write=True) as tx:
+            await tx.execute("UPDATE users SET extra_roots=? WHERE id=?", (json.dumps([str(tmp_path)]), target.user_id))
+    reviewed = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+    retry = await submit_client_message(manager, target.id, edited, [], "recovered-opening", wiki_mode=None,
+                                        recovery_of_client_id="first-opening", handoff_source=reviewed.source)
+    assert retry["accepted"] and retry["request_id"] != opening["request_id"], retry
+    await wait_dispatch_idle(manager, target.id)
+    records = await inputs(tmp_path, 2)
+    assert [record["input"]["message"]["content"] for record in records] == ["Original goal", edited]
+    saved = await get_submission_status(manager, target.id, "recovered-opening", user_id=target.user_id)
+    assert saved["execution"]["delivery_state"] == "confirmed"
+
+
+@pytest.mark.parametrize("installed", [False, True])
+async def test_claude_handoff_stopped_after_write_requires_original_delivery_proof(claude_runtime, tmp_path, installed):
+    manager, database, original, _, _ = claude_runtime
+    (tmp_path / "claude-fresh-ids.json").write_text(json.dumps(["source", "opening"]))
+    plan = tmp_path / "claude-plan.json"
+    await (await manager.start_message(original.id, "Original goal")).wait()
+    await wait_dispatch_idle(manager, original.id)
+    await manager.stop_all_held_processes()
+    draft = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+    target = await manager.create_session(original.agent_id, "Reviewed handoff", str(tmp_path), backend="claude-code",
+                                          handoff_source=draft.source)
+    plan.write_text(json.dumps({"save_input_history": True, "hold_after_history": True} if installed else {"hold": True}))
+    opening = await submit_client_message(manager, target.id, "First opening", [], "opening", wiki_mode=None,
+                                          handoff_source=draft.source)
+    assert opening["accepted"], opening
+    assert (await inputs(tmp_path, 2))[-1]["input"]["message"]["content"] == "First opening"
+    run = target._run.backend
+    assert run is not None
+    if installed:
+        async with asyncio.timeout(3):
+            while await run._scan_installed_history(None) != "opening":
+                await asyncio.sleep(.01)
+    assert await manager.interrupt(target.id)
+    await wait_dispatch_idle(manager, target.id)
+    await asyncio.wait_for(run.wait_retirement(), 5)
+    saved = await get_submission_status(manager, target.id, "opening", user_id=target.user_id)
+    assert saved["outcome"]["status"] == "interrupted"
+    assert saved["execution"]["delivery_state"] == ("confirmed" if installed else "unknown")
+    assert not saved["execution"]["recoverable_input"]
+    row = await database.get_client_submission(target.id, "opening")
+    assert row["execution_state"] == ("done" if installed else "unknown")
+    detail = await get_session(manager, target.id, user_id=target.user_id)
+    assert detail.handoff_source == (None if installed else draft.source)
+
+
+async def test_cold_handoff_requires_retirement_for_a_claude_writer_stopped_before_input(claude_runtime, tmp_path, monkeypatch):
+    manager, database, original, _, _ = claude_runtime
+    before_write, stop_waiting, release_stop = (asyncio.Event() for _ in range(3))
+    write, stop = HarnessRun._write_business_input, HarnessRun.stop
+    source_run = None
+
+    async def pause_before_first_input(run, *args, **kwargs):
+        nonlocal source_run
+        if run is original._run.backend:
+            source_run = run
+            before_write.set()
+            await asyncio.Future()
+        await write(run, *args, **kwargs)
+
+    async def pause_source_retirement(run):
+        if run is source_run:
+            stop_waiting.set()
+            await release_stop.wait()
+        await stop(run)
+
+    monkeypatch.setattr(HarnessRun, "_write_business_input", pause_before_first_input)
+    monkeypatch.setattr(HarnessRun, "stop", pause_source_retirement)
+    accepted = await submit_client_message(manager, original.id, "Stop before writing", [], "before-write", wiki_mode=None)
+    assert accepted["accepted"]
+    await asyncio.wait_for(before_write.wait(), 5)
+    group = source_run.process_group_id
+    assert group is not None
+    stopped = asyncio.create_task(manager.interrupt(original.id))
+    standalone = SessionManager()
+    try:
+        await asyncio.wait_for(stop_waiting.wait(), 5)
+        os.killpg(group, 0)
+        row = await database.get_client_submission(original.id, "before-write")
+        assert (row["execution_state"], row["delivery_state"], row["process_group"]) == ("done", "none", None)
+        assert row["terminal"]["status"] == "interrupted"
+        await standalone.initialize(database)
+        draft = await get_handoff_draft(standalone, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+        target = await standalone.create_session(original.agent_id, "Reviewed handoff", str(tmp_path), backend="claude-code",
+                                                 handoff_source=draft.source)
+        refused = await submit_client_message(standalone, target.id, "Never written", [], "refused", wiki_mode=None,
+                                              handoff_source=draft.source)
+        assert not refused["accepted"] and refused["code"] == "handoff_writer_unconfirmed"
+        assert not (tmp_path / "claude-inputs.jsonl").exists()
+    finally:
+        release_stop.set()
+        assert await asyncio.wait_for(stopped, 5)
+        await manager.stop_all_held_processes()
+        await standalone.close_session_owners()
+
+    managed = SessionManager()
+    try:
+        await managed.initialize(database, previous_writers_retired=True)
+        opening = await submit_client_message(managed, target.id, "Now safe to write", [], "allowed", wiki_mode=None,
+                                              handoff_source=draft.source)
+        assert opening["accepted"], opening
+        assert (await inputs(tmp_path, 1))[0]["input"]["message"]["content"] == "Now safe to write"
+        await wait_dispatch_idle(managed, target.id)
+    finally:
+        await managed.stop_all_held_processes()
+        await managed.close_session_owners()
 
 
 async def context_when(manager, session, predicate):
@@ -192,6 +379,46 @@ async def test_late_claude_terminal_retires_the_process_before_another_input(
         assert (await asyncio.wait_for(next_receipt.wait(), 3)).outcome.status == "success"
     finally:
         release.set()
+
+
+async def test_claude_diagnostic_time_cannot_turn_accepted_failure_into_idle_retry(
+    claude_runtime, tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from server.harness import run as run_module
+    from server.sessions import runtime_types, turns
+
+    manager, _, session, starts, _ = claude_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 1)
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    receipt, current = await hold_next(manager, session, tmp_path, 1)
+    async with asyncio.timeout(3):
+        while session.claude_session_id != SID:
+            await asyncio.sleep(.01)
+    (tmp_path / "claude-plan.json").unlink()  # An unexpected retry can finish.
+    attempt = manager._session_owners[id(session)].runtime.current.attempt
+    deadline = attempt.clock.idle_deadline
+    now = deadline - .25
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    for module in (owner_runtime, run_module, runtime_types, turns):
+        monkeypatch.setattr(module, "time", clock)
+    format_diagnostic = HarnessRun.format_diagnostic
+
+    def cross_idle_limit(run, parts):
+        nonlocal now
+        now = deadline + .25  # Still within the two-second collection budget.
+        return format_diagnostic(run, parts)
+
+    monkeypatch.setattr(HarnessRun, "format_diagnostic", cross_idle_limit)
+    inject(tmp_path, {**terminal(current), "subtype": "error_during_execution",
+                      "is_error": True, "errors": ["Native rejection"]})
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert now > deadline
+    assert outcome.recovery["idle"] == 0 and len(starts) == 1
+    assert outcome.status == "failed" and outcome.message == "Native rejection"
+    assert attempt.clock.closed_at < deadline < attempt.backend.native_output_collected_at
 
 
 @pytest.mark.parametrize("cross_before_close", [False, True])
@@ -777,8 +1004,10 @@ async def test_held_routes_old_message_and_task_while_new_input_is_waiting(claud
     monkeypatch.setattr(HarnessRun, "write_business_input", hold_second)
 
     retry = {"type": "system", "session_id": SID, "subtype": "api_retry", "error_status": 401}
-    late_terminal = {**original_terminal, "uuid": "late-first-terminal"}
-    idle_terminal = {"type": "result", "subtype": "success", "uuid": "idle-first-terminal"}
+    old_failure = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                   "errors": ["Old attempt: API Error: 401"]}
+    late_terminal = {**old_failure, "session_id": SID, "uuid": "late-first-terminal"}
+    idle_terminal = {**old_failure, "uuid": "idle-first-terminal"}
     idle_observed = asyncio.Event()
     owner = manager._session_owners[id(session)]
     activity_changes = []
@@ -803,7 +1032,8 @@ async def test_held_routes_old_message_and_task_while_new_input_is_waiting(claud
     second = await manager.start_message(session.id, "Write new input after the old result")
     try:
         await asyncio.wait_for(waiting.wait(), 3)
-        inject(tmp_path, terminal(original_input), late_terminal, retry)
+        inject(tmp_path, terminal(original_input), {**old_failure, "session_id": SID,
+               "user_message_uuid": original_input}, late_terminal, retry)
         await asyncio.wait_for(observed.wait(), 3)
     finally:
         release.set()
@@ -831,10 +1061,12 @@ async def test_held_routes_old_message_and_task_while_new_input_is_waiting(claud
             {"type": "tool_result", "tool_use_id": "old-task", "content": "Result for the reused raw ID"},
             {"type": "tool_result", "tool_use_id": "old-read", "content": "Conflicting tool result"}]}},
         answer, {**terminal(current, reply="The second reply"), "uuid": "second-terminal"})
-    assert (await asyncio.wait_for(second.wait(), 3)).outcome.status == "success"
+    outcome = (await asyncio.wait_for(second.wait(), 3)).outcome
+    assert outcome.status == "success" and outcome.message is None
     await wait_dispatch_idle(manager, session.id)
 
     assert len(starts) == 1
+    assert not any(event["type"] == "recovery" for event in events)
     assert not any(event.get("content") == "old preview" for event in events)
     original = await database.read_session_result(session.id, first.request_id)
     old_tool = next(event for event in events if event["type"] == "tool_use" and event.get("tool_use_id") == "old-task")

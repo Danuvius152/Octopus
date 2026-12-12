@@ -272,10 +272,15 @@ def exception_diagnostic(error: BaseException, *, secrets: tuple[str, ...] = ())
     return diagnostic_text("".join(traceback.format_exception(error)), secrets=secrets)
 
 
+def clean_diagnostic(text: str, *, secrets: tuple[str, ...] = ()) -> str:
+    """Mask and clean a complete field before composing the display message."""
+    value = diagnostic_text(text, secrets=secrets)
+    return "".join(c for c in value if c >= " " or c in "\n\t").strip()
+
+
 def safe_diagnostic(text: str | None, *, limit: int = 2000) -> str | None:
     """Keep the existing bounded, control-character-free UI diagnostic contract."""
     if not text:
         return None
-    value = diagnostic_text(text)
-    value = "".join(c for c in value if c >= " " or c in "\n\t").strip()
+    value = clean_diagnostic(text)
     return value[:limit] + ("…" if len(value) > limit else "")

@@ -25,6 +25,7 @@ from server.delegations import DelegationManager
 from server.deps import get_session_manager, set_user_manager
 from server.harness import get_harness
 from server.harness import run as run_module
+from server.harness.antigravity_acp import AntigravityDriver
 from server.mcp_identity import (
     mcp_input_gate,
     mint,
@@ -43,6 +44,7 @@ from server.routers import (
     sessions,
     ws,
 )
+from server.runtime_records import AcpSteerContract
 from server.sessions import SessionManager, owner_runtime
 from server.submission_models import AcpNativeInputEvidence
 from server.users import UserManager
@@ -88,11 +90,12 @@ async def acp_installation(acp_peer, tmp_path, monkeypatch, request, _worker_mas
     await db.update_agent(agent["id"], backend=BACKEND)
     await AgentManager(db).create_agent(name="Fixture helper", backend=BACKEND, user_id=account["id"])
     @asynccontextmanager
-    async def boot(observe_manager=None, *, database=db, with_applications=False, mcp: bool = True):
+    async def boot(observe_manager=None, *, database=db, with_applications=False, mcp: bool = True,
+                   previous_writers_retired: bool = False):
         monkeypatch.setattr(agents, "_manager", AgentManager(database))
         set_user_manager(UserManager(database))
         manager = SessionManager()
-        await manager.initialize(database)
+        await manager.initialize(database, previous_writers_retired=previous_writers_retired)
         if observe_manager is not None:
             observe_manager(manager)
         background = BgTaskManager()
@@ -218,10 +221,21 @@ async def _rewind_at_latest_user(client, db, parent):
 
 
 @pytest.fixture
-def concurrent_acp_profile(monkeypatch):
+def concurrent_acp_profile(monkeypatch, acp_peer):
     harness = get_harness(BACKEND)
     assert not harness.profile.can_steer
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, can_steer=True))
+    path = (acp_peer.parent / "agy").resolve()
+    stat = path.stat()
+    revision = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def qualify(executable, capabilities, _client, _context, _model, _effort):
+        if executable.path == str(path) and executable.revision == revision and capabilities.http_mcp:
+            return AcpSteerContract(protocol="acp-v1", recipe="controlled-peer-v1")
+        return None
+
+    monkeypatch.setattr(harness, "profile", replace(
+        harness.profile, can_steer=True, new_driver=lambda profile: AntigravityDriver(profile, steer_recipe=qualify),
+    ))
 
 
 async def _steer(manager, session, key, prompt):
@@ -233,8 +247,9 @@ async def _steer(manager, session, key, prompt):
 @asynccontextmanager
 async def _ticket_tools(client, chat):
     run = chat._run.backend
-    token = mint(chat.id, user_id=chat.user_id, run_lease_id=run.run_lease_id, wiki_task_id=chat._run.wiki_task_id)
-    gate = mcp_input_gate(verify(token))
+    token = mint(chat.id, user_id=chat.user_id, run_lease_id=run.run_lease_id,
+                 wiki_task_id=chat._run.wiki_task_id, transport_only=True)
+    gate = mcp_input_gate(verify(token, transport_only=True))
     assert gate is not None
     async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http, streamable_http_client(
         str(client.base_url.join("/mcp/ask_agent/mcp")), http_client=http,

@@ -39,13 +39,13 @@ from ..harness import (
     RunConfig,
     get_harness,
 )
+from ..harness.events import HarnessPreparationError
 from ..harness.model_settings import (
     ModelAdmission,
     NativeModelEvidence,
     model_settings_for,
     settings_with_sources,
 )
-from ..harness.native_output import missing_recorded_final_outputs
 from ..models import (
     MessageContent,
     MessageRole,
@@ -54,9 +54,15 @@ from ..models import (
     TurnRecovery,
 )
 from ..monitor import Event as _MonEvent
+from ..native_output import missing_recorded_final_outputs
 from ..runtime_records import RuntimeRecord
 from ..service_health import ServiceUnavailable
-from ..session_operations import is_managed_terminal_return, source_submission_client_id
+from ..session_operations import (
+    ConversationHandoffSource,
+    ResumeAssessment,
+    is_managed_terminal_return,
+    source_submission_client_id,
+)
 from .base import (
     _BACKEND_RETIRE_TIMEOUT,
     _DELTA_FLUSH_SECONDS,
@@ -195,14 +201,22 @@ class TurnsMixin(SessionManagerBase):
         attempt: int | None = None, maximum: int | None = None,
         delay: float | None = None,
         source: HarnessEvent | None = None,
+        resume: ResumeAssessment | None = None,
     ) -> dict[str, Any]:
         settlement = session._run.settlement
         payload = TurnRecovery(
+            kind="recovery",
             request_id=settlement.request_id if settlement else "untracked",
             phase=phase, code=code, message=safe_diagnostic(message) or "Backend notification",
             attempt=attempt, maximum=maximum, delay=delay,
         )
-        stored = MessageContent(role=MessageRole.system, type="recovery", content=payload.model_dump(),
+        if resume is not None:
+            payload.risk = resume.risk
+            payload.blocking_request_id = resume.blocking_request_id
+            payload.blocking_attempt_id = resume.blocking_attempt_id
+            payload.missing_evidence = resume.missing_evidence
+            payload.read_budget_exceeded = resume.read_budget_exceeded
+        stored = MessageContent(role=MessageRole.system, type="recovery", content=payload.model_dump(mode="json", exclude_unset=True),
             runtime_metadata=RuntimeMetadata.model_validate(source.runtime_metadata) if source and source.runtime_metadata else None)
         if settlement and settlement.attempt_id:
             stored.tool_input = {"attempt_context": {"request_id": settlement.request_id,
@@ -457,6 +471,7 @@ class TurnsMixin(SessionManagerBase):
         schedule: ScheduleAdmission | None = None, return_parent: AdmittedRequest | None = None,
         expected_backend: str | None = None,
         before_submit: Callable[[], None] | None = None,
+        handoff_source: ConversationHandoffSource | None = None,
     ) -> SubmissionReceipt:
         database = self.input_database()
         session = self.sessions.get(session_id)
@@ -473,6 +488,8 @@ class TurnsMixin(SessionManagerBase):
                     payload: dict[str, Any] = {"content": prompt, "attachment_ids": list(attachment_ids or []), "wiki_mode": wiki_mode}
                     if recovery_of_client_id:
                         payload["recovery_of_client_id"] = recovery_of_client_id
+                    if handoff_source is not None:
+                        payload["handoff_source"] = handoff_source.model_dump()
                     if (row["payload_sha256"] != input_digest(payload)
                             or schedule is not None and not schedule.matches_input(row)):
                         raise SubmissionConflict("This submission identity already belongs to different input.")
@@ -492,6 +509,7 @@ class TurnsMixin(SessionManagerBase):
             delivery_id=delivery_id, work_id=work_id, question_session_id=question_session_id,
             question_id=question_id, trusted_request=trusted_request, knowledge_context=knowledge_context,
             request_id=request_id or uuid.uuid4().hex,
+            handoff_source=handoff_source,
         )
         owner = self._session_owners.get(id(session)) or self._session_owner(session)
         if before_submit is not None:
@@ -983,8 +1001,11 @@ class TurnsMixin(SessionManagerBase):
         attempt.saw_error_event = True
         if event.error_code:
             attempt.error_code = event.error_code
-        if event.content:
-            attempt.error_text += event.content + "\n"
+        if event.type == "error" and event.content:
+            attempt.error_diagnostic += event.content + "\n"
+        text = event.content if event.classification_text is None else event.classification_text
+        if text:
+            attempt.error_text += text + "\n"
         if event.raw:
             try:
                 attempt.error_text += json.dumps(event.raw) + "\n"
@@ -1217,22 +1238,16 @@ class TurnsMixin(SessionManagerBase):
         next_prompt = self._recovery_prompt(turn, attempt, idle=True)
         if (
             reason == "idle"
+            and turn.settlement.interruption_cause is None
             and recovery["idle"] < maximum
             and next_prompt is not None
             and not turn.settlement.overall_expired_at(time.monotonic())
         ):
-            recovery["idle"] += 1
-            return _Decision.again(
-                next_prompt,
-                await self._surface_idle_retry(
-                    session, limit=limit, attempt=recovery["idle"],
-                    max_attempts=maximum,
-                ),
-            )
+            return _Decision.again(next_prompt)
         return _Decision.stop(
             await self._surface_turn_timeout(
                 session, reason=reason, limit=limit, backend=turn.harness.backend,
-                retries=recovery["idle"],
+                retries=recovery["idle"], idle_policy_source=attempt.clock.policy.source,
             )
         )
 
@@ -1307,7 +1322,7 @@ class TurnsMixin(SessionManagerBase):
             return _Decision.stop({
                 "code": "recovery_unproven",
                 "message": "Native conversation history is unavailable. The request may have changed external state; "
-                           "automatic replay was stopped. Inspect existing effects before continuing. " + blob.strip(),
+                           "automatic replay was stopped. Inspect existing effects before continuing.",
             })
         recovery["stale_session"] += 1
         logger.warning(
@@ -1440,7 +1455,7 @@ class TurnsMixin(SessionManagerBase):
                                              error_code=attempt.failure_code)
         if auth is None and getattr(attempt.backend, "protocol_issues", {}).get("fatal_protocol_error"):
             collection = getattr(attempt.backend, "collection_error", None)
-            detail = safe_diagnostic(collection.content if collection else attempt.error_text)
+            detail = safe_diagnostic(collection.content) if collection else None
             return _Decision.stop({"code": "protocol_failed", "message":
                 ("The model turn completed, but required protocol records could not be validated."
                  if attempt.result is not None and not attempt.result.is_error else
@@ -1480,8 +1495,8 @@ class TurnsMixin(SessionManagerBase):
                 decision = await self._transient_decision(session, turn, attempt, blob, error_code=attempt.failure_code)
                 if decision is not None:
                     return decision
-                return _Decision.stop({"code": "preparation_failed", **({"message": safe_diagnostic(blob)}
-                    if attempt.backend.profile.report_preparation_detail and blob else {})})
+                return _Decision.stop({"code": "preparation_failed", **({"message": safe_diagnostic(attempt.failure_message)}
+                    if attempt.backend.profile.report_preparation_detail and attempt.failure_message else {})})
             decision = await self._stale_session_decision(session, turn, attempt, blob)
             if decision is not None:
                 return decision
@@ -1609,11 +1624,19 @@ class TurnsMixin(SessionManagerBase):
 
         database, user_id = self.db, session.user_id
         credential_id, backend = effective["credential_id"], session.backend
-        binds_directory = get_harness(backend).profile.binds_working_directory
+        profile = get_harness(backend).profile
+        binds_directory = profile.binds_working_directory
 
         async def authorize_spawn() -> None:
             assert database is not None, "Execution requires its admitted input database"
-            await database.require_run_authority(user_id, credential_id, backend)
+            try:
+                await database.require_run_authority(user_id, credential_id, backend)
+            except ValueError as error:
+                if profile.capture_execution_binding is None:
+                    raise
+                raise HarnessPreparationError.pre_send(
+                    "The account or selected credential no longer authorizes this input.", "configuration_changed",
+                ) from error
             current = self.sessions.get(session.id, session)
             if not binds_directory:
                 require_rewind_worktree(session.working_dir, current.fork_metadata)

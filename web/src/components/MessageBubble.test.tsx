@@ -13,12 +13,25 @@ import { useLayoutEffect, useRef } from "react";
 
 import fileChange from "../../../tests/fixtures/codex-file-change-result.json";
 import { MessageBubble } from "./MessageBubble";
-import { useSessionStore } from "../stores/sessionStore";
+import { useSessionStore, type Message } from "../stores/sessionStore";
 import agyOutcomes from "../lib/agyAnswerOutcomeReplay.json";
 import { applyTranscript } from "../lib/transcript";
+import { handleWsMessage } from "../hooks/useWebSocket";
 import { nativeChatMessages } from "../lib/nativeOutput";
 
 afterEach(cleanup);
+
+it("identifies the original answer group for a native steer", () => {
+  const view = render(<MessageBubble sessionId="agy" message={{
+    role: "user", type: "text", content: "A correction",
+    tool_input: { native_steer: true, native_steer_group: {
+      request_id: "opening", attempt_id: "attempt", input_group_id: "opening-rpc",
+    } },
+  }} />);
+  const marker = view.getByText("sent to this turn · processing unconfirmed").closest(".msg-steered-marker");
+  expect(marker).toHaveAttribute("data-opening-request-id", "opening");
+  expect(marker).toHaveAttribute("data-input-group-id", "opening-rpc");
+});
 
 it.each([
   ["bg", "bg:task-id", "[bg-task-result]\nBackground result"],
@@ -139,6 +152,42 @@ it.each(["first", "later"] as const)("loads the %s compaction preview by its sav
   } finally {
     fetch.mockRestore();
   }
+});
+
+it("keeps a gap with its summary prefix across live delivery and reload until replacement", () => {
+  const sessionId = "compaction-gap";
+  const patch = (seq: number, id: string, fields: Record<string, unknown>) => ({
+    role: "system" as const, type: "native_compaction", seq,
+    runtime_metadata: { request_id: "r", attempt_id: "a", record: {
+      version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+    } },
+    content: { compaction_id: id, during_resume: true, ...fields },
+  });
+  const notice = "Part of this summary could not be collected.";
+  const messages = [
+    patch(1, "old", { mode: "append", block: { type: "text", text: "Retained prefix" } }),
+    patch(2, "old", { mode: "append", block: { type: "summary_gap", name: notice } }),
+    patch(3, "old", { mode: "update", status: "completed" }),
+    patch(4, "new", { mode: "append", block: { type: "text", text: "New summary" }, during_resume: false }),
+  ];
+  const cards = () => <>{nativeChatMessages(useSessionStore.getState().messages[sessionId]).map(message =>
+    <MessageBubble key={message.seq} sessionId={sessionId} message={message} />)}</>;
+  for (const message of messages) handleWsMessage({ ...message, session_id: sessionId });
+  const view = render(cards());
+  const check = () => {
+    expect(view.getByText("Retained prefix").closest("details")).toHaveTextContent(notice);
+    expect(view.getByText("New summary").closest("details")).not.toHaveTextContent(notice);
+  };
+  check();
+  act(() => applyTranscript(sessionId, { messages, next_message_seq: 5, oldest_loaded_seq: 1, has_more_messages: false }));
+  view.rerender(cards());
+  check();
+  act(() => handleWsMessage({ ...patch(5, "old", { mode: "update", status: "completed",
+    summary: [{ type: "text", text: "Complete replacement" }] }), session_id: sessionId }));
+  view.rerender(cards());
+  expect(view.getByText("Complete replacement")).toBeInTheDocument();
+  expect(view.queryByText(notice)).toBeNull();
+  expect(view.queryByText("Retained prefix")).toBeNull();
 });
 
 it("keeps compaction status unknown on an append-only page", () => {
@@ -508,6 +557,68 @@ it("reads deferred context after a narrower snapshot loses a previously loaded u
   } finally {
     fetch.mockRestore();
   }
+});
+
+it("shows saved ACP output and capture from a settlement page, then follows an explicit clear", () => {
+  const sessionId = "bounded-acp-tool";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Read" };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 2, runtime_metadata,
+    content: { mode: "update", raw_output: "First line\nLast line", content: [{ type: "content",
+      content: { type: "resource_link", uri: "file:///saved.txt" } }] },
+    tool_input: { output_capture: { raw_output: { state: "head_tail", received_chars: 80, omitted_chars: 60 } } } };
+  const result = { role: "tool" as const, type: "tool_result", seq: 3, content: "", runtime_metadata,
+    tool_input: { acp_output: "raw_output" }, tool_context: [opening, patch] };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [result], oldest_loaded_seq: 3, next_message_seq: 4, has_more_messages: true });
+  const show = () => nativeChatMessages(useSessionStore.getState().messages[sessionId])[0];
+  const view = render(<MessageBubble sessionId={sessionId} message={show()} />);
+  fireEvent.click(view.getByRole("button", { name: /Result/ }));
+  expect(view.getByText(/First line/)).toHaveTextContent("Last line");
+  expect(view.getByText(/First line/)).toHaveTextContent("file:///saved.txt");
+  expect(view.getByText(/First line/)).toHaveTextContent("60 of 80 characters omitted");
+
+  const cleared = { role: "tool" as const, type: "tool_patch", seq: 4, runtime_metadata,
+    content: { mode: "update", raw_output: null } };
+  applyTranscript(sessionId, { messages: [result, cleared], oldest_loaded_seq: 3, next_message_seq: 5, has_more_messages: true });
+  view.rerender(<MessageBubble sessionId={sessionId} message={show()} />);
+  expect(view.queryByText(/First line|characters omitted/)).toBeNull();
+  expect(view.getByText(/file:\/\/\/saved.txt/)).toBeVisible();
+});
+
+it("shows capture counts when expanding a stopped ACP call after reload", () => {
+  const sessionId = "stopped-acp-read";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { role: "assistant" as const, type: "tool_use", seq: 1, runtime_metadata, tool_name: "Read" };
+  const patch = { role: "tool" as const, type: "tool_patch", seq: 2, runtime_metadata,
+    content: { mode: "update", raw_output: "Saved head\nSaved tail", content: [{ type: "content",
+      content: { type: "resource_link", uri: "file:///stopped.txt" } }] },
+    tool_input: { output_capture: { raw_output: { state: "head_tail", received_chars: 1000, omitted_chars: 980 } } } };
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [opening, patch], oldest_loaded_seq: 1, next_message_seq: 3 });
+  const [message] = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+  const view = render(<MessageBubble sessionId={sessionId} message={message} />);
+  fireEvent.click(view.getByRole("button", { name: /Read/ }));
+  expect(view.getByText(/Saved head/)).toHaveTextContent("Saved tail");
+  expect(view.getByText(/Saved head/)).toHaveTextContent("980 of 1000 characters omitted");
+  expect(view.getAllByText(/file:\/\/\/stopped.txt/)).toHaveLength(1);
+});
+
+it.each([[undefined, "Tool did not report output."], [null, "Tool reported null output."],
+  ["", "Tool reported empty output."]])("distinguishes ACP output state %s in expanded details", (output, expected) => {
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const bubble = render(<MessageBubble sessionId="acp-states" message={{ role: "tool", type: "tool_result", seq: 3, content: "", runtime_metadata,
+    tool_input: { acp_output: output === undefined ? "content" : "raw_output" },
+    ...(output !== undefined && { tool_raw_output: output }),
+  }} />);
+  fireEvent.click(bubble.getByRole("button", { name: /Result/ }));
+  expect(bubble.getByText(expected)).toBeVisible();
 });
 
 it("preserves known fields only for predecessors the narrower snapshot still identifies", () => {
@@ -1182,6 +1293,25 @@ it.each(["live", "history"])("shows the missing-final explanation directly and k
   expect(view.queryByText("Completion details")).not.toBeInTheDocument();
 });
 
+it.each([["live", "idle", "Idle timeout"], ["history", "overall", "Turn time limit reached"]])(
+  "shows the watchdog cause and keeps its evidence in %s", async (path, reason, label) => {
+    const { handleWsMessage } = await import("../hooks/useWebSocket");
+    const { normalizeMessage } = await import("../lib/turnOutcome");
+    const watchdog = { reason, limit_seconds: 1800, idle_policy_source: "profile", retirement: "proven",
+      cancel_requested: true, native_cancel_observed: false };
+    const content = { kind: "outcome", operation: "message", request_id: "watchdog", status: "failed",
+      code: "turn_timeout", recording_integrity: "incomplete", watchdog };
+    useSessionStore.setState({ messages: {}, lastAppliedSeq: {} });
+    handleWsMessage({ type: "result", session_id: "watchdog", terminal: true, seq: 1, content });
+    const message = path === "live" ? useSessionStore.getState().messages.watchdog[0] :
+      normalizeMessage({ role: "system", type: "result", content });
+    expect(message.outcome?.watchdog).toEqual(watchdog);
+    const view = render(<MessageBubble sessionId="watchdog" message={message} />);
+    expect(view.getByText(label)).toBeVisible();
+    expect(view.getByText("Completion records are incomplete.")).toBeVisible();
+  },
+);
+
 it.each(["live", "history"])("keeps the only incomplete-recording explanation in the %s primary result", async (path) => {
   const { handleWsMessage } = await import("../hooks/useWebSocket");
   const { normalizeMessage } = await import("../lib/turnOutcome");
@@ -1287,30 +1417,38 @@ it("renders a persisted material-only delivery notice after history reload", () 
 
 it("keeps a native follow-up card separate from the same helper's earlier result", () => {
   const sessionId = "native-follow-up";
+  const scope = { request_id: "request", attempt_id: "attempt" };
+  const spawn = { ...scope, tool_call_id: "spawn-call" };
+  const followUp = { ...scope, tool_call_id: "follow-up-call" };
   useSessionStore.getState().setSubagents(sessionId, [
     {
       task_id: "child-thread", tool_call_id: "spawn-call", tool_use_id: "raw-spawn",
+      runtime_metadata: spawn,
       status: "completed", name: "Auditor", description: "Review complete",
       prompt: "First review", summary: "Earlier verified answer", steps: [],
     },
     {
       task_id: "child-thread", tool_call_id: "follow-up-call", tool_use_id: "native-follow-up",
+      runtime_metadata: followUp,
       status: "interrupted", stop_reason: "parent_done", name: "Auditor",
       description: "Reviewing changed file", prompt: "Review the change", summary: "", steps: [],
     },
   ]);
-  const { getByText, getAllByText, container } = render(<>
-    <MessageBubble sessionId={sessionId} message={{
+  const openings: Message[] = [
+    {
       role: "assistant", type: "tool_use", tool_name: "subagent:spawn_agent", tool_use_id: "raw-spawn",
       tool_input: { prompt: "First review" },
-      runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "spawn-call" },
-    }} />
-    <MessageBubble sessionId={sessionId} message={{
+      runtime_metadata: spawn,
+    },
+    {
       role: "assistant", type: "tool_use", tool_name: "subagent:followup_task", tool_use_id: "native-follow-up",
       tool_input: { native_thread_id: "child-thread", agent_path: "auditor" },
-      runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "follow-up-call" },
-    }} />
-  </>);
+      runtime_metadata: followUp,
+    },
+  ];
+  const rows = nativeChatMessages(openings, Object.values(useSessionStore.getState().subagents[sessionId]));
+  const { getByText, getAllByText, container } = render(<>{rows.map((row) =>
+    <MessageBubble key={row.runtime_metadata?.tool_call_id} sessionId={sessionId} message={row} />)}</>);
   expect(getByText("subagent:followup_task")).toBeTruthy();
   expect(getAllByText("Earlier verified answer")).toHaveLength(1);
   expect(getByText("done")).toBeTruthy();
@@ -1369,13 +1507,19 @@ it("shows a saved resume restriction and offers a new conversation in the direct
   useSessionStore.getState().setMessages("restricted", [{
     role: "system", type: "recovery", content: {
       kind: "recovery", phase: "diagnostic", code: "resume_tools_restricted", message,
+      request_id: "new-request", risk: "input_unconfirmed",
+      blocking_request_id: "earlier-request", blocking_attempt_id: "earlier-attempt",
+      missing_evidence: ["input_delivery"], read_budget_exceeded: false,
     },
   }]);
   const { getByRole } = render(<MessageBubble sessionId="restricted" onStartNewConversation={start}
     message={useSessionStore.getState().messages.restricted[0]} />);
   expect(getByRole("status")).toHaveTextContent(message);
+  expect(getByRole("status")).toHaveTextContent("Earlier request: earlier-request");
+  expect(getByRole("status")).toHaveTextContent("Earlier attempt: earlier-attempt");
+  expect(getByRole("status")).toHaveTextContent("Input delivery");
   fireEvent.click(getByRole("button", { name: "New chat in this directory" }));
-  expect(start).toHaveBeenCalledOnce();
+  expect(start).toHaveBeenCalledExactlyOnceWith({ request_id: "earlier-request", attempt_id: "earlier-attempt" });
 });
 
 it.each(["[bg-task-result]", "[wiki-maintenance-result]"])("honors human metadata for a typed %s marker", (marker) => {

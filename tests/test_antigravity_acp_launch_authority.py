@@ -2,15 +2,20 @@
 
 import asyncio
 import json
+import os
 import shutil
+import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosedError
 
 from server import fork_git, fork_helpers
 from server.config import settings
+from server.database import Database
 from server.harness import (
     antigravity_acp,
 )
@@ -88,6 +93,9 @@ async def test_acp_rechecks_bound_directory_after_prompt_reservation(acp_install
             release.set()
         frames = await pending
         assert frames[-1]["content"]["status"] == "failed", frames[-1]
+        assert frames[-1]["content"]["provider_code"] == "working_directory_changed"
+        assert frames[-1]["content"]["error_details"] == {"phase": "pre_send"}
+        assert "It is safe to retry." in frames[-1]["content"]["message"]
         proof, = (await db.get_client_submission(sid, "before-write"))["native_inputs"]
         assert proof["state"] == "rejected" and proof["acceptance_source"] is None
     assert not any(frame.get("method") == "session/prompt" for frame in _wire(trace_path))
@@ -386,7 +394,8 @@ async def test_acp_launch_rejects_a_new_binary_selected_after_argv_resolution(ac
 
         monkeypatch.setattr(run_module, "prepare_spawn", resolve_then_change)
         result = (await _turn(address, sid, "stale-binary", "Must stay unsent"))[-1]["content"]
-        assert result["status"] == "failed" and "changed before process startup" in result["message"], result
+        assert result["status"] == "failed" and result["provider_code"] == "executable_changed", result
+        assert result["error_details"] == {"phase": "pre_send"}
         assert not _wire(work)
         evidence, = (await db.get_client_submission(sid, "stale-binary"))["native_inputs"]
         assert evidence["state"] == "not_sent"
@@ -462,8 +471,14 @@ async def test_antigravity_probe_orders_host_defaults_at_launch_after_authorizat
         assert [frame["effort"] for frame in _wire(work) if "prompt" in frame] == ["low", "high"]
 
 
-async def test_antigravity_new_turn_keeps_newer_host_evidence_through_cache_eviction(acp_installation, monkeypatch):
+@pytest.mark.parametrize("rewrite_settings", [False, True])
+async def test_antigravity_new_turn_keeps_newer_host_evidence_through_cache_eviction(
+    acp_installation, monkeypatch, rewrite_settings,
+):
     boot, db, work, agent_id = acp_installation
+    project = work / ".gemini" / "settings.json"
+    project.parent.mkdir()
+    project.write_text("{}")
     opened, release = asyncio.Event(), asyncio.Event()
     request_in_directory = AntigravityDriver._request_in_directory
 
@@ -482,6 +497,8 @@ async def test_antigravity_new_turn_keeps_newer_host_evidence_through_cache_evic
         turn = asyncio.create_task(_turn(address, sid, "old-default", "Must stay unsent"))
         try:
             await asyncio.wait_for(opened.wait(), 3)
+            if rewrite_settings:
+                project.touch()
             (work / "fixture-host-effort").write_text("high")
             endpoint = f"/api/backends/{BACKEND}/models"
             newer = await client.get(endpoint, params={"session_id": sid, "model": "fixture-next"})
@@ -497,9 +514,64 @@ async def test_antigravity_new_turn_keeps_newer_host_evidence_through_cache_evic
         assert evidence["state"] == "rejected"
 
 
-@pytest.mark.parametrize("changed", ["agent", "project", "binary", "host_login"])
-async def test_acp_preparation_cannot_send_with_superseded_settings(acp_installation, monkeypatch, changed):
+@pytest.mark.parametrize("rewrite", ["touch", "replace"])
+@pytest.mark.parametrize("resume", [False, True])
+async def test_acp_equivalent_project_settings_can_send_after_intent_commit(acp_installation, monkeypatch, rewrite, resume):
     boot, db, work, agent_id = acp_installation
+    project = work / ".gemini" / "settings.json"
+    project.parent.mkdir()
+    project.write_text("{}")
+    record = db.record_native_input
+    changed = False
+
+    async def rewrite_after_intent(session_id, request_id, evidence, **kwargs):
+        nonlocal changed
+        await record(session_id, request_id, evidence, **kwargs)
+        if evidence.kind == "start" and evidence.is_send_marker:
+            if rewrite == "touch":
+                project.touch()
+            else:
+                replacement = project.with_suffix(".replacement")
+                replacement.write_text("{}")
+                replacement.chmod(project.stat().st_mode & 0o777)
+                replacement.replace(project)
+            changed = True
+
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        if resume:
+            first = (await _turn(address, sid, "first", "Open the history"))[-1]["content"]
+            assert first["status"] == "success", first
+        monkeypatch.setattr(db, "record_native_input", rewrite_after_intent)
+        terminal = (await _turn(address, sid, "same-settings", "Send after the rewrite"))[-1]["content"]
+        assert changed
+        assert terminal["status"] == "success", terminal
+        assert len([frame for frame in _wire(work) if "prompt" in frame]) == (2 if resume else 1)
+
+
+@pytest.mark.parametrize(("changed", "code"), [
+    ("agent", "configuration_changed"),
+    ("project", "project_settings_changed"),
+    ("project_mode", "project_settings_changed"),
+    ("project_removed", "project_settings_changed"),
+    ("project_fifo", "project_settings_changed"),
+    ("project_oversize", "project_settings_changed"),
+    ("binary", "executable_changed"),
+    ("binary_symlink", "executable_changed"),
+    ("host_login", "host_login_changed"),
+])
+async def test_acp_preparation_cannot_send_with_superseded_settings(acp_installation, monkeypatch, changed, code):
+    boot, db, work, agent_id = acp_installation
+    project = work / ".gemini" / "settings.json"
+    if changed.startswith("project_"):
+        project.parent.mkdir()
+        project.write_text("{}")
+        project.chmod(0o644)
+    if changed == "binary_symlink":
+        executable = Path(settings.antigravity_cli_binary)
+        launch_link = executable.with_name("launch-agy")
+        launch_link.symlink_to(executable)
+        monkeypatch.setattr(settings, "antigravity_cli_binary", str(launch_link))
     if changed == "host_login":
         host = work.parent / "provider-home"
         login = host / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
@@ -510,18 +582,18 @@ async def test_acp_preparation_cannot_send_with_superseded_settings(acp_installa
     async with boot(mcp=False) as (client, address):
         sid = await _conversation(client, work, agent_id)
         if changed == "binary":
-            request_in_directory = AntigravityDriver._request_in_directory
+            record = db.record_native_input
 
-            async def replace_launched_binary(driver, io, method, *args, **kwargs):
-                if method == "session/new":
+            async def replace_launched_binary(session, request_id, evidence, **kwargs):
+                await record(session, request_id, evidence, **kwargs)
+                if evidence.is_send_marker:
                     binary = Path(settings.antigravity_cli_binary)
                     replacement = binary.with_suffix(".replacement")
                     replacement.write_bytes(binary.read_bytes())
                     replacement.chmod(0o700)
                     replacement.replace(binary)
-                return await request_in_directory(driver, io, method, *args, **kwargs)
 
-            monkeypatch.setattr(AntigravityDriver, "_request_in_directory", replace_launched_binary)
+            monkeypatch.setattr(db, "record_native_input", replace_launched_binary)
         else:
             require_authority = db.require_run_authority
             changed_once = False
@@ -539,8 +611,24 @@ async def test_acp_preparation_cannot_send_with_superseded_settings(acp_installa
                     async with db.configuration_lock:
                         await db.update_agent(agent_id, reasoning_effort="high")
                 elif changed == "project":
-                    (work / ".gemini").mkdir()
-                    (work / ".gemini" / "settings.json").write_text("{}")
+                    project.parent.mkdir()
+                    project.write_text("{}")
+                elif changed == "project_mode":
+                    project.chmod(0o600)
+                elif changed == "project_removed":
+                    project.unlink()
+                elif changed == "project_fifo":
+                    project.unlink()
+                    os.mkfifo(project)
+                elif changed == "project_oversize":
+                    with project.open("wb") as file:
+                        file.truncate(1024 * 1024 + 1)
+                elif changed == "binary_symlink":
+                    another = executable.with_name("other-agy")
+                    shutil.copy2(executable, another)
+                    swapped = launch_link.with_name("new-link")
+                    swapped.symlink_to(another)
+                    swapped.replace(launch_link)
                 else:
                     login.write_text("fixture new login")
 
@@ -554,17 +642,213 @@ async def test_acp_preparation_cannot_send_with_superseded_settings(acp_installa
         proof, = submission["native_inputs"]
         assert proof["state"] == "rejected" and proof["acceptance_source"] is None
         assert terminal["code"] == "preparation_failed"
-        assert terminal["provider_code"] == "configuration_changed"
+        assert terminal["provider_code"] == code and terminal["error_details"] == {"phase": "pre_send"}
+        assert submission["delivery_state"] == "none"
+        assert terminal["message"].endswith("This input was not sent. It is safe to retry.")
         if changed == "host_login":
-            message = ("Antigravity host login, executable or project settings changed before sending the prompt. "
-                       "Retry with the current settings.")
-            assert terminal["message"] == message
+            message = terminal["message"]
+            assert message.startswith("Antigravity host login material changed")
+            assert "fixture new login" not in message and "antigravity-oauth-token" not in message
             request_id = submission["request_id"]
             saved = await db.read_session_result(sid, request_id)
             assert saved.outcome is not None and saved.outcome.message == message
+            assert saved.outcome.provider_code == code and saved.outcome.error_details == {"phase": "pre_send"}
             for suffix in ("?view=browser", "/message-export"):
                 response = await client.get(f"/api/sessions/{sid}{suffix}")
                 assert response.status_code == 200, response.text
                 result, = [row["content"] for row in response.json()["messages"]
                            if row["type"] == "result" and row["content"]["request_id"] == request_id]
                 assert result["message"] == message
+                assert result["provider_code"] == code and result["error_details"] == {"phase": "pre_send"}
+
+
+async def test_acp_application_deletion_after_send_intent_prevents_opening(acp_installation, monkeypatch):
+    boot, db, work, agent_id = acp_installation
+    owner = (await db.get_agent(agent_id))["user_id"]
+    record = db.record_native_input
+
+    async def delete_after_intent(session_id, request_id, evidence, **kwargs):
+        await record(session_id, request_id, evidence, **kwargs)
+        if evidence.is_send_marker:
+            await db.set_application_deletion("dying-app", {"phase": "retiring", "keep_files": True})
+
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        await db.save_application(app_id="dying-app", name="Dying app", app_dir=str(work), user_id=owner,
+                                  session_id=sid, created_at="2026-12-01", updated_at="2026-12-01")
+        monkeypatch.setattr(db, "record_native_input", delete_after_intent)
+        terminal = (await _turn(address, sid, "app-deleted", "Must stay unsent"))[-1]["content"]
+        assert terminal["status"] == "failed" and terminal["provider_code"] == "configuration_changed", terminal
+        assert "application no longer authorizes" in terminal["message"]
+        assert not [frame for frame in _wire(work) if "prompt" in frame]
+        assert (await db.get_client_submission(sid, "app-deleted"))["delivery_state"] == "none"
+
+
+async def test_acp_account_disabled_after_send_intent_reports_local_refusal(acp_installation, monkeypatch):
+    boot, db, work, agent_id = acp_installation
+    owner = (await db.get_agent(agent_id))["user_id"]
+    record = db.record_native_input
+
+    async def disable_after_intent(session_id, request_id, evidence, **kwargs):
+        await record(session_id, request_id, evidence, **kwargs)
+        if evidence.is_send_marker:
+            assert await db.set_user_disabled(owner, at="2026-12-01T00:00:00+00:00")
+
+    monkeypatch.setattr(db, "record_native_input", disable_after_intent)
+    managers = []
+    async with boot(managers.append, mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        with pytest.raises(ConnectionClosedError) as closed:
+            await _turn(address, sid, "account-disabled", "Must stay unsent")
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 4001
+        await managers[0].await_session_execution(sid, timeout=4)
+        submitted = await db.get_client_submission(sid, "account-disabled")
+        terminal = (await db.read_session_result(sid, submitted["request_id"])).outcome
+        assert terminal is not None and terminal.status == "failed" and terminal.provider_code == "configuration_changed"
+        assert terminal.error_details == {"phase": "pre_send"}
+        assert terminal.message.endswith("This input was not sent. It is safe to retry.")
+        assert submitted["delivery_state"] == "none"
+        assert submitted["native_inputs"][0]["state"] == "rejected"
+        assert not [frame for frame in _wire(work) if "prompt" in frame]
+
+
+async def test_acp_provider_phase_remains_a_separate_diagnostic(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    (work / "provider-phase").touch()
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "provider-phase", "Must stay unsent")
+        terminal = frames[-1]["content"]
+        assert terminal["status"] == "failed" and terminal["provider_code"] == "-32000", terminal
+        assert "error_details" not in terminal and "safe to retry" not in terminal["message"]
+        assert "Provider-side diagnosis" not in str(terminal)
+        submitted = await db.get_client_submission(sid, "provider-phase")
+        saved = await db.read_session_result(sid, submitted["request_id"])
+        assert saved.outcome is not None and saved.outcome.error_details is None
+        diagnostic, = [row["tool_input"]["provider_error"] for row in await db.load_messages(sid)
+                       if (row.get("tool_input") or {}).get("provider_error")]
+        assert diagnostic["phase"] == "pre_send" and diagnostic["data"]["hint"] == "Provider-side diagnosis"
+        assert not [frame for frame in _wire(work) if "prompt" in frame]
+
+
+async def test_acp_config_rechecks_the_path_after_reading_the_original_fd(acp_installation, monkeypatch):
+    boot, db, work, agent_id = acp_installation
+    project = work / ".gemini" / "settings.json"
+    project.parent.mkdir()
+    project.write_text("{}")
+    record, open_file, fstat = db.record_native_input, os.open, os.fstat
+    armed = False
+    project_fd = None
+    observed = 0
+
+    async def touch_after_intent(session, request_id, evidence, **options):
+        nonlocal armed
+        await record(session, request_id, evidence, **options)
+        if evidence.is_send_marker:
+            project.touch()
+            armed = True
+
+    def observe_open(path, flags, *args, **kwargs):
+        nonlocal project_fd
+        fd = open_file(path, flags, *args, **kwargs)
+        if armed and path == project and project_fd is None:
+            project_fd = fd
+        return fd
+
+    def replace_after_read(fd):
+        nonlocal armed, observed
+        info = fstat(fd)
+        if armed and fd == project_fd:
+            observed += 1
+            if observed == 2:
+                replacement = project.with_suffix(".new")
+                replacement.write_text('{"changed": true}')
+                replacement.replace(project)
+                armed = False
+        return info
+
+    monkeypatch.setattr(db, "record_native_input", touch_after_intent)
+    monkeypatch.setattr(os, "open", observe_open)
+    monkeypatch.setattr(os, "fstat", replace_after_read)
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        terminal = (await _turn(address, sid, "replace-during-read", "Must stay unsent"))[-1]["content"]
+        assert observed == 2
+        assert terminal["provider_code"] == "project_settings_changed", terminal
+        assert not [frame for frame in _wire(work) if "prompt" in frame]
+
+
+@pytest.mark.parametrize("failure", ["rejected_commit", "partial_write"])
+async def test_acp_uncertain_opening_is_not_recoverable_after_retirement_or_restart(acp_installation, monkeypatch, failure):
+    boot, db, work, agent_id = acp_installation
+    database_path = work.parent / "product.sqlite"
+    snapshot_path = work.parent / "intent.sqlite"
+    record = db.record_native_input
+    history = db.record_input_history
+    write = asyncio.StreamWriter.write
+    history_marks = []
+    wrote_prefix = False
+    project = work / ".gemini" / "settings.json"
+    project.parent.mkdir()
+    project.write_text("{}")
+
+    async def record_with_failure(session_id, request_id, evidence, **kwargs):
+        if failure == "rejected_commit" and evidence.state == "rejected":
+            raise RuntimeError("Fixture failed to commit the original rejection")
+        await record(session_id, request_id, evidence, **kwargs)
+        if evidence.is_send_marker:
+            with closing(sqlite3.connect(database_path)) as source, closing(sqlite3.connect(snapshot_path)) as target:
+                source.backup(target)
+            if failure == "rejected_commit":
+                project.write_text('{"changed": true}')
+
+    async def observe_history(session_id, request_id, attempt_id, generation, backend, native_id, may_have_run, **kwargs):
+        await history(session_id, request_id, attempt_id, generation, backend, native_id, may_have_run, **kwargs)
+        history_marks.append((native_id, may_have_run))
+
+    def fail_after_prefix(stream, data):
+        nonlocal wrote_prefix
+        if b'"method":"session/prompt"' in data:
+            write(stream, data[:16])
+            wrote_prefix = True
+            raise OSError("Fixture lost stdin after writing a prefix")
+        return write(stream, data)
+
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+    # A fork whose first turn still needs its installed-input proof.
+    await db.update_session_field(sid, fork_needs_replay=True)
+    monkeypatch.setattr(db, "record_native_input", record_with_failure)
+    monkeypatch.setattr(db, "record_input_history", observe_history)
+    if failure == "partial_write":
+        monkeypatch.setattr(asyncio.StreamWriter, "write", fail_after_prefix)
+
+    async def check_uncertain(client):
+        response = await client.get(f"/api/sessions/{sid}/submissions/uncertain")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["execution"]["delivery_state"] == "unknown"
+        assert not body["execution"]["recoverable_input"]
+        assert body["execution"]["native_inputs"][0]["state"] == "unknown"
+        assert "safe to retry" not in response.text
+
+    async with boot(mcp=False) as (client, address):
+        terminal = (await _turn(address, sid, "uncertain", "Keep this input uncertain"))[-1]["content"]
+        assert terminal["status"] == "failed" and "safe to retry" not in terminal["message"], terminal
+        if failure == "rejected_commit":
+            assert terminal["provider_code"] == "project_settings_changed"
+        await check_uncertain(client)
+    assert wrote_prefix == (failure == "partial_write")
+    assert history_marks and all(native is None for native, _ in history_marks)
+    if failure == "rejected_commit":
+        assert history_marks == [(None, True), (None, False)]
+    assert not [frame for frame in _wire(work) if "prompt" in frame]
+
+    for path in (database_path, snapshot_path):
+        restarted = Database(str(path))
+        await restarted.initialize()
+        try:
+            async with boot(database=restarted, mcp=False, previous_writers_retired=True) as (client, _):
+                await check_uncertain(client)
+        finally:
+            await restarted.close()

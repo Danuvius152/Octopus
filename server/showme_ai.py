@@ -10,7 +10,6 @@ from typing import Any
 
 from .file_viewer import ALLOWLISTED_BARE_NAMES
 from .harness import HarnessCredential, OneShotContext
-from .harness.native_output import recorded_context_file_paths
 from .harness.profile import PARSER_TEXT
 from .models import (
     FileHeadingPosition,
@@ -18,6 +17,7 @@ from .models import (
     FilePosition,
     InvalidFilePosition,
 )
+from .native_output import recorded_context_file_paths
 
 logger = logging.getLogger(__name__)
 

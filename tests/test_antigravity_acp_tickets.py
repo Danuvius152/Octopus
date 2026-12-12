@@ -9,8 +9,10 @@ import zipfile
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
 
+import httpx
 import pytest
 from websockets.asyncio.client import connect
 
@@ -22,8 +24,10 @@ from server.db.schema import CURRENT_VERSION
 from server.db.transaction import Transaction
 from server.harness import (
     antigravity_acp,
+    antigravity_history,
     get_harness,
 )
+from server.harness.run import HarnessRun
 from server.mcp_identity import (
     current_scope,
     mint,
@@ -31,8 +35,9 @@ from server.mcp_identity import (
 )
 from server.portability import export_account, import_account
 from server.routers import delegations
+from server.runtime_record_reads import RuntimeRecordError
 from server.service_installation import configure_service
-from server.sessions import owner_runtime
+from server.sessions import agy_history, owner_runtime
 from server.storage_verification import verify_main, verify_storage
 from server.users import UserManager
 from tests.agy_acp_support import (
@@ -122,6 +127,143 @@ async def test_antigravity_receiving_handoff_is_started_before_native_ack(acp_in
         finally:
             await _stop(socket, sid, receiving)
             await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+
+
+@pytest.mark.parametrize("budget", ["available", "exhausted"])
+async def test_receiving_ticket_keeps_its_native_result_when_group_observation_is_optional(
+    acp_installation, concurrent_acp_profile, monkeypatch, budget,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    (work / "ticket-handoff-success").touch()
+    (work / "ticket-receiving-steer").touch()
+    if budget == "exhausted":
+        monkeypatch.setattr(antigravity_history, "HISTORY_LOAD_FRAMES", 3)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "ticket", "fixture ticket handoff before ACK")
+        await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+        _, started, repeated = await _ticket_receipts(work, {"handoff"}, 3)
+        assert started == repeated and started["state"] == "started"
+        await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+        await _steer(managers[0], sid, "correction", "Keep the receiving result")
+        events = await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+        assert events[-1]["content"]["status"] == "success"
+        assert events[-1]["request_id"] == started["request_id"]
+        original = await db.get_client_submission(sid, "handoff:fixture-next-ticket")
+        assert original["payload"]["fresh_native_id"] == started["native_id"]
+        assert original["delivery_state"] == "confirmed"
+        correction = await db.get_client_submission(sid, "correction")
+        assert correction["delivery_state"] == "unknown"
+        expected = "unknown" if budget == "exhausted" else "confirmed"
+        assert correction["payload"]["acp_history_installation"]["state"] == expected
+        assert (await db.read_session_result(sid, started["request_id"])).reply_text() == (
+            "Waiting for the receiving ACP responseGroup reply"
+        )
+    assert [frame["load_mcp_servers"] for frame in _wire(work) if "load_mcp_servers" in frame] == [[]]
+
+
+async def test_duplicate_stop_between_two_original_acp_roots(acp_installation, concurrent_acp_profile, monkeypatch):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    for option in ("ticket-handoff-success", "ticket-handoff-finish-opening", "save-group-install"):
+        (work / option).touch()
+    (work / "group-install-case").write_text("probe5c")
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "ticket", "fixture steering ticket-handoff")
+        await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+        old = await _steer(managers[0], sid, "amend", "Correction in the first root")
+        await _ticket_receipts(work, {"handoff"}, 1)
+        chat = managers[0].get_session(sid)
+        await _commit_acp_proof(db, chat._run.backend, sid, "amend", "accepted")
+        (work / "ticket-release-steer").touch()
+        await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+        _, started, _ = await _ticket_receipts(work, {"handoff"}, 3)
+        await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal")
+                      and frame.get("request_id") == started["request_id"])
+        await _send(socket, sid, "next", "fixture steering marked group-install")
+        await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+        new = await _steer(managers[0], sid, "new-amend", "Correction in the receiving root")
+        await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+
+        receiving_root = started["native_id"]
+        assert receiving_root != NATIVE_SESSION
+        assert await db.retained_acp_history_roots(sid, chat._next_message_seq) == [receiving_root, NATIVE_SESSION]
+        (work / "native-root-id").write_text(receiving_root)
+        (work / "group-install-case").write_text("plain")
+        observed_roots = []
+        previous_count = len(_wire(work))
+        retired, resume = asyncio.Event(), asyncio.Event()
+        verify = agy_history.verify_acp_history
+
+        async def after_probe(manager, owner, source, root, after_seq, **kwargs):
+            observed_roots.append(root)
+            result = await verify(manager, owner, source, root, after_seq, **kwargs)
+            if root == receiving_root:
+                assert chat._run.backend is None
+                retired.set()
+                await resume.wait()
+            return result
+
+        monkeypatch.setattr(agy_history, "verify_acp_history", after_probe)
+        duplicate = asyncio.create_task(client.post(f"/api/sessions/{sid}/duplicate", json={}))
+        try:
+            await asyncio.wait_for(retired.wait(), 8)
+            await managers[0].interrupt(sid)
+        finally:
+            resume.set()
+            response = await duplicate
+
+        assert response.status_code == 201, response.text
+        assert observed_roots == [receiving_root]
+        assert response.json()["acp_history_unverified"] == [old.request_id]
+        assert (await db.get_submission_for_request(sid, new.request_id))["payload"]["acp_history_installation"]["state"] == "confirmed"
+        assert [(frame["method"], frame["session"]) for frame in _wire(work)[previous_count:]
+                if frame.get("method") in {"session/close", "session/load"}] == [
+            ("session/close", receiving_root), ("session/load", receiving_root),
+        ]
+
+
+async def test_ticket_history_probe_retirement_failure_blocks_receiving_prompt(
+    acp_installation, concurrent_acp_profile, monkeypatch,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    failure = RuntimeError("Fixture cannot prove history observer retirement")
+    failed = asyncio.Event()
+    previous_stop = HarnessRun._stop_process
+    (work / "ticket-handoff-success").touch()
+    (work / "ticket-handoff-finish-opening").touch()
+    (work / "save-group-install").touch()
+
+    def fatal(error, *, diagnostic=None):
+        assert error is failure
+        failed.set()
+
+    monkeypatch.setattr(db.health, "fail", fatal)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        chat = managers[0].get_session(sid)
+
+        async def fail_history_retirement(run):
+            await previous_stop(run)
+            if isinstance(run._driver, antigravity_history.AcpHistoryDriver):
+                assert chat._run.retirements[id(run)].backend is run
+                raise failure
+
+        monkeypatch.setattr(HarnessRun, "_stop_process", fail_history_retirement)
+        await _send(socket, sid, "ticket", "fixture steering ticket-handoff")
+        await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+        await _steer(managers[0], sid, "amend", "Authorized receiving transition")
+        await _ticket_receipts(work, {"handoff"}, 1)
+        await _commit_acp_proof(db, chat._run.backend, sid, "amend", "accepted")
+        (work / "ticket-release-steer").touch()
+        await asyncio.wait_for(failed.wait(), 8)
+        assert not any("[ticket-handoff fixture-next-ticket]" in frame.get("prompt", "") for frame in _wire(work))
+        handoff = await db.get_client_submission(sid, "handoff:fixture-next-ticket")
+        assert not handoff["payload"].get("fresh_native_id")
+        assert all(item["state"] == "not_sent" and item["rpc_id"] is None for item in handoff["native_inputs"])
 
 
 @pytest.mark.parametrize("acp_installation", ["portable"], indirect=True)
@@ -1124,11 +1266,14 @@ async def test_antigravity_pending_same_text_limit_binds_only_selected_input(
         assert (await db.get_client_submission(sid, "second"))["delivery_state"] == "unknown"
 
 
-@pytest.mark.parametrize("proof", ["accepted", "rejected"])
-async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp_installation, concurrent_acp_profile, proof):
+@pytest.mark.parametrize(("proof", "hidden"), [("accepted", False), ("accepted", True), ("rejected", False)])
+async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp_installation, concurrent_acp_profile, proof, hidden):
     boot, db, work, agent_id = acp_installation
     (work / "ticket-handoff-success").touch()
     (work / "ticket-handoff-finish-opening").touch()
+    (work / "save-group-install").touch()
+    if hidden:
+        (work / "group-install-case").write_text("probe5c")
     managers = []
     async with boot(managers.append) as (client, address), connect(address) as socket:
         sid = await _conversation(client, work, agent_id)
@@ -1150,6 +1295,27 @@ async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp
             assert opening["content"]["status"] == "success"
             assert any("Carry this integration condition to the next ticket" in frame.get("prompt", "")
                        for frame in _wire(work) if "[ticket-handoff fixture-next-ticket]" in frame.get("prompt", ""))
+            handoff = await db.get_client_submission(sid, "handoff:fixture-next-ticket")
+            member = await db.get_client_submission(sid, "amend")
+            expected = [member["request_id"]] if hidden else []
+            assert handoff["payload"]["acp_history_unverified"] == expected
+            assert member["payload"]["acp_history_installation"]["state"] == ("unknown" if hidden else "confirmed")
+            original = await client.get(f"/api/sessions/{sid}/handoff-draft", params={
+                "request_id": terminal["request_id"], "attempt_id": terminal["attempt_id"],
+            })
+            assert original.status_code == 200, original.text
+            assert original.json()["acp_history_unverified"] == expected
+            assert [frame["load_mcp_servers"] for frame in _wire(work) if "load_mcp_servers" in frame] == [[]]
+            if hidden:
+                assert chat.claude_session_id != NATIVE_SESSION
+                boundary = next(message for message in await db.load_messages(sid)
+                                if (message["tool_input"] or {}).get("request_context", {}).get("request_id")
+                                == opening["request_id"])
+                (work / "group-install-case").write_text("plain")
+                rewind = await client.post(f"/api/sessions/{sid}/fork", json={"rewind_to_msg_seq": boundary["seq"]})
+                assert rewind.status_code == 201, rewind.text
+                assert rewind.json()["acp_history_unverified"] == []
+                assert [frame["load_mcp_servers"] for frame in _wire(work) if "load_mcp_servers" in frame] == [[], []]
         else:
             async with asyncio.timeout(5):
                 while (row := await db.get_client_submission(sid, "handoff:fixture-next-ticket"))["execution_state"] == "pending":
@@ -1157,6 +1323,7 @@ async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp
             assert row["execution_state"] == "withdrawn"
             assert chat.claude_session_id == NATIVE_SESSION
             assert not any("[ticket-handoff fixture-next-ticket]" in frame.get("prompt", "") for frame in _wire(work))
+            assert not any("load_mcp_servers" in frame for frame in _wire(work))
 
 
 async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation):
@@ -1178,8 +1345,8 @@ async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation
         assert row["execution_owner"] == followup.request_id and row["native_inputs"][0]["kind"] == "start"
 
 
-@pytest.mark.parametrize("answer", ["overlapping", "text", "empty"])
-async def test_acp_delegated_reply_excludes_session_only_text_from_an_overlapping_group(
+@pytest.mark.parametrize("answer", ["overlapping", "group", "text", "empty"])
+async def test_acp_delegated_reply_uses_only_the_committed_group_answer(
     acp_installation, concurrent_acp_profile, answer,
 ):
     from server.wiki.registry import registry
@@ -1188,7 +1355,9 @@ async def test_acp_delegated_reply_excludes_session_only_text_from_an_overlappin
     vault = work / "vault"
     vault.mkdir()
     (work / "ticket-vera-overlap").touch()
-    if answer != "overlapping":
+    if answer == "group":
+        (work / "ticket-vera-group-answer").touch()
+    if answer in {"text", "empty"}:
         (work / "ticket-vera-rejected-steer").touch()
     if answer == "empty":
         (work / "ticket-vera-empty").touch()
@@ -1208,6 +1377,8 @@ async def test_acp_delegated_reply_excludes_session_only_text_from_an_overlappin
             while not child._steer_open or not (work / "ticket-vera-steer-ready").exists():
                 await asyncio.sleep(.01)
         await _steer(managers[0], child_id, "review-steer", "Check the wording")
+        if answer == "group":
+            await _steer(managers[0], child_id, "review-tail", "Check the conclusion")
         async with asyncio.timeout(10):
             while True:
                 review, = (await client.get(f"/api/sessions/{parent}/delegations")).json()
@@ -1222,7 +1393,8 @@ async def test_acp_delegated_reply_excludes_session_only_text_from_an_overlappin
             assert "Independent review complete" not in reply and "Session-only review output" not in reply
         else:
             assert reply.startswith("[agent-reply:") and "reply_unavailable" not in reply
-            expected = "Independent review complete" if answer == "text" else "(child session ended without producing any text)"
+            expected = {"group": "Final answer.", "text": "Independent review complete",
+                        "empty": "(child session ended without producing any text)"}[answer]
             assert reply.endswith(f"\n{expected}")
 
 
@@ -1278,6 +1450,15 @@ async def test_acp_application_build_and_reply_survive_service_restart(acp_insta
         assert any(event["type"] == "progress" and event["text"] == "Checking the file" for event in events)
         history_replies.append(events[-1]["reply"])
 
+        oversized = await client.post(f"{prefix}/chat", headers=headers,
+            json={"conversation_id": conversation, "message": "fixture root answer above one MiB"})
+        assert oversized.status_code == 200
+        large_request = oversized.headers["x-octopus-request-id"]
+        assert oversized.headers["x-octopus-conversation-id"] == conversation
+        assert "\nevent: done\n" not in oversized.text
+        large_reply = "Head\n" + "Q" * (1024 * 1024 + 4096) + "\nTail"
+        history_replies.append(large_reply)
+
     directory = Path(data_dir_for(app["app_dir"]))
     prompts = [row for row in _wire(directory) if row.get("method") == "session/prompt"]
     assert len(prompts) == len(history_replies) + 1
@@ -1296,12 +1477,405 @@ async def test_acp_application_build_and_reply_survive_service_restart(acp_insta
             failed = await client.get(f"{prefix}/conversations/{conversation}/requests/{failed_request}", headers=headers)
             assert failed.status_code == 200, failed.text
             assert failed.json()["state"] == "failed" and failed.json()["outcome"]["native_stop_reason"] == "refusal"
+            large = await client.get(f"{prefix}/conversations/{conversation}/requests/{large_request}", headers=headers)
+            assert large.status_code == 200
+            assert large.json()["reply"] == large_reply
+            assert large.json()["outcome"]["recording_integrity"] == "complete"
             history = await client.get(f"{prefix}/conversations/{conversation}", headers=headers)
             assert history.status_code == 200, history.text
             assert [message["text"] for message in history.json()["messages"] if message["role"] == "assistant"] == history_replies
     finally:
         await restarted.close()
     assert [row for row in _wire(directory) if row.get("method") == "session/prompt"] == prompts
+
+
+@pytest.mark.parametrize("opening", ["success", "confirmed-failure", "text-failure", "unrecorded-opening"])
+async def test_acp_app_reads_the_same_group_reply_live_and_after_restart(
+    acp_installation, concurrent_acp_profile, monkeypatch, opening,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    proof_fails = opening != "success"
+    persist = db.record_native_input
+
+    async def reject_response(session_id, request_id, evidence, **kwargs):
+        missing = (evidence.kind == "start" if opening == "unrecorded-opening"
+                   else evidence.kind == "steer" and evidence.write_order == 1)
+        if missing and evidence.stop_reason == "end_turn":
+            raise ValueError("Fixture could not commit the selected prompt response")
+        return await persist(session_id, request_id, evidence, **kwargs)
+    async with boot(managers.append, with_applications=True) as (client, _):
+        created = await client.post("/api/applications", json={
+            "name": "Fixture group app", "description": "fixture build an app", "agent_id": agent_id,
+        })
+        assert created.status_code == 201, created.text
+        app_id = created.json()["id"]
+        prefix = f"/apps/{app_id}/agent"
+        headers = {"X-Octopus-App-Token": app_scope_token(app_id)}
+        async with asyncio.timeout(10):
+            while (app := (await client.get(f"/api/applications/{app_id}")).json())["status"] == "building":
+                await asyncio.sleep(.02)
+        assert app["status"] == "ready", app
+        if proof_fails:
+            monkeypatch.setattr(db, "record_native_input", reject_response)
+        prompt = {
+            "success": "fixture steering group-answer-after-tool",
+            "confirmed-failure": "fixture steering marked group-answer-proof-failed",
+            "text-failure": "fixture steering group-answer-proof-failed",
+            "unrecorded-opening": "fixture steering group-answer-unrecorded-opening",
+        }[opening]
+        async with client.stream("POST", f"{prefix}/chat", headers=headers, json={"message": prompt}) as stream:
+            assert stream.status_code == 200
+            sid = stream.headers["x-octopus-conversation-id"]
+            request_id = stream.headers["x-octopus-request-id"]
+            async with asyncio.timeout(5):
+                while not managers[0].get_session(sid)._steer_open:
+                    await asyncio.sleep(.01)
+            correction = await _steer(managers[0], sid, "app-correction", "First correction")
+            if opening == "unrecorded-opening":
+                async with asyncio.timeout(5):
+                    while True:
+                        member = await db.get_submission_for_request(sid, correction.request_id)
+                        assert member is not None
+                        if any(item["state"] == "accepted" for item in member["native_inputs"]):
+                            assert member["delivery_state"] == "confirmed"
+                            break
+                        await asyncio.sleep(.01)
+            await _steer(managers[0], sid, "app-tail", "Second correction")
+            await stream.aread()
+        events = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
+        saved = await db.read_session_result(sid, request_id)
+        if opening == "unrecorded-opening":
+            assert saved.missing == "input_unconfirmed"
+            assert (await db.read_session_result(sid, correction.request_id)).missing == "input_unconfirmed"
+            copied = await client.post(f"/api/sessions/{sid}/duplicate", json={})
+            assert copied.status_code == 201, copied.text
+            copied_id = copied.json()["id"]
+            copied_steer = await db.read_session_result(copied_id, correction.request_id)
+            assert copied_steer.missing == "input_unconfirmed"
+            async with db.transaction(write=True) as tx:
+                await tx.execute(
+                    "UPDATE messages SET tool_input=json_set(tool_input,'$.copied_input.native_inputs',json_array()) "
+                    "WHERE session_id=? AND role='user' AND json_extract(tool_input,'$.copied_input.request_id')=?",
+                    (copied_id, correction.request_id),
+                )
+            assert (await db.read_session_result(copied_id, correction.request_id)).missing == "input_unconfirmed"
+            rows = await db.load_messages(sid)
+            terminal = next(row for row in rows if row["type"] == "result")
+            assert terminal["content"]["recording_issues"]["native_input_recording_failed"] >= 1
+            with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                assert verify_main(stored) == CURRENT_VERSION
+            return
+        if proof_fails:
+            submission = await db.get_submission_for_request(sid, request_id)
+            assert submission["delivery_state"] == ("unknown" if opening == "text-failure" else "confirmed")
+            assert saved.missing is None and saved.outcome.status == "failed"
+            assert saved.outcome.final_answer is None
+            assert (await db.read_session_result(sid, correction.request_id)).missing == "input_unconfirmed"
+        else:
+            assert events[-1]["type"] == "done" and events[-1]["reply"] == "Final answer."
+            assert saved.reply_text() == events[-1]["reply"]
+
+    async with boot(with_applications=True) as (client, _):
+        status = await client.get(f"{prefix}/conversations/{sid}/requests/{request_id}", headers=headers)
+        history = await client.get(f"{prefix}/conversations/{sid}", headers=headers)
+        assert status.is_success and history.is_success
+        if proof_fails:
+            assert status.json()["state"] == "failed"
+            assert status.json()["outcome"]["recording_issues"]["native_input_recording_failed"] >= 1
+            assert status.json()["reply"] == ""
+            if opening == "text-failure":
+                exported = await client.get(f"/api/sessions/{sid}/message-export")
+                assert exported.is_success, exported.text
+                import_body = {
+                    "agent_id": agent_id, "working_dir": str(work), "backend": BACKEND, "typed_transcript": True,
+                    "messages": exported.json()["messages"],
+                }
+                imported = await client.post("/api/sessions/import", json=import_body)
+                assert imported.status_code == 201, imported.text
+                excerpt = [row for row in exported.json()["messages"] if row.get("terminal_request_id") == request_id
+                           or (row.get("tool_input") or {}).get("native_steer_group")]
+                excerpt_import = await client.post("/api/sessions/import", json={**import_body, "messages": excerpt})
+                assert excerpt_import.status_code == 201, excerpt_import.text
+                terminal = next(row for row in excerpt if row.get("terminal_request_id") == request_id)
+                attempt = terminal["runtime_metadata"]["attempt_id"]
+                rpc = terminal["runtime_metadata"]["record"]["source"]["input_group_id"]
+                template = json.dumps(excerpt)
+                long_history = []
+                for index in range(1500):
+                    group = json.loads(template.replace(request_id, f"request-{index}")
+                                       .replace(attempt, f"attempt-{index}").replace(rpc, f"rpc-{index}"))
+                    for row in group:
+                        row["seq"] = len(long_history)
+                        context = (row.get("tool_input") or {}).get("request_context")
+                        if row["role"] == "user" and context is not None:
+                            context["request_id"] = f"steer-{row['seq']}"
+                        long_history.append(row)
+                long_import = await client.post("/api/sessions/import", json={**import_body, "messages": long_history})
+                assert long_import.status_code == 201, long_import.text
+                long_id = long_import.json()["id"]
+                assert len(await db.load_messages(long_id)) == len(long_history)
+                account = (await db.get_agent(agent_id))["user_id"]
+                fence = (await db.read_message_export(long_id, account, limit=1)).snapshot
+                page = await db.read_message_export(long_id, account, snapshot=fence, after_seq=len(long_history) - 4)
+                assert [row.seq for row in page.messages] == list(range(len(long_history) - 3, len(long_history)))
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    assert verify_main(stored) == CURRENT_VERSION
+                await db.delete_session(long_id)
+                linked_user = next(row for row in excerpt if row["role"] == "user")
+                linked_user["tool_input"]["native_steer_group"]["input_group_id"] = "another-opening"
+                wrong_excerpt = await client.post("/api/sessions/import", json={**import_body, "messages": excerpt})
+                assert wrong_excerpt.status_code == 400, wrong_excerpt.text
+                bad_rows = exported.json()["messages"]
+                bad_terminal = next(row for row in bad_rows if row.get("terminal_request_id") == request_id)
+                opening_rpc = bad_terminal["runtime_metadata"]["record"]["source"].pop("input_group_id")
+                rejected_import = await client.post("/api/sessions/import", json={**import_body, "messages": bad_rows})
+                assert rejected_import.status_code == 400, rejected_import.text
+                imported_id = imported.json()["id"]
+                for key in ("input_group_id", "connection_generation", None):
+                    wrong_rows = exported.json()["messages"]
+                    wrong_terminal = next(row for row in wrong_rows if row.get("terminal_request_id") == request_id)
+                    if key is None:
+                        wrong_terminal.pop("runtime_metadata")
+                    else:
+                        wrong_terminal["runtime_metadata"]["record"]["source"][key] = "another-" + key
+                    wrong_import = await client.post("/api/sessions/import", json={**import_body, "messages": wrong_rows})
+                    assert wrong_import.status_code == 400, wrong_import.text
+                async with db.transaction(write=True) as tx:
+                    original_metadata = await tx.fetch_one(
+                        "SELECT runtime_metadata FROM messages WHERE session_id=? AND terminal_request_id=?",
+                        (imported_id, request_id),
+                    )
+                    assert original_metadata is not None
+                    await tx.execute("UPDATE messages SET runtime_metadata=NULL WHERE session_id=? AND terminal_request_id=?",
+                                     (imported_id, request_id))
+                assert (await db.read_session_result(imported_id, request_id)).missing == "answer_reference_invalid"
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    with pytest.raises(RuntimeError, match="invalid ACP group"):
+                        verify_main(stored)
+                async with db.transaction(write=True) as tx:
+                    await tx.execute("UPDATE messages SET runtime_metadata=? WHERE session_id=? AND terminal_request_id=?",
+                                     (original_metadata[0], imported_id, request_id))
+                for key in ("input_group_id", "connection_generation"):
+                    async with db.transaction(write=True) as tx:
+                        await tx.execute(
+                            "UPDATE messages SET runtime_metadata=json_set(runtime_metadata,?,?) "
+                            "WHERE session_id=? AND terminal_request_id=?",
+                            ("$.record.source." + key, "another-" + key, imported_id, request_id),
+                        )
+                    assert (await db.read_session_result(imported_id, request_id)).missing == "input_unconfirmed"
+                    with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                        with pytest.raises(RuntimeError, match="invalid ACP group opening"):
+                            verify_main(stored)
+                    async with db.transaction(write=True) as tx:
+                        await tx.execute("UPDATE messages SET runtime_metadata=? WHERE session_id=? AND terminal_request_id=?",
+                                         (original_metadata[0], imported_id, request_id))
+                async with db.transaction(write=True) as tx:
+                    await tx.execute(
+                        "UPDATE messages SET runtime_metadata=json_remove(runtime_metadata,'$.record.source.input_group_id') "
+                        "WHERE session_id=? AND terminal_request_id=?", (imported_id, request_id),
+                    )
+                assert (await db.read_session_result(imported_id, request_id)).missing == "answer_reference_invalid"
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    with pytest.raises(RuntimeError, match="invalid ACP group"):
+                        verify_main(stored)
+                async with db.transaction(write=True) as tx:
+                    await tx.execute(
+                        "UPDATE messages SET runtime_metadata=json_set(runtime_metadata,'$.record.source.input_group_id',?) "
+                        "WHERE session_id=? AND terminal_request_id=?", (opening_rpc, imported_id, request_id),
+                    )
+                copied = await client.post(f"/api/sessions/{sid}/duplicate", json={})
+                assert copied.status_code == 201, copied.text
+                copied_id = copied.json()["id"]
+                for new_session in (copied_id, imported_id):
+                    restored = await db.read_session_result(new_session, request_id)
+                    assert restored.missing is None and restored.outcome.status == "failed"
+                retained = await client.get(f"/api/sessions/{imported_id}/message-export")
+                assert retained.is_success, retained.text
+                second_member = [row["tool_input"]["native_steer_group"]["input_id"]
+                                 for row in retained.json()["messages"]
+                                 if (row.get("tool_input") or {}).get("native_steer_group")][1]
+                for alias in (None, second_member, request_id):
+                    rows = retained.json()["messages"]
+                    first_link = next(row["tool_input"]["native_steer_group"] for row in rows
+                                      if (row.get("tool_input") or {}).get("native_steer_group"))
+                    first_link["input_id"] = alias
+                    rejected = await client.post("/api/sessions/import", json={**import_body, "messages": rows})
+                    assert rejected.status_code == 400, rejected.text
+                for affected in (sid, copied_id, imported_id):
+                    fence = (await db.read_message_export(affected, account, limit=1)).snapshot
+                    async with db.transaction(write=False) as tx:
+                        corrections = await tx.fetch_all(
+                            "SELECT seq,tool_input FROM messages WHERE session_id=? AND role='user' "
+                            "AND json_type(tool_input,'$.native_steer_group')='object' ORDER BY seq", (affected,),
+                        )
+                    assert len(corrections) == 2
+                    second_link = json.loads(corrections[1][1])
+                    if affected == imported_id:
+                        second_input = second_link["native_steer_group"]["input_id"]
+                    else:
+                        second_input = second_link["request_context"]["request_id"]
+                    member_field = ("native_steer_group", "input_id")
+                    request_field = ("request_context", "request_id")
+                    aliases = [(member_field, None)]
+                    field = member_field if affected == imported_id else request_field
+                    aliases.extend((field, alias) for alias in (second_input, request_id))
+                    if affected == copied_id:
+                        aliases.extend((
+                            (request_field, "unrelated-correction"),
+                            (("copied_input", "request_id"), request_id),
+                        ))
+                    for (section, field_name), alias in aliases:
+                        fields = json.loads(corrections[0][1])
+                        fields[section][field_name] = alias
+                        async with db.transaction(write=True) as tx:
+                            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?",
+                                             (json.dumps(fields), affected, corrections[0][0]))
+                        failed = await db.read_session_result(affected, request_id)
+                        assert failed.outcome is not None and failed.outcome.status == "failed"
+                        assert failed.missing == "answer_reference_invalid" and failed.reply_text() == ""
+                        with pytest.raises(RuntimeRecordError, match="answer_reference_invalid"):
+                            await db.read_message_export(affected, account, snapshot=fence, after_seq=terminal["seq"] - 1)
+                        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                            with pytest.raises(RuntimeError, match="invalid ACP group answer opening or member"):
+                                verify_main(stored)
+                        async with db.transaction(write=True) as tx:
+                            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?",
+                                             (corrections[0][1], affected, corrections[0][0]))
+                    if affected == copied_id:
+                        claim_fields = (request_field, ("copied_input", "request_id"), member_field)
+                        claim_cases = list(product((member_field, request_field), ("missing", "linked")))
+                        claim_cases.extend(product(claim_fields, ("empty", "receipt")))
+                        for (section, field_name), association in claim_cases:
+                            fields = json.loads(corrections[1][1])
+                            fields[section][field_name] = request_id
+                            if association != "linked":
+                                fields["native_steer_group"].pop("request_id")
+                                fields["native_steer_group"].pop("attempt_id")
+                            if association in ("missing", "linked"):
+                                fields.pop("copied_input")
+                            if association == "empty":
+                                fields["copied_input"]["native_inputs"] = []
+                            member_confirmed = association in ("linked", "receipt")
+                            missing, verify_error = "answer_reference_invalid", "invalid ACP group answer opening or member"
+                            if not member_confirmed:
+                                missing, verify_error = "input_unconfirmed", "invalid ACP group opening"
+                            async with db.transaction(write=True) as tx:
+                                await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?",
+                                                 (json.dumps(fields), affected, corrections[1][0]))
+                            result = await db.read_session_result(affected, request_id)
+                            if member_confirmed:
+                                assert result.outcome is not None and result.outcome.status == "failed"
+                            else:
+                                assert result.outcome is None
+                            assert result.missing == missing and result.reply_text() == ""
+                            with pytest.raises(RuntimeRecordError, match=missing):
+                                await db.read_message_export(affected, account, snapshot=fence, after_seq=terminal["seq"] - 1)
+                            with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                                with pytest.raises(RuntimeError, match=verify_error):
+                                    verify_main(stored)
+                        async with db.transaction(write=True) as tx:
+                            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?",
+                                             (corrections[1][1], affected, corrections[1][0]))
+                        async with db.transaction(write=True) as tx:
+                            copied_opening = await tx.fetch_one(
+                                "SELECT tool_input FROM messages WHERE session_id=? AND role='user' "
+                                "AND json_extract(tool_input,'$.copied_input.request_id')=?", (affected, request_id),
+                            )
+                            assert copied_opening is not None
+                            opening_fields = json.loads(copied_opening[0])
+                            fields = json.loads(corrections[0][1])
+                            fields["request_context"] = opening_fields["request_context"]
+                            fields["copied_input"] = opening_fields["copied_input"]
+                            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?",
+                                             (json.dumps(fields), affected, corrections[0][0]))
+                        ambiguous = await db.read_session_result(affected, request_id)
+                        assert ambiguous.outcome is None and ambiguous.missing == "input_unconfirmed"
+                        with pytest.raises(RuntimeRecordError, match="input_unconfirmed"):
+                            await db.read_message_export(affected, account, snapshot=fence, after_seq=terminal["seq"] - 1)
+                        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                            with pytest.raises(RuntimeError, match="invalid ACP group opening"):
+                                verify_main(stored)
+                        async with db.transaction(write=True) as tx:
+                            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?",
+                                             (corrections[0][1], affected, corrections[0][0]))
+                async with db.transaction(write=True) as tx:
+                    query = ("UPDATE messages SET tool_input=json_set(tool_input,'$.copied_input.source_session_id',?) "
+                             "WHERE session_id=? AND role='user' AND json_extract(tool_input,'$.copied_input.request_id')=?")
+                    await tx.execute(query, ("unrelated-session", copied_id, request_id))
+                assert (await db.read_session_result(copied_id, request_id)).missing == "input_unconfirmed"
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    with pytest.raises(RuntimeError, match="invalid ACP group opening"):
+                        verify_main(stored)
+                async with db.transaction(write=True) as tx:
+                    await tx.execute(query, (sid, copied_id, request_id))
+                    original_inputs = await tx.fetch_one(
+                        "SELECT native_inputs FROM client_submissions WHERE session_id=? AND request_id=?",
+                        (sid, request_id),
+                    )
+                    copied_inputs = await tx.fetch_one(
+                        "SELECT seq,tool_input FROM messages WHERE session_id=? AND role='user' "
+                        "AND json_extract(tool_input,'$.copied_input.request_id')=?", (copied_id, request_id),
+                    )
+                    assert original_inputs is not None and copied_inputs is not None
+                    await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].kind','invalid') "
+                                     "WHERE session_id=? AND request_id=?", (sid, request_id))
+                    await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,'$.copied_input.native_inputs[0].kind','invalid') "
+                                     "WHERE session_id=? AND seq=?", (copied_id, copied_inputs[0]))
+                for affected in (sid, copied_id):
+                    unproved = await db.read_session_result(affected, request_id)
+                    assert unproved.missing == "input_unconfirmed" and unproved.outcome is None
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    with pytest.raises(RuntimeError, match="invalid current native input evidence"):
+                        verify_main(stored)
+                async with db.transaction(write=True) as tx:
+                    await tx.execute("UPDATE client_submissions SET native_inputs=? WHERE session_id=? AND request_id=?",
+                                     (original_inputs[0], sid, request_id))
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    with pytest.raises(RuntimeError, match="invalid ACP group opening"):
+                        verify_main(stored)
+                async with db.transaction(write=True) as tx:
+                    await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?",
+                                     (copied_inputs[1], copied_id, copied_inputs[0]))
+                    await tx.execute(
+                        "UPDATE messages SET content=json_remove(content,'$.operation') "
+                        "WHERE session_id=? AND terminal_request_id=?", (sid, request_id),
+                    )
+                assert (await db.read_session_result(sid, request_id)).outcome.status == "failed"
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    assert verify_main(stored) == CURRENT_VERSION
+                async with db.transaction(write=True) as tx:
+                    await tx.execute(
+                        "UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].rpc_id','wrong-opening') "
+                        "WHERE session_id=? AND request_id=?", (sid, request_id),
+                    )
+                assert (await db.read_session_result(sid, request_id)).missing == "input_unconfirmed"
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    with pytest.raises(RuntimeError, match="invalid ACP group opening"):
+                        verify_main(stored)
+                async with db.transaction(write=True) as tx:
+                    await tx.execute("UPDATE client_submissions SET native_inputs=? WHERE session_id=? AND request_id=?",
+                                     (original_inputs[0], sid, request_id))
+                async with httpx.AsyncClient(base_url=client.base_url, headers=client.headers) as cleanup_client:
+                    deleted = await cleanup_client.delete(f"/api/sessions/{sid}")
+                assert deleted.status_code == 204, deleted.text
+                assert (await db.read_session_result(sid, request_id)).missing == "session_missing"
+                assert (await db.read_session_result(copied_id, request_id)).outcome.status == "failed"
+                with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+                    assert verify_main(stored) == CURRENT_VERSION
+            return
+        assert status.json()["reply"] == "Final answer."
+        assert status.json()["outcome"]["final_answer"]["message_seqs"] == list(saved.message_seqs)
+        assert [row for row in history.json()["messages"] if row["role"] == "assistant"] == [
+            {"role": "assistant", "seq": saved.message_seqs[0], "text": "Final answer."},
+        ]
+        async with db.transaction(write=True) as tx:
+            await tx.execute(
+                "UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].rpc_id','wrong-opening') "
+                "WHERE session_id=? AND request_id=?", (sid, request_id),
+            )
+        history = await client.get(f"{prefix}/conversations/{sid}", headers=headers)
+        assert history.status_code == 409 and "input_unconfirmed" in history.text
 
 
 async def test_acp_wrapped_delegation_response_uses_committed_http_receipt(acp_installation):
@@ -1338,7 +1912,7 @@ async def test_native_task_observations_do_not_create_framework_work(acp_install
         helper = next(event for event in frames if event["type"] == "tool_use" and event["tool"] == "run_subagent")
         assert helper["input"]["_acp"]["locations"] == [{"path": "/worktree/demo"}]
         assert helper["input"]["_acp"]["kind"] == "execute"
-        assert any(event["type"] == "tool_result" and event["output"] == "Helper launched" for event in frames)
+        assert any(event["type"] == "tool_patch" and event["content"].get("raw_output") == "Helper launched" for event in frames)
         assert (await db.read_session_result(sid, frames[-1]["request_id"])).reply_text() == "Native observations only"
         saved = await db.load_messages(sid)
         helper_cards = [row for row in saved if row["type"] == "native_subagent"
@@ -1350,6 +1924,11 @@ async def test_native_task_observations_do_not_create_framework_work(acp_install
         helper_frame = next(event for event in frames if event["type"] == "subagent"
                             and event["name"] == "Antigravity sub-agent")
         assert helper_frame.get("acp_subagent_invocation") is True
+        snapshot = await client.get(f"/api/sessions/{sid}", params={"view": "browser"})
+        assert snapshot.status_code == 200, snapshot.text
+        live_helper, = [run for run in snapshot.json()["subagents"] if run["card_id"] == helper_frame["card_id"]]
+        assert live_helper["runtime_metadata"] == helper_frame["runtime_metadata"]
+        assert live_helper["tool_call_id"] == helper["runtime_metadata"]["tool_call_id"]
         for name, expected in (("Antigravity sub-agent", True), ("Antigravity native command", None)):
             card = next(row for row in reversed(saved) if row["type"] == "native_subagent"
                         and row["tool_input"]["name"] == name)

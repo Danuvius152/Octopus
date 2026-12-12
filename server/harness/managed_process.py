@@ -22,6 +22,9 @@ from .run import prepare_spawn
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_STREAM_LIMIT = 64 * 1024
+_MAX_STREAM_LIMIT = 4 * 1024 * 1024
+
 
 class ManagedExecutionTimeout(TimeoutError):
     """A managed execution or collection budget expired."""
@@ -129,6 +132,7 @@ class ManagedProcesses:
         collect: Callable[[asyncio.subprocess.Process], Awaitable[T]], *,
         authorize: SpawnAuthorizer | None, diagnostic_secrets: tuple[str, ...],
         interactive: bool = False, prepared: PreparedOneshot | None = None,
+        stream_limit: int = DEFAULT_STREAM_LIMIT,
         collection_timeout: float | None = None,
         require_cwd_authorization: bool = False,
         before_spawn: Callable[[str], None] | None = None,
@@ -136,6 +140,8 @@ class ManagedProcesses:
         from .run import _terminate_process_group
 
         operation.check_launch()
+        if type(stream_limit) is not int or not 0 < stream_limit <= _MAX_STREAM_LIMIT:
+            raise HarnessOneshotError("configuration", f"Stream limit must be an integer from 1 to {_MAX_STREAM_LIMIT} bytes")
         waiter = asyncio.current_task()
         assert waiter is not None
         initial_cancellations = waiter.cancelling()
@@ -202,7 +208,7 @@ class ManagedProcesses:
                     *launch_argv,
                     stdin=asyncio.subprocess.PIPE if interactive else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                    cwd=cwd, env=options["env"], start_new_session=True,
+                    cwd=cwd, env=options["env"], start_new_session=True, limit=stream_limit,
                 )
             return captured
 

@@ -8,7 +8,7 @@ I/O and owns cancellation/retirement even when its caller has gone away.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,7 +18,8 @@ from .profile import EventParser, ParseOutput, RuntimeProfile, TurnContext
 
 if TYPE_CHECKING:
     from ..mcp_identity import McpInputBinding
-    from ..runtime_records import AcpResumeExit
+    from ..runtime_records import AcpAnswerSource, AcpInputGroup, AcpResumeExit
+    from ..submission_models import AcpHistoryInstallation
     from .driver_host import NativeReply, NativeRequest
     from .events import HarnessEvent, NativeQuestionRef, QuestionCleanupTarget
 
@@ -47,6 +48,7 @@ class InputDispatch:
     input_id: str
     rpc_id: str | None
     state: Literal["pending", "accepted", "unknown"]
+    input_group_id: str | None = None
 
 
 class SteerNotAccepted(RuntimeError):
@@ -93,6 +95,9 @@ class RunDriver(ABC):
     def installed_input_history(self, *, should_stop: Callable[[], bool] | None = None) -> str | None:
         """Return the exact resumable identity only with saved opening-input proof."""
         return None
+
+    def installed_acp_members(self) -> dict[str, AcpHistoryInstallation]:
+        return {}
 
     def continue_configuration(self, previous: RunDriver) -> None:
         """Carry native-resolved defaults across an Owner-authorized recovery.
@@ -145,7 +150,26 @@ class RunDriver(ABC):
     def native_terminal_status(self) -> str | None:
         return None
 
-    def resume_exit(self, *, observations_complete: bool, host_dispatched: bool,
+    @property
+    def native_terminal_received(self) -> bool:
+        return self.native_terminal_status is not None
+
+    @property
+    def native_cancel_observed(self) -> bool:
+        """Whether this driver's original native attempt provides cancellation evidence."""
+        return False
+
+    def output_capacity_observation(self) -> dict[str, int]:
+        return {}
+
+    def recorded_acp_opening_response_source(self) -> AcpAnswerSource | None:
+        """Identify the recorded overlapping opening independently of the group reply."""
+        return None
+
+    def recorded_acp_input_group(self, owner_session_id: str, *, observations_complete: bool) -> AcpInputGroup | None:
+        return None
+
+    def resume_exit(self, *, observations_complete: bool, process_exit_code: int | None, host_dispatched: bool,
                     host_effects_settled: bool) -> AcpResumeExit | None:
         return None
 
@@ -176,6 +200,18 @@ class RunDriver(ABC):
         return True
 
     @property
+    def can_steer(self) -> bool:
+        return self.profile.can_steer
+
+    @property
+    def observes_acp_release_configuration(self) -> bool:
+        return False
+
+    def invalidate_steering(self) -> None:
+        """Invalidate any execution-specific qualification held by this driver."""
+        return None
+
+    @property
     def steering_open(self) -> bool:
         return True
 
@@ -203,8 +239,15 @@ class RunDriver(ABC):
         """Dispatch with the original run's I/O and JSON spelling available."""
         return self.receive(obj)
 
+    def receive_frame_batches(self, io: DriverHost, obj: dict[str, Any], *, raw: str) -> Iterable[ParseOutput]:
+        return (self.receive_frame(io, obj, raw=raw),)
+
     def diagnostic_secrets(self, context: TurnContext) -> tuple[str, ...]:
         return ()
+
+    @property
+    def private_protocol_diagnostics(self) -> bool:
+        return False
 
     def begin_retirement(self) -> None:
         """Cancel provisional local work while keeping established evidence."""

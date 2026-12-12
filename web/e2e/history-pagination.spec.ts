@@ -19,7 +19,9 @@ function holdAnimationFrames() {
   };
 }
 
-test("native cards retain content, order and saved references across a long history boundary", async ({ page }) => {
+for (const withSpawn of [false, true]) {
+test(withSpawn ? "App Server card retains the button and selection as parent audit enters the history window" :
+  "native cards retain content, order and saved references across a long history boundary", async ({ page }) => {
   const session = { id: "long-native-history", agent_id: "history-agent", name: "Native history",
     backend: "codex", status: "idle", archived: false, working_dir: "/tmp", created_at: "2026-11-02T00:00:00Z" };
   const run = (thread: string, name: string, status: "completed" | "running" = "completed") => ({
@@ -29,20 +31,34 @@ test("native cards retain content, order and saved references across a long hist
         root_thread_id: "root", root_turn_id: "turn" },
     },
   });
-  const reader = run("reader", "Saved reader");
+  const observed = run("reader", "Saved reader");
+  const reader = withSpawn ? { ...observed, tool_call_id: "reader-spawn", parent_thread_id: "root",
+    runtime_metadata: { ...observed.runtime_metadata, tool_call_id: "reader-spawn",
+      native: { ...observed.runtime_metadata.native, parent_thread_id: "root" } } } : observed;
   const sibling = run("sibling", "Saved sibling");
   const detached = run("uncaptured", "Snapshot only", "running");
+  const readerOutput = { ...reader.runtime_metadata, tool_call_id: null };
   const row = (seq: number, content = `History row ${seq}`): Message => ({ role: "assistant", type: "text", seq, content });
   const status = ({ runtime_metadata, ...tool_input }: ReturnType<typeof run>, seq: number): Message => ({
     role: "system", type: "native_subagent", seq, runtime_metadata, tool_input,
   });
   const messages = Array.from({ length: 200 }, (_, index) => row(200 + index));
-  messages[0] = { ...row(200, "Recent reader body"), runtime_metadata: reader.runtime_metadata };
+  messages[0] = { ...row(200, "Recent reader body"), runtime_metadata: readerOutput };
   messages[2] = status(sibling, 202);
   messages[3] = { ...row(203, "Sibling body"), runtime_metadata: sibling.runtime_metadata };
   const earlier = Array.from({ length: 200 }, (_, index) => row(index));
+  if (withSpawn) {
+    const runtime_metadata = { ...reader.runtime_metadata,
+      native: { thread_id: "root", turn_id: "turn", root_thread_id: "root", root_turn_id: "turn", item_id: "spawn" } };
+    earlier[195] = { role: "assistant", type: "tool_use", seq: 195, tool_name: "spawnAgent", runtime_metadata };
+    earlier[196] = { role: "tool", type: "tool_result", seq: 196, tool_name: "spawnAgent",
+      content: "Reader spawn returned", runtime_metadata };
+    const pending = status(reader, 197);
+    earlier[197] = { ...pending, runtime_metadata,
+      tool_input: { ...pending.tool_input, native_turn_id: null, status: "running" } };
+  }
   earlier[198] = status(reader, 198);
-  earlier[199] = { ...row(199, "Earlier reader body"), runtime_metadata: reader.runtime_metadata };
+  earlier[199] = { ...row(199, "Earlier reader body"), runtime_metadata: readerOutput };
   const pages: Route[] = [];
   const detailReads: number[] = [];
   const prefix = `/api/sessions/${session.id}`;
@@ -65,7 +81,8 @@ test("native cards retain content, order and saved references across a long hist
     } else if (path.startsWith(`${prefix}/native-details/`)) {
       const anchor_seq = Number(path.split("/").at(-1));
       detailReads.push(anchor_seq);
-      data = { anchor_seq, child: reader, availability: "available", messages: [], next_after_seq: null, has_more: false };
+      data = { anchor_seq, child: reader, availability: "available", messages: withSpawn ? [messages[0]] : [],
+        next_after_seq: withSpawn ? 200 : null, has_more: false };
     } else if (path === prefix) data = { ...session, messages, next_message_seq: 400, oldest_loaded_seq: 200,
       has_more_messages: true, pending_questions: [], subagents: [detached],
       dispatch_state: { generation: "native-history-service", revision: 1, paused: false,
@@ -94,17 +111,42 @@ test("native cards retain content, order and saved references across a long hist
   const observedCard = scroller.getByRole("button", { name: /agent reader/ });
   await observedCard.click();
   await expect.poll(() => [...new Set(detailReads)]).toEqual([200]);
-  await observedCard.click();
+  const original = withSpawn ? await observedCard.elementHandle() : undefined;
+  const loadedDetail = scroller.getByRole("region", { name: "Saved helper details" }).getByText("Recent reader body");
+  let detailNode;
+  let readsBeforeMerge: number[] = [];
+  if (withSpawn) {
+    detailNode = await loadedDetail.elementHandle();
+    readsBeforeMerge = [...detailReads];
+    await loadedDetail.evaluate((body) => {
+      const text = body.firstChild;
+      if (!text) throw new Error("Saved detail was not mounted");
+      document.getSelection()!.setBaseAndExtent(text, 0, text, 6);
+    });
+  } else {
+    await observedCard.click();
+  }
 
   await pages[0].fulfill({ json: { messages: earlier, oldest_loaded_seq: 0, has_more_messages: false } });
   await expect(scroller.getByText("Loading earlier messages…")).toHaveCount(0);
   await expect(names).toHaveText([reader.name, sibling.name]);
   await expect(summaries).toHaveText(["Earlier reader body Recent reader body", "Sibling body"]);
   const savedCard = scroller.getByRole("button", { name: /Saved reader/ });
-  await savedCard.click();
-  await expect.poll(() => [...new Set(detailReads)]).toEqual([200, 198]);
+  if (original) {
+    expect(await savedCard.evaluate((button, previous) => button === previous, original)).toBe(true);
+    await expect(savedCard).toHaveAttribute("aria-expanded", "true");
+    expect(await page.evaluate(() => document.getSelection()?.toString())).toBe("Recent");
+    expect(await loadedDetail.evaluate((body, previous) => body === previous, detailNode)).toBe(true);
+    await expect(scroller.getByRole("button", { name: "spawnAgent" })).toBeVisible();
+    await expect(scroller.getByRole("button", { name: /Result.*Reader spawn returned/ })).toBeVisible();
+    expect(detailReads).toEqual(readsBeforeMerge);
+  } else {
+    await savedCard.click();
+    await expect.poll(() => [...new Set(detailReads)]).toEqual([200, 198]);
+  }
   expect(pages).toHaveLength(1);
 });
+}
 
 for (const scenario of ["mixed", "child-only", "interrupted", "deep-mixed", "deep-child-only", "live-footer", "jump-latest"] as const) {
 const childOnly = scenario === "child-only" || scenario === "deep-child-only";

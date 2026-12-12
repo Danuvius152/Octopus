@@ -30,6 +30,17 @@ from tests.test_service_shutdown import synthetic_cli
 client = api.client
 
 
+async def test_startup_logs_effective_watchdogs_and_global_override(service, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 300)
+    monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", {})
+    monkeypatch.setattr(settings, "turn_max_seconds", -1)
+    caplog.set_level("INFO", logger=main.__name__)
+    async with main.app.router.lifespan_context(main.app):
+        assert "backend=antigravity-cli idle_limit_seconds=300 idle_warning_seconds=None" in caplog.text
+        assert "idle_policy_source=global overall_limit_seconds=0" in caplog.text
+        assert "OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS=300 overrides the 1800s idle profile for antigravity-cli" in caplog.text
+
+
 async def test_direct_asgi_refuses_a_second_owner_before_creating_the_database(service):
     owner = InstallationOwner(settings)
     owner.acquire()

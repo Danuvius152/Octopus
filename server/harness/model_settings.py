@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Hashable, Mapping
-from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
+from collections.abc import Awaitable, Callable, Hashable, Iterator, Mapping
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from ..database import Database
+    from .profile import ExecutionBinding
 
 
 @dataclass(frozen=True)
@@ -22,6 +28,7 @@ class ModelAdmission:
     check: Callable[[], None]
     prepare: Callable[[], Awaitable[None]] | None = None
     track_retirement: Callable[[asyncio.Future[None]], None] | None = None
+    execution_binding: ExecutionBinding | None = None
 
 
 async def model_settings_for(
@@ -52,14 +59,15 @@ async def model_settings_for(
         open_session_working_directory,
     )
     from ..users import token_digest
-    from ..workspace import confine, decode_extra_roots, paths_for
-    from .events import HarnessOneshotError
+    from ..workspace import WorkspaceError, confine, decode_extra_roots, paths_for
+    from .events import HarnessOneshotError, HarnessPreparationError
 
     if user_id is None:
         raise HarnessOneshotError("unauthorized", "Model discovery requires an account")
     owner = user_id
     workspace = paths_for(owner).workspace
     bearer_hash = token_digest(account_bearer) if account_bearer is not None else None
+    execution_binding = require_live.execution_binding if native_defaults_only and require_live is not None else None
 
     async def grants() -> list[str]:
         if require_live is not None and require_live.prepare is not None:
@@ -74,22 +82,49 @@ async def model_settings_for(
         else:
             user = await database.get_viewer_run_user(owner, credential_id, backend, token_hash=None, credential_use=None)
             if user is None:
+                if execution_binding is not None:
+                    raise HarnessPreparationError.pre_send(
+                        "The account or selected credential no longer authorizes this input.", "configuration_changed",
+                    )
                 raise HarnessOneshotError("unauthorized", "Account is unavailable")
             roots = decode_extra_roots(user["extra_roots"])
         if require_live is not None:
             require_live.check()
         return roots
 
+    def directory_refused() -> HarnessPreparationError:
+        return HarnessPreparationError.pre_send(
+            "The authorized working directory changed or is unavailable.", "working_directory_changed",
+        )
+
     roots = await grants()
-    directory = confine(working_dir, user_id=owner, extra_roots=roots)
-    if working_dir is not None and directory != working_dir:
-        raise HarnessOneshotError("unauthorized", "The discovery working directory changed")
     try:
-        with open_session_working_directory(directory, workspace, roots, expected=expected_cwd) as fd:
+        directory = confine(working_dir, user_id=owner, extra_roots=roots)
+    except WorkspaceError as error:
+        if execution_binding is not None:
+            raise directory_refused() from error
+        raise
+    if working_dir is not None and directory != working_dir:
+        if execution_binding is not None:
+            raise directory_refused()
+        raise HarnessOneshotError("unauthorized", "The discovery working directory changed")
+
+    @contextmanager
+    def open_directory(roots: list[str], expected: os.stat_result | None) -> Iterator[int]:
+        try:
+            with open_session_working_directory(directory, workspace, roots, expected=expected) as fd:
+                yield fd
+        except WorkingDirectoryUnavailable as error:
+            if execution_binding is not None:
+                raise directory_refused() from error
+            raise
+
+    try:
+        with open_directory(roots, expected_cwd) as fd:
             expected = os.fstat(fd)
 
             async def authorize() -> AbstractContextManager[int]:
-                return open_session_working_directory(directory, workspace, await grants(), expected=expected)
+                return open_directory(await grants(), expected)
 
             catalog = await harness.discover_model_settings(
                 credential, working_dir=directory, model=model, authorize_spawn=authorize, directory_fd=fd,
@@ -97,9 +132,10 @@ async def model_settings_for(
                 native_defaults_only=native_defaults_only,
                 flight_authority=(bearer_hash, require_live.key if require_live is not None else None), timeout=timeout,
                 track_retirement=require_live.track_retirement if require_live is not None else None,
+                execution_binding=execution_binding,
             )
             async with publish_under():
-                with open_session_working_directory(directory, workspace, await grants(), expected=expected):
+                with open_directory(await grants(), expected):
                     return catalog.check_current()
     except WorkingDirectoryUnavailable as error:
         raise HarnessOneshotError("unauthorized", str(error)) from error
@@ -163,11 +199,14 @@ class NativeModelDefaults:
     model: str
     reasoning_effort: str | None
 
+    def effort_for(self, model: str) -> str | None:
+        return self.reasoning_effort if model == self.model else None
+
 
 @dataclass(frozen=True)
 class NativeModelEvidence:
     defaults: NativeModelDefaults
-    verify: Callable[[], None]
+    verify: Callable[[Hashable | None], None]
 
 
 type NativeDefaultsPublisher = Callable[[str, os.stat_result, NativeModelDefaults], NativeModelEvidence]
@@ -204,6 +243,10 @@ class ConfigurationPreview:
     service_tier: ConfigurationValue
     credential_id: ConfigurationValue
     issue: ConfigurationIssue | None = None
+
+
+class CatalogCapacityMessage(str):
+    """Local capacity diagnosis safe to use in both control validation and the public catalog."""
 
 
 @dataclass
@@ -304,6 +347,8 @@ def resolve_antigravity_catalog_model(catalog: ModelSettings, model: str | None,
         raise ModelControlError("model", "Antigravity could not verify the selected model.")
     if not catalog.models_verified:
         field = catalog.unverified_control or ("reasoning_effort" if effort is not None else "model")
+        if isinstance(catalog.catalog_error, CatalogCapacityMessage):
+            raise ModelControlError(field, catalog.catalog_error)
         raise ModelControlError(field, "Antigravity model settings cannot be verified right now.")
     defaults = NativeModelDefaults(catalog.default_model, catalog.default_reasoning_effort) if catalog.default_model else None
     return resolve_antigravity_model(model, defaults, catalog._known_models)
@@ -323,8 +368,7 @@ def antigravity_configuration_preview(
                 defaults = catalog.native_evidence.defaults if catalog.native_evidence is not None else None
                 if defaults is not None:
                     model = model or defaults.model
-                    if model == defaults.model:
-                        effort = effort or defaults.reasoning_effort
+                    effort = effort or defaults.effort_for(model)
             else:
                 model = resolve_antigravity_catalog_model(catalog, model, effort)
                 effort = resolve_antigravity_effort(model, effort, catalog._known_models.get(model))

@@ -28,6 +28,7 @@ def assemble_turn(
     profile: RuntimeProfile, config: RunConfig, prompt: str, working_dir: str,
     resume_id: str | None = None, credential: HarnessCredential | None = None, *,
     run_lease_id: str | None = None, work_id: str | None = None,
+    transport_only: bool = False,
 ) -> TurnContext:
     """Pure inputs for static validation and actual execution, with no run,
     parser, observer or process creation. Runtime identities are supplied by
@@ -42,6 +43,7 @@ def assemble_turn(
         config.mcp_servers, config.connectors, build_callback_env(config.session_id),
         session_id=config.session_id, user_id=config.user_id, wiki_task_id=wiki_scope_id,
         run_lease_id=run_lease_id, work_id=work_id,
+        transport_only=transport_only,
     )
     if profile.web is None:
         mcp_servers = [server for server in mcp_servers if server.key != "research"]
@@ -85,10 +87,6 @@ _BUILTIN_MODULES = {
 }
 
 
-def repo_root() -> str:
-    return _REPO_ROOT
-
-
 def build_callback_env(session_id: str | None) -> dict[str, str]:
     """The env our bg/ask MCP servers use to call back into FastAPI."""
     from ..config import settings as _settings  # local import: avoid cycle at load
@@ -112,6 +110,8 @@ def select_mcp_servers(
     wiki_task_id: str | None = None,
     run_lease_id: str | None = None,
     work_id: str | None = None,
+    *,
+    transport_only: bool = False,
 ) -> list[McpServerEntry]:
     """The built-in servers the agent enabled (None = all builtins) plus one
     entry per enabled connector installation. Order is stable: bg, ask, then
@@ -126,7 +126,8 @@ def select_mcp_servers(
     argv inspection, and it is the only remaining caller of the old shape.
     """
     if session_id:
-        return _http_entries(mcp_servers, connectors, session_id, user_id, wiki_task_id, run_lease_id, work_id)
+        return _http_entries(mcp_servers, connectors, session_id, user_id, wiki_task_id, run_lease_id, work_id,
+                             transport_only=transport_only)
     builtin_specs: dict[str, dict[str, Any]] = {
         "bg": {
             "command": sys.executable,
@@ -188,6 +189,8 @@ def _http_entries(
     wiki_task_id: str | None = None,
     run_lease_id: str | None = None,
     work_id: str | None = None,
+    *,
+    transport_only: bool = False,
 ) -> list[McpServerEntry]:
     """The same namespaces, served over HTTP by this process.
 
@@ -208,7 +211,8 @@ def _http_entries(
             # The bearer carries whose call this is as well as which session
             # (multi-tenancy.md §7), so a tool body has an owner without a
             # round trip and the signature covers it.
-            credential=mint(session_id, installation_id, user_id, wiki_task_id, run_lease_id, work_id),
+            credential=mint(session_id, installation_id, user_id, wiki_task_id, run_lease_id, work_id,
+                            transport_only=transport_only),
             installation_id=installation_id,
             # Ask waits for a human. Keep the client's tool deadline beyond
             # the host's answer deadline. Each adapter owns the native value

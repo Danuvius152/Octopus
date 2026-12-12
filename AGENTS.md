@@ -77,13 +77,18 @@ Start with the target regression and affected checks. Run the
 Before release, apply the [release matrix](docs/testing.md#release-and-documentation-checks).
 Documentation-only changes need links, index and diff checks.
 
-Before launching a rerun, apply the
-[verification policy](docs/testing.md#fast-checks-during-development) to the
-existing evidence and remaining coverage. Give each check one executor.
+Before a rerun, read the [execution evidence](docs/testing.md#reading-execution-evidence)
+and apply the [reuse rules](docs/testing.md#selecting-checks-and-reusing-evidence)
+to identify remaining coverage. Give each check one executor.
 Use [`--gate pytest`](docs/testing.md#completing-the-hermetic-backend-gate) for
 formal offline backend coverage. The [pre-commit backend check](docs/testing.md#verifying-staged-backend-coverage)
 uses the same worktree ledger and compares backend inputs with the active Git
 index.
+
+For [ticket review](docs/agents/issue-tracker.md#ticket-review), use the same
+[fixed candidate](docs/testing.md#fixed-candidates-and-parallel-acceptance)
+for review and checks. Before replacing it,
+[retire its checks](docs/testing.md#retiring-a-candidates-checks).
 
 Use native selection and reports at test entry points. Give input verification
 one owner and reuse preparation when the consumers' isolation is equivalent.
@@ -91,9 +96,11 @@ Measure the remaining cost before introducing another cache or evidence protocol
 
 ### Test Coverage
 
-Read [testing.md](docs/testing.md) for suite commands and changed-boundary
-regressions; read [browser ownership](docs/testing.md#browser-ownership-and-execution)
-when changing E2E fixtures or selection. Keep counts in execution reports.
+Use [test coverage](docs/testing.md#test-coverage) for suite commands and
+changed-boundary regressions. For E2E fixtures or selection, check
+[browser ownership](docs/testing.md#browser-ownership-and-execution).
+For transport tests, check [shared fixtures and protocol evidence](docs/testing.md#shared-fixtures-and-protocol-evidence).
+Keep counts in execution reports.
 
 ### Backend validation scope
 

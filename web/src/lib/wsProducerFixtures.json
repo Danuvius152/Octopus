@@ -304,6 +304,7 @@
     },
     "name": "Contract session",
     "session": {
+      "acp_history_unverified": null,
       "agent_id": "agent",
       "app_id": null,
       "archived": false,
@@ -324,6 +325,7 @@
       "fork_prefilled_prompt": null,
       "fork_revert_record": null,
       "forked_from_session_id": null,
+      "handoff_source": null,
       "has_inputs": true,
       "id": "session",
       "message_count": 0,

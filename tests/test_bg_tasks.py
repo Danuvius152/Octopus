@@ -660,11 +660,12 @@ async def test_shutdown_retains_completed_task_until_its_callback_finishes(db, t
         await asyncio.wait_for(mgr.shutdown(), 1.0)
 
 
-async def test_start_task_returns_immediately_and_completes(manager, db, tmp_path):
+async def test_start_task_returns_immediately_and_completes(manager, db, tmp_path, monkeypatch):
+    monkeypatch.setenv("OCTOPUS_MASTER_KEY", "synthetic-signing-key")
     await _make_session_row(db, "s1", str(tmp_path))
     rec = await manager.start_task(
         session_id="s1",
-        command="echo hello world",
+        command='test -z "${OCTOPUS_MASTER_KEY+x}" && echo hello world',
         working_dir=str(tmp_path),
         description="say hi",
     )

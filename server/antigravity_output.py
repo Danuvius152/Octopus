@@ -6,8 +6,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
-from .native_output import RecordedToolEffect
-
 ACP_FILE_KINDS = ("edit", "delete", "move")
 ACP_READ_ONLY_KINDS = ("read", "search", "think")
 ACP_SUBAGENT_TOOL_NAMES = ("run_subagent", "invoke_subagent")
@@ -15,9 +13,6 @@ ACP_COMMAND_TOOLS = ("run_command", "command_status")
 ACP_COMMAND_CARD_NAME = "Antigravity native command"
 ACP_UNNAMED_TOOL = "ACP tool"
 ACP_TOOL_TERMINAL = ("completed", "failed", "cancelled")
-ACP_CHILD_STOP_STATUS: dict[str, Literal["completed", "cancelled", "failed"]] = {
-    "end_turn": "completed", "cancelled": "cancelled", "error": "failed", "refusal": "failed",
-}
 
 
 class AcpCommandDelta(TypedDict, total=False):
@@ -255,6 +250,14 @@ def recorded_acp_file_paths(message: dict[str, Any], *, include_reads: bool = Fa
         paths.extend(raw[key] for key in ("Path", "path", "file_path")
                      if isinstance(raw.get(key), str) and raw[key])
     return list(dict.fromkeys(paths))
+
+
+@dataclass(frozen=True)
+class RecordedToolEffect:
+    kind: Literal["file_change", "read_only", "other"]
+    name: str
+    paths: tuple[str, ...] = ()
+    command: str | None = None
 
 
 def recorded_tool_effect(message: dict[str, Any]) -> RecordedToolEffect | None:

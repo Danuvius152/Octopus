@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.triggers.base import BaseTrigger
@@ -31,8 +32,8 @@ from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from .harness import HarnessCredential, HarnessOneshotError, OneShotContext
-from .harness.profile import PARSER_TEXT
+if TYPE_CHECKING:
+    from .harness import HarnessCredential
 
 logger = logging.getLogger(__name__)
 
@@ -643,6 +644,9 @@ async def parse_schedule_text(
             "Natural-language scheduling isn't available for this agent's harness. "
             'Use the explicit form, e.g. "/schedule 30m check the build".'
         )
+    from .harness import HarnessOneshotError, OneShotContext
+    from .harness.profile import PARSER_TEXT
+
     tz = resolve_timezone(timezone)
     now = now_iso or datetime.now(ZoneInfo(tz)).isoformat(timespec="minutes")
     prompt = build_parse_prompt(text, now, tz)

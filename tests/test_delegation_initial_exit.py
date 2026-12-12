@@ -11,8 +11,9 @@ import pytest
 
 from server.agent_manager import AgentManager
 from server.delegations import DelegationError
-from server.mcp_identity import close_work, work_is_open
+from server.mcp_identity import close_work, revoke_run, work_is_open
 from server.sessions import client_submissions
+from server.sessions.owner_runtime import OwnerRuntime
 from server.sessions.runtime_types import SessionOwnerUnavailable
 from tests.delegation_runtime import notification_runtime as notification_runtime
 from tests.delegation_runtime import (
@@ -63,6 +64,21 @@ async def file_check(notification_runtime, monkeypatch):
         yield gate
     finally:
         release.set()
+
+
+def pause_leaf_submit(monkeypatch):
+    """Pause after parent authorization and enqueue, before the child decides admission."""
+    checking, release = asyncio.Queue(), asyncio.Event()
+    submit = OwnerRuntime._submit
+
+    async def hold_submission(runtime, command):
+        if not release.is_set() and command.request.source == "delegation" and not command.request.delivery_id:
+            checking.put_nowait(runtime.owner.session.id)
+            await release.wait()
+        return await submit(runtime, command)
+
+    monkeypatch.setattr(OwnerRuntime, "_submit", hold_submission)
+    return SimpleNamespace(checking=checking, release=release)
 
 
 async def test_deleted_initial_child_during_file_check_has_no_running_work(notification_runtime, file_check, monkeypatch):
@@ -179,6 +195,7 @@ async def test_closed_initial_receipt_still_retires_the_existing_relationship(no
 @pytest.mark.parametrize("depth", [1, 2], ids=["child", "grandchild"])
 @pytest.mark.parametrize(("exit_kind", "archive_fault"), [
     pytest.param("deleted", None, id="deleted"),
+    pytest.param("revoked", None, id="caller-revoked-before-enqueue"),
     pytest.param("refused", None, id="refused"),
     pytest.param("closed-receipt", None, id="closed-receipt"),
     pytest.param("refused", "write", id="archive-write-failed"),
@@ -213,12 +230,13 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
         chain.append(middle)
     parent = chain[-1]
     caller = next(scope for scope, _ in runtime.starts if scope.session_id == parent.delegation_id)
-    file_check.enabled = True
+    file_check.enabled = exit_kind in {"deleted", "revoked"}
+    gate = file_check if file_check.enabled else pause_leaf_submit(monkeypatch)
     starting = asyncio.create_task(runtime.delegations.start_delegation(
-        parent_session_id=parent.delegation_id, agent_name="Never admitted leaf", request="Deleted during original file check", scope=caller,
+        parent_session_id=parent.delegation_id, agent_name="Never admitted leaf", request="Never admit this leaf", scope=caller,
     ))
     try:
-        child_id = await asyncio.wait_for(file_check.checking.get(), 2)
+        child_id = await asyncio.wait_for(gate.checking.get(), 2)
         child = runtime.delegations.get_delegation(child_id)
         file_check.enabled = False
         for rec in chain:
@@ -229,6 +247,10 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
             assert completion.outcome.status == "success"
             assert rec.state == "running", "Model output alone cannot erase the owned setup"
         assert not deliveries
+        if exit_kind in {"revoked", "closed-receipt"}:
+            # Retire the same caller on either side of enqueue. Its work still owns the leaf.
+            revoke_run(caller.run_lease_id)
+            assert work_is_open(parent.work_id)
         if exit_kind == "deleted":
             assert await runtime.manager.delete_session(child_id)
         elif exit_kind == "refused":
@@ -238,7 +260,7 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
                 # Keep the session row live until the exact setup cleanup
                 # archives it, while rejecting new work through its agent.
                 await runtime.manager.db.update_agent(child.target_agent_id, archived=True)
-        else:
+        elif exit_kind == "closed-receipt":
             close_work(child.work_id)
         delivery_id = f"agent-terminal:{child.work_id}"
         return_faults = {"both-notices", "return-subscriber-cancel", "return-task-cancel"}
@@ -278,7 +300,7 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
                     raise return_notice_failed
 
             runtime.manager.on_broadcast("refuse-initial-leaf-archive", refuse_notification, required=True)
-        file_check.release.set()
+        gate.release.set()
         if archive_fault == "write":
             with pytest.raises(sqlite3.IntegrityError, match="Original archive write failed") as archive_failed:
                 await asyncio.wait_for(starting, 2)
@@ -306,6 +328,14 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
                 return
         elif exit_kind == "closed-receipt":
             assert await asyncio.wait_for(starting, 2) is child
+            receipt, = [item for sid, work, item in runtime.receipts if sid == child_id and work == child.work_id]
+            assert not receipt.accepted
+        elif exit_kind == "revoked":
+            with pytest.raises(DelegationError, match="Model run is no longer active") as refused:
+                await asyncio.wait_for(starting, 2)
+            assert refused.value.status_code == 409
+            assert not any(sid == child_id for sid, _, _ in runtime.receipts)
+            assert await runtime.manager.db.get_source_submission("delegation", delivery_id) is None
         else:
             with pytest.raises(DelegationError):
                 await asyncio.wait_for(starting, 2)
@@ -356,7 +386,7 @@ async def test_unadmitted_initial_descendant_releases_the_successful_outer_once(
         await runtime.confirm_recording()
         assert bool(runtime.delegations.drain_blockers()) is (runtime.controls.archive_error is not None)
     finally:
-        file_check.release.set()
+        gate.release.set()
         runtime.manager.remove_broadcast("refuse-initial-leaf-archive")
         await asyncio.gather(starting, return_exceptions=True)
 
@@ -408,14 +438,13 @@ async def test_unknown_initial_terminal_preserves_parent_responsibility_until_or
         chain.append(middle)
     parent = chain[-1]
     caller = next(scope for scope, _ in runtime.starts if scope.session_id == parent.delegation_id)
-    file_check.enabled = True
+    gate = pause_leaf_submit(monkeypatch)
     starting = asyncio.create_task(runtime.delegations.start_delegation(
         parent_session_id=parent.delegation_id, agent_name="Unaccepted leaf", request="Never admit this leaf", scope=caller,
     ))
     try:
-        child_id = await asyncio.wait_for(file_check.checking.get(), 2)
+        child_id = await asyncio.wait_for(gate.checking.get(), 2)
         child = runtime.delegations.get_delegation(child_id)
-        file_check.enabled = False
         for rec in chain:
             original = next(receipt for sid, work, receipt in runtime.receipts
                             if sid == rec.delegation_id and work == rec.work_id)
@@ -445,7 +474,7 @@ async def test_unknown_initial_terminal_preserves_parent_responsibility_until_or
         monkeypatch.setattr(runtime.manager, "source_receipt", unavailable_original_receipt)
         monkeypatch.setattr(runtime.manager, "start_message", lose_original_ack)
         close_work(child.work_id)
-        file_check.release.set()
+        gate.release.set()
         assert await asyncio.wait_for(starting, 2) is child
         await runtime.delegations.confirm_recording()
         row = await runtime.manager.db.get_source_submission("delegation", delivery_id, session_id=parent.delegation_id)
@@ -480,7 +509,7 @@ async def test_unknown_initial_terminal_preserves_parent_responsibility_until_or
             assert len(runtime.manager.dispatch_snapshot(runtime.parent.id)["items"]) == 1
             assert len(submissions) == 1
     finally:
-        file_check.release.set()
+        gate.release.set()
         await asyncio.gather(starting, return_exceptions=True)
 
 
@@ -509,7 +538,7 @@ async def test_initial_exit_settles_the_original_terminal_observation_before_wit
         chain.append(middle)
     parent = chain[-1]
     caller = next(scope for scope, _ in runtime.starts if scope.session_id == parent.delegation_id)
-    file_check.enabled = True
+    gate = pause_leaf_submit(monkeypatch)
     starting = asyncio.create_task(runtime.delegations.start_delegation(
         parent_session_id=parent.delegation_id, agent_name="Unaccepted leaf", request="Never admit this leaf", scope=caller,
     ))
@@ -517,9 +546,8 @@ async def test_initial_exit_settles_the_original_terminal_observation_before_wit
     observing, continue_observation = asyncio.Event(), asyncio.Event()
     cancelling = None
     try:
-        child_id = await asyncio.wait_for(file_check.checking.get(), 2)
+        child_id = await asyncio.wait_for(gate.checking.get(), 2)
         child = runtime.delegations.get_delegation(child_id)
-        file_check.enabled = False
         for rec in chain:
             original = next(receipt for sid, work, receipt in runtime.receipts
                             if sid == rec.delegation_id and work == rec.work_id)
@@ -551,7 +579,7 @@ async def test_initial_exit_settles_the_original_terminal_observation_before_wit
         monkeypatch.setattr(runtime.manager, "auto_archive_scheduled_session", hold_original_archive)
         monkeypatch.setattr(runtime.manager, "source_receipt", observe_original_return)
         close_work(child.work_id)
-        file_check.release.set()
+        gate.release.set()
         await asyncio.wait_for(archived.wait(), 2)
         assert child.state == "cancelled"
         if overlap:
@@ -594,7 +622,7 @@ async def test_initial_exit_settles_the_original_terminal_observation_before_wit
         await runtime.delegations.confirm_recording()
         assert not runtime.delegations.drain_blockers()
     finally:
-        file_check.release.set()
+        gate.release.set()
         continue_setup.set()
         continue_observation.set()
         await asyncio.gather(starting, *([cancelling] if cancelling is not None else []), return_exceptions=True)

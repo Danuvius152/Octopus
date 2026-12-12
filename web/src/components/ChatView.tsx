@@ -6,6 +6,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
 import { chatDraft, prefillChatDraft } from "../lib/chatDraft";
+import { readConversationHandoff, type ConversationHandoffDraft, type ConversationHandoffSelection,
+  type ConversationHandoffSource } from "../lib/conversationHandoff";
 import {
   IconFile,
   IconMenu2,
@@ -46,7 +48,8 @@ import { useSessionFork } from "../hooks/useSessionFork";
 import { selectSession, showSession } from "../lib/selectSession";
 import { loadSessionSnapshots, observeSession } from "../lib/hydrateSession";
 import type { WikiMessageMode } from "../lib/wikiComposer";
-import { classifySubmission, newSubmissionId, readSubmission, type QuestionCommandTarget, type SubmissionReply } from "../lib/submission";
+import { classifySubmission, newSubmissionId, readSubmission, SubmissionReceiptUnavailable,
+  type QuestionCommandTarget, type SubmissionReply } from "../lib/submission";
 import { MAX_ATTACHMENTS_PER_MESSAGE, useDraftAttachments, type PendingAttachment } from "../hooks/useDraftAttachments";
 
 interface SuccessorPresentation {
@@ -137,6 +140,7 @@ interface Props {
     submissionId?: string,
     recoveryOfClientId?: string,
     expectedBackend?: BackendKind,
+    handoffSource?: ConversationHandoffSource,
   ) => void | Promise<SubmissionReply>;
   interrupt: (sessionId: string) => void | Promise<SubmissionReply>;
   cancelCompact?: CancelCompact;
@@ -179,7 +183,12 @@ export function ChatView({
   useEffect(() => () => textDraft.clearConsumed(), [textDraft]);
   const mounted = useRef(true);
   const archiveObserver = useRef<{ stop: () => void; revokeHandoff: () => void } | null>(null);
-  const revokeArchiveHandoff = useCallback(() => archiveObserver.current?.revokeHandoff(), []);
+  const attachmentRevision = useRef(0);
+  const attachmentEdited = useCallback(() => {
+    attachmentRevision.current += 1;
+    textDraft.openingAttachmentsEdited();
+    archiveObserver.current?.revokeHandoff();
+  }, [textDraft]);
   const [preparingSuccessor, setPreparingSuccessor] = useState<SuccessorPresentation | null>(null);
   // Ordinary selection keeps the current composer mounted. A handoff adopts
   // the prepared pane's key so it keeps the exact transcript already laid out.
@@ -258,7 +267,35 @@ export function ChatView({
     instance: number; sessionId: string; parentName: string; account: number; seq?: number;
   } | null>(null);
   const [modelPicker, setModelPicker] = useState<"settings" | "new" | null>(null);
-  const startNewConversation = useCallback(() => setModelPicker("new"), []);
+  const [handoffSelection, setHandoffSelection] = useState<ConversationHandoffSelection>();
+  const startNewConversation = useCallback((selection: ConversationHandoffSelection) => {
+    setHandoffSelection(selection);
+    setModelPicker("new");
+  }, []);
+  const [handoffReview, setHandoffReview] = useState<{
+    target: string; account: number; draft: ConversationHandoffDraft;
+  }>();
+  const [reviewedHandoff, setReviewedHandoff] = useState<typeof handoffReview>();
+  const handoffSend = useRef<{ session: string; account: number } | null>(null);
+  const [confirmingOpening, setConfirmingOpening] = useState<string>();
+  const [openingWithoutReceipt, setOpeningWithoutReceipt] = useState<string>();
+
+  const reviewHandoff = async () => {
+    const source = activeSession?.handoff_source;
+    if (!source || !activeSessionId || !activeSession) return;
+    const target = activeSessionId;
+    const command = setSubmissionError("");
+    try {
+      const draft = await readConversationHandoff(source.session_id, activeSession.working_dir, undefined, source);
+      const now = useSessionStore.getState();
+      if (mounted.current && now.accountGeneration === accountGeneration &&
+          now.activeSessionId === target && submissionCommand.current === command) {
+        setHandoffReview({ target, account: accountGeneration, draft });
+      }
+    } catch (error) {
+      setSubmissionError(error instanceof Error ? error.message : "Could not review the original source.", command);
+    }
+  };
   const [modelDefaults, setModelDefaults] = useState<{ account: number; values: RuntimeModelDefault[] }>();
   const [modelCatalogRevision, setModelCatalogRevision] = useState(0);
   const rememberModelDefault = (observed: RuntimeModelDefault) => {
@@ -279,6 +316,7 @@ export function ChatView({
   const dragCounter = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  const openingReceipt = useStore(textDraft.store, (draft) => activeSessionId ? draft.openingReceipts[activeSessionId] : undefined);
   const mainView = useSessionStore((s) => s.mainView);
   const composerRevision = useRef(0);
   const archiveIntent = useRef<{ account: number; sessionId: string } | null>(null);
@@ -325,7 +363,7 @@ export function ChatView({
   }, [activeSessionId]);
   const { attachments: pendingAttachments, addFiles: addAttachmentFiles, removeAttachment, retryAttachment,
     restoreAttachments, clearAttachments, rejectedFiles, dismissRejectedFiles, unready,
-    readyIds: readyAttachmentIds } = useDraftAttachments(activeSessionId, revokeArchiveHandoff);
+    readyIds: readyAttachmentIds } = useDraftAttachments(activeSessionId, attachmentEdited);
   const addFiles = useCallback((files: File[]) => {
     pendingFileRestore.current = null;
     addAttachmentFiles(files);
@@ -426,11 +464,15 @@ export function ChatView({
 
   const restoreRejectedInput = useCallback((message: Message) => {
     if (!activeSessionId || textDraft.store.getState().text || pendingAttachments.length > 0) return;
-    const recovery = message.tool_input?.rejected_input as { content?: unknown; attachment_ids?: unknown } | undefined;
+    const recovery = message.tool_input?.rejected_input as { content?: unknown; attachment_ids?: unknown;
+      client_request_id?: unknown } | undefined;
     if (typeof recovery?.content !== "string" || !Array.isArray(recovery.attachment_ids)) return;
     const requestId = message.outcome?.request_id;
     const draft = requestId ? submittedDrafts.current.get(requestId) : undefined;
     setInput(recovery.content);
+    if (typeof recovery.client_request_id === "string") {
+      setRestoredInput({ sessionId: activeSessionId, clientId: recovery.client_request_id });
+    }
     resetHistory();
     if (draft) {
       restoreAttachments(draft.attachments);
@@ -505,9 +547,26 @@ export function ChatView({
   }, []);
 
   const hasUploadInFlight = unready || pendingAttachments.length < requiredAttachmentCount;
+  const clearSubmittedComposerState = () => {
+    pendingFileRestore.current = null;
+    setRestoredInput(null);
+    resetHistory();
+    clearAttachments();
+    setRequiredAttachmentCount(0);
+  };
 
   const submitTurn = (content: string, input: string) => {
     if (!activeSessionId || hasUploadInFlight) return;
+    const bound = activeSession?.handoff_source;
+    const originalOpening = textDraft.store.getState().openingReceipts[activeSessionId];
+    if (originalOpening && (bound || originalOpening.text === input)) {
+      setSubmissionError("Check the first handoff submission before sending this draft again.");
+      return;
+    }
+    const handoffSource = bound && reviewedHandoff?.target === activeSessionId &&
+      reviewedHandoff.account === accountGeneration && reviewedHandoff.draft.source.session_id === bound.session_id
+      ? reviewedHandoff.draft.source : bound ?? undefined;
+    if (handoffSource && handoffSend.current?.session === activeSessionId && handoffSend.current.account === accountGeneration) return;
     let draftId: string;
     try {
       draftId = newSubmissionId();
@@ -517,7 +576,7 @@ export function ChatView({
     }
     const original = restoredQuestion?.sessionId === activeSessionId
       ? useSessionStore.getState().questionDrafts[restoredQuestion.key] : undefined;
-    if (restoredQuestion && original) {
+    if (restoredQuestion && original && !handoffSource) {
       if (!beginQuestionTransmission(restoredQuestion.key,
         { kind: "continuation", id: draftId, answers: original.answers, content,
           attachments: pendingAttachments.filter((attachment) => attachment.status === "ready"), state: "pending" })) {
@@ -540,28 +599,53 @@ export function ChatView({
       return;
     }
     setRestoredQuestion(null);
-    setSubmissionError("");
+    const command = setSubmissionError("");
     const draft = {
       id: draftId, sessionId: activeSessionId, text: input,
       attachments: pendingAttachments.filter((attachment) => attachment.status === "ready"),
       ...(restoredInput?.sessionId === activeSessionId ? { recoveryOfClientId: restoredInput.clientId } : {}),
     };
-    const submission = sendMessage(
-      activeSessionId, content,
-      readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined,
-      undefined, draft.id, draft.recoveryOfClientId, activeSession?.backend,
-    );
-    setInput("");
-    setRestoredInput(null);
-    resetHistory();
-    clearAttachments();
-    setRequiredAttachmentCount(0);
+    const argumentsForSend = [activeSessionId, content, readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined,
+      undefined, draft.id, draft.recoveryOfClientId, activeSession?.backend] as const;
+    const draftVersion = textDraft.store.getState().version;
+    const originalText = textDraft.store.getState().text;
+    const filesVersion = attachmentRevision.current;
+    const originalDraftStillOpen = () => mounted.current &&
+      useSessionStore.getState().accountGeneration === accountGeneration &&
+      useSessionStore.getState().activeSessionId === activeSessionId &&
+      attachmentRevision.current === filesVersion &&
+      textDraft.store.getState().version === draftVersion &&
+      textDraft.store.getState().text === originalText;
+    const opening = handoffSource ? { session: activeSessionId, account: accountGeneration } : null;
+    if (opening && handoffSource) {
+      handoffSend.current = opening;
+      textDraft.rememberOpening({ sessionId: activeSessionId, clientId: draft.id, text: input,
+        fileIds: readyAttachmentIds, originalDraft: true });
+    }
+    const submission = handoffSource ? Promise.resolve().then<void | SubmissionReply>(() => sendMessage(...argumentsForSend, handoffSource))
+      : sendMessage(...argumentsForSend);
+    if (!opening) { setInput(""); clearSubmittedComposerState(); }
     if (submission) {
       submittedDrafts.current.set(draft.id, draft);
       void submission.then((reply) => {
         if (submittedDrafts.current.get(draft.id) !== draft) return;
         submittedDrafts.current.delete(draft.id);
         const outcome = classifySubmission(reply, "message");
+        if (opening) {
+          if (outcome === "unknown") return;
+          const consumed = textDraft.settleOpening({ sessionId: draft.sessionId, clientId: draft.id }, outcome === "settled");
+          if (consumed && mounted.current && attachmentRevision.current === filesVersion) clearSubmittedComposerState();
+        }
+        if (opening && originalDraftStillOpen()) {
+          if (outcome === "rejected") {
+            setSubmissionError(reply?.message || "The handoff was not accepted. Your edits were kept.", command);
+            if (reply?.code === "handoff_source_changed") {
+              void loadSessionSnapshots(draft.sessionId, { fresh: true }).catch(() => {});
+            }
+            return;
+          }
+        }
+        if (!reply) return;
         if (reply.code === "engine_changed" && useSessionStore.getState().accountGeneration === accountGeneration) {
           void loadSessionSnapshots(draft.sessionId, { fresh: true }).catch(() => {});
         }
@@ -578,9 +662,59 @@ export function ChatView({
       }).catch(() => {
         if (submittedDrafts.current.get(draft.id) !== draft) return;
         submittedDrafts.current.delete(draft.id);
+        if (opening) return;
         setRejectedDrafts((drafts) => [...drafts, { ...draft, uncertain: { id: draft.id },
           reason: "Delivery was not confirmed. Check the original receipt before sending again." }]);
-      });
+      }).finally(() => { if (opening && handoffSend.current === opening) handoffSend.current = null; });
+    }
+  };
+
+  const confirmOpening = async (closeIfMissing = false) => {
+    if (!openingReceipt || confirmingOpening || handoffSend.current?.session === openingReceipt.sessionId) return;
+    const { sessionId, clientId } = openingReceipt;
+    if (closeIfMissing && openingWithoutReceipt !== clientId) return;
+    const filesVersion = attachmentRevision.current;
+    const command = setSubmissionError("");
+    setConfirmingOpening(clientId);
+    setOpeningWithoutReceipt(undefined);
+    try {
+      const token = useSessionStore.getState().token;
+      const url = `${window.location.origin}/api/sessions/${encodeURIComponent(sessionId)}/submissions/${encodeURIComponent(clientId)}`;
+      const reply = await readSubmission(closeIfMissing ? `${url}/close-handoff` : url, {
+        method: closeIfMissing ? "POST" : "GET", headers: { Authorization: `Bearer ${token}` },
+      }, { sessionId, clientId, operation: "message" });
+      if (!textDraft.current()) return;
+      const closed = reply.code === "handoff_admission_closed" && !reply.accepted &&
+        reply.execution?.state === "withdrawn" && reply.execution.delivery_state === "none";
+      const outcome = closed ? "rejected" : classifySubmission(reply, "message");
+      if (!reply.execution || outcome === "unknown") {
+        setSubmissionError("Delivery is still unconfirmed. Check the first handoff submission again before resending.", command);
+        return;
+      }
+      const now = useSessionStore.getState();
+      const current = textDraft.store.getState().openingReceipts[sessionId];
+      if (current?.clientId !== clientId) return;
+      const originalFiles = pendingAttachments.length === readyAttachmentIds.length &&
+        readyAttachmentIds.length === current.fileIds.length && readyAttachmentIds.every((id, index) => id === current.fileIds[index]);
+      const consumed = textDraft.settleOpening(openingReceipt, outcome === "settled");
+      if (mounted.current && now.accountGeneration === accountGeneration && filesVersion === attachmentRevision.current) {
+        if (consumed) {
+          if (reply.requestId && originalFiles) retainSubmittedInput(reply.requestId, { sessionId, text: current.text, attachments: pendingAttachments });
+          clearSubmittedComposerState();
+        } else if (outcome === "recoverable" && now.activeSessionId === sessionId && current.originalDraft &&
+            current.text === textDraft.store.getState().text) {
+          setRestoredInput({ sessionId, clientId });
+        }
+      }
+      if (outcome === "rejected") setSubmissionError(reply.message || "The original submission was refused. Your edits were kept.", command);
+    } catch (error) {
+      if (error instanceof SubmissionReceiptUnavailable && error.status === 404 && !closeIfMissing && textDraft.current()) {
+        setOpeningWithoutReceipt(clientId);
+        return;
+      }
+      setSubmissionError(error instanceof Error ? error.message : "Could not check the original submission.", command);
+    } finally {
+      if (mounted.current) setConfirmingOpening(undefined);
     }
   };
 
@@ -1148,10 +1282,45 @@ export function ChatView({
   };
 
   const renderSavedDrafts = (sessionId: string | null, archived: boolean) => <div className="shrink-0 max-h-72 overflow-auto px-6">
+          {activeSession?.acp_history_unverified && activeSession.acp_history_unverified.length > 0 &&
+            <p role="status" className="mb-2 text-sm text-muted-foreground">
+              Antigravity history installation is unverified for {activeSession.acp_history_unverified.length}{" "}
+              {activeSession.acp_history_unverified.length === 1 ? "input" : "inputs"}.
+            </p>}
           {saveError && <p role="alert" className="mb-2 text-sm text-destructive">{saveError}</p>}
           {submissionError && submissionError.command === submissionCommand.current &&
             submissionError.command.account === accountGeneration && submissionError.command.sessionId === sessionId &&
             <p role="alert" className="mb-2 text-sm text-destructive">{submissionError.message}</p>}
+          {openingReceipt?.sessionId === sessionId && <div className="mb-2 text-sm">
+            <p>Check the first handoff submission before sending this draft again.</p>
+            <Button size="sm" variant="outline" disabled={confirmingOpening === openingReceipt.clientId}
+              onClick={() => void confirmOpening()}>{confirmingOpening === openingReceipt.clientId
+                ? "Confirming…" : "Retry admission confirmation"}</Button>
+            {openingWithoutReceipt === openingReceipt.clientId && <div className="mt-2 space-y-1">
+              <p>No receipt was found. Closing this submission prevents a late copy from being accepted.</p>
+              {openingReceipt.text && <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{openingReceipt.text}</pre>}
+              {openingReceipt.fileIds.length > 0 && <p>Original attachments: {openingReceipt.fileIds.length}</p>}
+              <Button size="sm" variant="outline" onClick={() => void confirmOpening(true)}>Close original submission</Button>
+            </div>}
+          </div>}
+          {!archived && activeSession?.handoff_source && <div className="mb-2 text-sm">
+            <Button type="button" size="sm" variant="outline" onClick={() => void reviewHandoff()}>Review handoff source</Button>
+            {activeSession.fork_prefilled_prompt && <Button type="button" size="sm" variant="ghost" onClick={() => {
+              const draft = activeSession.fork_prefilled_prompt;
+              if (!draft) return;
+              const text = textDraft.store.getState().text;
+              if (!text.includes(draft)) setInput(text ? `${text}\n\n${draft}` : draft);
+              textareaRef.current?.focus();
+            }}>Insert saved handoff draft</Button>}
+            {handoffReview?.target === sessionId && handoffReview.account === accountGeneration &&
+              <section className="mt-2 space-y-2">
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words text-xs">{handoffReview.draft.prompt}</pre>
+                <Button type="button" size="sm" onClick={() => {
+                  setReviewedHandoff(handoffReview);
+                  setHandoffReview(undefined);
+                }}>Use this reviewed source</Button>
+              </section>}
+          </div>}
           {archiveFeedback && archiveIntent.current === archiveFeedback.intent &&
             archiveFeedback.intent.account === accountGeneration && archiveFeedback.intent.sessionId === sessionId &&
             textDraft.store.getState().version === archiveFeedback.version && sessionList.accountCurrent(archiveFeedback.observation) &&
@@ -1392,6 +1561,7 @@ export function ChatView({
           session={activeSession}
           open={modelPicker !== null}
           createInSameDirectory={modelPicker === "new"}
+          handoffSelection={modelPicker === "new" ? handoffSelection : undefined}
           onOpenChange={(open) => setModelPicker(open ? "settings" : null)}
           onModelDefault={rememberModelDefault}
           onAntigravityCatalog={() => setModelCatalogRevision((revision) => revision + 1)}

@@ -35,6 +35,9 @@ export function readDispatchState(value: unknown): DispatchState | null {
       !(data.active_request_id === null ? data.active_operation === null : ["message", "compact"].includes(data.active_operation ?? "")) ||
       (warning != null && (!data.active_request_id || typeof warning.attempt_id !== "string" || !warning.attempt_id ||
         !Number.isInteger(warning.after_seconds) || warning.after_seconds <= 0 ||
+        !Number.isInteger(warning.idle_seconds) || warning.idle_seconds < warning.after_seconds ||
+        !Number.isInteger(warning.idle_limit_seconds) || warning.idle_limit_seconds <= warning.idle_seconds ||
+        !["backend", "global", "profile", "default"].includes(warning.idle_policy_source) ||
         !(warning.in_flight === null || typeof warning.in_flight === "string"))) ||
       !Array.isArray(data.items) || !data.items.every((item) => item &&
         ["message", "compact"].includes(item.operation) &&

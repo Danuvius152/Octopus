@@ -1,4 +1,50 @@
 {
+  "app_server_spawn_result": {
+    "event": {
+      "is_error": false,
+      "output": "{\"threadId\": \"exact-native-thread\", \"turnId\": \"turn-1\", \"item\": {\"id\": \"spawn\", \"type\": \"collabAgentToolCall\", \"tool\": \"spawnAgent\", \"status\": \"completed\", \"receiverThreadIds\": [\"one\", \"two\"], \"senderThreadId\": \"exact-native-thread\", \"agentsStates\": {}, \"prompt\": \"Two helpers\"}}",
+      "tool_input": {
+        "native_item": {
+          "agentsStates": {},
+          "id": "spawn",
+          "prompt": "Two helpers",
+          "receiverThreadIds": [
+            "one",
+            "two"
+          ],
+          "senderThreadId": "exact-native-thread",
+          "status": "completed",
+          "tool": "spawnAgent",
+          "type": "collabAgentToolCall"
+        }
+      },
+      "tool_use_id": "spawn",
+      "type": "tool_result"
+    },
+    "message": {
+      "content": "{\"threadId\": \"exact-native-thread\", \"turnId\": \"turn-1\", \"item\": {\"id\": \"spawn\", \"type\": \"collabAgentToolCall\", \"tool\": \"spawnAgent\", \"status\": \"completed\", \"receiverThreadIds\": [\"one\", \"two\"], \"senderThreadId\": \"exact-native-thread\", \"agentsStates\": {}, \"prompt\": \"Two helpers\"}}",
+      "is_error": false,
+      "role": "tool",
+      "tool_input": {
+        "native_item": {
+          "agentsStates": {},
+          "id": "spawn",
+          "prompt": "Two helpers",
+          "receiverThreadIds": [
+            "one",
+            "two"
+          ],
+          "senderThreadId": "exact-native-thread",
+          "status": "completed",
+          "tool": "spawnAgent",
+          "type": "collabAgentToolCall"
+        }
+      },
+      "tool_name": "spawnAgent",
+      "tool_use_id": "spawn",
+      "type": "tool_result"
+    }
+  },
   "async_question": {
     "event": {
       "body_state": "preview",
@@ -917,13 +963,18 @@
       "body_state": "preview",
       "content": {
         "attempt": 1,
+        "blocking_attempt_id": null,
+        "blocking_request_id": null,
         "code": "transient_error",
         "delay": 0.5,
         "kind": "recovery",
         "maximum": 2,
         "message": "Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery de…",
+        "missing_evidence": [],
         "phase": "retrying",
-        "request_id": "request"
+        "read_budget_exceeded": false,
+        "request_id": "request",
+        "risk": null
       },
       "detail_ref": "/api/sessions/sample-session/messages/0",
       "identity_unavailable": false,
@@ -958,13 +1009,18 @@
       "body_state": "preview",
       "content": {
         "attempt": 1,
+        "blocking_attempt_id": null,
+        "blocking_request_id": null,
         "code": "transient_error",
         "delay": 0.5,
         "kind": "recovery",
         "maximum": 2,
         "message": "Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery detail Recovery de…",
+        "missing_evidence": [],
         "phase": "retrying",
-        "request_id": "request"
+        "read_budget_exceeded": false,
+        "request_id": "request",
+        "risk": null
       },
       "cost": null,
       "created_at": "2026-11-10T00:00:00Z",

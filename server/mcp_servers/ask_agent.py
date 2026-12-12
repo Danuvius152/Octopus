@@ -52,7 +52,9 @@ result is delivered as an injected follow-up turn.
 from __future__ import annotations
 
 import logging
+import re
 import sys
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -65,8 +67,14 @@ if str(_REPO_ROOT) not in sys.path:
 
 import httpx  # noqa: E402
 from mcp.server.fastmcp import Context, FastMCP
+from pydantic import ValidationError
 
-from ..delegations import DELEGATION_ADMISSION_HEADER
+from ..delegations import (
+    DELEGATION_ADMISSION_HEADER,
+    DELEGATION_CALL_ID_HEADER,
+    DELEGATION_PRE_ADMISSION_STATUSES,
+    DelegationResponse,
+)
 from ..knowledge import capture
 from ..mcp_identity import note_call_effect
 from ..sessions.handoff import (
@@ -237,19 +245,15 @@ def _unconfirmed_delegation(delegation_id: str | None, detail: str) -> str:
     )
 
 
-def _delegation_receipt(data: dict[str, Any], *, delegation_id: str | None, name: str | None) -> str:
-    did = data.get("delegation_id", delegation_id or "?")
-    target = data.get("target_agent_name") or name or "the other agent"
-    work_id = data.get("work_id", "unknown")
-    state = data.get("state", "unknown")
-    action = "Started" if delegation_id is None else "Continued"
-    direction = "to" if delegation_id is None else "with"
-    # Preserve the prefix consumed by the harness receipt parser.
-    receipt = f"{action} delegation `{did}` {direction} {target}. work_id={work_id}. Work state: `{state}`."
+def _delegation_receipt(data: DelegationResponse, *, follow_up: bool) -> str:
+    did, target, work_id, state = data.delegation_id, data.target_agent_name, data.work_id, data.state
+    action = "Continued" if follow_up else "Started"
+    # Keep the parsed identities ahead of free-form display text.
+    receipt = f"{action} delegation `{did}`. work_id={work_id}. Work state: `{state}`. Agent: {target}."
 
     if state == "running":
         reply = f"The reply will arrive as a follow-up turn prefixed `[agent-reply:{target} delegation={did}]`."
-        if delegation_id is None:
+        if not follow_up:
             return (
                 f"{receipt} They are working in the background. Tell the user briefly what you asked, then end your turn. "
                 f"{reply} An error arrives as `[agent-error:…]`."
@@ -259,11 +263,11 @@ def _delegation_receipt(data: dict[str, Any], *, delegation_id: str | None, name
             f"Tell the user briefly what you asked, then end your turn. {reply}"
         )
 
-    if error := data.get("error"):
+    if error := data.error:
         receipt += f" Reason: {error}"
-    if disposition := data.get("terminal_disposition"):
+    if disposition := data.terminal_disposition:
         receipt += f" Return delivery: `{disposition}`."
-    if delivery_error := data.get("terminal_delivery_error"):
+    if delivery_error := data.terminal_delivery_error:
         receipt += f" Delivery issue: {delivery_error}"
     return receipt
 
@@ -378,30 +382,40 @@ async def ask_agent(
     else:
         url += f"/{delegation_id}/follow-up"
         failure_prefix = f"Cannot continue `{delegation_id}`"
+    # A parent request can issue more than one call with the same brief.
+    call_id = uuid.uuid4().hex
+    hdrs[DELEGATION_CALL_ID_HEADER] = call_id
     try:
-        with _host.observe_write() as observe:
-            async with httpx.AsyncClient(timeout=10.0) as http:
-                response = observe(await http.post(url, json=body, headers=hdrs))
+        async with httpx.AsyncClient(timeout=10.0) as http:
+            response = await http.post(url, json=body, headers=hdrs)
     except httpx.HTTPError as error:
         return _unconfirmed_delegation(delegation_id, f"Loopback HTTP error: {type(error).__name__}.")
 
     status = response.status_code
     if status == 201 or (delegation_id is not None and status == 200):
-        return _delegation_receipt(response.json(), delegation_id=delegation_id, name=name)
+        try:
+            receipt = DelegationResponse.model_validate_json(response.content, strict=True)
+        except ValidationError:
+            return _unconfirmed_delegation(delegation_id, f"HTTP {status} returned an invalid delegation receipt.")
+        if response.headers.get(DELEGATION_CALL_ID_HEADER) != call_id:
+            return _unconfirmed_delegation(delegation_id, f"HTTP {status} did not confirm this delegation call.")
+        if (
+            receipt.parent_session_id != sid or receipt.delegation_id != receipt.sub_session_id
+            or (delegation_id is not None and receipt.delegation_id != delegation_id)
+            or receipt.request != request
+            or receipt.work_id == "unknown"
+            or not all(re.fullmatch(r"[A-Za-z0-9-]{1,128}", value) for value in (receipt.delegation_id, receipt.work_id))
+        ):
+            return _unconfirmed_delegation(delegation_id, f"HTTP {status} returned an invalid delegation identity.")
+        return _delegation_receipt(receipt, follow_up=delegation_id is not None)
 
-    follow_up_admission_unknown = (
-        delegation_id is not None
-        and status in (404, 409)
-        and response.headers.get(DELEGATION_ADMISSION_HEADER) != "rejected"
+    proven_rejection = status in DELEGATION_PRE_ADMISSION_STATUSES or (
+        status in (404, 409)
+        and (delegation_id is None or response.headers.get(DELEGATION_ADMISSION_HEADER) == "rejected")
     )
-    if _host.write_response_is_unknown(status) or follow_up_admission_unknown:
-        # An unconfirmed reply body can still advise opening another delegation.
-        return _unconfirmed_delegation(delegation_id, f"HTTP {status}.")
-
-    detail = f"HTTP {status}: {response.text[:300]}"
-    if status in (404, 409):
-        return _host.rejected(f"{failure_prefix}: {detail}")
-    return f"{failure_prefix}: {detail}"
+    if proven_rejection:
+        return _host.rejected(f"{failure_prefix}: HTTP {status}: {response.text[:300]}")
+    return _unconfirmed_delegation(delegation_id, f"HTTP {status}.")
 
 
 @mcp.tool(name="cancel")

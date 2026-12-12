@@ -8,7 +8,9 @@ from contextlib import closing
 import pytest
 from websockets.asyncio.client import connect
 
+from server.config import settings
 from server.db.schema import CURRENT_VERSION
+from server.harness import run as run_module
 from server.harness.antigravity_acp import AntigravityDriver
 from server.harness.antigravity_resume import AcpResumeInputProof
 from server.storage_verification import verify_main
@@ -308,6 +310,7 @@ async def test_compaction_summary_redaction_survives_replacements_and_gaps(acp_i
         assert not any(value in json.dumps(live) for value in hidden)
         assert live[0]["summary"] == [{"type": "text", "text": "[redacted]"}]
         assert any(patch.get("block", {}).get("text", "").endswith("Visible suffix") for patch in live)
+        assert live[-4]["block"]["type"] == "summary_gap"
         assert live[-3] == {"compaction_id": "redaction", "during_resume": False, "mode": "update",
                             "status": "completed", "summary": None, "summary_incomplete": True}
         assert live[-2]["status"] == "completed" and "meta" not in live[-2]
@@ -328,8 +331,9 @@ async def test_compaction_summary_invalid_status_on_replacement_breaks_continuit
         sid = await _conversation(client, work, agent_id)
         events = await _turn(address, sid, "malformed", f"fixture compaction malformed replacement {status}")
         live = [event["content"] for event in events if event["type"] == "native_compaction"]
-        assert [patch["mode"] for patch in live] == ["update", "update", "append"]
-        assert [patch["summary"][0]["text"] for patch in live[:2]] == ["Last valid summary", "Valid replacement"]
+        assert [patch["mode"] for patch in live] == ["update", "append", "update", "append"]
+        assert live[1]["block"]["type"] == "summary_gap"
+        assert [patch["summary"][0]["text"] for patch in live[::2]] == ["Last valid summary", "Valid replacement"]
         assert live[-1]["block"]["text"] == " with append."
     async with boot(mcp=False) as (client, _):
         for suffix in ("?view=browser", "/message-export", "/transcript-export"):
@@ -337,6 +341,208 @@ async def test_compaction_summary_invalid_status_on_replacement_breaks_continuit
             assert response.status_code == 200, response.text
             assert "Ignored append after malformed replacement" not in response.text
             assert "Valid replacement" in response.text and " with append." in response.text
+
+
+async def test_compaction_summary_keeps_ordinary_tail_at_prompt_completion(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    monkeypatch.setattr(settings, "auth_token", "auth late-literal-witness")
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "ordinary", "fixture compaction ordinary tail")
+        assert events[-1]["content"]["status"] == "success"
+        live = [(event["seq"], event["content"]) for event in events if event["type"] == "native_compaction"]
+
+        def summary(name):
+            return "".join(p["block"]["text"] for _, p in live if p["compaction_id"] == name)
+
+        assert summary("ordinary") == "Count each token"
+        assert summary("padded") == "Count each token "
+        assert summary("assigned") == "Count each [redacted]\nVisible."
+        assert summary("literal") == summary("late") == "Value: [redacted]\nVisible."
+        assert summary("unresolved") == "Value: [redacted]"
+        assert all(f"late-{name}-witness" not in str(events) for name in ("assigned", "literal", "close"))
+    async with boot(mcp=False) as (client, _):
+        history = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [(row["seq"], row["content"]) for row in history if row["type"] == "native_compaction"] == live
+
+
+@pytest.mark.parametrize("close", ["missing", "confirmed", "unsupported"])
+async def test_compaction_summary_sealed_tail_requires_closure_and_public_text(acp_installation, close):
+    boot, _, work, agent_id = acp_installation
+    if close == "missing":
+        (work / "eof-before-close").touch()
+    elif close == "unsupported":
+        (work / "no-close-capability").touch()
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "tails", "fixture compaction sealed tails")
+        assert events[-1]["content"]["native_stop_reason"] == "end_turn"
+        assert any(frame.get("method") == "session/close" for frame in _wire(work)) == (close != "unsupported")
+        assert not (work / "eof-before-close").exists()
+        live = [event["content"] for event in events if event["type"] == "native_compaction"]
+        chunks = {p["compaction_id"]: p["block"]["text"] for p in live if p["mode"] == "append"}
+        assert chunks["public"] == ("Count each [redacted]" if close == "missing" else "Count each token")
+        snapshot, = [p for p in live if p["compaction_id"] == "snapshot"]
+        assert "".join(block["text"] for block in snapshot["summary"]) == "End [redacted]"
+        assert chunks["chunk"] == "End [redacted]"
+        prefix = (work / "fixture-prefix").read_text()
+        assert prefix[:12] not in str(events) and prefix[12:] not in str(events)
+    async with boot(mcp=False) as (client, _):
+        saved = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [row["content"] for row in saved if row["type"] == "native_compaction"] == live
+        assert prefix[:12] not in str(saved) and prefix[12:] not in str(saved)
+
+
+@pytest.mark.parametrize("fault", ["truncated", "freeze", "after-close", "refused"])
+async def test_compaction_summary_incomplete_retirement_masks_even_after_success(acp_installation, monkeypatch, fault):
+    boot, _, work, agent_id = acp_installation
+    monkeypatch.setattr(settings, "auth_token", "private-prefix-synthetic-rest")
+    if fault == "freeze":
+        read = run_module.HarnessRun._read_stdout_line
+        cancelled = asyncio.Event()
+
+        async def hold_eof(run, stdout):
+            data = await read(run, stdout)
+            if not data:
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            return data
+
+        monkeypatch.setattr(run_module.HarnessRun, "_read_stdout_line", hold_eof)
+        monkeypatch.setattr(run_module, "_NATIVE_COLLECTION_GRACE", .1)
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "damaged", f"fixture compaction damaged {fault}")
+        if fault == "freeze":
+            assert cancelled.is_set()
+        assert any(frame.get("method") == "session/close" for frame in _wire(work))
+        assert events[-1]["content"]["native_stop_reason"] == "end_turn"
+        live = [event["content"] for event in events if event["type"] == "native_compaction"]
+        assert [(patch["compaction_id"], patch["block"]["text"]) for patch in live if patch["block"]["text"]] == [
+            ("damaged", "Pending [redacted]"), ("public", "Count each [redacted]"),
+        ]
+        assert "private-prefix" not in str(events)
+    async with boot(mcp=False) as (client, _):
+        saved = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [row["content"] for row in saved if row["type"] == "native_compaction"] == live
+        assert "private-prefix" not in str(saved)
+
+
+@pytest.mark.parametrize("pressure", ["full", "full with gaps"])
+async def test_compaction_summary_full_capacity_marks_each_lost_continuation_once(acp_installation, pressure):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "capacity", f"fixture compaction {pressure}")
+        live = [event["content"] for event in events if event["type"] == "native_compaction"]
+        *full, incomplete = [p for p in live if p["compaction_id"] == "full"]
+        assert incomplete["summary"] is None and incomplete["summary_incomplete"] is True
+        assert [p["mode"] for p in full] == ["update", "append", "update"] * 3
+        assert [p["summary"][0]["text"] for p in full[::3]] == ["First snapshot.", "Replacement.", "After gap."]
+        assert [p["block"]["type"] for p in full[1::3]] == ["summary_gap"] * 3
+        assert all("summary" not in p for p in full[2::3])
+        assert [p["block"]["text"] for p in live if p["compaction_id"] == "active-0"] == ["Visible.", " Still here."]
+        assert "rejected-full-witness" not in str(events)
+    async with boot(mcp=False) as (client, _):
+        base = f"/api/sessions/{sid}"
+        page = (await client.get(base, params={"view": "browser"})).json()
+        saved = page["messages"]
+        while page["has_more_messages"]:
+            cursor = page["oldest_loaded_seq"]
+            page = (await client.get(f"{base}/messages", params={"view": "browser", "before_seq": cursor})).json()
+            assert page["oldest_loaded_seq"] < cursor
+            saved = page["messages"] + saved
+        assert [row["content"] for row in saved if row["type"] == "native_compaction"] == live
+        assert "rejected-full-witness" not in str(saved)
+
+
+async def test_compaction_summary_status_notices_do_not_exhaust_text_capacity(acp_installation):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "notices", "fixture compaction many statuses")
+        live = [event["content"] for event in events if event["type"] == "native_compaction"]
+        assert [patch["block"]["text"] for patch in live if patch["mode"] == "append"] == ["New summary."]
+        assert sum(patch["mode"] == "update" for patch in live) == 80
+
+
+async def test_compaction_summary_literal_inside_label_resolves_before_append(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    monkeypatch.setattr(settings, "auth_token", "ken-synthetic")
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "overlap", "fixture compaction overlaps")
+        live = [event["content"] for event in events if event["type"] == "native_compaction"]
+        unresolved, = [p for p in live if p["compaction_id"] == "unresolved"]
+        assert "".join(b["text"] for b in unresolved["summary"]) == "Check [redacted]"
+        for name in ("public", "secret", "status"):
+            patches = [p for p in live if p["compaction_id"] == name]
+            assert [p["status"] for p in patches[:-1]] == (["completed", "failed"] if name == "status" else ["completed"])
+            joined = "".join(block["text"] for block in patches[0]["summary"])
+            if name == "public":
+                assert joined == "Check token"
+            else:
+                assert "ken" not in joined and "[redacted]" in joined
+            assert patches[-1]["block"]["text"] == " safely."
+    async with boot(mcp=False) as (client, _):
+        saved = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [row["content"] for row in saved if row["type"] == "native_compaction"] == live
+
+
+async def test_compaction_summary_atomic_snapshots_preserve_words_and_mask_split_secrets(acp_installation, monkeypatch):
+    boot, _, work, agent_id = acp_installation
+    monkeypatch.setattr(settings, "auth_token", "d-synthetic")
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "snapshots", "fixture compaction snapshots")
+        assert events[-1]["content"]["status"] == "success"
+        patches = [event["content"] for event in events if event["type"] == "native_compaction"]
+        snapshots = {patch["compaction_id"]: patch["summary"] for patch in patches if patch["mode"] == "update"}
+        for word in ("token", "auth", "id"):
+            assert snapshots[word][0]["text"] == f"Check {word}"
+        assert "".join(block["text"] for block in snapshots["across"]) == "[redacted]\nEnd [redacted]"
+        assert [p["block"]["text"] for p in patches if p["mode"] == "append"] == [" public.", "\nNext."]
+        assert [p["mode"] for p in patches if p["compaction_id"] == "across"] == ["update", "append"]
+        saved = (await client.get(f"/api/sessions/{sid}/message-export")).json()["messages"]
+        assert [row["content"] for row in saved if row["type"] == "native_compaction"] == patches
+        for secret in ((work / "fixture-prefix").read_text(), "private-snapshot-witness", "late-private-witness"):
+            assert secret not in str(events) and secret not in str(saved)
+
+
+async def test_compaction_summary_success_does_not_complete_interrupted_streams(acp_installation):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        events = await _turn(address, sid, "statuses", "fixture compaction dispositions")
+        assert events[-1]["content"]["status"] == "success"
+        tails = [event["content"] for event in events if event["type"] == "native_compaction"
+                 and event["content"].get("block", {}).get("text")]
+        assert [(patch["compaction_id"], patch["block"]["text"]) for patch in tails] == [
+            ("failed", "Check the [redacted]"), ("cancelled", "Check the [redacted]"), ("completed", "Check the id"),
+        ]
+
+
+@pytest.mark.parametrize("ending", ["stop", "cancelled", "eof"])
+async def test_compaction_summary_status_precedes_interrupted_tail(acp_installation, ending):
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append, mcp=False) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "pending", f"fixture compaction buffered {ending}")
+        first = await _events(socket, lambda event: event["type"] == "assistant_delta")
+        status = {"mode": "update", "compaction_id": "pending", "during_resume": False, "status": "in_progress"}
+        assert status in [event["content"] for event in first if event["type"] == "native_compaction"]
+        if ending == "stop":
+            history = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+            assert status in [row["content"] for row in history if row["type"] == "native_compaction"]
+            assert await managers[0].interrupt(sid)
+        rest = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert rest[-1]["content"]["status"] == ("failed" if ending == "eof" else "interrupted")
+        patches = [event["content"] for event in first + rest if event["type"] == "native_compaction"]
+        assert patches.count(status) == 1
+        assert patches[-1]["block"]["text"] == "Pending [redacted]"
 
 
 async def test_compaction_summary_retirement_keeps_replacement_before_buffered_tail(acp_installation):
@@ -360,18 +566,101 @@ async def test_compaction_summary_retirement_keeps_replacement_before_buffered_t
         assert [(row["seq"], row["content"]) for row in rows] == live
 
 
-async def test_compaction_summary_resume_gap_blocks_appends_until_replacement(acp_installation):
+@pytest.mark.parametrize("status", ["cancelled", "failed"])
+async def test_compaction_summary_resume_preserves_interruption_over_budget(acp_installation, status):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        await _turn(address, sid, "first", "Hello")
+        (work / "compaction-resume-interruption").write_text(status)
+        events = await _turn(address, sid, "resume", "fixture compaction more status")
+        assert events[-1]["content"]["status"] == "success"
+        live = [event["content"] for event in events if event["type"] == "native_compaction"]
+        tails = {p["compaction_id"]: p["block"]["text"] for p in live if p["mode"] == "append"}
+        assert tails == {"stopped": "Check [redacted]", "independent": "Check auth"}
+        assert [p for p in live if p["mode"] == "update"] == [
+            {"mode": "update", "compaction_id": "stopped", "during_resume": True, "status": status},
+            {"mode": "update", "compaction_id": "stopped", "during_resume": False, "status": "in_progress"},
+        ]
+    async with boot(mcp=False) as (client, _):
+        saved = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [row["content"] for row in saved if row["type"] == "native_compaction"] == live
+
+
+@pytest.mark.parametrize("fault", ["missing-status", "invalid-body"])
+async def test_compaction_summary_resume_loss_marks_each_prefix_only_once(acp_installation, fault):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        await _turn(address, sid, "first", "Hello")
+        (work / "compaction-resume-invalid").write_text(fault)
+        events = await _turn(address, sid, "resume", "fixture compaction after invalid replay")
+        live = [event["content"] for event in events if event["type"] == "native_compaction"]
+        old = [p for p in live if p["compaction_id"] == "old"]
+        restored = [p for p in live if p["compaction_id"] == "restored"]
+        assert [p["during_resume"] for p in old] == [True, False, False, False]
+        assert [p["during_resume"] for p in restored] == [True, True, True]
+        for patches in (old, restored):
+            if fault == "missing-status":
+                assert patches[0]["block"]["type"] == "summary_gap"
+            else:
+                assert patches[0]["summary"] is None and patches[0]["summary_incomplete"] is True
+            assert patches[-1]["block"]["type"] == "summary_gap"
+        assert restored[1]["summary"][0]["text"] == "Restored during resume."
+        assert old[1]["summary"][0]["text"] == "Fresh."
+        assert old[2]["block"]["text"] == " More."
+        assert "rejected-resume-witness" not in str(events) and "rejected-live-witness" not in str(events)
+    async with boot(mcp=False) as (client, _):
+        saved = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert [row["content"] for row in saved if row["type"] == "native_compaction"] == live
+
+
+async def test_compaction_summary_resume_gap_overflow_requires_new_evidence(acp_installation):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        await _turn(address, sid, "first", "Hello")
+        (work / "compaction-resume-gap").write_text("overflow")
+        events = await _turn(address, sid, "overflow", "fixture compaction gap overflow")
+        assert "untracked-private-witness" not in str(events)
+        for name in ("lost-0", "lost-63"):
+            patches = [event["content"] for event in events if event["type"] == "native_compaction"
+                       and event["content"]["compaction_id"] == name]
+            assert [p["mode"] for p in patches[-2:]] == ["update", "append"]
+            assert patches[-2]["summary"][0]["text"] == "Recovered."
+            assert patches[-1]["block"]["text"] == " safely."
+
+
+@pytest.mark.parametrize("gap_kind", ["identified", "missing", "missing-small", "missing-after-status"])
+async def test_compaction_summary_resume_gap_blocks_appends_until_replacement(acp_installation, gap_kind):
     boot, _, work, agent_id = acp_installation
     async with boot(mcp=False) as (client, address):
         sid = await _conversation(client, work, agent_id)
         assert (await _turn(address, sid, "first", "Hello"))[-1]["content"]["status"] == "success"
-        (work / "compaction-resume-gap").touch()
-        events = await _turn(address, sid, "resume", "Continue")
+        (work / "compaction-resume-gap").write_text(gap_kind)
+        events = await _turn(address, sid, "resume", "fixture compaction after gap")
         live = [event["content"] for event in events if event["type"] == "native_compaction"]
-        assert [patch["mode"] for patch in live] == ["update", "update", "append"]
-        assert [patch["summary"][0]["text"] for patch in live[:2]] == ["Retained resume summary", "Resumed replacement"]
-        assert live[-1]["block"]["text"] == " with new suffix"
+        fresh = [patch for patch in live if patch["compaction_id"] == "new"]
+        assert [patch["block"]["text"] for patch in fresh] == ["New ", "summary."]
+        assert all(not patch["during_resume"] for patch in fresh)
+        old = [patch for patch in live if patch["compaction_id"] == "resume-gap"]
+        assert [patch["mode"] for patch in old] == ["update", "append", "update", "update", "append"]
+        assert old[0]["summary"][0]["text"] == "Retained resume summary"
+        assert old[1]["during_resume"] and old[1]["block"]["type"] == "summary_gap"
+        assert old[2]["status"] == "completed" and "summary" not in old[2]
+        assert old[3]["summary"][0]["text"] == "Resumed replacement"
+        assert old[4]["block"]["text"] == " with new suffix"
+        other = [patch for patch in live if patch["compaction_id"] == "other"]
+        assert len(other) == 2
+        if gap_kind.startswith("missing"):
+            assert other[1]["block"]["type"] == "summary_gap"
+        else:
+            assert other[1]["block"]["text"] == "Other suffix."
+        assert "synthetic-resume-gap-witness" not in str(events)
+    async with boot(mcp=False) as (client, _):
         for suffix in ("?view=browser", "/message-export", "/transcript-export"):
             response = await client.get(f"/api/sessions/{sid}{suffix}")
             assert response.status_code == 200, response.text
             assert "synthetic-resume-gap-witness" not in response.text
+            if suffix != "/transcript-export":
+                assert [row["content"] for row in response.json()["messages"] if row["type"] == "native_compaction"] == live

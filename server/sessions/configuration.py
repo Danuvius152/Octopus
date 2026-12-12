@@ -120,6 +120,17 @@ class ConfigurationMixin(SessionManagerBase):
             return owner.runtime.configuration_boundary(lock)
         return lock
 
+    def agent_configuration_committed(self, previous: dict[str, Any], updated: dict[str, Any]) -> None:
+        """Revoke changed inherited settings while Agent commits still serialize with native writes."""
+        for session in self.sessions.values():
+            if (session.agent_id != updated["id"] or session.user_id != updated["user_id"]
+                    or session.defaults_source != "agent"):
+                continue
+            owner = self._session_owners.get(id(session))
+            if (owner is not None and model_settings.settings_with_sources(session, previous)
+                    != model_settings.settings_with_sources(session, updated)):
+                owner.runtime.invalidate_steering()
+
     def require_independent_session_admission(self, session: Session) -> None:
         """Recheck that an independent request can still start on its original session."""
         if self.get_session(session.id, session.user_id) is not session:
@@ -264,6 +275,7 @@ class ConfigurationMixin(SessionManagerBase):
         assert self.db is not None
         updates, agent, precondition, has_inputs = await self._configuration_candidate(session, fields, user_id)
         state = session.context_state
+        changes_execution = False
         if precondition is not None:
             candidate = replace(session, **updates)
             if snapshot != configuration_snapshot(candidate, agent):
@@ -273,6 +285,10 @@ class ConfigurationMixin(SessionManagerBase):
             )
             if preflight_error is not None:
                 raise preflight_error
+            changes_execution = (
+                (session.backend, session.defaults_source) != (candidate.backend, candidate.defaults_source)
+                or model_settings.settings_with_sources(session, agent) != model_settings.settings_with_sources(candidate, agent)
+            )
             if updates:
                 target = context_target(candidate, agent)
                 state = align_context(state, target)
@@ -303,6 +319,8 @@ class ConfigurationMixin(SessionManagerBase):
             for key, value in updates.items():
                 if key != "context_state":
                     setattr(session, key, value)
+            if changes_execution and owner is not None:
+                owner.runtime.invalidate_steering()
             if state != session.context_state:
                 session.context_state = state
                 if owner is not None:

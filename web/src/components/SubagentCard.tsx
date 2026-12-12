@@ -12,25 +12,48 @@ import {
 } from "@tabler/icons-react";
 
 import { useSessionStore, type Message, type StreamingItem, type SubagentRun } from "../stores/sessionStore";
-import { nativeAnswer, nativeCardState, nativeDetailAnchor, nativeWorkKey, nativeWorkPreviews } from "../lib/nativeOutput";
+import { helperParent, nativeAnswer, nativeCardId, nativeCardKey, nativeCardState, nativeDetailAnchor, nativeWorkKey, nativeWorkPreviews } from "../lib/nativeOutput";
+import { projectToolCall, readRuntimeMetadata } from "../lib/toolIdentity";
 import { NativeSubagentDetails } from "./NativeSubagentDetails";
-import { TranscriptOutputLayout, collapsedHelperAnswerClass, helperAnswerCardWidthClass, legacyHelperWork } from "./chatOutputVisibility";
+import { TranscriptOutputLayout, collapsedHelperAnswerClass, helperAnswerCardWidthClass } from "./chatOutputVisibility";
 import { useStreamingTextNode } from "../hooks/useStreamingTextNode";
 
 const EMPTY_MESSAGES: Message[] = [];
 
-export function NativeSubagentCard({ sessionId, cardId, owner }: { sessionId: string; cardId: string; owner?: string }) {
+export function NativeSubagentCard({ sessionId, cardId, owner, row, parent }: {
+  sessionId: string; cardId?: string; owner?: string; row?: Message; parent?: Message;
+}) {
   const messages = useSessionStore((s) => s.messages[sessionId] ?? EMPTY_MESSAGES);
-  const snapshot = useSessionStore((s) => s.subagents[sessionId]?.[cardId]);
+  const id = row ? nativeCardId(row) : cardId;
+  const reference = row ? nativeCardKey(row) : owner;
+  const boundWork = row?.runtime_metadata?.native
+    ? row.helper_work ?? nativeWorkKey(row.runtime_metadata, row.tool_input?.native_thread_id, row.tool_input?.native_turn_id)
+    : undefined;
+  const snapshot = useSessionStore((s) => {
+    const runs = s.subagents[sessionId];
+    if (!runs) return undefined;
+    if (reference) return runs[reference];
+    if (!id) return undefined;
+    const matching = Object.values(runs).filter((run) => run.card_id === id);
+    return matching.length === 1 ? matching[0] : undefined;
+  });
   // Saved facts own the collected body and its detail anchor. Live deltas
   // only compose the current preview.
-  const saved = useMemo(() => nativeCardState(messages, cardId, snapshot, owner), [messages, cardId, snapshot, owner]);
+  const saved = useMemo(() => id ? nativeCardState(messages, id, snapshot, reference, boundWork) : snapshot,
+    [messages, id, snapshot, reference, boundWork]);
   const anchorSeq = useMemo(() => saved ? nativeDetailAnchor(messages, saved) : undefined, [messages, saved]);
   const work = saved && nativeWorkKey(saved.runtime_metadata, saved.native_thread_id, saved.native_turn_id);
   const streaming = useSessionStore(useShallow((s) => nativeWorkPreviews(s.streamingItems[sessionId], work)));
   const answer = useMemo(() => saved && nativeAnswer(saved, streaming, messages), [messages, saved, streaming]);
-  return <SubagentCard key={JSON.stringify([sessionId, work ?? cardId])}
-    sessionId={sessionId} observedRun={saved} answer={answer} detailAnchor={anchorSeq} streaming={streaming} />;
+  const settlement = parent && projectToolCall(parent, messages);
+  const parentStatus = settlement ? settlement.result ? settlement.failed ? "failed" : "returned" : "started" :
+    row && helperParent(row) ? "unavailable in this view" : undefined;
+  const invocationOnly = row?.acp_subagent_invocation === true || Boolean(parent?.runtime_metadata?.record?.source.kind === "acp" && !work);
+  const displayKey = readRuntimeMetadata(row?.runtime_metadata) ? reference : work;
+  const mountKey = row?.helper_mount_key ?? displayKey;
+  return <SubagentCard key={JSON.stringify([sessionId, mountKey ?? id])}
+    sessionId={sessionId} observedRun={saved} answer={answer} detailAnchor={anchorSeq} streaming={streaming}
+    displayKey={displayKey} mountKey={mountKey} parentStatus={parentStatus} invocationOnly={invocationOnly} />;
 }
 
 type HelperAnswer = ReturnType<typeof nativeAnswer>;
@@ -100,63 +123,56 @@ const stopReasons: Record<string, string> = {
   overlapping_execution: "Another execution began before a result was confirmed",
 };
 
-/** A sub-agent the model spawned inside this turn (native-subagents.md §5).
- *
- * Both CLIs can fan work out to a short-lived helper — Claude Code's `Task`,
- * Codex's `spawn_agent` — and both narrate it while it runs. Without this the
- * only trace is a tool call that sits there for minutes looking stuck, and a
- * result that appears from nowhere when it's over.
- *
- * Legacy calls require live cached state. Native observedRun also rebuilds
- * collected work and body from the original transcript after a refresh.
- */
-export function SubagentCard({
+/** Display the resolved work observation at its transcript entry. */
+function SubagentCard({
   sessionId,
-  toolCallId,
-  observedRun,
+  observedRun: run,
   answer: observedAnswer,
   detailAnchor,
   streaming,
+  displayKey,
+  mountKey,
+  parentStatus,
+  invocationOnly,
 }: {
   sessionId: string;
-  toolCallId?: string | null;
   observedRun?: SubagentRun;
   answer?: HelperAnswer;
   detailAnchor?: number;
   streaming?: Record<string, StreamingItem>;
+  displayKey?: string;
+  mountKey?: string;
+  parentStatus?: string;
+  invocationOnly?: boolean;
 }) {
-  const cached = useSessionStore((s) =>
-    toolCallId ? s.subagents[sessionId]?.[toolCallId] : undefined
-  );
-  const run = observedRun || cached;
   const account = useSessionStore((s) => s.accountGeneration);
-  const work = observedRun && nativeWorkKey(observedRun.runtime_metadata, observedRun.native_thread_id, observedRun.native_turn_id);
-  // A complete native work survives cardId/seq completion. Without that proof,
-  // expansion belongs only to the current observed reference, not a reused name
-  // or cardId. Legacy cards keep their existing tool-call scope.
-  const reference = work ? undefined : observedRun;
-  const owner = useMemo(() => ({ account, sessionId, toolCallId, work, reference }), [account, sessionId, toolCallId, work, reference]);
+  const work = run && nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
+  const key = displayKey ?? work;
+  const ownerKey = mountKey ?? key;
+  const reference = ownerKey ? undefined : run;
+  const owner = useMemo(() => ({ account, sessionId, ownerKey, reference }), [account, sessionId, ownerKey, reference]);
   const [openOwner, setOpenOwner] = useState<object | null>(null);
   const open = openOwner === owner;
   const hasChildHistory = Boolean(run?.native_thread_id || run?.runtime_metadata?.record?.work);
-  const showMissingAcpHistory = !hasChildHistory && observedRun?.acp_subagent_invocation === true;
+  const showMissingAcpHistory = !hasChildHistory && (invocationOnly || run?.acp_subagent_invocation === true);
   const onOutputLayout = useContext(TranscriptOutputLayout);
   const answer = useMemo(() => observedAnswer ?? (run && nativeAnswer(run, undefined)), [observedAnswer, run]);
   const answerText = answer?.text;
-  const outputWork = work ?? legacyHelperWork(toolCallId);
+  const outputWork = key;
   useLayoutEffect(() => {
     if (outputWork && answerText) onOutputLayout?.();
   }, [onOutputLayout, outputWork, answerText, open]);
   if (!run) return null;
 
-  const running = run.status === "running";
-  const failed = run.status === "failed";
-  const completed = run.status === "completed";
-  const unknown = run.status === "unknown";
+  const childStatus = invocationOnly ? "unknown" : run.status;
+  const running = childStatus === "running";
+  const failed = childStatus === "failed";
+  const completed = childStatus === "completed";
+  const unknown = childStatus === "unknown";
   const command = run.runtime_metadata?.record?.work?.kind === "command";
   const observation = run.runtime_metadata?.record?.observation;
   const exitCode = observation?.exit_code;
-  const stopReason = run.stop_reason ? stopReasons[run.stop_reason] : undefined;
+  const stopReason = !invocationOnly && run.stop_reason ? stopReasons[run.stop_reason] : undefined;
   const steps = run.steps ?? [];
   const meta = [
     run.tool_uses ? `${run.tool_uses} tool${run.tool_uses === 1 ? "" : "s"}` : "",
@@ -167,7 +183,7 @@ export function SubagentCard({
   return (
     <div
       data-helper-work={outputWork}
-      className={`subagent-card subagent-${run.status} rounded-lg ${helperAnswerCardWidthClass} py-2 ${
+      className={`subagent-card subagent-${childStatus} rounded-lg ${helperAnswerCardWidthClass} py-2 ${
         failed
           ? "border-destructive/40 bg-destructive/5"
           : running
@@ -223,6 +239,9 @@ export function SubagentCard({
         </span>
       </button>
 
+      {!command && parentStatus && <p className="mt-1 text-xs text-gray-700">
+        Parent call: {parentStatus} · Child work: {unknown ? "unconfirmed" : childStatus}
+      </p>}
       {run.native_turn_id && <p className="mt-1 font-mono text-[10px] text-gray-600">Turn {run.native_turn_id.slice(0, 8)}</p>}
       {command && observation?.observation_status === "closed" && unknown && <p className="mt-1 text-xs text-gray-700">
         Command observation closed.
@@ -288,7 +307,8 @@ export function SubagentCard({
           )}
           {Object.entries(streaming ?? {}).filter(([, item]) => item.kind === "thinking").map(([key, item]) =>
             <p key={key} className="whitespace-pre-wrap break-words text-xs" aria-label="Helper reasoning">{item.content}</p>)}
-          {hasChildHistory && <NativeSubagentDetails sessionId={sessionId} anchorSeq={detailAnchor} command={command} owner={work} />}
+          {hasChildHistory && <NativeSubagentDetails sessionId={sessionId} anchorSeq={detailAnchor} command={command} owner={work}
+            requireNativeReference={Boolean(run.runtime_metadata?.native && !run.runtime_metadata.record?.work && work)} />}
           {showMissingAcpHistory && <p className="text-xs text-gray-700">
             No saved ACP child session is linked to this invocation. Local transcript supplement is unavailable.
           </p>}

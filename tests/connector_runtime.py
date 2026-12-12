@@ -11,6 +11,17 @@ from server.mcp_servers.connectors import _shared, github
 
 
 @pytest.fixture
+async def metrics(tmp_path, monkeypatch):
+    import server.monitor
+
+    store = server.monitor.MetricsStore(str(tmp_path / "metrics.db"))
+    await store.initialize()
+    monkeypatch.setattr(server.monitor, "monitor", store)
+    yield store
+    await store.stop()
+
+
+@pytest.fixture
 def connector_tool(request):
     """Resolve the tool when the case runs, including after a namespace reload."""
     namespace, name = request.param
@@ -51,6 +62,8 @@ def provider_transport(monkeypatch):
     original_sync, original_async = httpx.Client, httpx.AsyncClient
 
     def install(handler, *, token_handler=None):
+        reconnects = []
+
         def route(request):
             if request.url.host == "host.invalid":
                 if request.url.path.endswith("/token"):
@@ -62,6 +75,7 @@ def provider_transport(monkeypatch):
                     })
                 assert request.url.path.endswith("/mark-needs-reconnect")
                 assert request.content == b'{"grant_stamp":"original-grant"}'
+                reconnects.append(request)
                 return httpx.Response(200, json={"disposition": "applied"})
             assert request.headers["Authorization"] == "Bearer provider-token"
             return handler(request)
@@ -70,5 +84,6 @@ def provider_transport(monkeypatch):
         monkeypatch.setattr(httpx, "Client", lambda **kw: original_sync(**{**kw, "transport": transport}))
         monkeypatch.setattr(httpx._api, "Client", httpx.Client)
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original_async(**{**kw, "transport": transport}))
+        return reconnects
 
     return install

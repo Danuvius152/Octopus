@@ -62,6 +62,40 @@ async def test_discovery_requires_a_probe_authorizer():
     assert not harness.drain_blockers()
 
 
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5, 4 * 1024 * 1024 + 1])
+async def test_probe_rejects_invalid_stream_limits_before_authorization(limit):
+    async def authorize():
+        pytest.fail("Invalid limits must not reach launch authorization")
+
+    async def discover(credential, working_dir, model, probe, authorize):
+        return await probe([sys.executable, "-c", "pass"], {}, lambda process: process.wait(), stream_limit=limit)
+
+    harness = Harness(replace(discovery_harness().profile, discover_model_settings=discover))
+    with pytest.raises(HarnessOneshotError) as error:
+        await harness.discover_model_settings(authorize_spawn=authorize)
+    assert error.value.code == "configuration"
+    assert not harness.drain_blockers()
+
+
+async def test_probe_stream_limit_applies_only_to_the_requesting_process():
+    async def authorize():
+        return None
+
+    async def read(process):
+        return await process.stdout.readline()
+
+    async def discover(credential, working_dir, model, probe, authorize):
+        argv = [sys.executable, "-c", "print('x' * 65537)"]
+        assert len(await probe(argv, {}, read, stream_limit=4 * 1024 * 1024)) == 65538
+        with pytest.raises(ValueError):
+            await probe(argv, {}, read)
+        return ModelSettings()
+
+    harness = Harness(replace(discovery_harness().profile, discover_model_settings=discover))
+    await harness.discover_model_settings(authorize_spawn=authorize)
+    assert not harness.drain_blockers()
+
+
 async def test_explicit_refresh_prevents_older_authority_from_refilling_discovery_cache():
     original_started = asyncio.Event()
     release = asyncio.Event()
@@ -254,6 +288,57 @@ async def test_antigravity_probe_cannot_republish_old_host_defaults_after_other_
         delayed.check_current()
     resume = await harness.discover_model_settings(scope="workspace", model="", native_defaults_only=True)
     assert resume.native_evidence is not None and resume.native_evidence.defaults.reasoning_effort == "high"
+
+
+async def test_catalog_and_bound_defaults_share_probe_capacity_and_release_it_on_cancel(tmp_path):
+    started = asyncio.Queue()
+    release = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def discover(credential, working_dir, model, run_probe, authorize, *, defaults_only=False):
+        started.put_nowait(defaults_only)
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            if defaults_only:
+                cancelled.set()
+            raise
+        return ModelSettings(default_model="fixture", default_reasoning_effort="low")
+
+    profile = replace(get_harness("antigravity-cli").profile, discover_model_settings=discover,
+                      turn_binary=lambda: sys.executable)
+    harness = Harness(profile)
+    binding = profile.capture_execution_binding(str(tmp_path), sys.executable)
+
+    async def bound(scope):
+        return await harness.discover_model_settings(
+            scope=scope, working_dir=str(tmp_path), model="", native_defaults_only=True, execution_binding=binding,
+        )
+
+    catalogues = [asyncio.create_task(harness.discover_model_settings(scope=f"catalog-{index}")) for index in range(31)]
+    cold = asyncio.create_task(bound("original-cold"))
+    replacement = None
+    try:
+        async with asyncio.timeout(3):
+            modes = [await started.get() for _ in range(32)]
+            assert sum(modes) == 1
+            with pytest.raises(HarnessOneshotError, match="Model discovery is busy"):
+                await harness.discover_model_settings(scope="another-catalog")
+            with pytest.raises(HarnessOneshotError, match="Model discovery is busy"):
+                await bound("another-cold")
+            cold.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cold
+            await cancelled.wait()
+            # Let the original producer's completion callback release the slot.
+            await asyncio.sleep(0)
+            replacement = asyncio.create_task(bound("another-cold"))
+            assert await started.get() is True
+    finally:
+        release.set()
+        await asyncio.gather(*catalogues, cold, *([replacement] if replacement is not None else []), return_exceptions=True)
+    result = await replacement
+    assert result.native_evidence is not None and result.native_evidence.defaults.model == "fixture"
 
 
 @pytest.mark.parametrize("invalidate", ["cancel", "shutdown"])

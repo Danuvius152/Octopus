@@ -13,6 +13,7 @@ import pytest
 
 from server.mcp_servers.connectors import gmail as gm
 from tests.connector_runtime import clock as clock
+from tests.connector_runtime import metrics as metrics
 from tests.connector_runtime import provider_transport as provider_transport
 
 
@@ -46,11 +47,6 @@ class TrackedBody(httpx.AsyncByteStream):
 @pytest.fixture
 def authed(monkeypatch):
     monkeypatch.setattr(gm.ctx, "token_info", lambda: {"access_token": "tok", "grant_stamp": "stamp"})
-    recon: list[str] = []
-    monkeypatch.setattr(
-        gm.ctx, "mark_needs_reconnect", lambda stamp: recon.append(stamp) or "applied"
-    )
-    return recon
 
 
 def _patch(monkeypatch, handler):
@@ -117,21 +113,132 @@ async def test_search_reports_metadata_failures_instead_of_false_empty(monkeypat
     assert len(result["messages"]) == 2 - len(failed)
 
 
-async def test_get_decodes_plain_body(monkeypatch, authed):
-    payload = {
-        "headers": [{"name": "Subject", "value": "S"}],
+async def _assert_single_failure(metrics, code):
+    await metrics.drain()
+    assert await (await metrics.conn.execute("SELECT ok, error_code FROM events")).fetchall() == [(0, code)]
+
+
+async def test_get_stops_at_first_overflow_in_unselected_attachment(provider_transport, metrics):
+    limit = 1024 * 1024
+    message = _full_message({"mimeType": "multipart/mixed", "parts": [
+        {"mimeType": "text/plain", "body": {"data": _b64url(b"small body")}},
+        {"mimeType": "application/octet-stream", "filename": "large.bin",
+         "body": {"data": _b64url(b"x" * limit)}},
+    ]}).content
+    stream = TrackedBody(message[:limit], message[limit:limit + 1], message[limit + 1:])
+    requests = []
+
+    def resource(request):
+        requests.append(request)
+        return httpx.Response(200, stream=stream)
+
+    provider_transport(resource)
+    output = await gm.get("m1")
+    assert stream.reads == 2 and stream.closed
+    assert len(requests) == 1
+    assert requests[0].url.params["format"] == "full"
+    assert requests[0].headers["Accept-Encoding"] == "identity"
+    assert output.startswith("Error:")
+    error = json.loads(output.removeprefix("Error: "))
+    assert error["outcome"] == "failed"
+    assert f"resource response byte budget ({limit} bytes) exhausted" in error["reason"]
+    await _assert_single_failure(metrics, "budget")
+
+
+@pytest.mark.parametrize(("charset", "fill"), [("utf-8", "拒"), ("iso-8859-1", "é")])
+async def test_get_keeps_a_bounded_rejection_reason(provider_transport, metrics, charset, fill):
+    reason = "Insufficient permissions".ljust(300, fill)
+    data = reason.encode(charset)
+    stream = TrackedBody(data[:25], data[25:], b"unread")
+    headers = {"Content-Type": f"text/plain; charset={charset}"}
+    provider_transport(lambda request: httpx.Response(403, headers=headers, stream=stream))
+
+    assert await gm.get("m1") == f"Error: rejected: HTTP 403: {reason}"
+    assert stream.reads == 2 and stream.closed
+    await _assert_single_failure(metrics, "http")
+
+
+@pytest.mark.parametrize(("prefix_size", "suffix"), [(299, "?"), (300, "")])
+async def test_get_preserves_rejection_with_invalid_unicode_at_preview_boundary(
+    provider_transport, metrics, prefix_size, suffix,
+):
+    prefix = "Permission denied".ljust(prefix_size, ".")
+    # UTF-7 +2AA- decodes to an isolated surrogate in the same chunk.
+    stream = TrackedBody(prefix.encode() + b"+2AA-X", b"unread")
+    requests = []
+
+    def resource(request):
+        requests.append(request)
+        return httpx.Response(403, headers={"Content-Type": "text/plain; charset=utf-7"}, stream=stream)
+
+    provider_transport(resource)
+    assert await gm.get("m1") == f"Error: rejected: HTTP 403: {prefix}{suffix}"
+    assert len(requests) == 1
+    assert stream.reads == 1 and stream.closed
+    await _assert_single_failure(metrics, "http")
+
+
+@pytest.mark.parametrize(("status", "headers", "reason", "code", "reads"), [
+    (401, {}, "reconnect", "auth", 0),
+    (403, {"Content-Encoding": "gzip"}, "HTTP 403", "http", 0),
+    (403, {"Content-Type": "text/plain; charset=zlib"}, "HTTP 403", "http", 1),
+    (429, {"Retry-After": "60"}, "required wait 60s", "budget", 0),
+    (200, {"Content-Encoding": "gzip"}, "must use identity encoding", "resource_decode", 0),
+    (200, {}, "Invalid Gmail JSON", "json_decode", 1),
+])
+async def test_get_classifies_full_response_failures(provider_transport, metrics, status, headers, reason, code, reads):
+    stream = TrackedBody(b"invalid JSON")
+    requests = []
+
+    def resource(request):
+        requests.append(request)
+        return httpx.Response(status, headers=headers, stream=stream)
+
+    reconnects = provider_transport(resource)
+    output = await gm.get("m1")
+    assert output.startswith("Error:") and reason in output
+    assert stream.reads == reads and stream.closed
+    assert len(requests) == 1
+    assert len(reconnects) == (1 if status == 401 else 0)
+    await _assert_single_failure(metrics, code)
+
+
+async def test_get_accepts_both_alternatives_at_full_response_limit(provider_transport):
+    size = 256 * 1024
+    plain = base64.urlsafe_b64encode(b"Body text here".ljust(size, b"x")).decode()
+    html = base64.urlsafe_b64encode(b"<p>".ljust(size - 4, b"y") + b"</p>").decode()
+    alternative = {
         "mimeType": "multipart/alternative",
         "parts": [
-            {"mimeType": "text/html", "body": {"data": _b64url(b"<p>nope</p>")}},
-            {"mimeType": "text/plain", "body": {"data": _b64url(b"Body text here")}},
+            {"mimeType": "text/html", "body": {"data": html, "size": size}},
+            {"mimeType": "text/plain", "body": {"data": plain, "size": size}},
         ],
     }
-    _patch(
-        monkeypatch,
-        lambda m, u, **k: FakeResp(json_body={"id": "m1", "threadId": "t1", "payload": payload}),
-    )
-    out = await gm.get(message_id="m1")
-    assert "Body text here" in out
+    message = _full_message({
+        "headers": [{"name": "Subject", "value": "Two alternatives"}],
+        "mimeType": "multipart/mixed",
+        "parts": [
+            {**_external_part("unused"), "filename": "notes.txt"},
+            alternative,
+            {"mimeType": "image/png", "body": {"data": _b64url(b"x" * (255 * 1024))}},
+        ],
+    }).content
+    # JSON permits trailing whitespace. End the last chunk exactly at 1 MiB.
+    wire = message.ljust(1024 * 1024)
+    assert len(wire) == 1024 * 1024
+    stream = TrackedBody(wire[:500_000], wire[500_000:])
+    requests = []
+
+    def resource(request):
+        requests.append(request)
+        return httpx.Response(200, headers={"Content-Encoding": " \t "}, stream=stream)
+
+    provider_transport(resource)
+    output = await gm.get("m1")
+    assert '"subject": "Two alternatives"' in output
+    assert '"body": "Body text here' in output and "…[truncated " in output
+    assert stream.reads == 2 and stream.closed
+    assert len(requests) == 1 and requests[0].url.params["format"] == "full"
 
 
 @pytest.mark.parametrize("binary_first", [True, False])
@@ -708,6 +815,7 @@ async def test_get_checks_external_request_budget_before_fetching(provider_trans
     (200, {}, "resource response byte budget", 2),
     (200, {"Content-Encoding": "gzip"}, "must use identity encoding", 0),
     (401, {}, "reconnect", 0),
+    (403, {}, "HTTP 403", 0),
     (429, {"Retry-After": "60"}, "required wait 60s exceeds remaining", 0),
 ])
 async def test_get_bounds_the_external_response_stream(
@@ -741,7 +849,7 @@ async def test_get_retries_a_temporary_external_body_failure_within_resource_bud
         attempts.append(request)
         if len(attempts) == 1:
             return httpx.Response(503, headers={"Retry-After": "2"}, stream=stream)
-        return httpx.Response(200, json={"size": 4, "data": _b64url(b"body")})
+        return httpx.Response(200, headers={"Content-Encoding": ""}, json={"size": 4, "data": _b64url(b"body")})
 
     provider_transport(resource)
     assert json.loads(await gm.get("m1"))["body"] == "body"
@@ -877,13 +985,6 @@ async def test_label_modifies(monkeypatch, authed):
     out = await gm.label(message_id="m1", label_ids=["STARRED"])
     assert cap["json"] == {"addLabelIds": ["STARRED"]}
     assert "STARRED" in out
-
-
-async def test_401_marks_reconnect(monkeypatch, authed):
-    _patch(monkeypatch, lambda m, u, **k: FakeResp(status=401))
-    out = await gm.get(message_id="m1")
-    assert "reconnect" in out.lower()
-    assert authed == ["stamp"]
 
 
 async def test_token_unavailable(monkeypatch):

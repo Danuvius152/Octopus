@@ -42,7 +42,7 @@ Verify each ticket against its acceptance criteria, then run focused regressions
 
 Pin a recoverable candidate in a dedicated execution checkout before formal review and focused checks, recording revision/snapshot, checkout/cwd paths and any extra inputs Git does not track. Keep inputs fixed throughout execution; before/after hashes detect drift.
 
-Give Vera and focused checks the same candidate and record which checks block review vs run in parallel:
+Use the same candidate for [ticket review](agents/issue-tracker.md#ticket-review) and focused checks. Record which checks block review and which run in parallel.
 
 - Run affected Ruff, ESLint, docs indexes and `test-imports` (static dependencies on test case modules; separate from pytest collection) before formal review by default, reusing valid passing evidence. For docs-only edits, run [documentation checks](#release-and-documentation-checks) and inspect real consumers.
 - Fix mechanical blockers before review (type errors, import/collection failures, contract mismatches affecting reviewed behavior).
@@ -245,6 +245,13 @@ Select the smallest check that can disprove the changed behavior; domain contrac
 Controlled peers/fixtures prove only the boundary they exercise (not live providers, deployment, or real 300s waits). Keep initial failures and targeted passes distinct when composing evidence.
 
 ## Shared fixtures and protocol evidence
+
+For a new transport, choose the [boundary the test exercises](#existing-tests-when-adding-a-transport).
+The [controlled ACP tests](../tests/test_antigravity_acp_compaction.py)
+show that a withdrawn root command prevents a write and that a returned
+request can leave the effect unknown. See [native compaction](implemented/input-reliability.md#native-compaction-requests)
+for the evidence the driver accepts and [steering eligibility](implemented/inline-steering.md#current-capability-and-delivery)
+for the separate live requirements on a new session.
 
 Use [`tests/accounts.py`](../tests/accounts.py) for already-owned business tests (reuses one password hash per worker while isolating DB record, default agent, DEK, workspace and bearer; auth/registration/KDF tests exercise account APIs directly). Non-key/non-migration fixtures may opt into `stable_test_master_key` / `_worker_master_key` to avoid per-test `master.key` fsync + 200k-round PBKDF2 while keeping real key tests untouched.
 

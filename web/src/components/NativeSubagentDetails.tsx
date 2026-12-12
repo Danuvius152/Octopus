@@ -9,7 +9,7 @@ import { ToolInputDetails } from "./ToolInputDetails";
 import { acpSessionPatch, nativeWorkKey, projectAcpSessionMessages } from "../lib/nativeOutput";
 import { normalizeMessage } from "../lib/turnOutcome";
 import { consistentVersionedTools, mergeSavedToolRows, projectVersionedToolRows, validVersionedTool, versionedToolOrigin, withFullToolRecord } from "../lib/versionedTool";
-import { toolResultPresentation } from "./toolResultPresentation";
+import { toolResultPresentation, usesSavedAcpOutput } from "./toolResultPresentation";
 import { SavedToolUpdates } from "./SavedToolUpdates";
 import { sameAttempt } from "../lib/toolIdentity";
 
@@ -34,41 +34,58 @@ function detailRows(page: NativeDetailPage["messages"]) {
   }));
 }
 
+function detailReader(sessionId: string, anchorSeq: number | undefined, owner: string | undefined,
+  requireNativeReference: boolean, refresh: number) {
+  const state = useSessionStore.getState();
+  return { sessionId, anchorSeq, owner, requireNativeReference, refresh, retired: false,
+    account: state.accountGeneration, connected: state.connected,
+    service: state.dispatchGeneration, window: state.messageWindows[sessionId],
+    lastSavedSeq: state.lastAppliedSeq[sessionId] ?? -1 };
+}
+
+type DetailReader = ReturnType<typeof detailReader>;
+
+function ownsDetailScope(reader: DetailReader, state = useSessionStore.getState()) {
+  if (reader.retired || state.accountGeneration !== reader.account || state.connected !== reader.connected ||
+      state.dispatchGeneration !== reader.service || state.messageWindows[reader.sessionId] !== reader.window) return false;
+  if (!reader.requireNativeReference || reader.anchorSeq === undefined) return true;
+  const reference = state.messages[reader.sessionId]?.find((row) => row.seq === reader.anchorSeq);
+  const native = reference?.runtime_metadata?.native;
+  return Boolean(reader.owner && reference && !reference.identity_unavailable && native &&
+    nativeWorkKey(reference.runtime_metadata, native.thread_id, native.turn_id) === reader.owner);
+}
+
 /** A separate read view: it never merges detail pages into chat or usage. */
-export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, owner }: {
+export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, command = false, owner, requireNativeReference = false }: {
   sessionId: string;
   anchorSeq?: number;
   command?: boolean;
   owner?: string;
+  requireNativeReference?: boolean;
 }) {
   const [refresh, setRefresh] = useState(0);
+  const live = useSessionStore((state) => state.messages[sessionId]);
+  const [detail, setDetail] = useState<{ owner: DetailReader; page: NativeDetailPage | null; error: string; busy: boolean } | null>(null);
+  const reader = detail?.owner;
+  // An older page can offer another saved reference to the same collection.
+  // Keep the open reader while its verified child reference is still in scope.
+  const anchorSeq = preferredAnchor !== undefined && requireNativeReference && reader?.requireNativeReference &&
+    reader.sessionId === sessionId && reader.owner === owner && detail?.page && ownsDetailScope(reader)
+    ? reader.anchorSeq : preferredAnchor;
   // The existing synchronous subscription wakes a new reader on scope changes,
   // including disconnect/reconnect in one React batch. Capture that scope in
   // the owner too: an old UI callback cannot borrow the new store's identity.
-  const identity = useMemo(() => {
-    const state = useSessionStore.getState();
-    return { sessionId, anchorSeq, refresh, retired: false, account: state.accountGeneration, connected: state.connected,
-      service: state.dispatchGeneration, window: state.messageWindows[sessionId],
-      lastSavedSeq: state.lastAppliedSeq[sessionId] ?? -1 };
-  }, [sessionId, anchorSeq, refresh]);
+  const identity = useMemo(() => detailReader(sessionId, anchorSeq, owner, requireNativeReference, refresh),
+    [sessionId, anchorSeq, owner, requireNativeReference, refresh]);
   const currentIdentity = useRef(identity);
   currentIdentity.current = identity;
   const read = useRef<{ owner: typeof identity; controller: AbortController } | null>(null);
-  const [detail, setDetail] = useState<{ owner: typeof identity; page: NativeDetailPage | null; error: string; busy: boolean }>(
-    { owner: identity, page: null, error: "", busy: false });
-  const currentResource = useCallback(() => {
-    const state = useSessionStore.getState();
-    return !identity.retired && currentIdentity.current === identity && state.accountGeneration === identity.account &&
-      state.connected === identity.connected && state.dispatchGeneration === identity.service &&
-      state.messageWindows[sessionId] === identity.window;
-  }, [identity, sessionId]);
-  const visible = detail.owner === identity && currentResource();
-  const page = visible ? detail.page : null;
-  const live = useSessionStore((state) => state.messages[sessionId]);
+  const currentResource = useCallback(() => currentIdentity.current === identity && ownsDetailScope(identity), [identity]);
+  const visible = detail?.owner === identity && currentResource() ? detail : null;
+  const page = visible?.page ?? null;
   const savedCard = page?.child.runtime_metadata;
-  const cardId = savedCard?.record?.work?.card_id;
-  const liveCard = useSessionStore((state) => cardId ? state.subagents[sessionId]?.[cardId]?.runtime_metadata : undefined);
   const workKey = nativeWorkKey(savedCard);
+  const liveCard = useSessionStore((state) => workKey ? state.subagents[sessionId]?.[workKey]?.runtime_metadata : undefined);
   const savedObservation = savedCard?.record?.observation;
   const liveObservation = workKey !== undefined && nativeWorkKey(liveCard) === workKey
     ? liveCard?.record?.observation : undefined;
@@ -104,8 +121,8 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
   const incompleteAcpHistory = !command && savedCard?.record?.source.kind === "acp" &&
     (partialHistory || truncated || observation?.observation_status === "closed" && page?.availability === "not_collected");
   const partialAcpHistory = incompleteAcpHistory && rows.length > 0;
-  const error = visible ? detail.error : "";
-  const busy = visible && detail.busy;
+  const error = visible?.error ?? "";
+  const busy = visible?.busy ?? false;
 
   const retireReader = useCallback(() => {
     currentIdentity.current.retired = true;
@@ -114,13 +131,15 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
   }, []);
 
   useEffect(() => useSessionStore.subscribe((next, previous) => {
-    const session = currentIdentity.current.sessionId;
+    const reader = currentIdentity.current;
+    const session = reader.sessionId;
+    const referenceLost = reader.requireNativeReference && next.messages[session] !== previous.messages[session] &&
+      ownsDetailScope(reader, previous) && !ownsDetailScope(reader, next);
     if (next.connected !== previous.connected || next.accountGeneration !== previous.accountGeneration ||
-        next.dispatchGeneration !== previous.dispatchGeneration || next.messageWindows[session] !== previous.messageWindows[session]) {
-      // This runs synchronously even when React batches disconnect/reconnect
-      // into one render with the same final connection and service identity.
-      // Retire the reader itself, so old controls cannot start a new request
-      // while React's successor commit is pending and scope values return.
+        next.dispatchGeneration !== previous.dispatchGeneration || next.messageWindows[session] !== previous.messageWindows[session] ||
+        referenceLost) {
+      // Retire on publication so a later snapshot or reconnect in the same
+      // React batch cannot reactivate the old reader.
       retireReader();
     }
   }), [retireReader]);
@@ -146,6 +165,7 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
       deadline = AbortSignal.timeout(SAVED_DETAIL_TIMEOUT_MS);
       const signal = AbortSignal.any([controller.signal, deadline]);
       const loadPage = async (cursor: number | undefined, cutoff: number | null | undefined) => {
+        if (!current()) return;
         const query = new URLSearchParams({ view: "browser" });
         if (cursor !== undefined) {
           query.set("after_seq", String(cursor));
@@ -163,8 +183,10 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
         if (!current()) return;
         if (value.anchor_seq !== anchorSeq) throw new Error("Details belong to a different task.");
         const metadata = value.child?.runtime_metadata;
-        if (command && (metadata?.record?.work?.kind !== "command" || nativeWorkKey(metadata) !== owner)) {
-          throw new Error("Details belong to a different command.");
+        const work = nativeWorkKey(metadata, value.child?.native_thread_id, value.child?.native_turn_id);
+        if (command ? metadata?.record?.work?.kind !== "command" || work !== identity.owner :
+            identity.owner && work !== identity.owner) {
+          throw new Error(command ? "Details belong to a different command." : "Details belong to a different task.");
         }
         if (command && (value.audit_through_seq == null || !Number.isSafeInteger(value.audit_through_seq) ||
             (cutoff != null && value.audit_through_seq !== cutoff) ||
@@ -172,7 +194,6 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
           throw new Error("Invalid saved command cursor.");
         }
         if (metadata?.record?.work) {
-          const work = nativeWorkKey(metadata);
           const parent = previous?.child.runtime_metadata;
           if (!work || (parent && nativeWorkKey(parent) !== work) || !Array.isArray(value.messages) ||
               !detailRows(value.messages).every((row, index, all) => row.seq !== undefined &&
@@ -211,7 +232,7 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
         setDetail({ owner: identity, page: nextPage, error: failureMessage, busy: false });
       }
     }
-  }, [sessionId, anchorSeq, identity, currentResource, command, owner]);
+  }, [sessionId, anchorSeq, identity, currentResource, command]);
 
   const attemptedAudit = useRef<{ owner: typeof identity; seq: number } | null>(null);
   useEffect(() => {
@@ -247,7 +268,6 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
         else retireReader();
       }}>Refresh details</button>
     </div>
-    {!command && <p className="text-gray-700">Collected content only. Helper completion does not confirm that its parent has consumed the result.</p>}
     {anchorSeq === undefined && <p>No saved reference is available for this {command ? "command" : "helper"} yet.</p>}
     {busy && <p role="status">Loading saved details…</p>}
     {error && <p role="alert" className="text-destructive">{error} Refresh to try again.</p>}
@@ -261,6 +281,9 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
     </p>}
     {incompleteAcpHistory && rows.length === 0 && <p>Local transcript supplement is unavailable.</p>}
     {page && !command && <p>Observed helper state: {status}{stopReason ? ` (${stopReason})` : ""}</p>}
+    {page && !command && <p>Detail coverage: {truncated ? "truncated" : partialHistory ? "partial" :
+      observation?.coverage ?? (page.availability === "not_collected" ? "not collected" : "saved records")}</p>}
+    {page && !command && <p className="text-gray-700">Helper completion does not confirm that its parent has consumed the result.</p>}
     {rows.map((message) => <div key={JSON.stringify([sessionId, anchorSeq, refresh,
       message.compactionView?.key ?? (message.tool_records ? versionedToolOrigin(message.runtime_metadata) : message.seq)])}
       className="rounded border border-gray-300 p-2">
@@ -277,12 +300,14 @@ export function NativeSubagentDetails({ sessionId, anchorSeq, command = false, o
             <p className="font-mono text-[10px] text-gray-600">{shown.type}{shown.tool_name ? ` · ${shown.tool_name}` : ""}{shown.is_error ? " · failed" : ""}</p>
             {shown.type === "tool_use" ? <ToolInputDetails message={shown} /> : shown.tool_input &&
               <pre className="whitespace-pre-wrap break-words">{JSON.stringify(displayToolInput(shown.tool_input, shown.content), null, 2)}</pre>}
-            {shown.tool_content !== undefined &&
+            {shown.tool_content !== undefined && !shown.tool_output_capture && !(result && usesSavedAcpOutput(result)) &&
               <pre className="whitespace-pre-wrap break-words">{JSON.stringify(shown.tool_content, null, 2)}</pre>}
             {result ? <MessageDetails sessionId={sessionId} message={result} toolRecord={result}>
               {(full) => <pre className="whitespace-pre-wrap break-words">{toolResultPresentation(full === result ? result :
                 withFullToolRecord(shown, normalizeMessage(full)).tool_output_message ?? result).detail()}</pre>}
-            </MessageDetails> : "tool_raw_output" in shown && shown.tool_raw_output !== null ?
+            </MessageDetails> : shown.tool_output_capture ?
+              <pre className="whitespace-pre-wrap break-words">{toolResultPresentation(shown).detail()}</pre> :
+              "tool_raw_output" in shown && shown.tool_raw_output !== null ?
               <pre className="whitespace-pre-wrap break-words">{JSON.stringify(shown.tool_raw_output, null, 2)}</pre> :
               shown.content !== null && shown.content !== undefined && <pre className="whitespace-pre-wrap break-words">{shown.content}</pre>}
             {updates}

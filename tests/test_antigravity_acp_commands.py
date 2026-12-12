@@ -1,5 +1,6 @@
 """ACP command associations, history, details, audit and provenance."""
 
+import asyncio
 import json
 import sqlite3
 import time
@@ -35,6 +36,68 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+
+
+async def test_acp_bounds_command_log_without_losing_exit_evidence(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "bounded-log", "fixture bounded command log")
+        assert frames[-1]["content"]["status"] == "success"
+        audit = await db.load_messages(sid)
+        output = [row["content"]["raw_output"] for row in audit if row["type"] == "tool_patch" and "raw_output" in row["content"]][-1]
+        assert output["command_id"] == "bounded-command" and output["exit_code"] == 7
+        assert len(json.dumps(output["output"], ensure_ascii=True)) <= 8192
+        assert "Log beginning" in output["output"] and output["output"].endswith("Log end")
+        assert json.dumps(audit).count("Log beginning") == 1
+        saved, = [row for row in audit if row["type"] == "native_subagent" and
+                  row["runtime_metadata"]["record"]["observation"]["observation_status"] == "closed"]
+        assert saved["runtime_metadata"]["record"]["observation"]["exit_code"] == 7
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+            assert verify_main(stored) == CURRENT_VERSION
+
+
+async def test_acp_bounds_the_total_plain_text_in_multipart_command_output(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "multipart", "fixture multipart command log")
+        assert frames[-1]["content"]["status"] == "success"
+        patch, = [row for row in await db.load_messages(sid) if row["type"] == "tool_patch"]
+        blocks = patch["content"]["content"]
+        assert len(blocks) == 17
+        assert sum(len(json.dumps(block["content"]["text"])) - 2 for block in blocks) <= 8192
+        assert patch["tool_input"]["output_capture"]["content"]["omitted_chars"] > 0
+
+
+@pytest.mark.parametrize("phase", ["reported exit", "running", "running late-kind"])
+async def test_acp_bounds_a_command_log_before_its_name_or_id_arrives(acp_installation, phase):
+    boot, _, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "late-log", f"fixture late named command log {phase}")
+        assert frames[-1]["content"]["status"] == "success"
+        assert len([row for row in frames if row["type"] == "tool_result"]) == 1
+    async with boot(mcp=False) as (client, _):
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        assert exported.status_code == 200, exported.text
+        records = exported.json()["messages"]
+        settlement, = [row for row in records if row["type"] == "tool_result"]
+        assert settlement["tool_name"] == "run_command"
+        patches = [row for row in records if row["type"] == "tool_patch"]
+        body = patches[0]["content"]["raw_output"]
+        running = phase.startswith("running")
+        assert body["exit_code"] == (None if running else 7)
+        assert body["summary"] == {"reason": "script exit"}
+        assert "Late log head" in body["output"] and body["output"].endswith("Late log tail")
+        assert len(json.dumps(body["output"], ensure_ascii=True)) <= 8192
+        assert patches[0]["tool_input"]["output_capture"]["raw_output"]["state"] == "head_tail"
+        last = patches[-1]["content"]
+        assert last["name"] == "run_command"
+        if running:
+            assert last["raw_output"] == {**body, "exit_code": 7}
+        else:
+            assert last == {"mode": "update", "name": "run_command"}
 
 
 @pytest.mark.parametrize("late_exit", [False, True])
@@ -744,6 +807,69 @@ async def test_acp_command_retirement_keeps_only_committed_proof(acp_installatio
             assert not any("historical-command" in (row.get("tool_use_id") or "") for row in await db.load_messages(sid))
 
 
+@pytest.mark.parametrize("capacity", ["tool_memory", "single_event"])
+async def test_acp_independent_command_settlement_survives_root_capacity_loss(acp_installation, monkeypatch, capacity):
+    boot, db, work, agent_id = acp_installation
+    original_positions = []
+    if capacity == "single_event":
+        (work / "native-root-id").write_text("R" * 261_900)
+        handle_line = HarnessRun._handle_line
+
+        async def observe_frame(run, line):
+            await handle_line(run, line)
+            if '"text": "AccessToken"' in line:
+                original_positions.append((run.stdout_frame_position.line, len(line.encode())))
+
+        monkeypatch.setattr(HarnessRun, "_handle_line", observe_frame)
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+
+        async def wait_for_saved(kind):
+            async with asyncio.timeout(6):
+                while True:
+                    rows = await db.load_messages(sid)
+                    if any(row["type"] == kind for row in rows):
+                        return rows
+                    await asyncio.sleep(.01)
+
+        if capacity == "tool_memory":
+            await _turn(address, sid, "command-during-overflow", "fixture command settles after another tool overflows")
+            rows = await db.load_messages(sid)
+        else:
+            async with connect(address) as socket:
+                await _send(socket, sid, "command-during-overflow", "fixture command buffered behind an oversized root frame")
+                await wait_for_saved("tool_use")
+                (work / "observed-large-root-call").touch()
+                await wait_for_saved("native_subagent")
+                (work / "release-large-root-overflow").touch()
+                rows = await wait_for_saved("result")
+        terminal, = [row["content"] for row in rows if row["type"] == "result"]
+        assert terminal["status"] == "failed" and terminal["recording_integrity"] == "incomplete"
+        location, = [item for item in terminal["recording_locations"] if item["kind"] == "native_output_overflow"]
+        assert location["capacity"] == capacity
+        if capacity == "single_event":
+            assert location["event_bytes"] > location["limit_bytes"] == 1024 * 1024
+            position, = original_positions
+            assert (location["line"], location["wire_bytes"]) == position
+        cards = [row for row in rows if row["type"] == "native_subagent"]
+        records = [row["runtime_metadata"]["record"] for row in cards]
+        assert len({record["work"]["card_id"] for record in records}) == 1
+        final = records[-1]["observation"]
+        assert (final["observation_status"], final["status"], final.get("exit_code")) == ("closed", "failed", 9)
+        detail = await client.get(f"/api/sessions/{sid}/native-details/{cards[0]['seq']}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["child"]["status"] == "failed"
+        command, = [row for row in rows if row["type"] == "tool_use" and row["tool_name"] == "run_command"]
+        patch, = [row for row in rows if row["type"] == "tool_patch" and row["tool_use_id"] == command["tool_use_id"]
+                  and "exit_code" in row["content"].get("raw_output", {})]
+        result, = [row for row in rows if row["type"] == "tool_result" and row["tool_use_id"] == command["tool_use_id"]]
+        assert patch["content"]["raw_output"]["exit_code"] == 9
+        assert command["seq"] < patch["seq"] < result["seq"]
+        expected_text = ["Before the tool recording gap."] if capacity == "tool_memory" else []
+        assert [row["content"] for row in rows if row["role"] == "assistant" and row["type"] == "text"] == expected_text
+        assert "opaque-tool-frame-test" not in json.dumps(rows)
+
+
 async def test_acp_command_audit_survives_transcript_copy_and_checks_original_evidence(acp_installation):
     boot, db, work, agent_id = acp_installation
     async with boot() as (client, address):
@@ -910,6 +1036,12 @@ async def test_acp_invocation_provenance_uses_the_name_at_its_card(acp_installat
         assert snapshot.status_code == 200, snapshot.text
         card, = [row for row in snapshot.json()["messages"] if row["type"] == "native_subagent"]
         assert card["seq"] == 3 and card.get("acp_subagent_invocation") is True
+        newest = await client.get(f"/api/sessions/{sid}/messages",
+                                  params={"before_seq": 5, "limit": 1, "view": "browser"})
+        assert newest.status_code == 200, newest.text
+        tail, = newest.json()["messages"]
+        assert tail["seq"] == 4
+        assert [row["seq"] for row in tail["tool_context"]] == [1]
 
 
 async def test_acp_invocation_provenance_ignores_unrelated_payload_and_isolates_missing_openings(acp_installation):

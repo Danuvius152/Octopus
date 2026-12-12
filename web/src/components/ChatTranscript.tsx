@@ -6,8 +6,9 @@ import { hasEmptyTranscript, hasTranscriptBaseline, observeAcceptedText, useSess
   type SessionInfo, type StreamingItem, type SubagentRun } from "../stores/sessionStore";
 import { observeOlderMessages } from "../lib/transcript";
 import { observeSession } from "../lib/hydrateSession";
+import type { ConversationHandoffSelection } from "../lib/conversationHandoff";
 import { matchesPendingQuestion } from "../lib/questionPresentation";
-import { nativeRootPreviews } from "../lib/nativeOutput";
+import { nativeCardMountKey, nativeRootPreviews, retainNativeHelperMounts } from "../lib/nativeOutput";
 import { projectBgTaskId } from "../lib/toolIdentity";
 import type { QuestionCommandTarget, SubmissionReply } from "../lib/submission";
 import { Button } from "./ui/button";
@@ -18,7 +19,7 @@ import { MessageTime } from "./MessageTime";
 import { QuestionPrompt, type QuestionAnswerPayload } from "./QuestionPrompt";
 import { isAcpForm } from "../lib/acpForms";
 import { TranscriptIntegrityNotice } from "./TranscriptIntegrityNotice";
-import { TranscriptOutputLayout, backgroundOutputOutside, chatProjection, chatProjectionIndex, isLegacyHelperAnchor, collapsedBackgroundHasChangedText,
+import { TranscriptOutputLayout, backgroundOutputOutside, chatProjection, chatProjectionIndex, collapsedBackgroundHasChangedText,
   collapsedHelperHasChangedText, matchTranscriptTransfers,
   readableChangeOutside, readableSpansOutside, recordTranscriptOutput,
   savedOutputHasBody, savedOutputOutside, scrollportBounds,
@@ -28,7 +29,7 @@ import { projectMarkdownOutput } from "./chatMarkdown";
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_SUBAGENTS: Record<string, SubagentRun> = {};
 const emptyPausedOutput = (): PendingTranscriptOutput =>
-  ({ saved: new Map(), live: new Map(), helpers: new Map(), background: new Map() });
+  ({ saved: new Map(), awaitingToolOutput: new Set(), live: new Map(), helpers: new Map(), background: new Map() });
 // An avatar-height row and its list spacing are a better unknown than the
 // height of whichever conversation card Virtuoso happens to probe first.
 const DEFAULT_CHAT_ROW_HEIGHT = 48;
@@ -278,10 +279,8 @@ let localMessageSerial = 0;
 function chatMessageKey(message: Message): string {
   if (message.compactionView) return `compaction:${message.compactionView.key}`;
   if (message.type === "native_subagent") {
-    const source = message.runtime_metadata;
-    return source && message.tool_input?.native_thread_id && message.tool_input?.native_turn_id
-      ? JSON.stringify(["child", source.request_id, source.attempt_id, message.tool_input.native_thread_id, message.tool_input.native_turn_id])
-      : `child:${message.tool_input?.card_id}`;
+    const key = nativeCardMountKey(message);
+    if (key) return `child:${key}`;
   }
   if (message.type === "tool_use" || message.type === "tool_result") {
     const call = versionedToolOrigin(message.runtime_metadata);
@@ -326,7 +325,8 @@ type ViewportPosition = ViewportScope & {
   frame: number | null;
 } & ({ kind: "initial" } |
   { kind: "restore"; handoff: ReadingHandoff; limit: number } |
-  ({ kind: "history"; physicalTop: number; expectedTop?: number; alignedHeight?: number; alignOnMount?: true } & ReadingAnchor));
+  ({ kind: "history"; physicalTop: number; expectedTop?: number; alignedHeight?: number; alignOnMount?: true;
+    retainPageRows?: true } & ReadingAnchor));
 function alignReadingAnchor(operation: Extract<ViewportPosition, { kind: "history" }>, element: HTMLElement,
   writePosition: (viewport: HTMLElement, view: ChatViewportView, write: () => void) => boolean) {
   const { viewport } = operation;
@@ -431,7 +431,7 @@ interface Props {
   session?: SessionInfo;
   onFork?: (seq: number) => void;
   onRestoreInput?: (message: Message) => void;
-  onStartNewConversation?: () => void;
+  onStartNewConversation?: (selection: ConversationHandoffSelection) => void;
   restoreInputDisabled: boolean;
   preparation?: TranscriptPreparation;
   minimumViewportHeight?: string;
@@ -451,7 +451,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   const messages = savedMessages ?? EMPTY_MESSAGES;
   const subagentSnapshots = savedSubagents ?? EMPTY_SUBAGENTS;
   const activeRequestId = useSessionStore((s) => s.dispatchStates[activeSessionId]?.active_request_id);
-  const chatMessages = chatProjection(savedMessages, savedSubagents, activeRequestId);
+  const projectedRows = chatProjection(savedMessages, savedSubagents, activeRequestId);
   const pendingQuestions = useSessionStore((s) => s.pendingQuestions[activeSessionId] ?? EMPTY_QUESTIONS);
   const activeAgent = useSessionStore((s) => s.agents.find((agent) => agent.id === activeSession?.agent_id));
   const agentLabel = activeAgent?.name || "Assistant";
@@ -469,6 +469,12 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const state = useSessionStore.getState();
     return { sessionId: activeSessionId, account: state.accountGeneration, window: state.messageWindows[activeSessionId] };
   });
+  const [mounts, setMounts] = useState({ input: projectedRows, view: viewportView, rows: projectedRows });
+  let chatMessages = mounts.rows;
+  if (mounts.input !== projectedRows || mounts.view !== viewportView) {
+    chatMessages = mounts.view === viewportView ? retainNativeHelperMounts(projectedRows, mounts.rows) : projectedRows;
+    setMounts({ input: projectedRows, view: viewportView, rows: chatMessages });
+  }
   const currentView = useRef<ChatViewportView | null>(null);
   // The opening owns reading intent; a window/node replacement only hands off
   // its optional position. A native scrollbar contact can outlive the commit.
@@ -489,6 +495,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (pending) {
       pending.live.clear();
       pending.saved.clear();
+      pending.awaitingToolOutput.clear();
       pending.helpers.clear();
       pending.background.clear();
     } else if (!keepOffer) {
@@ -517,6 +524,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   }, []);
   const position = useRef<ViewportPosition | null>(null);
   const [transferOverscan, setTransferOverscan] = useState(0);
+  const [pageOverscan, setPageOverscan] = useState(0);
   const projectedMessages = useRef(chatMessages);
   const followFrame = useRef<(ViewportScope & { frame: number; time: number }) | null>(null);
   const reducedMotion = useRef<MediaQueryList | null>(null);
@@ -563,7 +571,10 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     if (operation && operation.frame !== null) cancelAnimationFrame(operation.frame);
     if (operation) operation.frame = null;
     if (position.current === operation) {
-      if (operation?.kind === "history" && operation.textOffset) setTransferOverscan(0);
+      if (operation?.kind === "history") {
+        if (operation.textOffset) setTransferOverscan(0);
+        if (operation.retainPageRows) setPageOverscan(0);
+      }
       position.current = null;
     }
   }, []);
@@ -633,7 +644,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const last = mounted.at(-1);
     const firstMessage = first && renderedMessages.get(first);
     const lastMessage = last && renderedMessages.get(last);
-    const { positions, helpers } = chatProjectionIndex(rows);
+    const { positions, helpers, toolResults } = chatProjectionIndex(rows);
     const firstIndex = firstMessage ? positions.get(firstMessage) ?? -1 : -1;
     const lastIndex = lastMessage ? positions.get(lastMessage) ?? -1 : -1;
     // The mounted range must cover the scrollport edge before it can certify
@@ -642,15 +653,17 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       (first && index < firstIndex && first.getBoundingClientRect().top <= port.top) ||
       (last && lastIndex >= 0 && index > lastIndex && last.getBoundingClientRect().bottom >= port.bottom);
     for (const [seq, change] of pending.saved) {
-      const index = rows.findIndex((message) => message.seq === seq);
-      if (index < 0 || rows[index].content !== change.message.content) { pending.saved.delete(seq); continue; }
+      const folded = toolResults.get(seq);
+      const index = folded?.index ?? rows.findIndex((message) => message.seq === seq);
+      if (index < 0 || (folded?.result ?? rows[index]).content !== change.message.content) { pending.saved.delete(seq); continue; }
+      const shown = folded ? { ...change, message: folded.result } : change;
       const row = mounted.find((element) => renderedMessages.get(element) === rows[index]);
       if (row) {
         pending.saved.delete(seq);
-        if (savedOutputOutside(row, change, port)) { offerReturn(); return; }
+        if (savedOutputOutside(row, shown, port)) { offerReturn(); return; }
       } else if (first && outsideMountedRange(index)) {
         pending.saved.delete(seq);
-        if (savedOutputHasBody(change, viewport, first)) { offerReturn(); return; }
+        if (savedOutputHasBody(shown, viewport, first)) { offerReturn(); return; }
       }
     }
     for (const [work, change] of pending.helpers) {
@@ -1731,7 +1744,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     setAtTop(false);
     setLoadingOlder(true);
     let mergedPosition: ViewportPosition | null = null;
-    const read = observeOlderMessages(sid, () => {
+    const read = observeOlderMessages(sid, (pageSize) => {
       if (!currentViewportView(view)) return;
       setAtTop(false);
       const element = scroller.current;
@@ -1742,9 +1755,19 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       const anchor = captureReadingAnchor(element);
       retirePosition();
       const top = element.scrollTop;
+      // The virtual range can still be at the pre-merge position when the
+      // new rows commit. Keep expanded or selected work until the correction.
+      const selected = transcriptSelection(element)?.anchorNode;
+      const selectionElement = selected instanceof Element ? selected : selected?.parentElement;
+      const expanded = element.querySelectorAll(".subagent-summary-row[aria-expanded='true']");
+      const retainPageRows = anchor && [selectionElement?.closest(".subagent-card"), ...expanded].some((part) => {
+        const row = part?.closest<HTMLElement>("[data-message-key]");
+        return row && renderedMessages.get(row)?.runtime_metadata?.native;
+      }) ? true : undefined;
       mergedPosition = anchor ? { kind: "history", view, viewport: element, ...anchor, frame: null, physicalTop: top,
-        expectedTop: navigationContact.current?.source === "scrollbar" ? top : undefined } : null;
+        expectedTop: navigationContact.current?.source === "scrollbar" ? top : undefined, retainPageRows } : null;
       position.current = mergedPosition;
+      if (retainPageRows) setPageOverscan(pageSize);
     });
     olderRead.current = read;
     void read.done.then((result) => {
@@ -1903,7 +1926,6 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         <MessageBubble
           message={msg}
           sessionId={activeSessionId ?? ""}
-          showLegacyHelper={isLegacyHelperAnchor(chatMessages, msg)}
           agentName={activeAgent?.name}
           agentAvatar={activeAgent?.avatar}
           onFork={onFork}
@@ -1916,7 +1938,6 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     },
     [
       activeSessionId,
-      chatMessages,
       formPrompts,
       answerQuestion,
       snoozeQuestion,
@@ -2216,6 +2237,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         totalListHeightChanged={measuredOutput}
         followOutput={false}
         increaseViewportBy={{ top: 400 + transferOverscan, bottom: 400 }}
+        minOverscanItemCount={{ top: 0, bottom: pageOverscan }}
         components={{ Header: olderHeader, List: ChatRows, Footer: ChatFooter }}
         context={footerContext}
       />

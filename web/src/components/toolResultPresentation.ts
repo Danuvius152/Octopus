@@ -82,16 +82,25 @@ function formatFileChange(item: Record<string, unknown> | undefined, preview = f
   return JSON.stringify({ changes, status: item.status }, null, 2);
 }
 
+export function usesSavedAcpOutput(message: Message) {
+  const field = message.tool_input?.acp_output;
+  return message.runtime_metadata?.record?.source.kind === "acp" && message.content === "" &&
+    (field === "raw_output" || field === "content");
+}
+
 export function toolResultPresentation(message: Message) {
   const raw = message.tool_raw_output;
   const omitted = message.tool_patch_omitted ?? [];
   const useRaw = Object.hasOwn(message, "tool_raw_output") && raw !== null;
-  const acpRaw = message.runtime_metadata?.record?.source.kind === "acp" && message.tool_input?.acp_output === "raw_output";
+  const acp = message.runtime_metadata?.record?.source.kind === "acp";
+  const outputField = message.tool_input?.acp_output;
+  const acpRaw = acp && outputField === "raw_output";
+  const patchBacked = usesSavedAcpOutput(message) || message.type === "tool_use" && acp && !!message.tool_output_capture;
   const useContent = raw === null || !acpRaw;
-  const unavailable = omitted.includes("raw_output") || omitted.includes("content") && !useRaw && useContent;
+  const unavailable = omitted.includes("raw_output") || omitted.includes("content") && (patchBacked || !useRaw && useContent);
   const original = unavailable ? "Tool output is available in the saved update." : useRaw
     ? typeof raw === "string" ? raw : JSON.stringify(raw, null, 2) ?? ""
-    : message.tool_content !== undefined && useContent
+    : message.tool_content !== undefined && useContent && (!patchBacked || message.tool_content.length > 0)
       ? JSON.stringify(message.tool_content, null, 2) : raw === null ? "" : message.content || "";
   let preview = nativeResultPreviews.get(message);
   if (preview === undefined) {
@@ -104,5 +113,24 @@ export function toolResultPresentation(message: Message) {
   const savedPath = native?.type === "imageGeneration" && native.status === "completed" && !errored
     && typeof native.savedPath === "string" ? native.savedPath : undefined;
   const label = native?.type === "hookPrompt" ? "Hook prompt" : errored ? "Error" : "Result";
-  return { detail: () => formatFileChange(nativeFileChange(message, original)) ?? original, preview, errored, savedPath, label };
+  const detail = () => {
+    if (!patchBacked || unavailable) return formatFileChange(nativeFileChange(message, original)) ?? original;
+    const sections = [original];
+    if (useRaw && message.tool_content?.length) sections.push(JSON.stringify(message.tool_content, null, 2));
+    const captures = message.tool_output_capture;
+    for (const field of ["raw_output", "content"]) {
+      const capture = record(captures?.[field]);
+      if (capture?.state === "head_tail" && Number.isSafeInteger(capture.received_chars) &&
+          Number.isSafeInteger(capture.omitted_chars)) {
+        sections.push(`${capture.omitted_chars} of ${capture.received_chars} characters omitted from saved ${field === "content" ? "content" : "output"}.`);
+      }
+    }
+    if (!sections.some(Boolean)) {
+      if (raw === null) return "Tool reported null output.";
+      if (raw === "" || message.tool_content?.length === 0) return "Tool reported empty output.";
+      return "Tool did not report output.";
+    }
+    return sections.filter(Boolean).join("\n\n");
+  };
+  return { detail, preview, unavailable, errored, savedPath, label };
 }

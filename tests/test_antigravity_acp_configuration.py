@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from websockets.asyncio.client import connect
 
+from server import process_groups
 from server.agent_memory import agent_memory_dir
 from server.config import settings
 from server.db.base import DatabaseBusy
@@ -17,6 +18,7 @@ from server.harness import (
     HarnessOneshotError,
     OneShotContext,
     antigravity_acp,
+    antigravity_models,
     get_harness,
 )
 from server.harness import harness as harness_module
@@ -134,6 +136,156 @@ async def test_antigravity_catalog_distinguishes_candidate_and_authoritative_con
         assert all("prompt" not in frame for frame in frames)
 
 
+async def test_antigravity_selects_the_last_model_in_a_large_acp_catalog(acp_installation):
+    boot, _, work, agent_id = acp_installation
+    options = [{"value": f"model-{i}", "name": f"Available model {i}"} for i in range(1500)]
+    (work / "fixture-model-options.json").write_text(json.dumps(options))
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        response = await client.get(f"/api/backends/{BACKEND}/models", params={
+            "session_id": sid, "preview": json.dumps({"mode": "update", "settings": {
+                "expected_backend": BACKEND, "expected_configuration_version": 0,
+                "model": "model-1499", "reasoning_effort": "low",
+            }}),
+        })
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["catalog_error"] is None
+        assert body["models_verified"] and body["selected_model_verified"]
+        assert body["effective_configuration"]["issue"] is None
+        assert body["effective_configuration"]["model"]["value"] == "model-1499"
+        assert body["models"][-1]["id"] == "model-1499"
+        assert body["models"][-1]["reasoning_efforts"] == ["low", "high"]
+        frames = _wire(work)
+        assert [frame["method"] for frame in frames if "method" in frame] == [
+            "initialize", "session/new", "session/set_config_option", "session/close",
+        ]
+        assert not group_exists(frames[0]["pid"])
+
+
+@pytest.mark.parametrize("method", ["session/new", "session/set_config_option"])
+async def test_antigravity_preview_reports_acp_frame_limit_and_retries_the_same_model(acp_installation, method):
+    boot, _, work, agent_id = acp_installation
+    wire = work / "catalog-wire.json"
+    wire.write_text(json.dumps({method: [4_190_209]}))
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        params = {"session_id": sid, "preview": json.dumps({"mode": "update", "settings": {
+            "expected_backend": BACKEND, "expected_configuration_version": 0, "model": "fixture-alt",
+        }})}
+        response = await client.get(endpoint, params=params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["models_verified"] is False and body["default_model"] is None
+        assert body["models"][0]["id"] == "fixture-low"
+        error = body["catalog_error"]
+        assert "ACP frame" in error and "4190208" in error and "login" not in error.lower()
+        issue = body["effective_configuration"]["issue"]
+        assert issue["field"] == "model" and "session override" in issue["message"]
+        assert error in issue["message"]
+        frames = _wire(work)
+        expected = ["initialize", "session/new"]
+        if method == "session/set_config_option":
+            expected.append(method)
+        assert [row["method"] for row in frames if "method" in row] == [*expected, "models"]
+        assert all(not group_exists(row["pid"]) for row in frames)
+
+        wire.write_text(json.dumps({method: [4_190_208]}))
+        recovered = await client.get(endpoint, params=params)
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json()["models_verified"] and recovered.json()["catalog_error"] is None
+        assert recovered.json()["effective_configuration"]["issue"] is None
+
+
+@pytest.mark.parametrize("last, extra", [("session/new", 1), ("session/close", 1), ("session/close", 0)])
+async def test_antigravity_limits_the_whole_acp_catalog_even_without_a_final_lf(acp_installation, last, extra):
+    boot, _, work, _ = acp_installation
+    # Four full frames leave exactly 16 KiB across initialization, notifications and replies.
+    full = 4_190_208
+    sizes = {"initialize": [full], "session/new": [full] * 3}
+    if last == "session/new":
+        sizes[last].append(16_384 + extra)
+        sizes["stall"] = last
+    else:
+        sizes[last] = [16_384 + extra]
+    (work / "catalog-wire.json").write_text(json.dumps(sizes))
+    async with boot(mcp=False) as (client, _):
+        response = await client.get(f"/api/backends/{BACKEND}/models", params={"cwd": str(work), "model": ""}, timeout=12)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        if extra:
+            assert "16777216" in body["catalog_error"] and "catalog" in body["catalog_error"]
+            assert "login" not in body["catalog_error"].lower()
+            assert body["models_verified"] is False and body["default_model"] is None
+            assert body["models"][0]["id"] == "fixture-low"
+        else:
+            assert body["catalog_error"] is None and body["models_verified"] is True
+        frames = _wire(work)
+        assert any(row.get("method") == last for row in frames)
+        assert all(not group_exists(row["pid"]) for row in frames)
+
+
+async def test_antigravity_cli_limit_preserves_the_original_acp_capacity_error(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    owner = (await db.get_agent(agent_id))["user_id"]
+    (work / "oversized-cli-models").touch()
+    (work / "catalog-wire.json").write_text(json.dumps({"session/new": [4_190_209]}))
+    async with boot(mcp=False) as (client, _):
+        endpoint = f"/api/backends/{BACKEND}/models"
+        cli = await client.get(endpoint, params={"cwd": str(work)})
+        assert cli.status_code == 200, cli.text
+        assert "524288" in cli.json()["catalog_error"] and "CLI" in cli.json()["catalog_error"]
+        assert cli.json()["models"] == [] and cli.json()["models_verified"] is False
+
+        fallback = await client.get(endpoint, params={"cwd": str(work), "model": ""})
+        assert fallback.status_code == 200, fallback.text
+        assert "ACP frame" in fallback.json()["catalog_error"]
+        assert fallback.json()["models"] == [] and fallback.json()["models_verified"] is False
+        defaults = await model_settings_for(db, BACKEND, None, owner, working_dir=str(work), model="", native_defaults_only=True)
+        assert defaults.catalog_error == fallback.json()["catalog_error"] and defaults.default_model is None
+        frames = _wire(work)
+        assert [row["method"] for row in frames if "method" in row] == [
+            "models", "initialize", "session/new", "models", "initialize", "session/new",
+        ]
+        assert all(not group_exists(row["pid"]) for row in frames)
+
+
+@pytest.mark.parametrize("delay", ["retirement", "fallback", "cancel"])
+async def test_antigravity_catalog_overflow_survives_retirement_and_slow_candidates(acp_installation, monkeypatch, delay):
+    _, db, work, agent_id = acp_installation
+    owner = (await db.get_agent(agent_id))["user_id"]
+    (work / "catalog-wire.json").write_text(json.dumps({"session/new": [4_190_209]}))
+    monkeypatch.setattr(antigravity_models, "_ACP_DISCOVERY_SECONDS", 1.0)
+    if delay == "retirement":
+        wait_group_exit = process_groups.wait_group_exit
+
+        async def delayed_confirmation(pid, **kwargs):
+            await wait_group_exit(pid, **kwargs)
+            await asyncio.sleep(1.05)  # Cross the discovery deadline within the 2 s retirement budget.
+
+        monkeypatch.setattr(process_groups, "wait_group_exit", delayed_confirmation)
+    else:
+        (work / "stall-cli-models").touch()
+
+    pending = asyncio.create_task(model_settings_for(db, BACKEND, None, owner, working_dir=str(work), model="", timeout=4))
+    if delay == "cancel":
+        async with asyncio.timeout(3):
+            while not any(row.get("method") == "models" for row in _wire(work)):
+                await asyncio.sleep(.01)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            while get_harness(BACKEND).drain_blockers():
+                await asyncio.sleep(.01)
+    else:
+        result = await pending
+        assert "ACP frame" in result.catalog_error and not result.models_verified and not result.models
+    frames = _wire(work)
+    assert any(row.get("method") == "models" for row in frames) == (delay != "retirement")
+    assert all(not group_exists(row["pid"]) for row in frames)
+
+
 async def test_antigravity_probe_retires_without_unnegotiated_close(acp_installation):
     boot, _, work, _ = acp_installation
     (work / "no-close-capability").touch()
@@ -157,6 +309,28 @@ async def test_antigravity_model_catalog_does_not_assign_host_effort_to_a_differ
         target = next(item for item in body["models"] if item["id"] == "fixture-next")
         assert target["reasoning_efforts"] == ["low", "high"]
         assert target["default_reasoning_effort"] is None
+
+
+async def test_antigravity_saved_preview_uses_cached_effort_only_for_its_model(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        endpoint = f"/api/backends/{BACKEND}/models"
+        catalog = await client.get(endpoint, params={"session_id": sid, "model": ""})
+        assert catalog.status_code == 200, catalog.text
+        frames = _wire(work)
+        for model, expected in (("fixture", "low"), ("fixture-next", None)):
+            await db.update_agent(agent_id, model=model)
+            saved = await client.get(endpoint, params={
+                "session_id": sid, "preview": json.dumps({"mode": "saved", "settings": {
+                    "expected_backend": BACKEND, "expected_configuration_version": 0,
+                }}),
+            })
+            assert saved.status_code == 200, saved.text
+            effective = saved.json()["effective_configuration"]
+            assert effective["model"] == {"value": model, "source": "agent"}
+            assert effective["reasoning_effort"] == {"value": expected, "source": "host"}
+        assert _wire(work) == frames
 
 
 async def test_antigravity_catalog_previews_raw_changes_and_new_conversation_semantics(acp_installation):
@@ -1076,6 +1250,9 @@ async def test_antigravity_unresponsive_acp_retains_cli_candidates(acp_installat
         body = catalog.json()
         assert body["models_verified"] is False and body["reasoning_effort_support"] == "unknown"
         assert any(row["id"] == "fixture-low" for row in body["models"])
+        frames = _wire(work)
+        assert [row["method"] for row in frames if "method" in row] == ["initialize", "models"]
+        assert all(not group_exists(row["pid"]) for row in frames)
 
 
 async def test_antigravity_cold_resume_rejects_replacement_directory(acp_installation, tmp_path):
@@ -1161,9 +1338,89 @@ async def test_antigravity_cold_probe_checks_directory_grant_after_run_preparati
             await db.update_user_field(owner, extra_roots="[]")
         finally:
             release.set()
-        assert (await started)[-1]["content"]["status"] == "failed"
+        terminal = (await started)[-1]["content"]
+        assert terminal["status"] == "failed" and terminal["provider_code"] == "working_directory_changed"
+        assert terminal["error_details"] == {"phase": "pre_send"}
+        assert terminal["message"].endswith("This input was not sent. It is safe to retry.")
+        submitted = await db.get_client_submission(sid, "resume")
+        assert submitted["delivery_state"] == "none"
+        assert submitted["native_inputs"][0]["state"] == "not_sent"
         assert sum(frame.get("method") == "session/new" for frame in _wire(work)) == 1
         assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["First"]
+
+
+async def test_antigravity_cold_defaults_reject_a_directory_moved_after_native_binding(acp_installation, tmp_path):
+    boot, db, work, agent_id = acp_installation
+    owner = (await db.get_agent(agent_id))["user_id"]
+    await db.update_user_field(owner, extra_roots=json.dumps([str(tmp_path)]))
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "first", "First"))[-1]["content"]["status"] == "success"
+        (work / "block-resume").touch()
+        pending = asyncio.create_task(_turn(address, sid, "moved", "Must stay unsent"))
+        moved = work
+        try:
+            async with asyncio.timeout(4):
+                while not any(frame.get("waiting_for_resume") for frame in _wire(work)):
+                    await asyncio.sleep(.01)
+            moved = work.rename(tmp_path / "moved-after-resume")
+        finally:
+            (moved / "release-steering").touch()
+        terminal = (await pending)[-1]["content"]
+        assert terminal["status"] == "failed" and terminal["provider_code"] == "working_directory_changed", terminal
+        assert terminal["error_details"] == {"phase": "pre_send"}
+        assert terminal["message"].endswith("This input was not sent. It is safe to retry.")
+        submitted = await db.get_client_submission(sid, "moved")
+        assert submitted["delivery_state"] == "none"
+        assert submitted["native_inputs"][0]["state"] == "not_sent"
+        assert sum(frame.get("method") == "session/new" for frame in _wire(moved)) == 1
+        assert [frame["prompt"] for frame in _wire(moved) if "prompt" in frame] == ["First"]
+
+
+@pytest.mark.parametrize("change", ["touch", "replace", "new_binding", "content"])
+async def test_antigravity_cold_resume_defaults_follow_the_prepared_execution(acp_installation, change):
+    boot, _, work, agent_id = acp_installation
+    project = work / ".gemini" / "settings.json"
+    project.parent.mkdir()
+    if change == "new_binding":
+        original, alias = work / "settings-original", work / "settings-alias"
+        original.write_text("{}")
+        alias.hardlink_to(original)
+        project.symlink_to(original)
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "first", "First"))[-1]["content"]["status"] == "success"
+        if change == "new_binding":
+            project.unlink()
+            project.symlink_to(alias)
+        else:
+            project.write_text("{}")
+        (work / "block-discovery").touch()
+        resumed = asyncio.create_task(_turn(address, sid, "resume", "Use the captured defaults"))
+        try:
+            async with asyncio.timeout(4):
+                while not any(frame.get("waiting_for_discovery") for frame in _wire(work)):
+                    assert not resumed.done(), (await resumed)[-1]
+                    await asyncio.sleep(.01)
+            if change == "touch":
+                project.touch()
+            elif change == "replace":
+                replacement = project.with_suffix(".new")
+                replacement.write_text("{}")
+                replacement.chmod(project.stat().st_mode & 0o777)
+                replacement.replace(project)
+            elif change == "content":
+                project.write_text('{"changed": true}')
+        finally:
+            (work / "release-discovery").touch()
+        terminal = (await resumed)[-1]["content"]
+        prompts = [frame["prompt"] for frame in _wire(work) if "prompt" in frame]
+        if change == "content":
+            assert terminal["status"] == "failed" and terminal["provider_code"] == "project_settings_changed"
+            assert prompts == ["First"]
+        else:
+            assert terminal["status"] == "success", terminal
+            assert prompts == ["First", "Use the captured defaults"]
 
 
 @pytest.mark.parametrize("boundary", ["stop", "deadline"])
@@ -1334,8 +1591,78 @@ async def test_antigravity_catalog_reports_the_invalid_target_control(acp_instal
         field, source = ("model", "session override") if invalid == "model" else ("reasoning_effort", "host defaults")
         issue = catalog["effective_configuration"]["issue"]
         assert issue["field"] == field and source in issue["message"]
+        assert "cannot be verified" in issue["message"] and "login" not in issue["message"].lower()
         save = await client.patch(f"/api/sessions/{sid}", json=settings)
         assert save.status_code == 400 and f"{field} from {source}" in save.text, save.text
+
+
+async def test_antigravity_close_limit_keeps_the_invalid_control_and_its_source(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, reasoning_effort="low")
+    async with boot(mcp=False) as (client, _):
+        sid = await _conversation(client, work, agent_id)
+        (work / "invalid-model-snapshot").touch()
+        (work / "catalog-wire.json").write_text(json.dumps({"session/close": [4_190_209]}))
+        response = await client.get(f"/api/backends/{BACKEND}/models", params={
+            "session_id": sid, "preview": json.dumps({"mode": "update", "settings": {
+                "expected_backend": BACKEND, "expected_configuration_version": 0, "model": "fixture-next",
+            }}),
+        })
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["models_verified"] is False and body["models"][0]["id"] == "fixture-low"
+        assert body["default_model"] is None and body["default_reasoning_effort"] is None
+        issue = body["effective_configuration"]["issue"]
+        assert issue["field"] == "model" and "model from session override" in issue["message"]
+        assert "ACP frame" in body["catalog_error"] and body["catalog_error"] in issue["message"]
+        frames = _wire(work)
+        assert [row["method"] for row in frames if "method" in row][-3:] == [
+            "session/set_config_option", "session/close", "models",
+        ]
+        assert all(not group_exists(row["pid"]) for row in frames)
+
+
+@pytest.mark.parametrize("resource", ["session", "agent"])
+async def test_antigravity_save_reports_a_new_catalog_limit_and_preserves_settings(acp_installation, resource):
+    from server.workspace import paths_for
+
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, _):
+        updates = {"model": "fixture-alt"}
+        if resource == "session":
+            sid = await _conversation(client, work, agent_id)
+            path = f"/api/sessions/{sid}"
+            updates.update(expected_backend=BACKEND, expected_configuration_version=0)
+            params = {"session_id": sid, "preview": json.dumps({"mode": "update", "settings": updates})}
+        else:
+            work = paths_for((await db.get_agent(agent_id))["user_id"]).workspace
+            path = f"/api/agents/{agent_id}"
+            params = updates
+        original = (await client.get(path)).json()
+        preview = await client.get(f"/api/backends/{BACKEND}/models", params=params)
+        assert preview.status_code == 200 and preview.json()["selected_model_verified"], preview.text
+
+        # A project revision change between preview and Apply requires a fresh probe.
+        (work / ".gemini").mkdir()
+        (work / ".gemini/settings.json").write_text("{}")
+        (work / "catalog-wire.json").write_text(json.dumps({"session/new": [4_190_209]}))
+        save = await client.patch(path, json=updates)
+        assert save.status_code == 400, save.text
+        detail = save.json()["detail"]
+        if resource == "agent":
+            assert detail["field"] == "model"
+            detail = detail["message"]
+            assert "model from Agent default" in detail
+        else:
+            assert "model from session override" in detail
+        assert "ACP frame" in detail and "4190208" in detail and "login" not in detail.lower()
+        saved = (await client.get(path)).json()
+        assert saved["model"] == original["model"] != "fixture-alt"
+        if resource == "session":
+            assert saved["configuration_version"] == original["configuration_version"]
+        frames = _wire(work)
+        assert sum(row.get("method") == "session/new" for row in frames) == 2
+        assert all(not group_exists(row["pid"]) for row in frames)
 
 
 async def test_antigravity_model_without_its_own_default_requires_an_explicit_effort(acp_installation):

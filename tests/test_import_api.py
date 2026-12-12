@@ -76,6 +76,23 @@ async def test_import_basic(client):
     assert len(data["messages"]) == 2
 
 
+@pytest.mark.parametrize("typed", [False, True])
+async def test_import_retains_an_unbound_acp_group_extension(client, tmp_path, typed):
+    extension = {"acp_input_group": {"comment": "Legacy application extension"}}
+    payload = {"name": "Legacy result", "typed_transcript": typed, "messages": [
+        {"seq": 0, "role": "system", "type": "result", "content": {"note": "Unbound result"}, "tool_input": extension},
+    ]}
+    response = await client.post("/api/sessions/import", json=payload)
+    assert response.status_code == 201, response.text
+    session = response.json()["id"]
+    exported = await client.get(f"/api/sessions/{session}/message-export")
+    assert exported.status_code == 200, exported.text
+    result, = exported.json()["messages"]
+    assert result["tool_input"] == extension
+    with closing(sqlite3.connect(tmp_path / "import.db")) as stored:
+        assert verify_main(stored) == CURRENT_VERSION
+
+
 async def test_imported_compact_result_remains_readable_and_passes_full_storage_verification(client, tmp_path):
     outcome = {"kind": "outcome", "operation": "compact", "request_id": "external-compact", "status": "success",
                "compact": {"effect": "unknown", "provider_extension": {"detail": "retained history"}}}

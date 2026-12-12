@@ -10,11 +10,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..models import RuntimeMetadata, ToolReceipt
-from .events import ChildToolCall, HarnessEvent, SubagentUpdate
+from .events import AcpToolSettlement, ChildToolCall, HarnessEvent, SubagentUpdate
 
 type ToolKey = str | tuple[str, str, str, str, str | None]
 
 _TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
+RECEIPT_TOOLS = ("mcp__bg__run", "mcp__ask_agent__ask")
+_RECEIPT_DEPTH_LIMIT = 32
 
 
 @dataclass
@@ -75,41 +77,91 @@ class _SpawnClaim:
     paired: bool = False
 
 
-def _text_blocks(content: Any) -> Iterable[str]:
+class _ReceiptStructureLimit(ValueError):
+    pass
+
+
+def _text_blocks(content: Any, depth: int = 0) -> Iterable[str]:
+    if depth > _RECEIPT_DEPTH_LIMIT:
+        raise _ReceiptStructureLimit()
     if isinstance(content, str):
+        if not content.lstrip().startswith(("[", "{")):
+            yield content
+            return
         try:
             value = json.loads(content)
+        except RecursionError as error:
+            raise _ReceiptStructureLimit() from error
         except (ValueError, TypeError):
             yield content
         else:
             if isinstance(value, (list, dict)):
-                yield from _text_blocks(value)
+                yield from _text_blocks(value, depth + 1)
             else:
                 yield content
     elif isinstance(content, list):
         for block in content:
-            yield from _text_blocks(block)
+            yield from _text_blocks(block, depth + 1)
     elif isinstance(content, dict):
         if content.get("type") == "text" and isinstance(content.get("text"), str):
             yield content["text"]
         elif isinstance(content.get("content"), list):
-            yield from _text_blocks(content["content"])
+            yield from _text_blocks(content["content"], depth + 1)
+
+
+def _receipt_in_text(tool_name: str, text: str) -> ToolReceipt | None:
+    if tool_name == "mcp__bg__run":
+        match = re.match(r"Started bg task `([A-Za-z0-9-]+)`", text)
+        return ToolReceipt(kind="bg", task_id=match[1]) if match else None
+    match = re.match(r"(?:Started|Continued) delegation `([A-Za-z0-9-]+)`[^\n]*?\. work_id=([A-Za-z0-9-]+)\.", text)
+    return ToolReceipt(kind="delegation", delegation_id=match[1], work_id=match[2]) if match and match[2] != "unknown" else None
+
+
+@dataclass(frozen=True)
+class AcpReceiptEvidence:
+    candidates: dict[str, ToolReceipt] = field(default_factory=dict)
+    blocked_tools: frozenset[str] = frozenset()
+    complete: bool = True
+
+
+def acp_receipt_candidates(content: Any) -> AcpReceiptEvidence:
+    """Summarize one original output field before lossy display processing.
+
+    Keep one representable candidate per tool for identity discovery.
+    Conflicts, oversized IDs and incomplete inspection block verification.
+    """
+    candidates: dict[str, ToolReceipt] = {}
+    blocked_tools: set[str] = set()
+    complete = True
+    try:
+        for text in _text_blocks(content):
+            for name in RECEIPT_TOOLS:
+                if (receipt := _receipt_in_text(name, text)) is None:
+                    continue
+                if any(len(identity or "") > 128 for identity in (receipt.task_id, receipt.delegation_id, receipt.work_id)):
+                    blocked_tools.add(name)
+                    continue
+                if candidates.setdefault(name, receipt) != receipt:
+                    blocked_tools.add(name)
+    except _ReceiptStructureLimit:
+        complete = False
+    return AcpReceiptEvidence(candidates, frozenset(blocked_tools), complete)
 
 
 def decode_receipt(tool_name: str | None, content: Any, is_error: bool) -> ToolReceipt | None:
-    if is_error:
+    if is_error or tool_name not in RECEIPT_TOOLS:
         return None
-    receipts = []
-    for text in _text_blocks(content):
-        if tool_name == "mcp__bg__run":
-            match = re.match(r"Started bg task `([A-Za-z0-9-]+)`", text)
-            if match:
-                receipts.append(ToolReceipt(kind="bg", task_id=match[1]))
-        elif tool_name == "mcp__ask_agent__ask":
-            match = re.match(r"(?:Started|Continued) delegation `([A-Za-z0-9-]+)`[^\n]*?\. work_id=([A-Za-z0-9-]+)\.", text)
-            if match and match[2] != "unknown":
-                receipts.append(ToolReceipt(kind="delegation", delegation_id=match[1], work_id=match[2]))
-    return receipts[0] if len(receipts) == 1 else None
+    first = None
+    try:
+        for text in _text_blocks(content):
+            if (receipt := _receipt_in_text(tool_name, text)) is None:
+                continue
+            if first is not None:
+                return None
+            first = receipt
+    except _ReceiptStructureLimit:
+        return None
+    return first
 
 
 class ToolIdentityTracker:
@@ -161,7 +213,10 @@ class ToolIdentityTracker:
             self._calls.pop(raw_id, None)
         identity = captured.identity
         name = event.tool_name if event.tool_call_id is not None else captured.name
-        receipt = decode_receipt(name, event.content, event.is_error)
+        if isinstance(event, AcpToolSettlement):
+            receipt, event.receipt_candidate = event.receipt_candidate, None
+        else:
+            receipt = decode_receipt(name, event.content, event.is_error)
         if receipt is not None and name is not None and self._verify_receipt is not None:
             if not self._verify_receipt(name, receipt):
                 receipt = None
@@ -304,6 +359,7 @@ class ToolIdentityTracker:
     @staticmethod
     def _apply_child_update(child: _ChildRun, update: SubagentUpdate, *, status_observed: bool = True) -> None:
         update.tool_call_id = child.identity.tool_call_id
+        update.runtime_metadata = child.identity.model_dump()
         if not status_observed:
             update.status = child.status
         if child.ambiguous:
@@ -412,6 +468,7 @@ class ToolIdentityTracker:
                         continue
                     update.stop_reason = "native_interrupted"
                 update.tool_call_id = child.identity.tool_call_id
+                update.runtime_metadata = child.identity.model_dump()
                 if pair is not None:
                     update.tool_use_id = pair[0]
                 event.identity_checked = True
@@ -499,7 +556,7 @@ class ToolIdentityTracker:
         elif raw and event.type == "tool_result":
             if event.host_tool_key is not None and raw not in self._calls:
                 self._calls[raw] = _CapturedCall(RuntimeMetadata(request_id=request_id, attempt_id=attempt_id,
-                    tool_call_id=uuid.uuid4().hex, native=native), event.tool_name)
+                    tool_call_id=event.tool_call_id or uuid.uuid4().hex, native=native), event.tool_name)
             if raw not in self._calls and raw not in self._spawn_claims and not event.is_error and len(event.opened_children) == 1:
                 child_key, = event.opened_children
                 original = self._match_supplemental_spawn(child_key, attempt_id)

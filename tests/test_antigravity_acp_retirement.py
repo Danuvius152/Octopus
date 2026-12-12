@@ -19,7 +19,13 @@ from server.harness import (
 from server.harness import run as run_module
 from server.harness.antigravity_acp import AntigravityDriver
 from server.harness.antigravity_resume import AcpResumeInputProof
-from server.harness.events import HarnessDeadlineExceeded
+from server.harness.events import (
+    EVENT_BUFFER_BYTES,
+    HarnessDeadlineExceeded,
+    HarnessEvent,
+    NativeFramePosition,
+    event_payload_size,
+)
 from server.harness.run import HarnessRun
 from server.process_groups import group_exists
 from server.sessions import owner_runtime
@@ -114,25 +120,162 @@ async def test_paused_acp_stream_preserves_sealed_thinking_and_terminal(acp_peer
         await run.stop()
 
 
-@pytest.mark.parametrize(("prompt", "diagnostic"), [
-    ("fixture partial terminal", "native_protocol_failed"),
-    ("fixture oversized tool", "native_output_overflow"),
-    ("fixture redaction pressure", "native_output_overflow"),
-    ("fixture oversized result at EOF", "native_output_overflow"),
+@pytest.mark.parametrize(("ending", "marker", "openings", "patches"), [
+    ("eof", '"toolCallId": "deferred-first", "status": "completed"', 128, 128),
+    ("late-name", '"toolCallId": "deferred-first", "status": "completed"', 128, 128),
+    ("communication", '"messageId": "delayed"', 86, 85),
+    ("compaction", '"compactionId": "delayed"', 85, 85),
+], ids=["tool-at-eof", "tool-after-name", "message-at-eof", "compaction-at-eof"])
+async def test_acp_deferred_record_points_to_its_original_frame_at_queue_limit(
+    acp_peer, monkeypatch, ending, marker, openings, patches,
+):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
+    run.bind_tool_context("request", "attempt")
+    original_positions = []
+    handle_line = run._handle_line
+
+    async def record(_):
+        pass
+
+    async def observe_frame(line):
+        await handle_line(line)
+        if marker in line:
+            original_positions.append((run.stdout_frame_position.line, len(line.encode())))
+
+    run.bind_input_recorder(record)
+    monkeypatch.setattr(run, "_handle_line", observe_frame)
+    try:
+        async with asyncio.timeout(8):
+            await run.start(f"fixture deferred queue origin {ending}", str(acp_peer))
+            # Leave the real shared handoff undrained until it rejects a record.
+            while run.collection_error is None:
+                await asyncio.sleep(.01)
+            events = [event async for event in run.stream()]
+            await run.wait_retirement()
+        location, = [item for item in run.protocol_locations if item["kind"] == "native_output_overflow"]
+        assert location["capacity"] == "queue_count"
+        assert location["queue_count"] == location["limit_count"] == 256
+        assert location["queue_bytes"] + location["event_bytes"] <= location["limit_bytes"]
+        origin, = original_positions
+        assert (location["line"], location["wire_bytes"]) == origin
+        assert sum(item.type == "tool_use" for item in events[:256]) == openings
+        assert sum(item.type == "tool_patch" for item in events[:256]) == patches
+        failure, = [event for event in events if event.error_code == "native_output_overflow"]
+        assert events.index(failure) >= 256
+        prompt, = [item for item in _wire(acp_peer) if "prompt" in item]
+        assert not group_exists(prompt["pid"])
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize(("prompt", "diagnostic", "capacity"), [
+    ("fixture partial terminal", "native_protocol_failed", None),
+    ('fixture invalid stop reason "error"', "native_protocol_failed", None),
+    ("fixture invalid stop reason []", "native_protocol_failed", None),
+    ("fixture oversized tool", "native_output_overflow", "tool_memory"),
+    ("fixture redaction pressure", "native_output_overflow", "redactor"),
+    ("fixture oversized result at EOF", "native_output_overflow", "tool_memory"),
+    ("fixture oversized terminal envelope", "native_output_overflow", "single_event"),
 ])
-async def test_invalid_acp_stdout_cannot_settle_success(acp_installation, prompt, diagnostic):
+async def test_invalid_acp_stdout_cannot_settle_success(acp_installation, prompt, diagnostic, capacity):
     boot, db, work, agent_id = acp_installation
     async with boot(mcp=False) as (client, address):
         sid = await _conversation(client, work, agent_id)
         frames = await _turn(address, sid, "invalid-output", prompt)
         assert frames[-1]["content"]["status"] == "failed", frames[-1]
         assert any(event.get("code") == diagnostic for event in frames)
+        if capacity is not None:
+            terminal = frames[-1]["content"]
+            assert terminal["recording_integrity"] == "incomplete"
+            location, = [entry for entry in terminal["recording_locations"] if entry["kind"] == diagnostic]
+            assert location["capacity"] == capacity
+            assert location["first_collection_error"] == diagnostic
+            if capacity == "single_event":
+                assert location["event_bytes"] > location["limit_bytes"] == 1024 * 1024
+                assert location["native_terminal_before_overflow"]
+                native, = [item for item in _wire(work) if "oversized_terminal_bytes" in item]
+                assert location["wire_bytes"] == native["oversized_terminal_bytes"]
+            elif capacity == "redactor":
+                assert location["redactor_count"] == location["limit_count"]
+            else:
+                assert location["resident_tool_bytes"] + location["incoming_tool_bytes"] > location["limit_bytes"]
         if prompt == "fixture redaction pressure":
             assert "opaque-pressure-value" not in json.dumps([frames, await db.load_messages(sid)])
         if prompt == "fixture oversized result at EOF":
             assert any(event["type"] == "tool_use" for event in frames)
             assert not any(event["type"] == "tool_result" for event in frames)
             assert not any(row["type"] == "tool_result" for row in await db.load_messages(sid))
+
+
+async def test_redaction_can_resolve_the_last_slot_without_consuming_the_pending_secret(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "redactor-boundary", "fixture redaction below limit")
+        terminal = frames[-1]
+        assert terminal["content"]["status"] == "success", terminal
+        result = await db.read_session_result(sid, terminal["request_id"])
+        assert result.fragments == ("[redacted]", "\nRetained safe suffix.")
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_acp_tool_identity_has_its_own_byte_limit(acp_peer, extra):
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
+
+    async def record(_):
+        pass
+
+    run.bind_tool_context("request", "attempt")
+    run.bind_input_recorder(record)
+    try:
+        async with asyncio.timeout(8):
+            await run.start(f"fixture tool identity bytes {extra}", str(acp_peer))
+            events = [event async for event in run.stream()]
+            await run.wait_retirement()
+        if extra:
+            location, = [item for item in run.protocol_locations if item["kind"] == "native_output_overflow"]
+            assert (location["capacity"], location["tool_index"]) == ("tool_memory", "identity")
+            assert location["incoming_tool_bytes"] == location["limit_bytes"] + extra
+            assert not any(event.type == "tool_use" for event in events)
+        else:
+            assert run.protocol_issues == {}
+            tool, = [event for event in events if event.type == "tool_use"]
+            _, native_call_id = tool.tool_use_id.split(":", 1)
+            assert len(native_call_id) + len(NATIVE_SESSION) == 256 * 1024
+    finally:
+        await run.stop()
+
+
+async def test_acp_keeps_structured_output_close_to_the_tool_residency_limit(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "tool-limit", "fixture tool below residency limit")
+        assert frames[-1]["content"]["status"] == "success", frames[-1]
+        assert frames[-1]["content"]["recording_integrity"] == "complete"
+        patch, = [row["content"] for row in await db.load_messages(sid)
+                  if row["type"] == "tool_patch" and "raw_output" in row["content"]]
+        assert patch["raw_output"] == {"data": "x" * (1024 * 1024 - 8192)}
+
+
+async def test_acp_classifies_an_oversized_structured_event_by_its_final_envelope(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "tool-frame-limit", "fixture tool event above its frame limit")
+        terminal = frames[-1]["content"]
+        assert terminal["recording_integrity"] == "incomplete"
+        location, = [entry for entry in terminal["recording_locations"] if entry["kind"] == "native_output_overflow"]
+        frame, = [item for item in _wire(work) if "oversized_tool_event_bytes" in item]
+        assert location["capacity"] == "single_event"
+        assert location["wire_bytes"] == frame["oversized_tool_event_bytes"]
+        assert location["event_bytes"] > location["limit_bytes"] == EVENT_BUFFER_BYTES
+        assert location["resident_tool_bytes"] <= EVENT_BUFFER_BYTES
+        rows = await db.load_messages(sid)
+        assert any(row["type"] == "tool_use" for row in rows)
+        assert all(row["type"] not in {"tool_patch", "tool_result"} for row in rows)
+        assert not group_exists(frame["pid"])
 
 
 async def test_acp_terminal_retires_process_before_waiting_for_proof_commit(acp_installation, monkeypatch):
@@ -178,6 +321,61 @@ async def test_acp_terminal_retires_process_before_waiting_for_proof_commit(acp_
         assert terminal["content"]["status"] == "success"
         assert (await db.get_client_submission(sid, "pending-proof"))["native_inputs"][0]["state"] == "accepted"
         assert next_turn[-1]["content"]["status"] == "success"
+
+
+@pytest.mark.parametrize("history_confirmed", [True, False])
+async def test_acp_freeze_keeps_a_dequeued_terminal_until_history_proof_finishes(acp_peer, monkeypatch, history_confirmed):
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
+    run.bind_tool_context("request", "attempt")
+    proof_started, freeze_seen = asyncio.Event(), asyncio.Event()
+    recorded = []
+    admit, freeze = run._admit_event, run._freeze_retirement_prefix
+
+    async def record_input(_):
+        pass
+
+    async def record_history(native_id, may_have_run):
+        if asyncio.current_task() is run._stdout_task:
+            proof_started.set()
+            await asyncio.Future()
+        recorded.append((native_id, may_have_run))
+
+    def scan_history():
+        return NATIVE_SESSION if history_confirmed or not freeze_seen.is_set() else None
+
+    async def observe_result(event):
+        if event.type == "result":
+            run.bind_input_history_recorder(record_history)
+        await admit(event)
+
+    def observe_freeze():
+        if proof_started.is_set() and not freeze_seen.is_set():
+            assert not run._pending_driver_batch
+            freeze_seen.set()
+        freeze()
+
+    monkeypatch.setattr(run_module, "_NATIVE_COLLECTION_GRACE", .05)
+    monkeypatch.setattr(run, "_freeze_retirement_prefix", observe_freeze)
+    monkeypatch.setattr(run, "_admit_event", observe_result)
+    monkeypatch.setattr(run._driver, "installed_input_history", scan_history)
+    run.bind_input_recorder(record_input)
+    try:
+        async with asyncio.timeout(5):
+            await run.start("fixture proof before failed retirement", str(acp_peer))
+            await proof_started.wait()
+            run.retire("user_stop")
+            events = [event async for event in run.stream()]
+            await run.wait_retirement()
+        assert freeze_seen.is_set()
+        assert recorded == ([(NATIVE_SESSION, True)] if history_confirmed else [])
+        assert [event.content for event in events if event.type == "text"] == ["Answer considered by the Owner."]
+        assert [event.native_stop_reason for event in events if event.type == "result"] == (
+            ["end_turn"] if history_confirmed else []
+        )
+        prompt, = [item for item in _wire(acp_peer) if "prompt" in item]
+        assert not group_exists(prompt["pid"])
+    finally:
+        await run.stop()
 
 
 @pytest.mark.parametrize("response", ["end_turn", "cancelled"])
@@ -531,7 +729,7 @@ async def test_acp_eof_closes_observations_with_the_last_proved_disposition(acp_
         cards = {event["name"]: event for event in frames if event["type"] == "subagent"}
         first, second = cards["First work"], cards["Second work"]
         assert first["description"] == "Previous assignment"
-        second_status = "completed" if stop_reason == "end_turn" else "unknown"
+        second_status = "completed" if stop_reason == "end_turn" else "failed"
         second_states = [event["status"] for event in frames if event.get("task_id") == "second-child"]
         assert second_states == [second_status, "unknown", second_status]
         for opening, status, reason, title in ((first, "unknown", None, "ACP child session"),
@@ -553,7 +751,8 @@ async def test_acp_root_response_waits_for_original_questions_and_follow_up(acp_
         sid = await _conversation(client, work, agent_id)
         frames = await _turn(address, sid, "late-questions", "fixture standard child questions after reply")
         assert frames[-1]["content"]["status"] == "success"
-        assert any(event.get("output") == "Child processed reply" for event in frames)
+        assert any(event["type"] == "tool_patch" and event["content"].get("raw_output") == "Child processed reply"
+                   for event in frames)
         assert any(event.get("content") == "Root processed reply" for event in frames)
         responses = [i for i, frame in enumerate(_wire(work)) if frame.get("response") == {"outcome": {"outcome": "cancelled"}}]
         assert len(responses) == 2
@@ -709,7 +908,6 @@ async def test_acp_failed_retirement_closes_cards_before_waiting_on_publication(
     metrics, diagnostics = [], []
     monkeypatch.setattr(monitor, "record", metrics.append)
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
-    monkeypatch.setattr(publication, "_MAX_PUBLICATIONS", 1)
     boot, db, work, agent_id = acp_installation
     publication_entered, release_publication = asyncio.Event(), asyncio.Event()
     force_failure, cleanup_failed = asyncio.Event(), asyncio.Event()
@@ -730,6 +928,10 @@ async def test_acp_failed_retirement_closes_cards_before_waiting_on_publication(
         cleanup_failed.set()
 
     async def block_publication(frame):
+        if frame["type"] == "attempt_started":
+            # The opening status and submission need their normal capacity.
+            # Apply backpressure only to this attempt's stream.
+            monkeypatch.setattr(publication, "_MAX_PUBLICATIONS", 1)
         if frame.get("task_id") == "first-child" and not publication_entered.is_set():
             publication_entered.set()
             await release_publication.wait()
@@ -742,7 +944,9 @@ async def test_acp_failed_retirement_closes_cards_before_waiting_on_publication(
         try:
             async with connect(address) as socket:
                 await _send(socket, sid, "retirement-with-pending-publication", "fixture standard child EOF")
-                started = (await _events(socket, lambda frame: frame["type"] == "attempt_started"))[-1]
+                started = (await _events(socket, lambda frame: frame["type"] == "attempt_started"
+                                         or frame.get("accepted") is False))[-1]
+                assert started["type"] == "attempt_started", started
                 await asyncio.wait_for(publication_entered.wait(), 4)
                 force_failure.set()
                 await asyncio.wait_for(cleanup_failed.wait(), 4)
@@ -835,14 +1039,91 @@ async def test_acp_retirement_preserves_deadline_at_close(
             assert not attempts()
             detail, = diagnostics
             assert detail["error_code"] == "turn_timeout" and detail["resource_state"] == "failed"
+            assert detail["idle_policy_source"] == "global"
+            assert detail["cancel_requested"] is True
+            assert detail["terminal_recording"] == "unconfirmed"
+            assert await db.get_committed_terminal(sid, execution.request.request_id) is None
+            assert any(row["type"] == "text" and row["role"] == "assistant"
+                       for row in await db.load_messages(sid))
+            with pytest.raises(SessionOwnerUnavailable):
+                await manager.start_message(sid, "Later input", client_request_id="after-failed-retirement")
+            assert sum(frame.get("method") == "session/prompt" for frame in _wire(work)) == 1
         else:
             frames = await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
-            assert frames[-1]["content"]["code"] == "turn_timeout"
+            outcome = frames[-1]["content"]
+            assert outcome["code"] == "turn_timeout"
+            assert outcome["watchdog"]["reason"] == expected[0]
+            assert outcome["watchdog"]["limit_seconds"] == expected[1]
+            assert outcome["watchdog"]["idle_policy_source"] == "global"
+            assert outcome["watchdog"]["cancel_requested"] is True
+            assert outcome["watchdog"]["retirement"] == "proven"
+            snapshot = (await client.get(f"/api/sessions/{sid}")).json()
+            saved = next(row["content"] for row in snapshot["messages"] if row["type"] == "result")
+            assert saved["watchdog"] == outcome["watchdog"]
+            assert saved["recording_integrity"] == outcome["recording_integrity"]
             sample, = attempts()
             detail = sample.detail
             assert detail["resource_state"] == "proven"
         assert watchdog == [("idle", 10)]
         assert (detail["end_reason"], detail["timeout_limit_seconds"]) == expected
+
+
+async def test_stop_after_watchdog_seals_attempt_preserves_timeout(acp_installation, acp_deadline_clock, monkeypatch):
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", None)
+    monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", {})
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 2)
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    retiring, release = asyncio.Event(), asyncio.Event()
+    stop_process = HarnessRun._stop_process
+
+    async def hold_retirement(run):
+        if isinstance(run._driver, AntigravityDriver):
+            retiring.set()
+            await release.wait()
+        await stop_process(run)
+
+    monkeypatch.setattr(HarnessRun, "_stop_process", hold_retirement)
+    async with boot(managers.append, mcp=False) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "late-stop", "fixture child activity deadline after root")
+        await _events(socket, lambda frame: frame.get("task_id") == "deadline-child")
+        manager = managers[0]
+        owner = manager._session_owners[id(manager.get_session(sid))]
+        execution = owner.runtime.current
+        monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 300)
+        acp_deadline_clock.offset = execution.attempt.clock.idle_deadline + 1 - time.monotonic()
+        owner.wake()
+        try:
+            await asyncio.wait_for(retiring.wait(), 3)
+            assert execution.attempt.clock.closed_at is not None
+            assert execution.settlement.outcome is None
+            assert await asyncio.wait_for(manager.interrupt(sid), 3)
+        finally:
+            release.set()
+        frames = await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+        outcome = frames[-1]["content"]
+        assert (outcome["status"], outcome["code"]) == ("failed", "turn_timeout")
+        assert outcome["watchdog"]["reason"] == "idle"
+        assert (outcome["watchdog"]["limit_seconds"], outcome["watchdog"]["idle_policy_source"]) == (1800, "profile")
+        assert outcome["watchdog"]["retirement"] == "proven"
+        assert outcome["recovery"]["idle"] == 0
+        await manager.await_session_execution(sid)
+        assert sum(frame.get("method") == "session/prompt" for frame in _wire(work)) == 1
+        assert sum(row["type"] == "result" for row in await db.load_messages(sid)) == 1
+
+        await _send(socket, sid, "after-policy-change", "fixture hold")
+        await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+        fresh = owner.runtime.current.attempt
+        assert fresh.attempt_id != execution.attempt.attempt_id
+        acp_deadline_clock.offset = fresh.clock.baseline + 301 - time.monotonic()
+        owner.wake()
+        frames = await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+        assert not any((frame.get("dispatch_state") or {}).get("idle_warning") for frame in frames)
+        watchdog = frames[-1]["content"]["watchdog"]
+        assert (watchdog["reason"], watchdog["limit_seconds"], watchdog["idle_policy_source"]) == ("idle", 300, "global")
 
 
 @pytest.mark.parametrize(
@@ -1150,52 +1431,130 @@ async def test_acp_failed_retirement_freezes_cards_while_the_pipe_is_still_open(
         await original_stop()
 
 
-@pytest.mark.parametrize("cutoff", [False, True])
-async def test_acp_oversized_retirement_body_preserves_only_the_accepted_prefix(acp_peer, monkeypatch, cutoff):
+async def test_acp_retirement_persists_large_escaped_root_fragments_before_the_terminal(acp_peer, monkeypatch):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
     work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
     run.bind_tool_context("request", "attempt")
-    last_preview, release = asyncio.Event(), asyncio.Event()
-    emit = run.emit_event
-    stop_process = run._stop_process
+    async def record(_):
+        pass
+
+    run.bind_input_recorder(record)
+    try:
+        async with asyncio.timeout(8):
+            await run.start("fixture large retirement body", str(work))
+            events = [event async for event in run.stream()]
+            await run.wait_retirement()
+        assert "".join(event.content or "" for event in events if event.type == "text") == (
+            "Retained prefix." + "🎋" * 65000 + "🎈" * 65000
+        )
+        assert [(event.tool_patch or {}).get("raw_output") for event in events if event.type == "tool_patch"] == ["Retained tool output"]
+        assert events[-1].type == "result" and not events[-1].is_error
+        assert run.protocol_issues == {}
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize(("source_length", "kind", "prompt"), [
+    (261_823, "text", "fixture one scalar below the saved frame limit"),
+    (523_693, "thinking", "fixture one thought below the saved frame limit"),
+], ids=["without-preview", "without-truncation-flag"])
+async def test_acp_accepts_root_output_by_the_actual_saved_envelope(acp_peer, source_length, kind, prompt):
+    work = acp_peer
+    (work / "native-root-id").write_text("R" * source_length)
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
 
     async def record(_):
         pass
 
-    async def hold_before_complete_body(event):
-        await emit(event)
-        if cutoff and event.type == "text_delta" and (event.content or "").startswith("🎈"):
-            last_preview.set()
-            await release.wait()
-
-    async def fail_before_reader_join():
-        raise RuntimeError("Fixture could not join the original reader")
-
+    run.bind_tool_context("request", "attempt")
     run.bind_input_recorder(record)
-    monkeypatch.setattr(run, "emit_event", hold_before_complete_body)
-    if cutoff:
-        monkeypatch.setattr(run, "_stop_process", fail_before_reader_join)
     try:
         async with asyncio.timeout(8):
-            await run.start("fixture oversized retirement body", str(work))
-            if cutoff:
-                await last_preview.wait()
+            await run.start(prompt, str(work))
+            events = [event async for event in run.stream()]
+            await run.wait_retirement()
+        saved, = [event for event in events if event.type == kind]
+        assert saved.content == "🎋"
+        assert EVENT_BUFFER_BYTES - 64 < event_payload_size(saved) <= EVENT_BUFFER_BYTES
+        if kind == "text":
+            assert not any(event.type == "text_delta" for event in events)
+            assert events[-1].type == "result" and not events[-1].is_error
+        else:
+            # The terminal itself repeats the root identity once more than the
+            # thinking envelope. The separately accepted thinking survives it.
+            assert events[-1].error_code == "native_output_overflow"
+            assert events.index(saved) < len(events) - 1
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize(("ending", "kind"), [
+    ("later", "text"), ("eof", "text"), ("eof", "thinking"), ("freeze", "text"),
+], ids=["later", "eof", "thinking-at-eof", "freeze"])
+async def test_acp_delayed_single_event_overflow_points_to_the_original_wire_frame(acp_peer, monkeypatch, ending, kind):
+    (acp_peer / "native-root-id").write_text("R" * (524_000 if kind == "thinking" else 261_900))
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
+    run.bind_tool_context("request", "attempt")
+    original_position = []
+    ready_to_freeze = asyncio.Event()
+    handle_line = run._handle_line
+
+    async def record(_):
+        pass
+
+    async def observe_frame(line):
+        await handle_line(line)
+        if '"text": "AccessToken"' in line:
+            original_position.append((run.stdout_frame_position.line, len(line.encode())))
+        if ending == "freeze" and '"sessionUpdate": "fixture_retirement_boundary"' in line:
+            ready_to_freeze.set()
+            await asyncio.Future()
+
+    run.bind_input_recorder(record)
+    monkeypatch.setattr(run, "_handle_line", observe_frame)
+    monkeypatch.setattr(run_module, "_NATIVE_COLLECTION_GRACE", .05)
+    try:
+        async with asyncio.timeout(8):
+            await run.start(f"fixture deferred oversized root {ending} {kind}", str(acp_peer))
+            if ending == "freeze":
+                await ready_to_freeze.wait()
                 run.retire("user_stop")
             events = [event async for event in run.stream()]
-            if cutoff:
-                with pytest.raises(RuntimeError, match="could not join the original reader"):
-                    await run.wait_retirement()
-            else:
-                await run.wait_retirement()
-        assert [event.content for event in events if event.type == "text"] == ["Retained prefix."]
-        assert [event.content for event in events if event.type == "tool_result"] == ["Retained tool output"]
-        closed, = [event for event in events if event.work_observation is not None
-                   and event.work_observation.observation_status == "closed"]
-        failure, = [event for event in events if event.type == "collection_error"]
-        assert events.index(closed) < events.index(failure)
-        assert failure.error_code == ("native_retirement_failed" if cutoff else "native_output_overflow")
-        assert run.protocol_issues["native_output_overflow"] == 1
+            await run.wait_retirement()
+        location, = [entry for entry in run.protocol_locations if entry["kind"] == "native_output_overflow"]
+        origin, = original_position
+        assert location["capacity"] == "single_event"
+        assert location["event_bytes"] > location["limit_bytes"] == EVENT_BUFFER_BYTES
+        if ending == "freeze":
+            assert location["first_collection_error"] == "native_collection_incomplete"
+        assert (location["line"], location["wire_bytes"]) == origin
+        assert not any(event.type in {"text", "thinking"} for event in events)
+        prompt, = [item for item in _wire(acp_peer) if "prompt" in item]
+        assert not group_exists(prompt["pid"])
     finally:
-        release.set()
-        await stop_process()
+        await run.stop()
+
+
+@pytest.mark.parametrize(("extra", "previous_failure"), [(-1, None), (0, None), (1, None), (1, "native_collection_incomplete")])
+async def test_acp_handoff_measures_the_complete_event_at_the_single_event_boundary(extra, previous_failure):
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
+    event = HarnessEvent(type="text", content="", answer_group=12345)
+    event.content = "A" * (EVENT_BUFFER_BYTES - event_payload_size(event) + extra)
+    event.frame_position = NativeFramePosition(line=41, wire_bytes=EVENT_BUFFER_BYTES + 256)
+    if previous_failure:
+        run.fail_stream(previous_failure, "Fixture earlier collection error")
+    await run.emit_event(event)
+    await run.stop()
+    admitted = [item async for item in run.stream()]
+    if extra > 0:
+        failure, = admitted
+        assert failure.error_code == (previous_failure or "native_output_overflow")
+        location, = [item for item in run.protocol_locations if item["kind"] == "native_output_overflow"]
+        assert location["capacity"] == "single_event"
+        assert location["first_collection_error"] == failure.error_code
+        assert location["event_bytes"] == EVENT_BUFFER_BYTES + extra
+        assert (location["line"], location["wire_bytes"]) == (41, EVENT_BUFFER_BYTES + 256)
+    else:
+        assert admitted == [event]
+        assert run.protocol_issues == {}

@@ -49,7 +49,7 @@
 | [知识请求与异步工作](implemented/knowledge-requests.md) | implemented | 可信来源要求、维护限制、逐层任务派生与原父任务返回合同。 |
 | [计划触发：执行身份与重叠控制](implemented/scheduled-runs.md) | implemented | 计划 fire 的独立身份、重叠保护、触发标记与原执行入口。 |
 | [账户、授权与资料归属](implemented/multi-tenancy.md) | implemented | 账户认证、业务作用域、账户密钥、受管路径与现行隔离边界。 |
-| [轮内输入、流式交互与宿主复用](implemented/inline-steering.md) | implemented | Claude stream-JSON 引导及条件复用；普通 Codex 引导绑定的活动根。 |
+| [轮内输入、流式交互与宿主复用](implemented/inline-steering.md) | implemented | Claude stream-JSON 引导及条件复用、普通 Codex 活动根引导和符合配方的 AGY 新建会话人工引导。 |
 | [输入接纳、原请求完成与恢复](implemented/input-reliability.md) | implemented | 持久输入、原请求完成与问题结算、公共返回接管及显式恢复。 |
 | [运行中应用与 Agent 的对话](implemented/app-agent-access.md) | implemented | 按应用令牌授权的 Agent 对话、实时返回与原执行完成。 |
 

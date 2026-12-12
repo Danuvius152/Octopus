@@ -1,7 +1,7 @@
 import { beforeEach, expect, test } from "vitest";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { useSessionStore, type Message } from "../stores/sessionStore";
-import { nativeAnswer, nativeCardState, nativeChatMessages, nativeDetailAnchor, nativeRootPreviews, nativeWorkPreviews, nativeWorkKey } from "./nativeOutput";
+import { nativeAnswer, nativeCardKey, nativeCardState, nativeChatMessages, nativeDetailAnchor, nativeRootPreviews, nativeWorkPreviews, nativeWorkKey } from "./nativeOutput";
 import { projectToolCall } from "./toolIdentity";
 import { applyTranscript } from "./transcript";
 import { foldAcpCompactions } from "./acpCompaction";
@@ -26,7 +26,7 @@ test("a current ACP observation replaces the previous foreground state and its r
   send(1, "cancelled", "First work", "Previous assignment");
   send(2, "running", "ACP child session", "");
   const store = useSessionStore.getState();
-  const cached = store.subagents[session].card;
+  const [cached] = Object.values(store.subagents[session]);
   expect(cached).toMatchObject({ status: "running", stop_reason: null, name: "ACP child session", description: "" });
   for (const live of [cached, undefined]) {
     expect(nativeCardState(store.messages[session], "card", live))
@@ -294,7 +294,8 @@ test("history pagination rebuilds native cards without child text leaking into m
     { role: "assistant", type: "text", seq: 9, content: "Root", runtime_metadata: identity("root") },
   ], next_message_seq: 21, oldest_loaded_seq: 7, has_more_messages: true });
   store.prependMessages("s", [
-    { role: "system", type: "native_subagent", seq: 1, tool_input: { task_id: "child", card_id: "c", name: "/root/reviewer", status: "running", native_thread_id: "child", native_turn_id: "t" } },
+    { role: "system", type: "native_subagent", seq: 1, runtime_metadata: identity("child"),
+      tool_input: { task_id: "child", card_id: "c", name: "/root/reviewer", status: "running", native_thread_id: "child", native_turn_id: "t" } },
     { role: "assistant", type: "text", seq: 2, content: "Saved child", runtime_metadata: identity("child") },
   ], 1, false, { beforeSeq: 7, window: useSessionStore.getState().messageWindows.s });
   const state = useSessionStore.getState();
@@ -306,6 +307,50 @@ test("history pagination rebuilds native cards without child text leaking into m
   expect(state.messages.s.map((message) => message.seq)).toEqual([1, 2, 7, 8, 9]);
   const fakeTool = { role: "assistant" as const, type: "tool_use", runtime_metadata: identity("root") };
   expect(projectToolCall(fakeTool, [{ role: "tool", type: "tool_result", runtime_metadata: identity("root") }]).result).toBeUndefined();
+});
+
+test("a saved invocation without a child identity keeps its local summary and cannot borrow root or unbound body", () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt" };
+  const card: Message = { role: "system", type: "native_subagent", seq: 1, runtime_metadata,
+    tool_input: { task_id: "child", card_id: "c", status: "unknown", summary: "Original card summary" } };
+  const messages: Message[] = [card, { role: "assistant", type: "text", seq: 2, runtime_metadata, content: "Root answer" }];
+  const saved = nativeCardState(messages, "c")!;
+  expect(nativeAnswer(saved, undefined, messages).text).toBe("Original card summary");
+  expect(nativeDetailAnchor(messages, saved)).toBeUndefined();
+});
+
+test("an unproved invocation cannot claim a live helper by repeating its IDs in the payload", () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt" };
+  const live = { task_id: "call", card_id: "call", tool_call_id: "call", name: "Live work",
+    description: "", prompt: "", steps: [], status: "running" as const, summary: "Live summary", runtime_metadata };
+  const opener: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "invoke_subagent",
+    runtime_metadata: { ...runtime_metadata, tool_call_id: "call" } };
+  const saved: Message = { role: "system", type: "native_subagent", seq: 2, runtime_metadata,
+    tool_input: { ...live, summary: "Local summary", acp_subagent_invocation: true } };
+  const [tool, local] = nativeChatMessages([opener, saved], [live]);
+  expect(tool.helper_cards).toHaveLength(1);
+  expect(local).toBe(saved);
+  expect(nativeCardState([opener, saved], "call", live, nativeCardKey(local))?.summary).toBe("Local summary");
+});
+
+test("an older card lacking provenance cannot hide a trusted ACP card or supply its status", () => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt" };
+  const opening: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "invoke_subagent",
+    runtime_metadata: { ...runtime_metadata, tool_call_id: "call", record: { version: 1,
+      source: { kind: "acp", session_id: "root", root_session_id: "root" } } } };
+  const old: Message = { role: "system", type: "native_subagent", seq: 2, runtime_metadata,
+    tool_input: { card_id: "call", task_id: "old-task", summary: "Old local summary", status: "completed" } };
+  const proved: Message = { role: "system", type: "native_subagent", seq: 3, runtime_metadata,
+    acp_subagent_invocation: true, tool_input: { card_id: "call", task_id: "call", tool_call_id: "call", status: "unknown" } };
+  const messages = [opening, old, proved];
+  const [tool, local] = nativeChatMessages(messages);
+  const [attached] = tool.helper_cards ?? [];
+  expect(attached).toBe(proved);
+  expect(local).toBe(old);
+  expect(nativeCardState(messages, "call", undefined, nativeCardKey(attached))).toMatchObject({ status: "unknown", summary: "" });
+  expect(nativeCardState(messages, "call", undefined, nativeCardKey(local))).toMatchObject({
+    status: "completed", summary: "Old local summary",
+  });
 });
 
 test("a history window containing child text without its older status row still exposes the captured body as unconfirmed", () => {

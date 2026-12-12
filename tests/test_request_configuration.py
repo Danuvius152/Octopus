@@ -824,13 +824,20 @@ async def test_browser_submission_admits_only_the_observed_engine_and_repeats_ex
     await manager.drain_turns()
 
 
-async def test_settings_response_retains_admitted_input_before_any_messages(configuration_host):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_settings_response_retains_admitted_input_before_any_messages(configuration_host, legacy):
     client, manager, session, _credential_ids, _effects = configuration_host
-    await manager.db.admit_client_submission(
-        session.id, "pending-client", "digest", "pending-request",
-        payload={"content": "Queued input", "attachment_ids": [], "attachments": [], "wiki_mode": None},
-        receipt={"accepted": True, "disposition": "accepted"},
-    )
+    if legacy:
+        async with manager.db.transaction(write=True) as tx:
+            await tx.execute("INSERT INTO client_submissions (session_id,client_id,payload_sha256,request_id,receipt) "
+                             "VALUES (?, 'legacy-client', 'digest', 'legacy-request', ?)",
+                             (session.id, json.dumps({"accepted": True})))
+    else:
+        await manager.db.admit_client_submission(
+            session.id, "pending-client", "digest", "pending-request",
+            payload={"content": "Queued input", "attachment_ids": [], "attachments": [], "wiki_mode": None},
+            receipt={"accepted": True, "disposition": "accepted"},
+        )
     settings = await client.patch(f"/api/sessions/{session.id}", json={"expected_backend": "codex", "expected_configuration_version": session.configuration_version, "reasoning_effort": "high"})
     assert settings.status_code == 200, settings.text
     assert settings.json()["has_inputs"] is True and settings.json()["message_count"] == 0

@@ -15,6 +15,12 @@ from ..browser_messages import (
     session_view,
     tool_history_view,
 )
+from ..conversation_handoff import (
+    ConversationHandoffChanged,
+    ConversationHandoffReadIncomplete,
+    build_handoff_draft,
+    handoff_snapshot,
+)
 from ..credential_bindings import CredentialBindingError
 from ..db.base import DatabaseBusy
 from ..db.delegation_evidence import DelegationAdmissionConflict
@@ -27,6 +33,7 @@ from ..models import (
     BrowserNativeDetailPage,
     BrowserSessionDetail,
     BrowserToolHistory,
+    ConversationHandoffDraft,
     CreateAgentSessionRequest,
     CreateSessionRequest,
     DispatchState,
@@ -172,9 +179,14 @@ async def create_owned_session(
             service_tier=req.service_tier,
             validate_models=bool(req.model_fields_set & {"model", "reasoning_effort", "service_tier"}),
             bearer=bearer,
+            handoff_source=req.handoff_source,
         )
     except AgentConfigurationError:
         raise
+    except (ConversationHandoffChanged, ConversationHandoffReadIncomplete) as error:
+        raise HTTPException(409, {"code": error.code, "message": str(error)}) from error
+    except RuntimeRecordError as error:
+        raise HTTPException(409, {"code": "invalid_runtime_record", "message": str(error)}) from error
     except SessionConfigurationError as error:
         detail = {"code": error.code, "message": str(error)} if error.code else str(error)
         raise HTTPException(error.status_code, detail) from error
@@ -184,6 +196,26 @@ async def create_owned_session(
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     return session_info(s, message_count=0)
+
+
+@router.get("/{session_id}/handoff-draft", response_model=ConversationHandoffDraft)
+async def get_handoff_draft(
+    session_manager: SessionMgr, session_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token),
+    request_id: str | None = Query(None, min_length=1, max_length=256),
+    attempt_id: str | None = Query(None, min_length=1, max_length=256),
+) -> ConversationHandoffDraft:
+    if attempt_id is not None and request_id is None:
+        raise HTTPException(422, "A selected attempt requires its original request")
+    try:
+        async with session_manager.input_database().transaction(write=False) as tx:
+            snapshot = await handoff_snapshot(tx, session_id, user_id, request_id=request_id, attempt_id=attempt_id)
+            if snapshot is None:
+                raise HTTPException(404, "Session not found")
+            return await build_handoff_draft(tx, session_manager, snapshot)
+    except (ConversationHandoffChanged, ConversationHandoffReadIncomplete) as error:
+        raise HTTPException(409, {"code": error.code, "message": str(error)}) from error
+    except RuntimeRecordError as error:
+        raise HTTPException(409, {"code": "invalid_runtime_record", "message": str(error)}) from error
 
 
 @router.post("/{session_id}/dispatch/resume", response_model=DispatchState)
@@ -317,6 +349,20 @@ async def get_submission_status(session_manager: SessionMgr, session_id: str, cl
     return receipt
 
 
+@router.post("/{session_id}/submissions/{client_id}/close-handoff", response_model=ClientSubmissionStatus)
+async def close_handoff_submission(session_manager: SessionMgr, session_id: str, client_id: str,
+                                   user_id: ScopeUser = None, _: str = Depends(verify_token)):
+    from ..session_operations import is_utf8_text
+    from ..sessions.client_submissions import status_from_row
+
+    if not 1 <= len(client_id) <= 128 or not is_utf8_text(client_id):
+        raise HTTPException(422, "Invalid client request identity")
+    row = await session_manager.input_database().close_handoff_admission(session_id, user_id, client_id)
+    if row is None:
+        raise HTTPException(404, "Handoff submission not found")
+    return status_from_row(session_id, row)
+
+
 @router.delete("/{session_id}/submissions/{client_id}/recovery", status_code=204)
 async def dismiss_recoverable_input(session_manager: SessionMgr, session_id: str, client_id: str,
                                     user_id: ScopeUser = None, _: str = Depends(verify_token)):
@@ -404,6 +450,7 @@ async def get_session(
         assert session_manager.db is not None
         messages_raw = await session_manager.db.load_messages(
             s.id, limit=MESSAGE_WINDOW, newest_first=True, tool_context=tool_context, acp_invocations=acp_invocations,
+            include_terminal_identity=view == "browser",
         )
         if session_manager.get_session(session_id, user_id) is not s:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
@@ -454,6 +501,7 @@ async def get_session(
     # Archived session: not in memory; read history straight from DB.
     archived_detail = await session_manager.load_archived_session_detail(
         session_id, user_id, tool_context=tool_context, acp_invocations=acp_invocations,
+        include_terminal_identity=view == "browser",
     )
     if archived_detail is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
@@ -470,7 +518,7 @@ async def message_detail(
     if seq < 0:
         raise HTTPException(404, "Message not found", headers={"Cache-Control": "private, no-store"})
     try:
-        message = await session_manager.db.read_message_detail(session_id, user_id, seq)
+        message = await session_manager.db.read_message_detail(session_id, user_id, seq, include_terminal_identity=view == "browser")
     except MessageExportError as error:
         code = str(error)
         raise HTTPException(404 if code == "not_found" else 409, {"code": code}, headers={"Cache-Control": "private, no-store"}) from error
@@ -489,7 +537,9 @@ async def message_tool_context(
     context: SavedToolContext = {}
     headers = {"Cache-Control": "private, no-store"}
     try:
-        message = await session_manager.db.read_message_detail(session_id, user_id, seq, tool_context=context)
+        message = await session_manager.db.read_message_detail(
+            session_id, user_id, seq, tool_context=context, include_terminal_identity=True,
+        )
     except MessageExportError as error:
         code = str(error)
         raise HTTPException(404 if code == "not_found" else 409, {"code": code}, headers=headers) from error
@@ -513,6 +563,8 @@ async def export_messages(
         return await session_manager.db.read_message_export(
             session_id, user_id, snapshot=captured, after_seq=after_seq, limit=limit,
         )
+    except RuntimeRecordError as error:
+        raise HTTPException(409, {"code": "invalid_runtime_record", "message": str(error)}) from error
     except MessageExportError as error:
         code = str(error)
         raise HTTPException(404 if code == "not_found" else 409, {"code": code}) from error
@@ -592,6 +644,7 @@ async def older_messages(
         raw = await session_manager.db.load_messages(
             session_id, limit=limit, max_seq=before_seq - 1, newest_first=True, tool_context=tool_context,
             acp_invocations=acp_invocations, require_unique_sequences=True,
+            include_terminal_identity=view == "browser",
         )
     except MessageExportError as error:
         raise HTTPException(409, {"code": str(error), "message": "Export and review the original transcript rows before paging"}) from error

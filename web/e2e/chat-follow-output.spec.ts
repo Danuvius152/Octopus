@@ -3153,6 +3153,57 @@ test("scrolling inside tool output preserves main chat following", async ({ page
   await expect.poll(gap).toBeLessThanOrEqual(2);
 });
 
+for (const delivery of ["live patch", "delayed context"] as const) {
+test(`saved ACP tool output outside an expanded reading view offers Jump to latest (${delivery})`, async ({ page }) => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
+  } };
+  const opening = { type: "tool_use", role: "assistant", seq: 42, tool_name: "Read", tool_use_id: "call", runtime_metadata };
+  const patch = { type: "tool_patch", role: "tool", seq: 43, tool_use_id: "call", runtime_metadata,
+    content: { mode: "update", raw_output: "A saved ACP tool result" } };
+  const settled = { type: "tool_result", role: "tool", seq: 44, tool_use_id: "call", runtime_metadata,
+    content: "", tool_input: { acp_output: "raw_output" } };
+  let releaseContext!: () => void;
+  const contextReady = new Promise<void>((resolve) => { releaseContext = resolve; });
+  const { scroller, send } = await openChat(page, 40, [], { beforeSelect: async () => {
+    await mockChatHttp(page, (url) => /\/messages\/(43|44)\/tool-context$/.test(url.pathname), async (route) => {
+      const update = new URL(route.request().url()).pathname.endsWith("/43/tool-context");
+      if (delivery === "delayed context") await contextReady;
+      await route.fulfill({ json: { message: update ? patch : settled,
+        predecessors: update ? [opening] : [opening, patch], references: [] } });
+    });
+  } });
+  await expect(scroller.getByText("Saved row 40", { exact: true })).toBeVisible();
+  send({ type: "tool_result", seq: 41, output: Array.from({ length: 100 }, (_, index) => `Reading line ${index}`).join("\n") });
+  const reading = scroller.locator(".msg-tool-result").first();
+  await reading.locator(".tool-header").click();
+  await expect(reading.locator(".tool-detail")).toBeVisible();
+  const parked = await scroller.evaluate((element) => element.scrollTop);
+  const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+  await expect(jump).toHaveCount(0);
+  try {
+    if (delivery === "live patch") {
+      send({ ...opening, tool: opening.tool_name });
+      send(patch);
+      send({ ...settled, output: settled.content });
+    } else {
+      const contextRequest = page.waitForRequest((request) => request.url().endsWith("/44/tool-context"));
+      send({ ...settled, output: settled.content });
+      await contextRequest;
+      await expect(jump).toHaveCount(0);
+      releaseContext();
+      await expect(scroller.getByText("A saved ACP tool result")).toBeAttached();
+    }
+    await expect(jump).toBeVisible();
+    await observeScrollPosition(scroller, parked);
+    await jump.click();
+    await expect(scroller.getByText("A saved ACP tool result")).toBeInViewport();
+  } finally {
+    releaseContext();
+  }
+});
+}
+
 for (const activation of ["mouse", "keyboard"] as const) {
 test(`expanding a saved tool with ${activation} at the bottom preserves reading through new output`, async ({ page }) => {
   const { scroller, send, output, gap } = await openChat(page);
@@ -3308,11 +3359,12 @@ test("an expanded Claude helper offers a return for its final summary and keeps 
   const { scroller, send, session } = await openChat(page, 4);
   const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "claude-tool" };
   send({ type: "tool_use", seq: 5, tool: "Task", input: { description: "Read" }, runtime_metadata });
-  send({ type: "subagent", task_id: "claude-helper", tool_call_id: "claude-tool", status: "running", name: "Claude helper", description: "Reading" });
+  send({ type: "subagent", task_id: "claude-helper", tool_call_id: "claude-tool", runtime_metadata,
+    status: "running", name: "Claude helper", description: "Reading" });
   await scroller.getByRole("button", { name: /Claude helper Reading/ }).click();
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   await expect(jump).toHaveCount(0);
-  send({ type: "subagent", task_id: "claude-helper", tool_call_id: "claude-tool", status: "completed",
+  send({ type: "subagent", task_id: "claude-helper", tool_call_id: "claude-tool", runtime_metadata, status: "completed",
     summary: "Claude generated an answer.\n".repeat(55) + "Final Claude line" });
   await expect(scroller.locator(".subagent-summary")).toContainText("Final Claude line");
   await expect(jump).toBeVisible();

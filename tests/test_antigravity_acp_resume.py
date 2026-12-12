@@ -9,15 +9,19 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi import HTTPException, Response
 from websockets.asyncio.client import connect
 
+from server.config import settings
 from server.database import Database
 from server.db.schema import CURRENT_VERSION
-from server.delegations import DelegationManager
+from server.delegations import DelegationError, DelegationManager
 from server.harness import antigravity_acp
 from server.harness.antigravity_resume import AcpResumeInputProof
+from server.harness.run import HarnessRun
 from server.mcp_servers.connectors import _shared as connector_resources
 from server.routers import delegations
+from server.runtime_record_reads import RuntimeRecordError, inspect_runtime_terminal
 from server.sessions import SessionManager
 from server.storage_verification import verify_main
 from server.submission_models import AcpNativeInputEvidence
@@ -27,12 +31,267 @@ from tests.agy_acp_support import (
     _conversation,
     _events,
     _send,
+    _steer,
     _stop,
     _turn,
     _wire,
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+from tests.agy_acp_support import concurrent_acp_profile as concurrent_acp_profile
+
+
+@pytest.mark.parametrize("original", [
+    "covered", "config-aba", "config-duplicate", "protocol-gap", "middle-error", "missing-coverage", "missing-member-contract",
+    "missing-exit", "missing-group-and-exit", "missing-submissions", "protocol-gap-missing-submissions",
+    "duplicate-contract", "duplicate-opening",
+])
+async def test_cold_resume_uses_the_original_steer_contract(
+    acp_installation, concurrent_acp_profile, monkeypatch, _hermetic_execution_boundary, original,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            mode = original.removesuffix("-missing-submissions")
+            if mode not in {"config-aba", "config-duplicate", "protocol-gap", "middle-error"}:
+                mode = "config-echo" if original == "covered" else "after-tool"
+            await _send(socket, sid, "original", f"fixture steering group-answer-{mode}")
+            await _events(socket, lambda event: event["type"] == "assistant_delta")
+            await _steer(managers[0], sid, "middle", "First correction")
+            await _steer(managers[0], sid, "tail", "Second correction")
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        request = frames[-1]["request_id"]
+        row, = [row for row in await db.load_messages(sid) if row["type"] == "result"]
+        group = row["tool_input"]["acp_input_group"]
+        assert (group["agent_name"], group["agent_version"]) == ("controlled-agy", "1.5.28")
+        assert group["contract"] == {"protocol": "acp-v1", "recipe": "controlled-peer-v1"}
+        assert group["coverage"] == ("covered" if mode in {"after-tool", "config-echo"} else "invalidated")
+        if original == "protocol-gap":
+            assert "acp_input_group" not in (frames[-1].get("tool_input") or {})
+            session = f"/api/sessions/{sid}"
+            for suffix, params in (("", {}), ("/messages", {"before_seq": row["seq"] + 1}),
+                                   (f"/messages/{row['seq']}", {})):
+                response = await client.get(session + suffix, params={"view": "browser", **params})
+                assert response.is_success, response.text
+                body = response.json()
+                result = body if "messages" not in body else next(message for message in body["messages"]
+                                                                  if message["seq"] == row["seq"])
+                assert "acp_input_group" not in (result.get("tool_input") or {})
+            exported = await client.get(f"{session}/message-export")
+            assert exported.is_success, exported.text
+            messages = exported.json()["messages"]
+            result = next(message for message in messages if message["seq"] == row["seq"])
+            assert result["tool_input"]["acp_input_group"] == group
+            result["tool_input"] = {"attempt_context": result["tool_input"]["attempt_context"], "acp_input_group": group}
+            result["runtime_metadata"] = None
+            result["content"].pop("final_answer", None)
+            imported = await client.post("/api/sessions/import", json={
+                "backend": BACKEND, "agent_id": agent_id, "working_dir": str(work),
+                "typed_transcript": True, "messages": messages,
+            })
+            assert imported.is_success, imported.text
+            copied = imported.json()["id"]
+            tool_context = await client.get(f"/api/sessions/{copied}/messages/{row['seq']}/tool-context")
+            assert tool_context.is_success, tool_context.text
+            assert "acp_input_group" not in (tool_context.json()["message"].get("tool_input") or {})
+            snapshot = await db.snapshot_fork_messages(copied, row["seq"])
+            assert snapshot.messages[-1]["tool_input"]["acp_input_group"] == group
+            async with db.transaction(write=True) as tx:
+                await tx.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_input_group.coverage') "
+                                 "WHERE session_id=? AND terminal_request_id=?", (copied, request))
+            try:
+                with pytest.raises(RuntimeRecordError):
+                    await db.snapshot_fork_messages(copied, row["seq"])
+            finally:
+                async with db.transaction(write=True) as tx:
+                    await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,'$.acp_input_group.coverage',?) "
+                                     "WHERE session_id=? AND terminal_request_id=?", (group["coverage"], copied, request))
+            with (closing(sqlite3.connect(work.parent / "product.sqlite")) as source,
+                  closing(sqlite3.connect(":memory:")) as copy):
+                source.backup(copy)
+                copy.execute("DELETE FROM client_submissions WHERE session_id=?", (sid,))
+                copy.execute("UPDATE messages SET runtime_metadata=NULL, tool_input=json_set("
+                             "json_remove(tool_input,'$.acp_group_opening'),'$.acp_input_group.owner_session_id','another-session') "
+                             "WHERE session_id=? AND terminal_request_id=?", (sid, request))
+                with pytest.raises(RuntimeError, match="invalid ACP resume exit evidence"):
+                    verify_main(copy)
+        elif original == "covered":
+            exported = await client.get(f"/api/sessions/{sid}/message-export")
+            assert exported.is_success, exported.text
+            messages = exported.json()["messages"]
+            import_fields = {"backend": BACKEND, "agent_id": agent_id, "working_dir": str(work),
+                             "typed_transcript": True, "messages": messages}
+            imported = await client.post("/api/sessions/import", json=import_fields)
+            assert imported.is_success, imported.text
+            result = next(message for message in messages if message["type"] == "result")
+            result["runtime_metadata"] = None
+            result["content"]["final_answer"] = None
+            del result["tool_input"]["acp_answer_group"]
+            stripped = await client.post("/api/sessions/import", json=import_fields)
+            assert stripped.is_success, stripped.text
+            result["tool_input"]["acp_input_group"]["rpc_id"] = "competing-opening-rpc"
+            inconsistent = await client.post("/api/sessions/import", json=import_fields)
+            assert inconsistent.status_code == 400 and inconsistent.json()["detail"] == "invalid_runtime_record"
+
+    mutations = {
+        "missing-coverage": ("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_input_group.coverage') "
+                             "WHERE session_id=? AND terminal_request_id=?", (sid, request)),
+        "missing-member-contract": ("UPDATE client_submissions SET native_inputs=json_remove(native_inputs,'$[0].steer_contract') "
+                                    "WHERE session_id=? AND client_id='middle'", (sid,)),
+        "missing-exit": ("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_resume_exit') "
+                         "WHERE session_id=? AND terminal_request_id=?", (sid, request)),
+        "missing-group-and-exit": ("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_resume_exit','$.acp_input_group') "
+                                   "WHERE session_id=? AND terminal_request_id=?", (sid, request)),
+        "missing-submissions": ("DELETE FROM client_submissions WHERE session_id=?", (sid,)),
+        "protocol-gap-missing-submissions": ("DELETE FROM client_submissions WHERE session_id=?", (sid,)),
+        "duplicate-opening": ("UPDATE client_submissions SET native_inputs=json_insert(native_inputs,'$[#]',"
+                              "json_extract(native_inputs,'$[0]')) WHERE session_id=? AND client_id='original'", (sid,)),
+        "duplicate-contract": ("UPDATE messages SET tool_input=replace(tool_input,'\"recipe\":', '\"recipe\":\"competing\",\"recipe\":') "
+                               "WHERE session_id=? AND terminal_request_id=?", (sid, request)),
+    }
+    if original in mutations:
+        sql, params = mutations[original]
+        async with db.transaction(write=True) as tx:
+            await tx.execute(sql, params)
+
+    if original == "covered":
+        source = work.parent / "agy"
+        alternate = work.parent / "unqualified-agy"
+        alternate.write_bytes(source.read_bytes())
+        alternate.chmod(0o700)
+        _hermetic_execution_boundary.allow_fake_executable(alternate)
+        monkeypatch.setattr(settings, "antigravity_cli_binary", str(alternate))
+
+    managers.clear()
+    async with boot(managers.append) as (client, address):
+        assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+            errors = {
+                "missing-coverage": "invalid ACP resume exit evidence",
+                "missing-member-contract": "invalid ACP resume exit evidence",
+                "missing-submissions": "invalid ACP group answer opening or member",
+                "duplicate-contract": "invalid ACP group answer opening or member",
+                "protocol-gap-missing-submissions": "invalid ACP group opening for a failed result",
+                "duplicate-opening": "invalid current native input evidence",
+            }
+            if original in errors:
+                with pytest.raises(RuntimeError, match=errors[original]):
+                    verify_main(stored)
+            else:
+                assert verify_main(stored) == CURRENT_VERSION
+        for key in ("middle", "tail") if original in {"covered", "config-aba"} else ():
+            response = await client.get(f"/api/sessions/{sid}/submissions/{key}")
+            assert response.status_code == 200, response.text
+            execution = response.json()["execution"]
+            state, delivery = ("accepted", "confirmed") if original == "config-aba" else ("unknown", "unknown")
+            assert (execution["native_inputs"][0]["state"], execution["delivery_state"]) == (state, delivery)
+        if original == "duplicate-contract":
+            assert assessment.risk == "input_unconfirmed"
+            async with connect(address) as socket:
+                await _send(socket, sid, "next", "fixture probe tools")
+                frames = await _events(socket, lambda event: event["type"] == "submission"
+                                       and event.get("client_request_id") == "next")
+            assert frames[-1]["accepted"] is False
+            assert not any(frame.get("prompt") == "fixture probe tools" for frame in _wire(work))
+            return
+        frames = await _turn(address, sid, "next", "fixture probe tools")
+        calls = [(frame["mcp"], frame["accepted"]) for frame in _wire(work) if "mcp" in frame]
+        assert (assessment.risk is None) == (original == "covered"), assessment
+        assert any(event.get("code") == "resume_tools_restricted" for event in frames) == (original != "covered")
+        assert calls[-3:] == [("old missing token", False), ("old token", False), ("current tool", original == "covered")]
+        if original == "covered":
+            async with connect(address) as socket:
+                await _send(socket, sid, "hold", "fixture hold opening for queued input")
+                await _events(socket, lambda event: event["type"] == "assistant_delta")
+                try:
+                    queued = await managers[0].start_message(sid, "Ordinary queued input", client_request_id="queue", steerable=True)
+                    assert queued.disposition == "accepted"
+                    assert not any(frame.get("prompt") == "Ordinary queued input" for frame in _wire(work))
+                finally:
+                    (work / "release-steering").touch()
+                assert (await asyncio.wait_for(queued.wait(), 8)).outcome.status == "success"
+                hold, followup = [frame for frame in _wire(work) if frame.get("prompt") in {
+                    "fixture hold opening for queued input", "Ordinary queued input",
+                }]
+                assert hold["pid"] != followup["pid"]
+        elif original == "config-aba":
+            assert frames[-1]["content"]["status"] == "success"
+            resumed = await db.get_client_submission(sid, "next")
+            opening, = resumed["native_inputs"]
+            assert opening["steer_contract"] == group["contract"]
+
+
+@pytest.mark.parametrize("settings_scope", ["session", "inherited-agent", "overridden-agent"])
+async def test_committed_settings_invalidate_the_original_steer_after_its_reservation(
+    acp_installation, concurrent_acp_profile, monkeypatch, settings_scope,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    reserved, release = asyncio.Event(), asyncio.Event()
+    write = HarnessRun.write_steering_input
+    writes = 0
+
+    async def hold_after_reservation(run, scope, data, *, prepare=None, **kwargs):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            original = prepare
+            assert original is not None
+
+            async def pause():
+                await original()
+                reserved.set()
+                await release.wait()
+
+            prepare = pause
+        return await write(run, scope, data, prepare=prepare, **kwargs)
+
+    monkeypatch.setattr(HarnessRun, "write_steering_input", hold_after_reservation)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        overrides = {"reasoning_effort": "low"} if settings_scope == "overridden-agent" else {}
+        sid = await _conversation(client, work, agent_id, **overrides)
+        path = f"/api/sessions/{sid}"
+        keeps_qualification = settings_scope == "overridden-agent"
+        mode = "after-tool" if keeps_qualification else "settings-race"
+        await _send(socket, sid, "original", f"fixture steering group-answer-{mode}")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        await _steer(managers[0], sid, "first", "Original correction")
+        queued = await _steer(managers[0], sid, "second", "Requeued correction")
+        try:
+            await asyncio.wait_for(reserved.wait(), 5)
+            for version, effort in enumerate(("high", None)):
+                if settings_scope == "session":
+                    updated = await client.patch(path, json={"reasoning_effort": effort, "expected_backend": BACKEND,
+                                                             "expected_configuration_version": version})
+                else:
+                    updated = await client.patch(f"/api/agents/{agent_id}", json={"reasoning_effort": effort})
+                assert updated.is_success, updated.text
+                assert (await client.get(path)).json()["can_steer"] == keeps_qualification
+            release.set()
+            if not keeps_qualification:
+                async with asyncio.timeout(5):
+                    while (withdrawn := await db.get_client_submission(sid, "second"))["execution_state"] != "pending":
+                        await asyncio.sleep(.01)
+                first_attempt, = withdrawn["native_inputs"]
+                assert (first_attempt["state"], first_attempt["response_error_code"]) == ("rejected", None)
+                assert not any(frame.get("prompt") == "Requeued correction" for frame in _wire(work))
+        finally:
+            release.set()
+            (work / "release-steering").touch()
+        if keeps_qualification:
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert frames[-1]["content"]["status"] == "success"
+        else:
+            assert (await asyncio.wait_for(queued.wait(), 10)).outcome.status == "success"
+        initial, reassigned = [frame for frame in _wire(work) if frame.get("prompt") in {
+            "Original correction", "Requeued correction",
+        }]
+        assert (initial["pid"] == reassigned["pid"]) == keeps_qualification
+        row = next(row for row in await db.load_messages(sid) if (row.get("tool_input") or {}).get("acp_input_group"))
+        assert row["tool_input"]["acp_input_group"]["coverage"] == ("covered" if keeps_qualification else "invalidated")
+        assert ((await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None) == keeps_qualification
 
 
 async def test_mcp_on_resume_verifies_call_and_receipt_before_publishing_current_effect(acp_installation):
@@ -57,7 +316,8 @@ async def test_mcp_on_resume_verifies_call_and_receipt_before_publishing_current
 
 
 @pytest.mark.parametrize("reason", [
-    "refusal", "max_tokens", "confirmed stop", "legacy stop", "missing response stop", "contradictory stop",
+    "refusal", "max_tokens", "max_turn_requests",
+    "confirmed stop", "legacy stop", "missing response stop", "contradictory stop",
 ])
 async def test_cold_resume_restores_mcp_after_a_settled_abnormal_turn(acp_installation, reason):
     boot, db, work, agent_id = acp_installation
@@ -96,6 +356,11 @@ async def test_cold_resume_restores_mcp_after_a_settled_abnormal_turn(acp_instal
         else:
             outcome = (await _turn(address, sid, "original", f"fixture answer {reason}"))[-1]["content"]
             assert outcome["status"] == "failed" and outcome["native_stop_reason"] == reason
+            original = await db.get_client_submission(sid, "original")
+            assert original["native_inputs"][0]["state"] == "accepted"
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+            with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+                assert verify_main(source) == CURRENT_VERSION
 
     async with boot() as (_, address):
         frames = await _turn(address, sid, "next", "fixture tools")
@@ -104,10 +369,374 @@ async def test_cold_resume_restores_mcp_after_a_settled_abnormal_turn(acp_instal
             assert any(event.get("code") == "resume_tools_restricted" for event in frames)
             assert all(not accepted for _, accepted in calls)
             return
-        assert calls == [("old missing token", False), ("old token", False), ("current tool", True)]
+        if reason in {"max_tokens", "max_turn_requests"}:
+            wire = _wire(work)
+            resume, = [frame for frame in wire if frame.get("method") == "session/resume"]
+            assert resume["session"] == NATIVE_SESSION
+            assert sum(frame.get("prompt") == f"fixture answer {reason}" for frame in wire) == 1
+        prior_calls = [("original issued token", False)] if reason in {"max_tokens", "max_turn_requests"} else []
+        assert calls == [("old missing token", False), ("old token", False), *prior_calls, ("current tool", True)]
         assert frames[-1]["content"]["status"] == "success"
         task, = await db.list_bg_tasks_for_session(sid)
         assert task["description"] == "current tool"
+        receipts = [event["runtime_metadata"]["receipt"] for event in frames if event["type"] == "tool_result"
+                    and event["runtime_metadata"]["receipt"] is not None]
+        assert [receipt["task_id"] for receipt in receipts] == [task["id"]]
+
+
+@pytest.mark.parametrize(("path", "value", "risk"), [
+    ("exit", None, "retirement_unconfirmed"),
+    ("exit.rpc_id", "unrelated-rpc", "retirement_unconfirmed"),
+    ("exit.observations_complete", False, "effects_unconfirmed"),
+    ("exit.effects_settled", False, "effects_unconfirmed"),
+    ("content.recording_integrity", "incomplete", "effects_unconfirmed"),
+    ("content.status", "success", "retirement_unconfirmed"),
+    ("content.native_status", "completed", "retirement_unconfirmed"),
+    ("content.final_answer", {"version": 1}, "retirement_unconfirmed"),
+    ("content.final_answer", "original user message", "retirement_unconfirmed"),
+])
+async def test_acp_request_limit_resume_stays_restricted_without_consistent_evidence(acp_installation, path, value, risk):
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        terminal = (await _turn(address, sid, "original", "fixture answer max_turn_requests"))[-1]
+        assert (terminal["content"]["status"], terminal["content"]["native_stop_reason"]) == ("failed", "max_turn_requests")
+        assert (await db.get_client_submission(sid, "original"))["native_inputs"][0]["state"] == "accepted"
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+        wrong_body = value == "original user message"
+        if wrong_body:
+            rows = await db.load_messages(sid)
+            user, = [row for row in rows if row["role"] == "user"]
+            result, = [row for row in rows if row["type"] == "result"]
+            metadata = result["runtime_metadata"]
+            value = {
+                "version": 1, "attempt_id": metadata["attempt_id"], "source": metadata["record"]["source"],
+                "message_seqs": [user["seq"]],
+            }
+        await _change_acp_resume_terminal(db, sid, terminal["request_id"], path, value)
+        if path in {"content.native_status", "content.final_answer"}:
+            with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+                if wrong_body:
+                    raw, = source.execute(
+                        "SELECT content FROM messages WHERE session_id=? AND terminal_request_id=?",
+                        (sid, terminal["request_id"]),
+                    ).fetchone()
+                    parsed = inspect_runtime_terminal(
+                        {**result, "content": json.loads(raw), "terminal_request_id": terminal["request_id"]}, BACKEND,
+                    )
+                    assert not parsed.invalid_reference and parsed.outcome.final_answer is not None
+                with pytest.raises(RuntimeError, match="invalid (ACP resume exit evidence|versioned runtime record)"):
+                    verify_main(source)
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk == risk
+    async with boot() as (_, address):
+        notice = await _assert_resume_mcp_restricted(address, sid, work)
+        diagnostic = notice["content"]
+        assert diagnostic["risk"] == risk
+        assert diagnostic["blocking_request_id"] == terminal["request_id"]
+        assert diagnostic["blocking_attempt_id"] == terminal["attempt_id"]
+        assert diagnostic["read_budget_exceeded"] is False
+        assert diagnostic["missing_evidence"]
+        assert "Native file and terminal tools" in diagnostic["message"]
+
+
+async def _change_acp_resume_terminal(db, sid, request, path, value):
+    field, _, key = path.partition(".")
+    column = "tool_input" if field == "exit" else "content"
+    target = "$.acp_resume_exit" if field == "exit" else "$"
+    if key:
+        target = f"{target}.{key}"
+    async with db.transaction(write=True) as tx:
+        if value is None:
+            await tx.execute(f"UPDATE messages SET {column}=json_remove({column},?) WHERE session_id=? AND terminal_request_id=?",
+                             (target, sid, request))
+        else:
+            await tx.execute(f"UPDATE messages SET {column}=json_set({column},?,json(?)) WHERE session_id=? AND terminal_request_id=?",
+                             (target, json.dumps(value), sid, request))
+
+
+async def _assert_resume_mcp_restricted(address, sid, work):
+    wire_start = len(_wire(work))
+    frames = await _turn(address, sid, "next", "fixture probe tools")
+    assert frames[-1]["content"]["status"] == "success"
+    notice, = [event for event in frames if event.get("code") == "resume_tools_restricted"]
+    calls = {event["mcp"]: event["accepted"] for event in _wire(work)[wire_start:] if "mcp" in event}
+    assert calls["current tool"] is False and not any(calls.values())
+    return notice
+
+
+async def test_resume_reports_incomplete_read_audit_separately_from_unknown_effects(acp_installation, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from server.db.transaction import OptionalReadBudgetExceeded, Transaction
+
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        await _turn(address, sid, "original", "Hello")
+
+    @asynccontextmanager
+    async def exhausted_budget(self, seconds):
+        def expired():
+            raise OptionalReadBudgetExceeded()
+
+        yield expired
+
+    monkeypatch.setattr(Transaction, "optional_read", exhausted_budget)
+    async with boot() as (client, address):
+        notice = await _assert_resume_mcp_restricted(address, sid, work)
+        diagnostic = notice["content"]
+        assert diagnostic["read_budget_exceeded"] is True
+        assert diagnostic["risk"] is None
+        assert diagnostic["blocking_request_id"] is None
+        assert "audit did not finish" in diagnostic["message"]
+        history = await client.get(f"/api/sessions/{sid}?view=browser")
+        assert history.status_code == 200
+        saved, = [row["content"] for row in history.json()["messages"] if row["type"] == "recovery"]
+        assert saved == diagnostic
+
+
+@pytest.mark.parametrize(("condition", "risk"), [
+    ("complete", None),
+    ("complete without close", None),
+    ("legacy native status", None),
+    ("exit.observations_complete", "effects_unconfirmed"),
+    ("exit.effects_settled", "effects_unconfirmed"),
+    ("content.recording_integrity", "effects_unconfirmed"),
+    ("mismatched rpc", "input_unconfirmed"),
+    ("missing response", "input_unconfirmed"),
+    ("proof write failed", "input_unconfirmed"),
+    ("cancel without response", "input_unconfirmed"),
+    ("eof before close", "effects_unconfirmed"),
+    ("eof without close", "effects_unconfirmed"),
+    ("contradictory native status", "input_unconfirmed"),
+])
+async def test_acp_timed_out_opening_audits_its_original_cancellation(acp_installation, monkeypatch, condition, risk):
+    boot, db, work, agent_id = acp_installation
+    prompt = "fixture wait for resume assessment stop"
+    record = db.record_native_input
+
+    async def fail_response(session, request, evidence, **kwargs):
+        if evidence.kind == "start" and evidence.stop_reason == "cancelled":
+            raise RuntimeError("Fixture lost the opening cancellation observation")
+        await record(session, request, evidence, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "turn_idle_timeout_seconds", 1)
+        patch.setattr(settings, "turn_max_seconds", 0)
+        if condition == "proof write failed":
+            patch.setattr(db, "record_native_input", fail_response)
+        if condition in {"complete without close", "eof without close"}:
+            (work / "no-close-capability").touch()
+        if condition in {"cancel without response", "eof before close", "eof without close"}:
+            (work / condition.replace(" ", "-")).touch()
+        if condition == "eof before close":
+            patch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+        async with boot() as (client, address):
+            sid = await _conversation(client, work, agent_id)
+            terminal = (await _turn(address, sid, "original", prompt))[-1]
+            assert (terminal["content"]["status"], terminal["content"]["code"]) == ("failed", "turn_timeout")
+            original = await db.get_client_submission(sid, "original")
+            opening, = original["native_inputs"]
+            assert opening["state"] == original["delivery_state"] == "unknown"
+            assert opening["stop_reason"] == (
+                None if condition in {"proof write failed", "cancel without response"} else "cancelled"
+            )
+            if condition == "proof write failed":
+                assert terminal["content"]["recording_integrity"] == "incomplete"
+                assert terminal["content"]["recording_issues"]["native_input_recording_failed"] == 1
+            assert any(frame.get("method") == "session/cancel" for frame in _wire(work))
+            saved = next(row for row in await db.load_messages(sid) if row["type"] == "result")
+            exit_evidence = saved["tool_input"].get("acp_resume_exit")
+            if condition == "cancel without response":
+                assert exit_evidence is None
+            elif condition in {"eof before close", "eof without close"}:
+                assert exit_evidence["stop_reason"] == "cancelled" and not exit_evidence["observations_complete"]
+                assert any(frame.get("method") == "session/close" for frame in _wire(work)) == (
+                    condition == "eof before close"
+                )
+            else:
+                assert exit_evidence["stop_reason"] == "cancelled"
+                assert (exit_evidence["owner_session_id"], exit_evidence["root_session_id"],
+                        exit_evidence["rpc_id"], exit_evidence["connection_generation"]) == (
+                    sid, NATIVE_SESSION, opening["rpc_id"], opening["connection_generation"],
+                )
+            if condition.startswith(("exit.", "content.")):
+                value = "incomplete" if condition.startswith("content.") else False
+                await _change_acp_resume_terminal(db, sid, terminal["request_id"], condition, value)
+            if condition in {"contradictory native status", "legacy native status"}:
+                assert saved["content"]["native_status"] == "interrupted"
+                native_status = "completed" if condition == "contradictory native status" else None
+                await _change_acp_resume_terminal(db, sid, terminal["request_id"], "content.native_status", native_status)
+            if condition in {"mismatched rpc", "missing response"}:
+                change = ("json_set(native_inputs,'$[0].rpc_id','unrelated-rpc')" if condition == "mismatched rpc"
+                          else "json_remove(native_inputs,'$[0].stop_reason')")
+                async with db.transaction(write=True) as tx:
+                    await tx.execute(f"UPDATE client_submissions SET native_inputs={change} WHERE session_id=? "
+                                     "AND client_id='original'", (sid,))
+                    if condition == "missing response":
+                        # Reproduce the owner-less legacy shape without the old Stop product outcome.
+                        await tx.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_resume_exit.owner_session_id') "
+                                         "WHERE session_id=? AND terminal_request_id=?", (sid, terminal["request_id"]))
+            with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+                if condition in {"mismatched rpc", "missing response", "contradictory native status"}:
+                    with pytest.raises(RuntimeError, match="invalid ACP resume exit evidence"):
+                        verify_main(source)
+                else:
+                    assert verify_main(source) == CURRENT_VERSION
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk == risk
+    async with boot() as (_, address):
+        if risk is None:
+            frames = await _turn(address, sid, "next", "fixture tools")
+            assert frames[-1]["content"]["status"] == "success"
+            assert not any(event.get("code") == "resume_tools_restricted" for event in frames)
+            task, = await db.list_bg_tasks_for_session(sid)
+            assert task["description"] == "current tool"
+        else:
+            await _assert_resume_mcp_restricted(address, sid, work)
+        assert sum(frame.get("prompt") == prompt for frame in _wire(work)) == 1
+
+
+@pytest.mark.parametrize("accepted_opening", [False, True])
+async def test_acp_cancelled_timeout_with_a_written_rejected_steer_stays_restricted(
+    acp_installation, concurrent_acp_profile, monkeypatch, accepted_opening,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "turn_idle_timeout_seconds", 2)
+        patch.setattr(settings, "turn_max_seconds", 0)
+        async with boot(managers.append) as (client, address), connect(address) as socket:
+            sid = await _conversation(client, work, agent_id)
+            mode = "marked tail-rejected-cancelled" if accepted_opening else "tail-rejected-cancelled"
+            await _send(socket, sid, "original", f"fixture steering {mode}")
+            await _events(socket, lambda event: event["type"] == "assistant_delta")
+            steer = await _steer(managers[0], sid, "steer", "Original correction")
+            terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+            assert (terminal["content"]["status"], terminal["content"]["code"]) == ("failed", "turn_timeout")
+            opening, = (await db.get_client_submission(sid, "original"))["native_inputs"]
+            rejected, = (await db.get_client_submission(sid, "steer"))["native_inputs"]
+            assert (opening["state"], opening["stop_reason"]) == (
+                "accepted" if accepted_opening else "unknown", "cancelled",
+            )
+            if accepted_opening:
+                assert any(event.get("mcp") == "primary marker" and event["accepted"] for event in _wire(work))
+            assert (rejected["state"], rejected["response_error_code"]) == ("rejected", -32601)
+            saved = next(row for row in await db.load_messages(sid) if row["type"] == "result")
+            exit_evidence = saved["tool_input"]["acp_resume_exit"]
+            assert exit_evidence["steer_writes"] == {steer.request_id: 1} and "steer_tail" not in exit_evidence
+            assert exit_evidence["observations_complete"] and exit_evidence["effects_settled"]
+            with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+                assert verify_main(source) == CURRENT_VERSION
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk == "input_unconfirmed"
+    async with boot() as (_, address):
+        await _assert_resume_mcp_restricted(address, sid, work)
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "max_turn_requests"])
+async def test_acp_legacy_child_budget_stop_audits_its_saved_disposition(acp_installation, monkeypatch, stop_reason):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "original", f"fixture root response then child EOF {stop_reason}")
+        terminal = frames[-1]
+        assert terminal["content"]["status"] == "success"
+        child = [event for event in frames if event.get("task_id") == "eof-child"][-1]
+        assert (child["status"], child["stop_reason"]) == ("failed", stop_reason)
+        saved_child = next(row for row in await db.load_messages(sid) if row["seq"] == child["seq"])
+        assert saved_child["runtime_metadata"]["record"]["observation"]["observation_status"] == "closed"
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+        await _change_acp_resume_terminal(db, sid, terminal["request_id"], "exit", None)
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+        async with db.transaction(write=True) as tx:
+            await tx.execute(
+                "UPDATE messages SET runtime_metadata=json_set(runtime_metadata,'$.record.observation.status','unknown'),"
+                "tool_input=json_set(tool_input,'$.status','unknown') WHERE session_id=? AND seq=?", (sid, child["seq"]),
+            )
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+            assert verify_main(source) == CURRENT_VERSION
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk == "effects_unconfirmed"
+    async with boot() as (_, address):
+        await _assert_resume_mcp_restricted(address, sid, work)
+
+
+@pytest.mark.parametrize("recipe", ["eager", "lazy", "JSON", "conflicting"])
+async def test_acp_duplicate_mcp_output_keeps_one_verified_receipt_on_cold_resume(acp_installation, recipe):
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "duplicate-mcp", f"fixture {recipe} duplicate MCP")
+        assert frames[-1]["content"]["native_stop_reason"] == "refusal"
+        task, = await db.list_bg_tasks_for_session(sid)
+        rows = await db.load_messages(sid)
+        receipt, = [row for row in rows if row["type"] == "tool_result"]
+        assert receipt["tool_name"] == "mcp__bg__run"
+        verified = receipt["runtime_metadata"].get("receipt")
+        if recipe == "conflicting":
+            assert verified is None
+        else:
+            assert verified["task_id"] == task["id"]
+        serialized = json.dumps(rows)
+        assert serialized.count(f"Started bg task `{task['id']}`") == 1
+        assert "octopus_input_token" not in serialized
+        assert (work / "fixture-tool-challenge").read_text() not in serialized
+        assert {"type": "receipt_details", "details": {"echo": "[redacted]"}} in next(
+            row["content"]["content"] for row in rows if row["type"] == "tool_patch" and "content" in row["content"]
+        )
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+            assert verify_main(stored) == CURRENT_VERSION
+
+    async with boot() as (_, address):
+        frames = await _turn(address, sid, "next", "fixture old tools" if recipe == "conflicting" else "fixture tools")
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(event.get("code") == "resume_tools_restricted" for event in frames) is (recipe == "conflicting")
+        expected = ["Duplicate receipt"] if recipe == "conflicting" else ["Duplicate receipt", "current tool"]
+        assert sorted(row["description"] for row in await db.list_bg_tasks_for_session(sid)) == expected
+
+
+@pytest.mark.parametrize(("order", "conflicting"), [
+    ("early", False), ("early", True), ("terminal", False), ("terminal", True),
+    ("after terminal", False), ("after terminal", True), ("unnamed", False),
+    ("after empty terminal", False), ("replacement", True), ("deep output", False),
+    ("kind only", True), ("kind and raw replacement", True), ("kind restored", True),
+    ("kind terminal", True), ("kind terminal", False),
+    ("clear before name", False), ("clear before name", True), ("clear at cutoff", False), ("oversized raw", False),
+])
+async def test_acp_settles_log_shaped_mcp_receipt_from_complete_field_evidence(acp_installation, order, conflicting):
+    boot, db, work, agent_id = acp_installation
+    unnamed = order in ("unnamed", "clear at cutoff")
+    expected_receipt = order in ("replacement", "kind restored", "clear before name") or (
+        not conflicting and not unnamed and order not in ("deep output", "oversized raw")
+    )
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        evidence = "conflicting" if conflicting else "unique"
+        frames = await _turn(address, sid, "object-mcp", f"fixture object MCP {evidence} {order}")
+        assert frames[-1]["content"]["native_stop_reason"] == "refusal"
+        task, = await db.list_bg_tasks_for_session(sid)
+        rows = await db.load_messages(sid)
+        results = [row for row in rows if row["type"] == "tool_result"]
+        result, = [row for row in results if row["tool_name"] != "cutoff_marker"]
+        assert result["tool_name"] == ("ACP tool" if unnamed else "mcp__bg__run")
+        receipt = result["runtime_metadata"].get("receipt")
+        assert receipt == ({"kind": "bg", "task_id": task["id"], "delegation_id": None, "work_id": None}
+                           if expected_receipt else None)
+        if order != "early" and not unnamed:
+            named, = [row for row in rows if row["type"] == "tool_patch"
+                      and row["content"].get("name") == "mcp__bg__run"]
+            assert named["seq"] < result["seq"]
+        if order == "clear at cutoff":
+            marker, = [row for row in results if row["tool_name"] == "cutoff_marker"]
+            assert marker["seq"] < result["seq"]
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+            assert verify_main(stored) == CURRENT_VERSION
+
+    async with boot() as (_, address):
+        frames = await _turn(address, sid, "next", "fixture tools" if expected_receipt else "fixture old tools")
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(event.get("code") == "resume_tools_restricted" for event in frames) is not expected_receipt
+        descriptions = [row["description"] for row in await db.list_bg_tasks_for_session(sid)]
+        assert sorted(descriptions) == (["Object receipt", "current tool"] if expected_receipt else ["Object receipt"])
 
 
 @pytest.mark.parametrize("history", ["default opening kind", "many exits", "many steer groups", "many previous steer groups"])
@@ -276,6 +905,118 @@ async def test_cold_resume_uses_domain_effect_evidence(acp_installation, monkeyp
         )
 
 
+@pytest.mark.parametrize("follow_up", [False, True], ids=["new", "follow-up"])
+@pytest.mark.parametrize(("status", "fault", "wire_status", "restricted"), [
+    (400, "rejected", 400, False), (401, "rejected", 401, False), (403, "rejected", 403, False),
+    (404, "rejected", 404, False), (409, "rejected", 409, False), (422, "rejected", 422, False),
+    (429, "rejected", 429, False),
+    (400, "uncertain", 503, True),
+    (409, "uncertain", 503, True),
+    (201, "invalid receipt", 201, True), (201, "invalid json", 201, True),
+])
+async def test_delegation_loopback_response_controls_cold_resume(
+    acp_installation, monkeypatch, follow_up, status, fault, wire_status, restricted,
+):
+    boot, db, work, agent_id = acp_installation
+
+    response_status = 200 if follow_up and status == 201 else status
+    expected_status = 200 if follow_up and wire_status == 201 else wire_status
+    if follow_up and fault == "uncertain" and status == 409:
+        expected_status = 409
+
+    async def respond(self, **kwargs):
+        assert kwargs["request"] == ("Fixture second round" if follow_up else "Fixture new round")
+        if follow_up:
+            assert kwargs["delegation_id"] == "previous-child"
+        if fault.startswith("invalid"):
+            # Return a wire fault through the real REST route and socket.
+            body = '{"delegation_id":"previous-child","work_id":"made-up-work"}' if fault == "invalid receipt" else "{"
+            return SimpleNamespace(to_public_dict=lambda: Response(body, response_status, media_type="application/json"))
+        raise DelegationError("Fixture refused the round", status_code=status, admission_uncertain=fault == "uncertain")
+
+    monkeypatch.setattr(DelegationManager, "follow_up_delegation" if follow_up else "start_delegation", respond)
+    if follow_up:
+        (work / "previous-delegation").write_text("previous-child")
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        prompt = "fixture refusal after delegation follow-up" if follow_up else "fixture refusal after new delegation"
+        frames = await _turn(address, sid, "original", prompt, match_request=True)
+        assert frames[-1]["content"]["native_stop_reason"] == "refusal"
+        message, = [frame["content"]["raw_output"] for frame in frames if frame["type"] == "tool_patch"
+                    and "raw_output" in frame["content"]]
+        assert f"HTTP {expected_status}" in message
+        assert ("is unconfirmed" in message) is restricted
+        assert ("Fixture refused the round" in message) is (not restricted)
+        assert not any((frame.get("runtime_metadata") or {}).get("receipt") for frame in frames)
+        assert (await client.get(f"/api/sessions/{sid}/delegations")).json() == []
+        saved, = [row for row in await db.load_committed_request_messages(sid, frames[-1]["request_id"])
+                  if row["type"] == "result"]
+        assert saved["tool_input"]["acp_resume_exit"]["effects_settled"] is (not restricted)
+
+    async with boot() as (_, address):
+        frames = await _turn(address, sid, "next", "fixture probe tools", match_request=True)
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(frame.get("code") == "resume_tools_restricted" for frame in frames) is restricted
+        assert [row["description"] for row in await db.list_bg_tasks_for_session(sid)] == (
+            [] if restricted else ["current tool"]
+        )
+
+    with closing(sqlite3.connect(work.parent / "product.sqlite")) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+
+
+@pytest.mark.parametrize("status", [404, 409, 408, 302, 503])
+async def test_delegation_follow_up_without_proof_keeps_original_effect_unknown(acp_installation, monkeypatch, status):
+    boot, db, work, agent_id = acp_installation
+
+    async def incomplete_reply(self, **kwargs):
+        raise HTTPException(status, "Start a fresh delegation")
+
+    monkeypatch.setattr(DelegationManager, "follow_up_delegation", incomplete_reply)
+    (work / "previous-delegation").write_text("previous-child")
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "original", "fixture refusal after delegation follow-up", match_request=True)
+        assert frames[-1]["content"]["native_stop_reason"] == "refusal"
+        message, = [frame["content"]["raw_output"] for frame in frames if frame["type"] == "tool_patch"
+                    and "raw_output" in frame["content"]]
+        assert f"HTTP {status}" in message and "is unconfirmed" in message
+        assert "Start a fresh delegation" not in message
+        saved, = [row for row in await db.load_committed_request_messages(sid, frames[-1]["request_id"])
+                  if row["type"] == "result"]
+        assert saved["tool_input"]["acp_resume_exit"]["effects_settled"] is False
+
+    async with boot() as (_, address):
+        frames = await _turn(address, sid, "next", "fixture probe tools", match_request=True)
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(frame.get("code") == "resume_tools_restricted" for frame in frames)
+        assert not await db.list_bg_tasks_for_session(sid)
+
+
+async def test_delegation_rejection_does_not_settle_other_tool_effect(acp_installation, monkeypatch):
+    boot, db, work, agent_id = acp_installation
+
+    async def reject_round(self, **kwargs):
+        raise DelegationError("Fixture refused the round", status_code=429)
+
+    monkeypatch.setattr(DelegationManager, "start_delegation", reject_round)
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "original", "fixture refusal after unobserved tool and delegation", match_request=True)
+        assert frames[-1]["content"]["native_stop_reason"] == "refusal"
+        message, = [frame["content"]["raw_output"] for frame in frames if frame["type"] == "tool_patch"
+                    and "raw_output" in frame["content"]]
+        assert "HTTP 429" in message and "Fixture refused the round" in message
+        task, = await db.list_bg_tasks_for_session(sid)
+        assert task["description"] == "committed before delegation rejection"
+
+    async with boot() as (_, address):
+        frames = await _turn(address, sid, "next", "fixture probe tools", match_request=True)
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(frame.get("code") == "resume_tools_restricted" for frame in frames)
+        assert [row["id"] for row in await db.list_bg_tasks_for_session(sid)] == [task["id"]]
+
+
 @pytest.mark.parametrize("unknown", [True, False])
 async def test_cold_resume_uses_delegation_follow_up_disposition(acp_installation, monkeypatch, unknown):
     boot, db, work, agent_id = acp_installation
@@ -315,7 +1056,8 @@ async def test_cold_resume_uses_delegation_follow_up_disposition(acp_installatio
             frames = await _turn(address, sid, "follow-up", "fixture refusal after delegation follow-up", match_request=True)
             assert frames[-1]["content"]["native_stop_reason"] == "refusal"
             assert attempts and attempts[0] != previous["work_id"]
-            message, = [frame["output"] for frame in frames if frame["type"] == "tool_result"]
+            message, = [frame["content"]["raw_output"] for frame in frames if frame["type"] == "tool_patch"
+                        and "raw_output" in frame["content"]]
             current = delegations.delegation_manager.get_delegation(previous["delegation_id"])
             assert current is not None
         finally:
@@ -336,6 +1078,63 @@ async def test_cold_resume_uses_delegation_follow_up_disposition(acp_installatio
         assert any(frame.get("code") == "resume_tools_restricted" for frame in frames) is unknown
         assert [row["description"] for row in await db.list_bg_tasks_for_session(sid)] == (
             [] if unknown else ["current tool"]
+        )
+
+
+@pytest.mark.parametrize("replay", [True, False], ids=["previous-round", "current-round"])
+async def test_delegation_success_receipt_must_belong_to_current_call(acp_installation, monkeypatch, replay):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        url = f"/api/sessions/{sid}/delegations"
+        # The previous round has the same request text, child and parent.
+        start = await client.post(url, json={"agent_name": "Fixture helper", "request": "Fixture second round"},
+                                  headers={"X-Octopus-Delegation-Call-Id": "a" * 32})
+        assert start.status_code == 201, start.text
+        async with asyncio.timeout(10):
+            while True:
+                previous, = (await client.get(url)).json()
+                if previous["terminal_disposition"] is not None:
+                    break
+                await asyncio.sleep(.01)
+        await managers[0].await_session_execution(sid)
+        (work / "previous-delegation").write_text(previous["delegation_id"])
+        if replay:
+            async def replay_previous_round(self, **kwargs):
+                assert kwargs["request"] == previous["request"]
+                assert kwargs["delegation_id"] == previous["delegation_id"]
+                old_call = start.headers.get("X-Octopus-Delegation-Call-Id")
+                headers = {"X-Octopus-Delegation-Call-Id": old_call} if old_call is not None else None
+                return SimpleNamespace(to_public_dict=lambda: Response(
+                    json.dumps(previous), 200, media_type="application/json", headers=headers,
+                ))
+
+            monkeypatch.setattr(DelegationManager, "follow_up_delegation", replay_previous_round)
+
+        frames = await _turn(address, sid, "continuation", "fixture refusal after delegation follow-up", match_request=True)
+        assert frames[-1]["content"]["native_stop_reason"] == "refusal"
+        saved, = [row for row in await db.load_committed_request_messages(sid, frames[-1]["request_id"])
+                  if row["type"] == "result"]
+        assert saved["tool_input"]["acp_resume_exit"]["effects_settled"] is (not replay)
+        message, = [frame["content"]["raw_output"] for frame in frames if frame["type"] == "tool_patch"
+                    and "raw_output" in frame["content"]]
+        current, *_ = (await client.get(url)).json()
+        assert current["delegation_id"] == previous["delegation_id"]
+        if replay:
+            assert start.headers["X-Octopus-Delegation-Call-Id"] == "a" * 32
+            assert "is unconfirmed" in message and f"work_id={previous['work_id']}" not in message
+            assert current["work_id"] == previous["work_id"]
+        else:
+            assert current["work_id"] != previous["work_id"]
+            assert f"work_id={current['work_id']}" in message
+
+    async with boot() as (_, address):
+        frames = await _turn(address, sid, "next", "fixture probe tools", match_request=True)
+        assert frames[-1]["content"]["status"] == "success"
+        assert any(frame.get("code") == "resume_tools_restricted" for frame in frames) is replay
+        assert [row["description"] for row in await db.list_bg_tasks_for_session(sid)] == (
+            [] if replay else ["current tool"]
         )
 
 

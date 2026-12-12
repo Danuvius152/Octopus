@@ -389,16 +389,20 @@ it("shows pause independently while a correction runs, including an empty pendin
 it("shows the current attempt's idle warning in the heading and preserves a later clear", () => {
   useSessionStore.setState({ sessions: [{ ...session, status: "running" }], activeAttempts: {} });
   const request = { request_id: "original-request", attempt_id: "first-attempt" };
-  const warning = { attempt_id: request.attempt_id, after_seconds: 300, in_flight: "Tool · inspect" };
+  const warning = { attempt_id: request.attempt_id, after_seconds: 300, idle_seconds: 303,
+    idle_limit_seconds: 1800, idle_policy_source: "profile", in_flight: "Tool · inspect" };
   const dispatch = { generation: "service-ui", revision: 1, paused: false, active_request_id: request.request_id,
     active_operation: "message", items: [], idle_warning: warning };
   const snapshot = { status: "running", messages: [], dispatch_state: dispatch, active_attempt: request };
   act(() => { applySessionSnapshot(session.id, snapshot); });
   renderChat();
-  const label = "No new activity for 300s · Tool · inspect";
+  const label = "No validated activity for 303s. Idle limit 1800s (profile).";
   const notice = screen.getByText(label);
   expect(notice).toBeVisible();
-  expect(notice.closest(".chat-header")).toBeTruthy();
+  expect(notice.closest('[role="status"]')).toBeTruthy();
+  expect(screen.getByText("Last observed in progress: Tool · inspect.")).toBeVisible();
+  expect(screen.getByText("You can keep waiting or use Stop.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
   expect(screen.getAllByText(label)).toHaveLength(1);
   expect(useSessionStore.getState().messages[session.id] ?? []).toEqual([]);
   act(() => {

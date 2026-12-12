@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import signal
 import stat
 import sys
@@ -132,19 +131,39 @@ def file_revision(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _snapshot_executable(executable: Path, expected: tuple[int, ...], snapshot: Path) -> bool:
+def _snapshot_executable(executable: Path, expected: tuple[int, ...], snapshot: Path) -> tuple[int, ...] | None:
     try:
         source_fd = os.open(executable, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
-        return False
+        return None
     with os.fdopen(source_fd, "rb") as source:
         info = os.fstat(source_fd)
         if not stat.S_ISREG(info.st_mode) or file_revision(info) != expected:
-            return False
+            return None
         with snapshot.open("xb") as target:
-            shutil.copyfileobj(source, target, length=1024 * 1024)
+            remaining = info.st_size
+            while remaining:
+                data = source.read(min(remaining, 1024 * 1024))
+                if not data:
+                    return None
+                target.write(data)
+                remaining -= len(data)
+            if source.read(1) or file_revision(os.fstat(source_fd)) != expected:
+                return None
+            target.flush()
             os.fchmod(target.fileno(), stat.S_IRUSR | stat.S_IXUSR)
-        return file_revision(os.fstat(source_fd)) == expected
+            return file_revision(os.fstat(target.fileno()))
+
+
+def _require_snapshot(path: Path, revision: tuple[int, ...]) -> None:
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and file_revision(info) == revision:
+            return
+    except OSError:
+        pass
+    os.write(1, EXECUTABLE_CHANGED)
+    raise SystemExit(1)
 
 
 def _mount_if_current(guard_path: str, mount: list[str]) -> None:
@@ -172,7 +191,8 @@ def _mount_if_current(guard_path: str, mount: list[str]) -> None:
             (gemini / name).symlink_to(source)
     _rebase_config_links(Path(native_dir), host_gemini / "config", gemini / "config", private_root / "overlay")
     snapshot = private_root / "agy-executable"
-    if not _snapshot_executable(executable, tuple(guard["executable_revision"]), snapshot):
+    snapshot_revision = _snapshot_executable(executable, tuple(guard["executable_revision"]), snapshot)
+    if snapshot_revision is None:
         os.write(1, EXECUTABLE_CHANGED)
         raise SystemExit(1)
     # Wait for the original Run to commit launch before mounting or starting
@@ -180,15 +200,16 @@ def _mount_if_current(guard_path: str, mount: list[str]) -> None:
     os.write(1, LAUNCH_READY)
     if os.read(0, 1) != LAUNCH_PERMIT or time.monotonic() >= guard["deadline"]:
         raise SystemExit(1)
+    _require_snapshot(snapshot, snapshot_revision)
     mounted = [*mount[:command], "--ro-bind", str(snapshot), str(executable), "--",
-               sys.executable, "-I", __file__, "--mounted", guard_path, *mount[command + 1:]]
+               sys.executable, "-I", __file__, "--mounted", guard_path, json.dumps(snapshot_revision), *mount[command + 1:]]
     # The mount supervisor can outlive preparation. The Run bounds mount
     # confirmation, and the verification child uses the same cutoff.
     signal.setitimer(signal.ITIMER_REAL, 0)
     os.execv(mounted[0], mounted)
 
 
-def _start_in_mount(guard_path: str, command: list[str]) -> None:
+def _start_in_mount(guard_path: str, snapshot_revision: tuple[int, ...], command: list[str]) -> None:
     # Resolve the same path AGY uses, from inside the completed mount.
     guard = json.loads(Path(guard_path).read_text(encoding="utf-8"))
     remaining = guard["deadline"] - time.monotonic()
@@ -196,6 +217,10 @@ def _start_in_mount(guard_path: str, command: list[str]) -> None:
         raise ValueError("the mount preparation deadline passed")
     signal.setitimer(signal.ITIMER_REAL, remaining)
     private_root = Path(guard_path).parent
+    if command[0] != guard["executable"]:
+        os.write(1, EXECUTABLE_CHANGED)
+        raise SystemExit(1)
+    _require_snapshot(Path(command[0]), snapshot_revision)
     native_config = private_root / "gemini/config"
     _require_migrated(native_config)
     private_config = private_root / "overlay" / _MCP_CONFIG_NAME
@@ -216,7 +241,7 @@ if __name__ == "__main__":
         if len(sys.argv) == 1:
             print(json.dumps(inspect_config()))
         elif sys.argv[1] == "--mounted":
-            _start_in_mount(sys.argv[2], sys.argv[3:])
+            _start_in_mount(sys.argv[2], tuple(json.loads(sys.argv[3])), sys.argv[4:])
         else:
             _mount_if_current(sys.argv[1], sys.argv[2:])
     except NativeConfigMigrationRequired:

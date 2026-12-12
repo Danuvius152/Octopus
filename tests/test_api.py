@@ -314,6 +314,32 @@ async def test_list_backends_reports_claude_code_support(client):
     assert "claude-code" in resp.json()["supported"]
 
 
+@pytest.mark.parametrize(("global_limit", "overrides", "expected"), [
+    (None, {}, (1800, 300, "profile", False)),
+    (300, {}, (300, None, "global", True)),
+    (301, {}, (301, 300, "global", True)),
+    (0, {}, (0, None, "global", True)),
+    (300, {"antigravity-cli": 900}, (900, 300, "backend", False)),
+])
+async def test_backend_catalog_reports_effective_watchdogs(client, monkeypatch, global_limit, overrides, expected):
+    from server.config import settings
+
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", global_limit)
+    monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", overrides)
+    monkeypatch.setattr(settings, "turn_max_seconds", 3600)
+    response = await client.get("/api/backends")
+    assert response.status_code == 200
+    catalog = response.json()
+    policies = catalog["idle_policy"]
+    assert set(policies) == set(catalog["supported"])
+    hard, soft, source, warning = expected
+    assert policies["antigravity-cli"] == {
+        "hard_seconds": hard, "soft_seconds": soft, "source": source,
+        "global_below_profile": warning,
+    }
+    assert catalog["overall_limit_seconds"] == 3600
+
+
 @pytest.mark.asyncio
 async def test_session_info_reports_the_steering_capability(client):
     """`can_steer` is a harness capability, derived like `can_fork` — the

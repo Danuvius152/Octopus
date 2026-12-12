@@ -113,11 +113,20 @@ class McpInputGate:
         self._receipts: Counter[tuple[str, str]] = Counter()
         self._receipt_count = 0
 
-    async def permits(self, scope: McpScope, challenge: object) -> McpInputAuthorization | None:
+    def _challenge_key(self, challenge: object) -> bytes | None:
         if (self.sealed or not isinstance(challenge, str)
                 or len(challenge) != len(self.binding.challenge) or not challenge.isascii()):
             return None
-        key = hashlib.sha256(challenge.encode()).digest()
+        return hashlib.sha256(challenge.encode()).digest()
+
+    def recognizes_challenge(self, challenge: object) -> bool:
+        key = self._challenge_key(challenge)
+        return key is not None and key in self._inputs
+
+    async def permits(self, scope: McpScope, challenge: object) -> McpInputAuthorization | None:
+        key = self._challenge_key(challenge)
+        if key is None:
+            return None
         input_auth = self._inputs.get(key)
         if input_auth is None:
             return None
@@ -216,6 +225,7 @@ class _RunLease:
     user_id: str | None
     work_id: str | None
     input_gate: McpInputGate | None
+    input_routes: frozenset[tuple[str, str | None]]
 
     def owns(self, scope: McpScope) -> bool:
         return (self.session_id, self.user_id, self.work_id) == (scope.session_id, scope.user_id, scope.work_id)
@@ -241,9 +251,10 @@ def close_work(work_id: str) -> None:
 
 
 def register_run(run_lease_id: str, session_id: str, user_id: str | None, work_id: str | None, *,
-                 input_gate: McpInputGate | None = None) -> None:
+                 input_gate: McpInputGate | None = None,
+                 input_routes: frozenset[tuple[str, str | None]] = frozenset()) -> None:
     if work_is_open(work_id):
-        _run_leases[run_lease_id] = _RunLease(session_id, user_id, work_id, input_gate)
+        _run_leases[run_lease_id] = _RunLease(session_id, user_id, work_id, input_gate, input_routes)
 
 
 def revoke_run(run_lease_id: str | None) -> None:
@@ -287,7 +298,9 @@ async def scope_is_authorized(scope: McpScope) -> bool:
     return await scope_rejection_reason(scope) is None
 
 
-async def scope_rejection_reason(scope: McpScope) -> str | None:
+async def scope_rejection_reason(
+    scope: McpScope, *, mcp_path: str | None = None, transport_only: bool = False,
+) -> str | None:
     """Only call with a verified signature; never diagnose untrusted claims."""
     from .deps import owner_is_available
 
@@ -302,6 +315,11 @@ async def scope_rejection_reason(scope: McpScope) -> str | None:
             return "retired_run_lease"
         if not lease.owns(scope):
             return "mismatched_run_lease"
+        if mcp_path is not None:
+            if transport_only != (lease.input_gate is not None):
+                return "wrong_credential_purpose"
+            if transport_only and (mcp_path, scope.installation_id) not in lease.input_routes:
+                return "unselected_mcp_route"
     if not await owner_is_available(scope.user_id):
         return "owner_unavailable"
     return None
@@ -332,9 +350,11 @@ def _sign(payload: str) -> str:
     ).hexdigest()
 
 
-def _payload(scope: McpScope) -> str:
+def _payload(scope: McpScope, *, transport_only: bool = False) -> str:
+    # The client and the host callback share claims but sign different purposes.
+    purpose = "mcp-transport" if transport_only else "mcp"
     payload = (
-        f"mcp:{scope.session_id}:{scope.installation_id or ''}:{scope.user_id or ''}"
+        f"{purpose}:{scope.session_id}:{scope.installation_id or ''}:{scope.user_id or ''}"
     )
     payload += f":wiki:{scope.wiki_task_id}" if scope.wiki_task_id else ""
     if scope.run_lease_id or scope.work_id:
@@ -349,6 +369,8 @@ def mint(
     wiki_task_id: str | None = None,
     run_lease_id: str | None = None,
     work_id: str | None = None,
+    *,
+    transport_only: bool = False,
 ) -> str:
     """The bearer for one session (and one connector installation, if any).
 
@@ -356,11 +378,13 @@ def mint(
     tell *which* session is calling without a lookup table, while the signature
     is what makes the claim trustworthy. Nothing here is stored.
     """
+    if transport_only and not run_lease_id:
+        raise ValueError("MCP transport credentials require a run lease")
     scope = McpScope(session_id, installation_id, user_id, wiki_task_id, run_lease_id, work_id)
     if run_lease_id or work_id:
         return ".".join((
             session_id, installation_id or "", user_id or "", wiki_task_id or "",
-            run_lease_id or "", work_id or "", _sign(_payload(scope)),
+            run_lease_id or "", work_id or "", _sign(_payload(scope, transport_only=transport_only)),
         ))
     return (
         f"{scope.session_id}.{scope.installation_id or ''}."
@@ -369,8 +393,8 @@ def mint(
     )
 
 
-def verify(bearer: str | None) -> McpScope | None:
-    """The scope a bearer proves, or None if it proves nothing.
+def verify(bearer: str | None, *, transport_only: bool = False) -> McpScope | None:
+    """Verify one signature purpose. Only MCP mounts accept transport-only signatures.
 
     Returns None rather than raising: an unverifiable bearer is an ordinary
     "not authorised" outcome on a public HTTP surface, not an exception.
@@ -390,7 +414,9 @@ def verify(bearer: str | None) -> McpScope | None:
         (parts[4] or None) if len(parts) == 7 else None,
         (parts[5] or None) if len(parts) == 7 else None,
     )
-    if not hmac.compare_digest(signature, _sign(_payload(scope))):
+    if transport_only and not scope.run_lease_id:
+        return None
+    if not hmac.compare_digest(signature, _sign(_payload(scope, transport_only=transport_only))):
         return None
     return scope
 

@@ -424,7 +424,7 @@ async def test_legacy_acp_resume_keeps_delegation_admission_after_follow_up(acp_
 
 
 async def test_legacy_acp_renamed_command_preserves_valid_query_card(acp_installation, monkeypatch):
-    from server.harness.antigravity_output import ACP_UNNAMED_TOOL, AcpCommandCall
+    from server.antigravity_output import ACP_UNNAMED_TOOL, AcpCommandCall
 
     boot, db, work, agent_id = acp_installation
     async with boot() as (client, address):
@@ -548,7 +548,10 @@ async def test_legacy_acp_audit_budget_allows_chat_and_releases_queued_database_
         frames = await turn
         assert frames[-1]["content"]["status"] == "success"
         notice, = [event["message"] for event in frames if event.get("code") == "resume_tools_restricted"]
-        assert "may have unresolved effects" in notice
+        if budget in {"payload", "time"}:
+            assert "did not finish within its read budget" in notice
+        else:
+            assert "may have unresolved effects" in notice
         accepted = [event["mcp"] for event in _wire(work) if event.get("mcp") and event["accepted"]]
         assert accepted == (["original background"] if background else [])
         assert db.health.cause is None

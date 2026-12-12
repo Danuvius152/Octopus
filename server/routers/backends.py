@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from ..auth import verify_token
+from ..backend_metadata import CredentialStyle
 from ..credential_bindings import CredentialBindingError
 from ..deps import ScopeUser, SessionMgr
 from ..harness.events import HarnessOneshotError
@@ -14,14 +15,21 @@ from ..harness.model_settings import (
     ModelSettings,
     model_settings_for,
 )
-from ..harness.profile import CredentialStyle, OneshotIsolation, ToolPolicySupport
-from ..models import BackendKind, SessionUpdate
+from ..harness.profile import OneshotIsolation, ToolPolicySupport
+from ..models import BackendKind, IdlePolicySource, SessionUpdate
 from ..sessions.configuration import (
     SessionConfigurationError,
 )
 from ..workspace import WorkspaceError, confine
 
 router = APIRouter(prefix="/api/backends", tags=["backends"])
+
+
+class BackendIdlePolicy(BaseModel):
+    hard_seconds: int = Field(description="Effective idle timeout. Zero disables both idle checks.")
+    soft_seconds: int | None = Field(description="Effective soft warning threshold, or null when disabled.")
+    source: IdlePolicySource
+    global_below_profile: bool = Field(description="The global setting overrides a larger runtime profile limit.")
 
 
 class BackendCatalog(BaseModel):
@@ -34,6 +42,8 @@ class BackendCatalog(BaseModel):
     can_oneshot: dict[str, bool]
     oneshot_isolation: dict[str, OneshotIsolation | None]
     display_name: dict[str, str]
+    idle_policy: dict[str, BackendIdlePolicy]
+    overall_limit_seconds: int = Field(description="Maximum logical turn duration across attempts. Zero disables the limit.")
 
 
 class ConversationModelPreview(BaseModel):

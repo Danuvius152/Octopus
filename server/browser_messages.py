@@ -10,7 +10,6 @@ from urllib.parse import quote
 from pydantic import BaseModel
 from pydantic_core import to_json
 
-from .harness.codex_items import COMMAND_OUTPUT_NOTICE
 from .models import (
     BrowserMessageContent,
     BrowserMessagePage,
@@ -28,9 +27,11 @@ from .models import (
     SessionDetail,
     SubagentRun,
 )
+from .runtime_output_capture import COMMAND_OUTPUT_NOTICE, is_tool_patch_capture
 from .runtime_record_reads import (
     RuntimeRecordReadBudgetExceeded,
     SavedToolContext,
+    claims_acp_input_group,
     claims_acp_resume_exit,
 )
 from .session_operations import is_managed_terminal_return, source_submission_client_id
@@ -41,6 +42,7 @@ COLLECTION_BYTES = 2 * 1024 * 1024
 _STRUCTURED = "Structured content omitted from preview. Open the full saved message."
 _TOOL_TYPES = {"tool_use", "tool_result", "tool_patch"}
 _TOOL_PATCH_FIELDS = ("name", "raw_input", "raw_output", "content")
+_ACP_MESSAGE_PARTICIPANTS = ("sender_session_id", "recipient_session_id", "sender_message_id", "recipient_message_id")
 
 
 def _control_note(kind: str | None, body: Any) -> str:
@@ -218,10 +220,12 @@ def _input_parts(
             controls["question_resolution"] = {key: item for key, item in controls["question_resolution"].items() if key != "answers"}
     else:
         controls = {key: result.pop(key) for key in (
-            "request_context", "attempt_context", "native_steer", "async_questions_preview",
+            "request_context", "attempt_context", "native_steer", "native_steer_group", "async_questions_preview",
         ) if key in result}
         if acp and kind == "tool_result" and result.get("acp_output") in ("raw_output", "content"):
             controls["acp_output"] = result.pop("acp_output")
+        if acp and kind == "tool_patch" and is_tool_patch_capture(result.get("output_capture")):
+            controls["output_capture"] = result.pop("output_capture")
         display = result
     native = value.get("native_item")
     questions = native.get("questions") if isinstance(native, dict) and native.get("type") == "agentMessage" else None
@@ -257,9 +261,13 @@ def _input_view(
 def record_view(message: MessageContent) -> MessageContent:
     """Derive browser-only text/arguments before spending preview bytes."""
     inputs = message.tool_input
-    if message.type == "result" and inputs and claims_acp_resume_exit(message.type, message.terminal_request_id, inputs):
-        return message.model_copy(update={"tool_input": {key: value for key, value in inputs.items()
-                                                        if key != "acp_resume_exit"} or None})
+    if message.type == "result" and (inputs or message.terminal_request_id is not None):
+        visible = dict(inputs or {})
+        if claims_acp_resume_exit(message.type, message.terminal_request_id, inputs):
+            visible.pop("acp_resume_exit", None)
+        if claims_acp_input_group(message.type, message.terminal_request_id, inputs):
+            visible.pop("acp_input_group", None)
+        return message.model_copy(update={"tool_input": visible or None, "terminal_request_id": None})
     capture = inputs.get("output_capture") if inputs else None
     if (message.type == "tool_result" and isinstance(capture, dict) and capture.get("state") == "head_tail"
             and isinstance(message.content, str) and message.content.startswith(COMMAND_OUTPUT_NOTICE)):
@@ -274,6 +282,27 @@ def record_view(message: MessageContent) -> MessageContent:
     return message
 
 
+def _acp_message_input(inputs: dict[str, Any], *, minimal: bool) -> dict[str, Any] | None:
+    patch = inputs["acp_session_message"]
+    if not isinstance(patch, dict):
+        return None
+    message_id = patch.get("message_id")
+    if not isinstance(message_id, str) or not 0 < len(message_id) <= 1024:
+        return None
+    if patch.get("mode") not in ("append", "patch"):
+        return None
+    if "replace_content" in patch and (type(patch["replace_content"]) is not bool or
+                                       patch["replace_content"] and patch["mode"] != "patch"):
+        return None
+    for key in _ACP_MESSAGE_PARTICIPANTS:
+        participant = patch.get(key)
+        if participant is not None and (not isinstance(participant, str) or not 0 < len(participant) <= 1024):
+            return None
+    if "blocks" in patch and encoded_size(patch["blocks"]) > (512 if minimal else 16 * 1024):
+        return {**inputs, "acp_session_message": {key: item for key, item in patch.items() if key != "blocks"}}
+    return inputs
+
+
 def message_view(session_id: str, message: MessageContent, *, minimal: bool = False) -> BrowserMessageContent:
     if message.type == "tool_progress":
         # Keep the sequence for paging and the type for chat filtering. The
@@ -283,10 +312,18 @@ def message_view(session_id: str, message: MessageContent, *, minimal: bool = Fa
     values = dict(source)
     record = message.runtime_metadata.record if message.runtime_metadata else None
     versioned_tool = message.type in _TOOL_TYPES and record is not None
-    input_parts = _input_parts(source["tool_input"], message.type, acp=record is not None and record.source.kind == "acp")
+    acp = record is not None and record.source.kind == "acp"
+    inputs = source["tool_input"]
+    acp_message = acp and message.type == "text" and isinstance(inputs, dict) and "acp_session_message" in inputs
+    if acp_message and inputs is not None:
+        values["tool_input"] = _acp_message_input(inputs, minimal=minimal)
+        if values["tool_input"] is None:
+            return _unavailable_message(session_id, message)
+    else:
+        input_parts = _input_parts(inputs, message.type, acp=acp)
+        values["tool_input"] = _input_view(*input_parts, message.type, source["content"],
+                                         minimal=minimal, versioned_tool=versioned_tool)
     values["content"] = _body_view(values["content"], message.type, minimal=minimal)
-    values["tool_input"] = _input_view(*input_parts, message.type, source["content"],
-                                     minimal=minimal, versioned_tool=versioned_tool)
     if message.type in _TOOL_TYPES and message.tool_name is not None:
         values["tool_name"] = text_preview(message.tool_name, 512 if minimal else 4 * 1024)
     compared = dict(values)
@@ -320,6 +357,18 @@ def message_view(session_id: str, message: MessageContent, *, minimal: bool = Fa
         return view
     if not minimal:
         return message_view(session_id, message, minimal=True)
+    if acp_message and view.tool_input is not None:
+        patch = view.tool_input["acp_session_message"]
+        controls = {**view.tool_input, "acp_session_message": {key: item for key, item in patch.items() if key != "blocks"}}
+        # Control fields can consume the full budget. Spend only their
+        # remainder on the preview body, even below the minimal preview size.
+        reduced = view.model_copy(update={"content": "", "tool_input": controls, "body_state": "preview",
+            "detail_ref": f"/api/sessions/{quote(session_id, safe='')}/messages/{view.seq}" if view.seq is not None else None})
+        remaining = MESSAGE_BYTES - _message_size(reduced)
+        if remaining >= 0:
+            if isinstance(view.content, str) and remaining >= 3:
+                reduced = reduced.model_copy(update={"content": text_preview(view.content, remaining + 2)})
+            return reduced
     reduced = _without_tool_audit_id(session_id, view)
     if reduced is not view and _message_size(reduced) <= MESSAGE_BYTES:
         return reduced
@@ -619,6 +668,7 @@ def _event_view(event: dict[str, Any]) -> dict[str, Any]:
         tool_name=event.get("tool"), tool_use_id=event.get("tool_use_id"),
         tool_input=event.get(input_field), runtime_metadata=event.get("runtime_metadata"),
         created_at=event.get("created_at"),
+        terminal_request_id=event.get("request_id") if kind == "result" and event.get("terminal") is True else None,
     ))
     if view.identity_unavailable:
         return unavailable_event(event, view.detail_ref)

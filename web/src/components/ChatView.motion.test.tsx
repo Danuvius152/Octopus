@@ -623,12 +623,13 @@ it("commits an upward touch displacement reported only after the direction rever
 
 it.each(["same-line Footer text", "running status", "subagent description"] as const)(
   "commits touch movement made before a %s update and reported after it", (publication) => {
+    const identity = { request_id: "request", attempt_id: "attempt", tool_call_id: "legacy-tool" };
     const subagent = { type: "subagent", session_id: session.id, task_id: "helper", tool_call_id: "legacy-tool",
-      name: "Helper", status: "running" };
+      name: "Helper", status: "running", runtime_metadata: identity };
     if (publication === "subagent description") {
       const messages = [...useSessionStore.getState().messages[session.id]];
       messages[13] = { role: "assistant", type: "tool_use", seq: 14, tool_name: "Task", tool_input: { description: "Inspect" },
-        runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "legacy-tool" } };
+        runtime_metadata: identity };
       useSessionStore.getState().setMessages(session.id, messages);
       handleWsMessage({ ...subagent, description: "Working" });
     }

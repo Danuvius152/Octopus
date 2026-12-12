@@ -12,6 +12,8 @@ import { validVersionedTool } from "./versionedTool";
 import { thinkingItemKey } from "./nativeOutput";
 import { isAcpForm } from "./acpForms";
 import { isAcpCompactionPatch } from "./acpCompaction";
+import { isResumeEvidence, resumeRisks } from "./turnOutcome";
+import { isConversationHandoffSource } from "./conversationHandoff";
 
 type Guard<T> = (value: unknown) => value is T;
 type Value<G> = G extends Guard<infer T> ? T : never;
@@ -72,12 +74,13 @@ export const isSessionInfo: Guard<SessionInfo> = fields({
   credential_id: maybeText, agent_id: maybeText, origin: text, backend, ...settings,
   defaults_source: optional(nullable(oneOf("agent", "backend"))), configuration_version: integer,
   has_inputs: optional(nullable(boolean)),
+  handoff_source: optional(nullable(isConversationHandoffSource)),
   parent_session_id: maybeText, delegation_request: maybeText, app_id: maybeText,
   can_steer: boolean, can_observe_context: boolean, can_compact: boolean, compact_unavailable_reason: maybeText,
   can_fork: boolean, forked_from_session_id: maybeText, fork_after_seq: maybeNumber,
   fork_prefilled_prompt: maybeText, fork_revert_record: optional(nullable(fields({ ran: boolean, files: array(text),
     stash_ref: maybeText, status: text, refused_reason: maybeText, error: maybeText }))),
-  fork_is_full_copy: boolean, archived: boolean,
+  fork_is_full_copy: boolean, acp_history_unverified: optional(nullable(array(id))), archived: boolean,
 });
 const terminalDisposition = oneOf("accepted", "duplicate", "steered", "closed", "unbound", "unavailable", "not_replayed", "stopped", "unknown");
 const delegation: Guard<Delegation & { work_id: string }> = fields({
@@ -138,7 +141,9 @@ const outcome: Guard<Pick<Dto["TurnOutcome"], "kind" | "operation" | "request_id
   recording_locations: optional(array(record)),
 });
 const recovery = fields({ kind: oneOf("recovery"), request_id: id, phase: oneOf("diagnostic", "retrying", "recovered"),
-  code: text, message: text, attempt: optional(nullable(integer)), maximum: optional(nullable(integer)), delay: maybeNumber });
+  code: text, message: text, attempt: optional(nullable(integer)), maximum: optional(nullable(integer)), delay: maybeNumber,
+  risk: optional(nullable(oneOf(...resumeRisks))), blocking_request_id: maybeText, blocking_attempt_id: maybeText,
+  missing_evidence: optional(array(isResumeEvidence)), read_budget_exceeded: optional(boolean) });
 const legacyOr = <T,>(check: Guard<T>): Guard<string | T | null> => (v): v is string | T | null => v === null || text(v) || check(v);
 
 const envelope = { session_id: optional(id), seq: optional(nullable(integer)), created_at: maybeText,
@@ -192,7 +197,7 @@ const definitions = [
   event("question_snoozed", { ...inSession, question_id: id, deadline: nullable(text), snoozed: boolean }),
   event("question_answer", { ...inSession, question_id: id, content: text }),
   event("question_closed", { ...inSession, question_id: id, message: text, reason: maybeText }),
-  event("status", { ...inSession, status: oneOf("idle", "running") }),
+  event("status", { ...inSession, status: oneOf("idle", "running"), can_steer: optional(boolean) }),
   event("result", { ...inSession, content: optional(legacyOr(outcome)), message: maybeText, is_error: optional(boolean),
     cost: maybeNumber, claude_session_id: maybeText, code: maybeText,
     terminal: optional(boolean), answer_promotions: optional(orderedAnswerSequences) }),

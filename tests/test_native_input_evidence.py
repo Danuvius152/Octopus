@@ -146,20 +146,30 @@ async def test_cold_resume_scans_legacy_audit_once_and_bounds_tool_payloads(nati
     await db.conn.create_function("octopus_runtime_relation_keys", 5, relation, deterministic=True)
     await db.conn.create_function("octopus_acp_command_delta", 8, body, deterministic=True)
     result = await db.read_resume_facts(session_id, proof=AcpResumeInputProof())
-    assert result.history_id == history and result.risk == ("effects_unconfirmed" if oversized else None)
+    assert result.history_id == history and result.risk is None
+    assert result.read_budget_exceeded is oversized
+    assert result.missing_evidence == (("completed_audit",) if oversized else ())
     assert len(decoded) == 130 * 3
     assert projected == ([] if oversized else [("tool_use", None), ("tool_result", None)] * 130)
     assert db.health.cause is None
 
 
 async def test_optional_audit_deadline_interrupts_sql_without_retiring_the_database(native_input):
-    db, _ = native_input
+    db, session_id = native_input
+    count = "WITH RECURSIVE items(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM items WHERE n<?) SELECT sum(n) FROM items"
     async with db.transaction(write=False) as tx:
         with pytest.raises(OptionalReadBudgetExceeded):
             async with tx.optional_read(0.005):
-                await tx.fetch_one("WITH RECURSIVE items(n) AS (SELECT 0 UNION ALL "
-                                   "SELECT n+1 FROM items WHERE n<10000000) SELECT sum(n) FROM items")
-        assert (await tx.fetch_one("SELECT 1"))[0] == 1
+                await tx.fetch_one(count, (10_000_000,))
+        # Run past the progress callback interval on the very same connection.
+        assert (await tx.fetch_one(count, (1_000,)))[0] == 500_500
+    assert db.health.cause is None
+
+    await db.append_message(session_id, 1, "assistant", "text", "After the audit")
+    # On disk, export opens a separate read-only connection and sees only commits.
+    owner = await db.get_session_owner(session_id)
+    saved, = [json.loads(row) async for row in db.raw_message_rows(session_id, owner)]
+    assert json.loads(saved["content"]) == "After the audit"
     assert db.health.cause is None
 
 
@@ -187,7 +197,9 @@ async def test_cold_resume_projects_terminal_only_for_installed_history(native_i
                              "VALUES (?,?,'system','result',?,?,?)", (session_id, seq,
                              json.dumps({"request_id": item.input_id, "status": "success"}), json.dumps(fields), item.input_id))
     result = await db.read_resume_facts(session_id, proof=AcpResumeInputProof())
-    assert result.history_id == history and result.risk == ("effects_unconfirmed" if same_history else None)
+    assert result.history_id == history and result.risk is None
+    assert result.read_budget_exceeded is same_history
+    assert result.missing_evidence == (("completed_audit",) if same_history else ())
 
 
 @pytest.mark.parametrize("earlier_unknown", [False, True])

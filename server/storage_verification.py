@@ -20,7 +20,7 @@ from .agent_configuration import (
     AgentConfigurationError,
     decode_agent_configuration,
 )
-from .harness import all_backends, get_harness
+from .backend_metadata import BACKEND_CREDENTIAL_STYLES
 from .sqlite_schema import definition, statements
 
 if TYPE_CHECKING:
@@ -70,6 +70,7 @@ def verify_main_layout_and_facts(db: sqlite3.Connection) -> int:
         raise RuntimeError("Primary database does not have the complete current structure")
     verify_message_relations(db)
     _verify_main_facts(db)
+    _verify_acp_group_terminals(db)
     for (identity,) in db.execute("SELECT external_account_id FROM connector_installations WHERE kind='github'"):
         if not isinstance(identity, str) or re.fullmatch(r"[1-9][0-9]*", identity) is None:
             raise RuntimeError("Primary database contains an invalid current GitHub identity")
@@ -102,20 +103,31 @@ def verify_agent_configurations(db: sqlite3.Connection, *, user_id: str | None =
 
 def verify_main(db: sqlite3.Connection) -> int:
     """Verify the actual full primary database before publication or restore."""
+    from .conversation_handoff import (
+        ConversationHandoffChanged,
+        conversation_handoff_source,
+    )
+
     version = verify_main_layout_and_facts(db)
     verify_agent_configurations(db)
     _verify_compact_results(db)
     _verify_runtime_records(db)
     _verify_acp_forms(db)
     _verify_acp_resume_exits(db)
-    backends = set(all_backends())
+    verify_acp_history_installations(db)
     origins = {"user", "schedule", "wiki", "delegation", "fork", "application", "app"}
     with _configuration_text(db):
-        for session_id, backend, origin in db.execute("SELECT id, backend, origin FROM sessions"):
-            if backend not in backends:
+        for session_id, backend, origin, metadata in db.execute("SELECT id, backend, origin, fork_metadata FROM sessions"):
+            if backend not in BACKEND_CREDENTIAL_STYLES:
                 raise RuntimeError(f"Session {session_id}: invalid backend")
             if origin not in origins:
                 raise RuntimeError(f"Session {session_id}: invalid origin")
+            try:
+                binding = conversation_handoff_source(metadata)
+            except ConversationHandoffChanged:
+                raise RuntimeError(f"Session {session_id}: invalid conversation handoff binding") from None
+            if binding is not None and binding.session_id == session_id:
+                raise RuntimeError(f"Session {session_id}: invalid conversation handoff binding")
     return version
 
 
@@ -154,6 +166,111 @@ def _verify_runtime_records(db: sqlite3.Connection) -> None:
             history.check(history.facts.values())
     except (ValueError, TypeError):
         raise RuntimeError("Primary database contains an invalid versioned runtime record") from None
+
+
+def verify_acp_history_installations(db: sqlite3.Connection) -> None:
+    """Verify original installation bindings and the display-only history copies."""
+    from .runtime_record_reads import _runtime_json, decode_acp_history_observation
+    from .submission_models import (
+        AcpNativeInputEvidence,
+        decode_native_input,
+        read_acp_history_installation,
+        require_acp_history_opening,
+    )
+
+    try:
+        for session, owner, payload, native in db.execute(
+            "SELECT i.session_id,i.execution_owner,i.payload,i.native_inputs FROM client_submissions i "
+            "JOIN sessions s ON s.id=i.session_id WHERE s.backend='antigravity-cli' AND i.payload IS NOT NULL"
+        ):
+            submitted = _runtime_json(payload)
+            if "acp_history_unverified" in submitted:
+                report = submitted["acp_history_unverified"]
+                if (submitted.get("source") != "handoff" or not isinstance(report, list)
+                        or not all(isinstance(input_id, str) and input_id for input_id in report)
+                        or report != sorted(set(report))):
+                    raise ValueError("Invalid ACP handoff history report")
+            if "acp_history_installation" not in submitted:
+                continue
+            entries = [decode_native_input(item) for item in _runtime_json(native)]
+            installation = read_acp_history_installation(payload, entries)
+            assert installation is not None
+            member = next((item for item in entries if isinstance(item, AcpNativeInputEvidence)
+                           and installation.matches(item)), None)
+            original = db.execute(
+                "SELECT native_inputs FROM client_submissions "
+                "WHERE session_id=? AND request_id=? AND execution_owner=request_id",
+                (session, installation.owner_request_id),
+            ).fetchone()
+            if member is None or original is None:
+                raise ValueError("ACP history installation has no original input")
+            require_acp_history_opening(installation, member, [decode_native_input(item) for item in _runtime_json(original[0])])
+            if installation.state == "confirmed" and owner != installation.owner_request_id:
+                raise ValueError("ACP history confirmation changed its execution owner")
+
+        for backend, raw in db.execute(
+            "SELECT s.backend,CAST(m.tool_input AS BLOB) FROM messages m JOIN sessions s ON s.id=m.session_id "
+            "WHERE m.role='user' AND m.type='text' AND m.tool_input IS NOT NULL"
+        ):
+            decode_acp_history_observation(raw, backend or "")
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        raise RuntimeError("Primary database contains invalid ACP history installation evidence") from None
+
+
+def _verify_acp_group_terminals(db: sqlite3.Connection) -> None:
+    from .runtime_record_reads import (
+        ACP_GROUP_SUBMISSIONS_SQL,
+        FACT_COLUMNS,
+        AcpGroupEvidence,
+        acp_group_failure,
+        acp_group_input_issue,
+        acp_group_message_evidence_query,
+        inspect_runtime_terminal,
+        runtime_fact_row,
+    )
+
+    try:
+        rows = db.execute(f"""
+            SELECT m.session_id,{FACT_COLUMNS} FROM messages m
+            JOIN sessions s ON s.id=m.session_id
+            WHERE m.type='result' AND s.backend='antigravity-cli'
+              AND (CASE WHEN json_valid(m.content) THEN
+                (json_type(m.content,'$.final_answer.version') IS NOT NULL
+                AND json_extract(m.content,'$.final_answer.source.kind')='acp'
+                AND json_type(m.content,'$.final_answer.source.connection_generation')='text')
+                OR (json_extract(m.content,'$.status')='failed'
+                    AND COALESCE(json_extract(m.content,'$.operation'),'message')='message'
+                    AND json_extract(m.content,'$.final_answer') IS NULL
+                    AND CASE WHEN json_valid(m.runtime_metadata) THEN
+                        json_type(m.runtime_metadata,'$.record.version') IS NOT NULL
+                        AND json_extract(m.runtime_metadata,'$.record.source.kind')='acp'
+                        AND json_type(m.runtime_metadata,'$.record.source.connection_generation')='text' END)
+              END OR CASE WHEN m.terminal_request_id IS NOT NULL AND json_valid(m.tool_input) THEN
+                  json_type(m.tool_input,'$.imported_acp_answer_group')='true'
+                  OR (json_type(m.tool_input,'$.acp_group_opening.version')='integer'
+                      AND json_extract(m.tool_input,'$.acp_group_opening.version')=1
+                      AND json_type(m.tool_input,'$.acp_group_opening.owner_session_id') IS NOT NULL)
+                  OR (json_type(m.tool_input,'$.acp_answer_group.version')='integer'
+                      AND json_extract(m.tool_input,'$.acp_answer_group.version')=1
+                      AND json_type(m.tool_input,'$.acp_answer_group.owner_session_id') IS NOT NULL)
+              END)
+            ORDER BY m.session_id,m.seq
+        """)
+        for session_id, retained in groupby(rows, key=lambda row: row[0]):
+            terminals = [inspect_runtime_terminal(runtime_fact_row(row[1:]), "antigravity-cli") for row in retained]
+            evidence = AcpGroupEvidence(
+                db.execute(*acp_group_message_evidence_query(session_id, terminals[-1].fact.seq)),
+                db.execute(ACP_GROUP_SUBMISSIONS_SQL, (session_id,)),
+            )
+            for terminal in terminals:
+                if terminal.invalid_reference or (terminal.acp_answer_group is None and not acp_group_failure(terminal)):
+                    raise ValueError("Invalid group terminal")
+                if (issue := acp_group_input_issue(terminal, session_id, evidence)) is not None:
+                    if issue == "opening" and acp_group_failure(terminal):
+                        raise RuntimeError("Primary database contains an invalid ACP group opening for a failed result")
+                    raise ValueError("Invalid group opening or member")
+    except (KeyError, ValueError, TypeError, RecursionError):
+        raise RuntimeError("Primary database contains an invalid ACP group answer opening or member") from None
 
 
 def _verify_acp_forms(db: sqlite3.Connection) -> None:
@@ -206,11 +323,17 @@ def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
     from .runtime_record_reads import (
         ACP_EXIT_JOIN_INPUTS,
         FACT_COLUMNS,
+        RuntimeRecordError,
         acp_exit_steer_groups,
+        claims_acp_input_group,
         claims_acp_resume_exit,
+        decode_copied_result_input,
         decode_terminal_input,
+        read_acp_input_group,
         runtime_fact_row,
         validate_acp_exit_group,
+        validate_acp_input_group,
+        validate_acp_input_group_opening,
         validate_acp_resume_exit_terminal,
     )
 
@@ -221,15 +344,39 @@ def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
             FROM messages m JOIN sessions s ON s.id=m.session_id
             {ACP_EXIT_JOIN_INPUTS}
             WHERE CASE WHEN json_valid(m.tool_input) THEN
-                json_type(m.tool_input,'$.acp_resume_exit') IS NOT NULL
+                (json_type(m.tool_input,'$.acp_resume_exit') IS NOT NULL
+                    OR json_type(m.tool_input,'$.acp_input_group') IS NOT NULL)
                 AND (m.terminal_request_id IS NOT NULL OR m.type='result') END
         """, {"bounded": 0})
         for session_id, backend, opening, steers, *raw in rows:
             _, _, kind, _, _, inputs, request_id = raw
-            if not claims_acp_resume_exit(kind, request_id, decode_terminal_input(inputs, terminal_request_id=request_id)):
+            fields = decode_terminal_input(inputs, terminal_request_id=request_id)
+            if not (claims_acp_resume_exit(kind, request_id, fields)
+                    or claims_acp_input_group(kind, request_id, fields)):
                 continue
             terminal = runtime_fact_row(raw)
             proof = validate_acp_resume_exit_terminal(terminal, backend)
+            group = read_acp_input_group(terminal, backend)
+            if group is not None:
+                if group.owner_session_id == session_id:
+                    validate_acp_input_group(group, proof, terminal, opening, steers)
+                elif opening is not None or steers is not None:
+                    raise RuntimeRecordError()
+                elif terminal["tool_input"].get("imported_acp_input_group") is not True:
+                    candidates = db.execute("""
+                        SELECT json_extract(tool_input,'$.copied_input') FROM messages
+                        WHERE session_id=? AND seq<? AND role='user' AND type='text'
+                          AND CASE WHEN json_valid(tool_input) THEN
+                              json_extract(tool_input,'$.request_context.request_id')=? END
+                    """, (session_id, terminal["seq"], request_id)).fetchall()
+                    if len(candidates) != 1 or candidates[0][0] is None:
+                        raise RuntimeRecordError()
+                    copied = decode_copied_result_input(candidates[0][0], request_id)
+                    if (copied is None or (copied.get("source_session_id"), copied.get("execution_owner"))
+                            != (group.owner_session_id, request_id)):
+                        raise RuntimeRecordError()
+                    validate_acp_input_group_opening(group, terminal, json.dumps(copied.get("native_inputs")))
+                continue
             if proof is None:
                 raise ValueError("ACP exit has no matching original input")
             if opening is None and steers is None and proof.owner_session_id != session_id:
@@ -297,9 +444,10 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
         verify_ticket_acceptance_evidence,
     )
     from .db.delegation_evidence import verify_delegation_admissions
-    from .delegations import _PersistedRound
+    from .delegation_records import PersistedRound
     from .fork_helpers import decode_ignored_baseline
     from .session_operations import (
+        HANDOFF_ADMISSION_CLOSED,
         TicketExecutionBinding,
         decode_payload,
         source_submission_client_id,
@@ -312,13 +460,12 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
         native_input_allows_requeue,
     )
 
-    profiles = {backend: get_harness(backend).profile.credential_style for backend in all_backends()}
     for (backend,) in db.execute("SELECT DISTINCT backend FROM backend_credentials"):
-        if backend not in profiles or profiles[backend] == "host_native":
+        if backend not in BACKEND_CREDENTIAL_STYLES or BACKEND_CREDENTIAL_STYLES[backend] == "host_native":
             raise RuntimeError("Primary database contains a credential for an invalid or host-login backend")
     for table in ("agents", "sessions"):
         for (backend,) in db.execute(f"SELECT DISTINCT backend FROM {table} WHERE credential_id IS NOT NULL"):
-            if profiles.get(backend) == "host_native":
+            if BACKEND_CREDENTIAL_STYLES.get(backend) == "host_native":
                 raise RuntimeError(f"Primary database contains a stored credential binding for a host-login backend in {table}")
 
     invalid = db.execute("""SELECT 1 FROM schedules WHERE wiki_mode NOT IN ('auto','read','maintain')
@@ -330,6 +477,14 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
         LIMIT 1""").fetchone()
     if invalid:
         raise RuntimeError("Primary database contains inputs outside the current contract")
+    if db.execute("""SELECT 1 FROM client_submissions WHERE reason_code=? AND (
+          payload IS NOT NULL OR payload_sha256!='' OR execution_state!='withdrawn' OR delivery_state!='none'
+          OR execution_owner IS NOT NULL OR execution_generation IS NOT NULL OR process_group IS NOT NULL
+          OR json_array_length(native_inputs)!=0 OR recovery_of IS NOT NULL
+          OR CASE WHEN json_valid(receipt) THEN json_type(receipt,'$.accepted') IS NOT 'false'
+                  OR json_extract(receipt,'$.code') IS NOT ? ELSE 1 END) LIMIT 1""",
+          (HANDOFF_ADMISSION_CLOSED, HANDOFF_ADMISSION_CLOSED)).fetchone():
+        raise RuntimeError("Primary database contains an invalid closed handoff admission")
     _verify_schedule_facts(db)
     if db.execute("SELECT 1 FROM agents WHERE typeof(context_settings_revision)!='integer' OR context_settings_revision<0 LIMIT 1").fetchone():
         raise RuntimeError("Primary database contains an invalid context settings revision")
@@ -355,7 +510,7 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
         raise RuntimeError("Primary database contains an invalid current context snapshot") from None
     try:
         for row in db.execute("SELECT delegation_state FROM sessions WHERE delegation_state IS NOT NULL"):
-            _PersistedRound.model_validate_json(row[0])
+            PersistedRound.model_validate_json(row[0])
     except ValidationError:
         raise RuntimeError("Primary database contains an invalid current delegation snapshot") from None
     try:
@@ -440,6 +595,7 @@ def _verify_main_facts(db: sqlite3.Connection) -> None:
 
 
 def _verify_ticket_intents(db: sqlite3.Connection) -> None:
+    from .execution_inputs import confirmed_handoff_opening, saved_context
     from .knowledge import RequestRef
     from .models import TurnOutcome
     from .session_operations import (
@@ -450,8 +606,6 @@ def _verify_ticket_intents(db: sqlite3.Connection) -> None:
         decode_payload,
         handoff_start,
     )
-    from .sessions.client_submissions import saved_context
-    from .sessions.handoff import confirmed_handoff_opening
     from .submission_models import AcpNativeInputEvidence, bound_execution_input
 
     def stored_input(session_id: str, request_id: str) -> dict:

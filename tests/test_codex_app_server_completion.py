@@ -582,17 +582,21 @@ async def test_legal_empty_root_answer_never_borrows_progress_or_optional_child_
     assert live.text() == "" and live.missing is None
 
 
-async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_waits(native_runtime, tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_status", ["completed", "interrupted"])
+async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_waits(
+    native_runtime, tmp_path, monkeypatch, native_status,
+):
     from server.harness import codex_app_server
     from server.harness import run as run_module
     from server.sessions import owner_runtime, runtime_types
 
-    manager, database, session, _, _, _ = native_runtime
+    manager, database, session, _, _, events = native_runtime
     offset = 0.0
     clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset, time=time.time)
     for module in (codex_app_server, run_module, owner_runtime, runtime_types):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
     entered, release = asyncio.Event(), asyncio.Event()
     append = database.append_message
 
@@ -610,7 +614,10 @@ async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_w
         inject(tmp_path, progress)
         await asyncio.wait_for(entered.wait(), 3)
         offset = 11.0
-        inject(tmp_path, terminal())
+        frame = terminal(native_status)
+        if native_status == "interrupted":
+            frame["params"]["turn"]["error"] = {"message": "Long native explanation " + "x" * 2500}
+        inject(tmp_path, frame)
         run = session._run.backend
         await until(lambda: not run.question_admission_open)
     finally:
@@ -618,6 +625,15 @@ async def test_late_root_terminal_cannot_erase_idle_expiry_while_owner_storage_w
     await wait_dispatch_idle(manager, session.id)
     result = await database.read_session_result(session.id, receipt["request_id"])
     assert result.outcome.status == "failed" and result.outcome.code == "turn_timeout"
+    assert result.outcome.watchdog.native_cancel_observed is False
+    assert result.outcome.watchdog.cancel_requested is False
+    if native_status == "interrupted":
+        assert result.outcome.native_status == "interrupted"
+        live = next(event["content"] for event in events if event.get("terminal") and event["request_id"] == receipt["request_id"])
+        assert live["message"] == result.outcome.message
+        assert "Any output saved from this attempt remains in the transcript." in live["message"]
+        assert "Backend retirement was confirmed." in live["message"]
+        assert "Long native explanation" in live["message"] and len(live["message"]) <= 2001
 
 
 @pytest.mark.parametrize("blocked", ["configuration", "configuration-with-update", "configuration-with-context-refresh",
@@ -746,9 +762,9 @@ async def test_starting_run_retires_while_native_history_refresh_is_pending(nati
     read, authorize = database.session_input_history, database.require_run_authority
     reads, authorizations = 0, 0
 
-    async def hold_start_refresh(*args):
+    async def hold_start_refresh(*args, **kwargs):
         nonlocal reads
-        result = await read(*args)
+        result = await read(*args, **kwargs)
         reads += 1
         if reads == 2:
             reading.set()

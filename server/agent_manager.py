@@ -225,7 +225,9 @@ class AgentManager:
         return agent
 
     async def update_agent(
-        self, agent_id: str, user_id: str | None = None, *, bearer: str | None = None, **fields: Any
+        self, agent_id: str, user_id: str | None = None, *, bearer: str | None = None,
+        configuration_committed: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        **fields: Any,
     ) -> dict[str, Any]:
         fields = self.db.normalize_agent_update(fields)
         if "credential_id" in fields:
@@ -252,7 +254,9 @@ class AgentManager:
                         raise preflight_error
                     if preflight_error is not None:
                         raise AgentError(str(preflight_error)) from preflight_error
-                    return await complete_cleanup(self._update_agent(agent, fields, verify_evidence=verify_evidence))
+                    return await complete_cleanup(self._update_agent(
+                        agent, fields, verify_evidence=verify_evidence, configuration_committed=configuration_committed,
+                    ))
                 live = has_backend(backend) and get_harness(backend).profile.discover_model_settings is not None
                 if checked is not None and (checked_live or live):
                     raise AgentConfigurationConflict("The Agent defaults or model directory changed. Review the current settings before saving.")
@@ -268,6 +272,7 @@ class AgentManager:
 
     async def _update_agent(
         self, agent: dict[str, Any], fields: dict[str, Any], *, verify_evidence: Callable[[], None] | None = None,
+        configuration_committed: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         agent_id = agent["id"]
         credential_id = fields.get("credential_id", agent.get("credential_id"))
@@ -304,6 +309,8 @@ class AgentManager:
             except CredentialBindingError as binding_error:
                 raise AgentError(str(binding_error)) from exc
             raise
+        if configuration_committed is not None:
+            configuration_committed(agent, {**agent, **fields})
         updated = await self.db.get_agent(agent_id)
         assert updated is not None
         return updated

@@ -142,6 +142,10 @@ class Settings(BaseSettings):
     github_oauth_client_id: str | None = None
     github_oauth_client_secret: str | None = None
 
+    @property
+    def effective_turn_max_seconds(self) -> int:
+        return max(0, self.turn_max_seconds)
+
     @field_validator("gmail_oauth_client_id", "gmail_oauth_client_secret",
                      "github_oauth_client_id", "github_oauth_client_secret",
                      "turn_idle_timeout_seconds", "antigravity_mcp_bwrap_binary", mode="before")

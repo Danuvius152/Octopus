@@ -6,9 +6,10 @@ import json
 from collections import Counter
 
 from ..aio import complete_cleanup
+from ..execution_inputs import saved_context
 from ..knowledge import AdmittedRequest, RequestRef
 from ..mcp_identity import work_is_open
-from ..sessions.client_submissions import execution_context, saved_context
+from ..sessions.client_submissions import execution_context
 from ..sessions.runtime_types import (
     SessionAdmissionBusy,
     SessionAdmissionClosed,

@@ -11,6 +11,11 @@ export function backendCatalogFixture(
     can_oneshot: { "claude-code": true, codex: true },
     oneshot_isolation: { "claude-code": "strict_tool_free", codex: "strict_tool_free" },
     display_name: { "claude-code": "Claude Code", codex: "Codex" },
+    idle_policy: {
+      "claude-code": { hard_seconds: 300, soft_seconds: null, source: "default", global_below_profile: false },
+      codex: { hard_seconds: 300, soft_seconds: null, source: "default", global_below_profile: false },
+    },
+    overall_limit_seconds: 0,
   };
 }
 
@@ -25,5 +30,8 @@ export function antigravityCatalogFixture(): BackendCatalog {
     can_oneshot: { ...base.can_oneshot, [kind]: false },
     oneshot_isolation: { ...base.oneshot_isolation, [kind]: null },
     display_name: { ...base.display_name, [kind]: "Antigravity" },
+    idle_policy: { ...base.idle_policy, [kind]: {
+      hard_seconds: 1800, soft_seconds: 300, source: "profile", global_below_profile: false,
+    } },
   };
 }

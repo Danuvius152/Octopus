@@ -28,6 +28,9 @@ def unbound_answer_text(event: HarnessEvent, *, source_required: bool) -> bool:
 def prepare_stream_observation(event: HarnessEvent, request_id: str | None, attempt_id: str | None) -> bool:
     """Bind an observation to its original request and attempt before recording."""
     if event.observation_source is None or not request_id or not attempt_id:
+        if event.subagent is not None:
+            observed_metadata = event.runtime_metadata or event.subagent.runtime_metadata
+            event.runtime_metadata = event.subagent.runtime_metadata = observed_metadata
         return event.type not in {"tool_patch", "thinking_delta", "native_compaction"}
     metadata = (RuntimeMetadata.model_validate(event.runtime_metadata) if event.runtime_metadata is not None else
                 RuntimeMetadata(request_id=request_id, attempt_id=attempt_id))
@@ -35,7 +38,7 @@ def prepare_stream_observation(event: HarnessEvent, request_id: str | None, atte
         "record": RuntimeRecord(version=1, source=event.observation_source, work=event.observation_work,
                                 observation=event.work_observation),
     }).model_dump()
-    if event.subagent is not None and event.work_observation is not None:
+    if event.subagent is not None:
         event.subagent.runtime_metadata = event.runtime_metadata
     return True
 
@@ -146,9 +149,12 @@ class EventsMixin(SessionManagerBase):
         first: a long session can spawn many, and this is UI state, not
         history.
         """
-        key = update.card_id or update.tool_call_id
-        if not key:
+        card, call = update.card_id, update.tool_call_id
+        if not (card or call):
             return
+        metadata = update.runtime_metadata or {}
+        request, attempt = metadata.get("request_id"), metadata.get("attempt_id")
+        key = (request, attempt, card or call, None if card else update.task_id) if request and attempt else card or call
         session._subagents[key] = update.merged_with(session._subagents.get(key))
         while len(session._subagents) > _MAX_SUBAGENTS_PER_SESSION:
             session._subagents.pop(next(iter(session._subagents)))
@@ -242,7 +248,7 @@ class EventsMixin(SessionManagerBase):
                 "native_thread_id": u.native_thread_id,
                 "native_turn_id": u.native_turn_id,
                 "parent_thread_id": u.parent_thread_id,
-                "runtime_metadata": event.runtime_metadata,
+                "runtime_metadata": event.runtime_metadata or u.runtime_metadata,
                 **({"acp_subagent_invocation": True}
                    if (event.tool_input or {}).get("acp_subagent_invocation") is True else {}),
                 "status": u.status,

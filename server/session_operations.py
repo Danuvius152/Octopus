@@ -22,6 +22,10 @@ OperationKind = Literal["message", "compact"]
 TicketPhase = Literal["ticket", "final_acceptance"]
 TicketSupplementStatus = Literal["adopted", "not_applied"]
 ResumeRisk = Literal["input_unconfirmed", "retirement_unconfirmed", "effects_unconfirmed"]
+ResumeEvidence = Literal[
+    "input_delivery", "execution_retirement", "observations", "effect_settlement", "recording_integrity", "completed_audit",
+]
+HANDOFF_ADMISSION_CLOSED = "handoff_admission_closed"
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,10 @@ class ResumeAssessment:
 
     history_id: str | None
     risk: ResumeRisk | None = None
+    blocking_request_id: str | None = None
+    blocking_attempt_id: str | None = None
+    missing_evidence: tuple[ResumeEvidence, ...] = ()
+    read_budget_exceeded: bool = False
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 
@@ -104,6 +112,15 @@ class CompactResult(BaseModel):
         if self.command_source is None:
             result.pop("command_source", None)
         return result
+
+
+class ConversationHandoffSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: Utf8Text = Field(min_length=1, max_length=128)
+    request_id: Utf8Text | None = Field(default=None, min_length=1, max_length=256)
+    attempt_id: Utf8Text | None = Field(default=None, min_length=1, max_length=256)
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def validate_compact_effect(result: CompactResult | None, status: str) -> None:
@@ -290,6 +307,10 @@ def decode_payload(value: dict[str, Any]) -> dict[str, Any]:
         operation = MessageOperation(
             kind="message", content=value["content"], attachment_ids=value["attachment_ids"], wiki_mode=value.get("wiki_mode"),
         )
+    if "handoff_source" in value:
+        if operation.kind != "message" or value.get("source") != "human":
+            raise ValueError("A conversation handoff requires a new human message")
+        ConversationHandoffSource.model_validate(value["handoff_source"])
     if "ticket_batch_candidate_for" in value or "finish_ticket_batch_for" in value:
         batch = value.get("ticket_batch_candidate_for")
         if (value.get("source") != "human" or operation.kind != "message"

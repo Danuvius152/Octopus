@@ -23,9 +23,9 @@ import {
   parseDelegationEvent,
 } from "./AgentDelegationEventCard";
 import { AgentDelegationRequestCard } from "./AgentDelegationRequestCard";
-import { NativeSubagentCard, SubagentCard } from "./SubagentCard";
+import { NativeSubagentCard } from "./SubagentCard";
 import { useStreamingTextNode } from "../hooks/useStreamingTextNode";
-import { projectToolCall, readRuntimeMetadata } from "../lib/toolIdentity";
+import { projectToolCall } from "../lib/toolIdentity";
 import { questionClosure } from "../lib/questionPresentation";
 import { backgroundResultMessage, requestSource } from "../lib/injectedTurns";
 import { MessageDetails, SavedMessageRecord } from "./MessageDetails";
@@ -34,14 +34,15 @@ import { SavedToolUpdates } from "./SavedToolUpdates";
 import { CopiedManagedReturnStatus, ManagedReturnStatus } from "./ManagedReturnStatus";
 import { ToolInputDetails } from "./ToolInputDetails";
 import { effectiveToolInput } from "../lib/messagePresentation";
-import { nativeWorkKey } from "../lib/nativeOutput";
+import { nativeCardKey, nativeCardMountKey } from "../lib/nativeOutput";
 import { chatRehypePlugins, chatRemarkPlugins } from "./chatMarkdown";
 import { markdownImageOptions } from "./MarkdownImage";
 import { chatLinkUrl } from "../lib/fileReference";
 import { ChatLink } from "./MarkdownFileLink";
+import type { ConversationHandoffSelection } from "../lib/conversationHandoff";
 import {
   toolResultCardClass, toolResultHeaderClass, toolResultIconClass, toolResultLabelClass,
-  toolResultPresentation, toolResultPreviewClass,
+  toolResultPresentation, toolResultPreviewClass, usesSavedAcpOutput,
 } from "./toolResultPresentation";
 
 // Store and composer updates still render the card's controls and attribution.
@@ -57,7 +58,7 @@ const CompletedMarkdown = memo(function CompletedMarkdown({ source, sessionId }:
   </Markdown>;
 });
 
-import { normalizeMessage, presentOutcome } from "../lib/turnOutcome";
+import { normalizeMessage, presentOutcome, resumeEvidenceLabels } from "../lib/turnOutcome";
 import { acpFormReplyNotices } from "../lib/acpForms";
 
 function hasAsyncQuestions(value: unknown): boolean {
@@ -87,9 +88,8 @@ interface MessageBubbleProps {
   // rewind target seq.
   onFork?: (seq: number) => void;
   onRestoreInput?: (message: Message) => void;
-  onStartNewConversation?: () => void;
+  onStartNewConversation?: (selection: ConversationHandoffSelection) => void;
   restoreInputDisabled?: boolean;
-  showLegacyHelper?: boolean;
   formPrompts?: ReadonlyMap<string, string>;
 }
 
@@ -133,8 +133,15 @@ function RecoveryMessage({ message, onStartNewConversation }: Pick<MessageBubble
   if (recovery.code === "resume_tools_restricted") {
     return <div role="status" className="msg msg-recovery rounded-lg border border-border px-3 py-2 text-sm">
       <p>{recovery.message}</p>
+      {recovery.blocking_request_id && <p className="break-all">Earlier request: <code>{recovery.blocking_request_id}</code></p>}
+      {recovery.blocking_attempt_id && <p className="break-all">Earlier attempt: <code>{recovery.blocking_attempt_id}</code></p>}
+      {!!recovery.missing_evidence?.length && (
+        <p>Missing evidence: {recovery.missing_evidence.map(kind => resumeEvidenceLabels[kind]).join(", ")}</p>
+      )}
       {onStartNewConversation && (
-        <button type="button" className="mt-1 text-primary underline" onClick={onStartNewConversation}>
+        <button type="button" className="mt-1 text-primary underline" onClick={() => onStartNewConversation({
+          request_id: recovery.blocking_request_id, attempt_id: recovery.blocking_attempt_id,
+        })}>
           New chat in this directory
         </button>
       )}
@@ -218,11 +225,10 @@ export function MessageBubble(props: MessageBubbleProps) {
       <AcpCompactionSummary sessionId={props.sessionId} view={props.message.compactionView} />
     </div> : null;
   }
-  const work = props.message.type === "native_subagent" ? nativeWorkKey(props.message.runtime_metadata,
-    props.message.tool_input?.native_thread_id, props.message.tool_input?.native_turn_id) : undefined;
+  const work = props.message.type === "native_subagent" ? nativeCardMountKey(props.message) : undefined;
   const call = props.message.type === "tool_use" || props.message.type === "tool_result"
     ? versionedToolOrigin(props.message.runtime_metadata) : undefined;
-  return <SavedToolUpdates key={JSON.stringify([props.sessionId, work ?? call ?? props.message.seq,
+  return <><SavedToolUpdates key={JSON.stringify([props.sessionId, work ?? call ?? props.message.seq,
     work ? "native" : call ? "tool" : props.message.detail_ref])} sessionId={props.sessionId} message={props.message}>
     {(projected, updates) => <MessageDetails sessionId={props.sessionId} message={projected}
       toolRecord={projected.tool_records?.find((row) => row.seq === projected.seq)}
@@ -246,7 +252,10 @@ export function MessageBubble(props: MessageBubbleProps) {
           }}
         </MessageDetails>;
       }}</MessageDetails>}
-  </SavedToolUpdates>;
+  </SavedToolUpdates>
+    {props.message.helper_cards?.map((row) => <NativeSubagentCard key={nativeCardKey(row)}
+      sessionId={props.sessionId} row={row} parent={props.message} />)}
+  </>;
 }
 
 function StreamingMessageText({ text }: { text: string }) {
@@ -264,7 +273,6 @@ function MessageBody({
   onRestoreInput,
   restoreInputDisabled,
   onStartNewConversation,
-  showLegacyHelper = true,
   formPrompts,
   onExpand,
   onExpandResult,
@@ -278,9 +286,7 @@ function MessageBody({
     (message.tool_input?.async_questions_preview === true || hasAsyncQuestions(message.tool_input?.native_item));
   switch (message.type) {
     case "native_subagent":
-      return typeof message.tool_input?.card_id === "string"
-        ? <NativeSubagentCard sessionId={sessionId} cardId={message.tool_input.card_id}
-            owner={message.runtime_metadata?.record?.work ? nativeWorkKey(message.runtime_metadata) : undefined} /> : null;
+      return <NativeSubagentCard sessionId={sessionId} row={message} parent={message.helper_parent} />;
     case "thinking":
       return message.tool_input?.provider === "antigravity-cli"
         ? <p className="msg msg-thinking whitespace-pre-wrap break-words border-l border-border pl-3 text-sm text-muted-foreground"
@@ -306,6 +312,12 @@ function MessageBody({
         const rawContext = message.tool_input?.request_context;
         const context = rawContext && typeof rawContext === "object" ? rawContext as Record<string, unknown> : {};
         const { copied_return: copied, return_client_id: clientId, request_id: requestId } = context;
+        const steerGroup = message.tool_input?.native_steer_group;
+        const group = steerGroup && typeof steerGroup === "object" && "request_id" in steerGroup
+          && "input_group_id" in steerGroup && typeof steerGroup.request_id === "string"
+          && typeof steerGroup.input_group_id === "string" ? steerGroup : null;
+        const nativeSteer = message.tool_input?.native_steer === true;
+        const addedLabel = group ? "sent to this turn · processing unconfirmed" : "native input · processing unconfirmed";
         const returnStatus = copied && typeof copied === "object"
           ? <CopiedManagedReturnStatus evidence={copied} />
           : typeof clientId === "string" && typeof requestId === "string"
@@ -355,17 +367,17 @@ function MessageBody({
               <div className="msg-content inline-block whitespace-pre-wrap break-words rounded-[14px] rounded-br-[4px] bg-primary px-4 py-3 text-[14px] leading-relaxed text-white">
                 {message.content}
               </div>
-              {(message.steered || message.tool_input?.native_steer === true) && (
+              {(message.steered || nativeSteer) && (
                 /* Sent INTO the turn that was already running, rather than
                  * queued behind it (inline-steering.md §12). Worth saying so:
                  * the two look identical in the transcript but behave very
                  * differently, and knowing which you got is the whole point of
                  * having pressed enter mid-turn. */
-                <div className="msg-steered-marker flex justify-end">
+                <div className="msg-steered-marker flex justify-end" data-opening-request-id={group?.request_id}
+                  data-input-group-id={group?.input_group_id}>
                   <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-primary-300">
                     <IconArrowBarToRight size={11} />
-                    {message.tool_input?.native_steer === true
-                      ? "native input · processing unconfirmed" : "sent to the running turn"}
+                    {nativeSteer ? addedLabel : "sent to the running turn"}
                   </span>
                 </div>
               )}
@@ -419,7 +431,7 @@ function MessageBody({
 
     case "tool_use":
       return <ToolUseBlock message={message} sessionId={sessionId} onExpand={onExpand} onExpandResult={onExpandResult}
-        showLegacyHelper={showLegacyHelper} updates={updates} />;
+        updates={updates} />;
 
     case "tool_result":
       return <><ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpandResult ?? onExpand} />{updates}</>;
@@ -518,14 +530,12 @@ function ToolUseBlock({
   sessionId,
   onExpand,
   onExpandResult,
-  showLegacyHelper,
   updates,
 }: {
   message: Message;
   sessionId: string;
   onExpand?: () => void;
   onExpandResult?: () => void;
-  showLegacyHelper: boolean;
   updates: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -563,23 +573,22 @@ function ToolUseBlock({
         </button>
         {expanded && <>
           <ToolInputDetails message={message} />
-          {message.tool_content && <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
-            {JSON.stringify(message.tool_content, null, 2)}
-          </pre>}
-          {!message.tool_output_message && Object.hasOwn(message, "tool_raw_output") && message.tool_raw_output !== null &&
-            <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
-              {JSON.stringify(message.tool_raw_output, null, 2)}
-            </pre>}
+          {message.tool_output_capture ? <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
+            {toolResultPresentation(message).detail()}
+          </pre> : <>
+            {message.tool_content && !(message.tool_output_message && usesSavedAcpOutput(message.tool_output_message)) &&
+              <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
+                {JSON.stringify(message.tool_content, null, 2)}
+              </pre>}
+            {!message.tool_output_message && Object.hasOwn(message, "tool_raw_output") && message.tool_raw_output !== null &&
+              <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
+                {JSON.stringify(message.tool_raw_output, null, 2)}
+              </pre>}
+          </>}
           {updates}
         </>}
       </div>
       {message.tool_output_message && <ToolResultBlock sessionId={sessionId} onExpand={onExpandResult} message={message.tool_output_message} />}
-      {/* Native sub-agents (native-subagents.md). Deliberately NOT matched on
-        * the tool's name: Claude Code has called it `Task` and now `Agent`,
-        * and Codex's is `subagent:<tool>`. The run is keyed by tool_call_id,
-        * so the card renders exactly when there is a run to show and nothing
-        * otherwise — no name list to keep in step with two CLIs. */}
-      {showLegacyHelper && <SubagentCard sessionId={sessionId} toolCallId={readRuntimeMetadata(message.runtime_metadata)?.tool_call_id} />}
     </div>
   );
 }
