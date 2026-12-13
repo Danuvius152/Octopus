@@ -6,6 +6,7 @@ import pytest
 
 from server.agent_manager import AgentError, AgentManager
 from server.sessions.client_submissions import submission_status, submit_client_message
+from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
@@ -158,7 +159,7 @@ async def test_saved_large_chinese_controller_uses_the_selected_transport(native
     assert len((tmp_path / "native-business.jsonl").read_text().splitlines()) == 1
 
 
-async def test_unavailable_fast_mode_fails_before_business_input(native_runtime, tmp_path):
+async def test_unavailable_fast_mode_fails_before_business_input(native_runtime, codex_catalog_peer, tmp_path):
     manager, database, session, mode, starts, events = native_runtime
     await AgentManager(database).update_agent(session.agent_id, user_id=session.user_id,
                                              backend="codex", service_tier="fast")
@@ -172,7 +173,7 @@ async def test_unavailable_fast_mode_fails_before_business_input(native_runtime,
     assert not (tmp_path / "native-business.jsonl").exists()
 
 
-async def test_clearing_saved_controls_uses_current_defaults_when_resuming(native_runtime, tmp_path):
+async def test_clearing_saved_controls_uses_current_defaults_when_resuming(native_runtime, codex_catalog_peer, tmp_path):
     manager, database, session, mode, starts, events = native_runtime
     agents = AgentManager(database)
     await agents.update_agent(session.agent_id, user_id=session.user_id, backend="codex",
@@ -203,7 +204,7 @@ async def test_unset_native_config_uses_the_native_catalog_default(native_runtim
 
 
 @pytest.mark.parametrize("failure", ["unsupported_fast_model", "wrong_effective_tier"])
-async def test_fast_cannot_silently_downgrade_the_saved_request(native_runtime, tmp_path, failure):
+async def test_fast_cannot_silently_downgrade_the_saved_request(native_runtime, codex_catalog_peer, tmp_path, failure):
     manager, database, session, mode, starts, events = native_runtime
     await AgentManager(database).update_agent(session.agent_id, user_id=session.user_id, backend="codex", service_tier="fast")
     mode[0] = failure
@@ -216,7 +217,7 @@ async def test_fast_cannot_silently_downgrade_the_saved_request(native_runtime, 
     assert not (tmp_path / "native-business.jsonl").exists()
 
 
-async def test_fast_model_can_be_on_a_later_catalog_page(native_runtime, tmp_path):
+async def test_fast_model_can_be_on_a_later_catalog_page(native_runtime, codex_catalog_peer, tmp_path):
     manager, database, session, mode, starts, events = native_runtime
     await AgentManager(database).update_agent(session.agent_id, user_id=session.user_id, backend="codex", service_tier="fast")
     mode[0] = "paged_fast_model"

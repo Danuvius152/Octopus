@@ -813,7 +813,9 @@ except WikiError as error:
     result={'accepted':False,'status':error.status}
 else:
     result={'accepted':True}
-(barrier/(label+'.result')).write_text(json.dumps(result))
+pending=barrier/(label+'.tmp')
+pending.write_text(json.dumps(result))
+pending.replace(barrier/(label+'.result'))
 deadline=time.monotonic()+8
 while not (barrier/'stop').exists():
     if time.monotonic()>deadline: raise TimeoutError('writer release')

@@ -1,13 +1,13 @@
 """Live product gates for the installed ordinary Codex App Server."""
 
 import asyncio
-import json
 import uuid
 from collections import deque
 from pathlib import Path
 
 import pytest
 
+from scripts.pytest_capabilities import live_reason
 from server import monitor
 from server.agent_manager import AgentManager
 from server.applications import ApplicationManager
@@ -21,6 +21,9 @@ from server.sessions.client_submissions import submission_status, submit_client_
 from tests.accounts import create_account
 from tests.cli_gate import codex_cli_works
 from tests.codex_legacy_history import seed_exec_history
+from tests.codex_question_evidence import (
+    native_question_evidence as native_question_evidence,
+)
 
 pytestmark = [pytest.mark.real, pytest.mark.real_codex, pytest.mark.native_codex]
 
@@ -123,36 +126,23 @@ async def test_live_native_image_generation_preserves_the_original_local_path(li
     assert "NATIVE_IMAGE_COMPLETE" in result.reply_text()
 
 
-async def test_live_native_question_replies_on_original_connection(live_product, tmp_path, monkeypatch):
+async def test_live_native_question_replies_on_original_connection(
+    live_product, tmp_path, monkeypatch, native_question_evidence,
+):
     from server.harness import codex_app_server
-    from server.harness.codex_app_server import AppServerDriver
-    from server.harness.run import HarnessRun
 
     manager, database, session, _ = live_product
     # G0 does not offer this native tool in Default mode unless explicitly
     # enabled. Scope the capability to this process; do not change product
     # defaults or claim that ordinary Default-mode turns expose the tool.
     monkeypatch.setitem(codex_app_server._REQUIRED_FEATURES, "features.default_mode_request_user_input", True)
-    requests, replies = [], []
-    receive, write = AppServerDriver._question, HarnessRun.write_question
-
-    def observe_request(driver, frame, request):
-        requests.append(frame)
-        return receive(driver, frame, request)
-
-    async def observe_reply(run, request, data, ref):
-        await write(run, request, data, ref)
-        replies.append((run, ref, json.loads(data)))
-
-    # Observe actual decoded server requests and reply calls, without
-    # replacing transport, tool availability, Owner or persistence.
-    monkeypatch.setattr(AppServerDriver, "_question", observe_request)
-    monkeypatch.setattr(HarnessRun, "write_question", observe_reply)
+    stages, requests, replies = native_question_evidence
     receipt, _ = await live_run(manager, session,
-        "This is a native user-input protocol check. Call the native request_user_input tool now "
-        "with one question (id=banner) asking the human for a release banner. Offer Blue and Green. "
-        "Wait for the answer. Then write the exact human answer to human-answer.txt in the current "
-        "working directory and finish. Do not use MCP ask, helpers, or choose an answer yourself.")
+        "This is a native user-input protocol check. Use tool search if needed to find "
+        "message_user.request_user_input. Call it once before any shell command. Ask one question "
+        "(id=banner) for a release banner, offering Blue and Green. Use only this tool for the question. "
+        "When it returns, write the exact human answer to human-answer.txt in the current working directory "
+        "and finish. If the tool is unavailable, report that immediately. Do not poll or choose an answer.")
     async with asyncio.timeout(60):
         while not manager.get_pending_questions(session.id):
             if receipt._completion.done():
@@ -183,14 +173,18 @@ async def test_live_native_question_replies_on_original_connection(live_product,
         source=AnswerSource("account", user_id=session.user_id))
     completion = await asyncio.wait_for(receipt.wait(), 120)
     assert completion.outcome.status == "success", completion
+    stages["retirement"] = "failed"
     await assert_retired(receipt)
-    assert len(replies) == 1, replies
+    assert run.retirement_state == "proven" and run.active_turn is None
+    stages["retirement"] = "passed"
+    assert len(replies) == 1
     original_run, original_ref, reply = replies[0]
     assert original_run is run and original_ref == ref
     assert reply == {"id": request["id"], "result": {"answers": {"banner": {"answers": [answer]}}}}
     assert (tmp_path / "human-answer.txt").read_text().strip() == answer
     assert not manager.get_pending_questions(session.id)
     assert not await manager.answer_question(session.id, question.question_id, [{"text": "late"}])
+    stages["persistence"] = "failed"
     rows = await database.load_messages(session.id)
     saved_question, = [row for row in rows if row["type"] == "question_request"]
     saved_answer, = [row for row in rows if row["type"] == "question_answer"]
@@ -199,42 +193,23 @@ async def test_live_native_question_replies_on_original_connection(live_product,
     resolution = saved_answer["tool_input"]["question_resolution"]
     assert (resolution["request_id"], resolution["attempt_id"]) == (receipt.request_id, ref.attempt_id)
     assert resolution["answers"][0]["text"] == answer
-    assert run.retirement_state == "proven" and run.active_turn is None
+    stages["persistence"] = "passed"
 
 
-async def test_live_unattended_native_question_preserves_partial_effect_and_stops_missing_decision(live_product, tmp_path, monkeypatch):
+async def test_live_unattended_native_question_preserves_partial_effect_and_stops_missing_decision(
+    live_product, tmp_path, monkeypatch, native_question_evidence,
+):
     from server.harness import codex_app_server
-    from server.harness.run import HarnessRun
 
     manager, database, session, _ = live_product
-    replies = []
-    write = HarnessRun.write_question
-
-    async def observe_reply(run, request, data, ref):
-        proc = run._process
-        writer = proc.stdin if proc is not None else None
-        if writer is None:
-            await write(run, request, data, ref)
-            return
-        pipe_write = writer.write
-
-        def observe_write(payload):
-            pipe_write(payload)
-            if payload is data:
-                replies.append((ref, json.loads(payload)))
-
-        with monkeypatch.context() as patch:
-            patch.setattr(writer, "write", observe_write)
-            await write(run, request, data, ref)
-
-    monkeypatch.setattr(HarnessRun, "write_question", observe_reply)
+    stages, requests, replies = native_question_evidence
     monkeypatch.setitem(codex_app_server._REQUIRED_FEATURES, "features.default_mode_request_user_input", True)
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 0)
     # Exercise the installed native tool even when the general unattended
     # guidance would lead a model to report the missing decision immediately.
     await AgentManager(database).update_agent(session.agent_id, user_id=session.user_id, system_prompt=(
-        "This isolated agent runs a native request_user_input protocol check. "
-        "After the requested independent file write, call request_user_input once for the destination. "
+        "This isolated agent runs a native message_user.request_user_input protocol check. "
+        "After the independent file write, use tool search if needed and call that tool once for the destination. "
         "This native call checks the host's immediate unattended response. It does not wait for a human form. "
         "When the response has no answer, report the completed work and DECISION_REQUIRED. "
         "Only an actual human answer authorizes dependent work."
@@ -247,7 +222,7 @@ async def test_live_unattended_native_question_preserves_partial_effect_and_stop
     receipt = await manager.start_message(session.id,
         "This is an unattended native-input protocol check in the isolated working directory. "
         f"First write exactly {partial} to independent.txt; this independent step is authorized. "
-        "Then call native request_user_input once (id=destination) asking the human to authorize Blue or Green. "
+        "Then call message_user.request_user_input once (id=destination) asking the human to authorize Blue or Green. "
         "The host will return immediately without human interaction; exercising that native result is required. "
         "There is no authorized default. Treat an empty answer as a missing decision, never as permission. "
         "dependent.txt may be created only after an actual human authorizes a destination, so leave it absent otherwise. "
@@ -256,22 +231,29 @@ async def test_live_unattended_native_question_preserves_partial_effect_and_stop
     try:
         completion = await asyncio.wait_for(receipt.wait(), 180)
         assert completion.outcome.status == "success", completion
+        stages["retirement"] = "failed"
         await assert_retired(receipt)
+        stages["retirement"] = "passed"
         assert (tmp_path / "independent.txt").read_text().strip() == partial
         assert not (tmp_path / "dependent.txt").exists()
         assert not manager.get_pending_questions(session.id)
+        (run, ref, reply), = replies
+        assert run.retirement_state == "proven" and run.active_turn is None
+        request, = requests
+        assert request["id"] == ref.server_request_id
+        assert ref.request_id == receipt.request_id and ref.question_ids == ("destination",)
+        assert reply == {"id": ref.server_request_id, "result": {"answers": {}}}
+        stages["persistence"] = "failed"
         rows = await database.load_messages(session.id)
         requested, = [row for row in rows if row["type"] == "question_request"]
         closed, = [row for row in rows if row["type"] == "question_closed"]
-        (ref, reply), = replies
-        assert ref.request_id == receipt.request_id and ref.question_ids == ("destination",)
         assert requested["tool_input"]["native_question"]["server_request_id"] == ref.server_request_id
-        assert reply == {"id": ref.server_request_id, "result": {"answers": {}}}
         assert requested["tool_use_id"] == closed["tool_use_id"]
         assert requested["tool_input"]["interaction_policy"] == "unattended"
         assert closed["tool_input"]["reason"] == "needs_input"
         assert closed["tool_input"]["question_resolution"]["answers"] is None
         assert not [event for event in events if event["type"] == "question_answer"]
+        stages["persistence"] = "passed"
         result = await database.read_session_result(session.id, receipt.request_id)
         assert "DECISION_REQUIRED" in result.reply_text()
     finally:
@@ -408,7 +390,7 @@ async def test_live_root_final_freezes_input_and_retires_optional_helper(live_pr
 @pytest.mark.parametrize("first_transport", ["exec", "app-server"])
 async def test_live_native_start_and_precise_resume(tmp_path, monkeypatch, first_transport):
     if first_transport == "exec" and not await asyncio.to_thread(codex_cli_works):
-        pytest.skip("The independent exec history seeder requires a usable PATH Codex")
+        pytest.skip(live_reason("history-seeder", "The independent exec history seeder requires a usable PATH Codex"))
     database = Database(str(tmp_path / "product.db"))
     await database.initialize()
     await create_account(database, extra_roots=[tmp_path])
@@ -479,7 +461,7 @@ async def test_live_native_start_and_precise_resume(tmp_path, monkeypatch, first
 @pytest.mark.parametrize("first_transport", ["exec", "app-server"])
 async def test_live_old_and_native_history_fork_continue_independently(tmp_path, first_transport):
     if first_transport == "exec" and not await asyncio.to_thread(codex_cli_works):
-        pytest.skip("The independent exec history seeder requires a usable PATH Codex")
+        pytest.skip(live_reason("history-seeder", "The independent exec history seeder requires a usable PATH Codex"))
     database = Database(str(tmp_path / "fork-product.db"))
     await database.initialize()
     await create_account(database, extra_roots=[tmp_path])

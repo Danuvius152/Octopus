@@ -17,6 +17,7 @@ from server.users import UserManager
 from server.workspace import paths_for
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inputs
+from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
@@ -80,7 +81,7 @@ async def test_selected_credential_launch_budget_is_checked_before_child(claude_
 
 
 @pytest.mark.parametrize("history", ["a" * 2000, "中" * 1500, '引号"反斜杠\\换行\n' * 100], ids=["ascii", "chinese", "escaped"])
-async def test_encoded_reserve_boundary_and_first_turn_after_restart(native_runtime, tmp_path, monkeypatch, history):
+async def test_encoded_reserve_boundary_and_first_turn_after_restart(native_runtime, codex_catalog_peer, tmp_path, monkeypatch, history):
     from server.sessions import SessionManager
 
     manager, db, parent, mode, _, _ = native_runtime

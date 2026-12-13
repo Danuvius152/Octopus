@@ -444,6 +444,7 @@ async def test_reauthorization_preserves_existing_home_and_only_publishes_valid_
     home.mkdir(parents=True)
     originals = {
         "auth.json": b'{"tokens":{"access_token":"existing-auth"}}',
+        "models_cache.json": b'{"models":[{"slug":"old-model","visibility":"list"}]}',
         "config.toml": b'model = "existing-model"\n',
         "sessions/2026/10/25/rollout-existing.jsonl": b'{"original":"native-record"}\n',
     }

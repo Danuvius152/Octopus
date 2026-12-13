@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 import sqlite3
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,7 +22,7 @@ from ..agent_configuration import (
 )
 from ..agent_memory import valid_private_agent_identity
 from ..config import settings
-from .base import DatabaseBase
+from .base import ConfigurationGuard, DatabaseBase
 from .schema import _DEFAULT_MCP_SERVERS
 from .transaction import Transaction
 
@@ -205,9 +204,9 @@ class AgentsMixin(DatabaseBase):
         is_system: bool = False,
         subagents: list[dict[str, Any]] | None = None,
         user_id: str | None = None,
-        verify_configuration: Callable[[], None] | None = None,
+        verify_configuration: ConfigurationGuard | None = None,
     ) -> None:
-        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
+        async with self.configuration_write(verify_configuration) as tx:
             await _insert_agent(tx, agent_id, {
                 "name": name, "description": description, "avatar": avatar,
                 "system_prompt": system_prompt, "model": model, "credential_id": credential_id,
@@ -375,7 +374,7 @@ class AgentsMixin(DatabaseBase):
         nullable = {"credential_id", "model", "avatar", "reasoning_effort", "service_tier"}
         return {k: v for k, v in fields.items() if k in allowed and (v is not None or k in nullable)}
 
-    async def update_agent(self, agent_id: str, *, verify_configuration: Callable[[], None] | None = None, **fields: Any) -> None:
+    async def update_agent(self, agent_id: str, *, verify_configuration: ConfigurationGuard | None = None, **fields: Any) -> None:
         self.health.require_healthy()
         fields = self.normalize_agent_update(fields)
         if not fields:
@@ -383,7 +382,7 @@ class AgentsMixin(DatabaseBase):
         updates = encode_agent_configuration(agent_id, fields)
         if "archived" in updates:
             updates["archived"] = int(bool(updates["archived"]))
-        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
+        async with self.configuration_write(verify_configuration) as tx:
             if "archived" in updates:
                 await require_agent_not_deleting(tx, agent_id)
             context_fields = ("backend", "model", "credential_id")

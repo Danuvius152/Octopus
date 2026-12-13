@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -13,10 +13,14 @@ from .backend_inputs import (
     frontend_installation_metadata,
     json_digest,
     metadata_identity,
+    tool_candidates,
     without_git_context,
 )
+from .check_evidence import Evidence
+from .check_temp import formal_storage
 
 PROJECTS = ("frontend", "tooling")
+LEDGER_VERSION = 3
 GENERATED_WEB = (".cache", "node_modules", "dist", "coverage", "test-results", "playwright-report")
 IGNORED_PATHS = (
     "web", "tests/fixtures", "server/app_agent_client.js", "scripts",
@@ -25,8 +29,8 @@ IGNORED_PATHS = (
     ":(exclude,glob)web/**/node_modules/**",
 )
 SHARED_FIXTURES = {"tests/fixtures/codex-file-change-result.json", "tests/fixtures/wiki-command-cases.json"}
-SHARED_CHECK_INPUTS = {"lefthook.yml", "scripts/check.sh", "scripts/toolchain-env.sh", "scripts/check_runner.py",
-                       "scripts/backend_inputs.py", "scripts/vitest_project.py"}
+SHARED_CHECK_INPUTS = {"lefthook.yml", "scripts/check.sh", "scripts/toolchain-env.sh", "scripts/check_runner.py", "scripts/check_evidence.py",
+                       "scripts/backend_inputs.py", "scripts/check_temp.py", "scripts/staged_source.py", "scripts/vitest_project.py"}
 
 
 def uses_path(project: str, name: str) -> bool:
@@ -60,7 +64,7 @@ def uses_path(project: str, name: str) -> bool:
 
 
 def environment() -> dict[str, str]:
-    env = without_git_context()
+    env = without_git_context(dict(os.environ))
     env.pop("OCTOPUS_VITEST_OUTPUT", None)
     env.pop("OCTOPUS_VITEST_EVIDENCE_DIR", None)
     env.setdefault("NODE_ENV", "test")
@@ -70,36 +74,100 @@ def environment() -> dict[str, str]:
 
 def environment_key(root: Path, project: str, argv: tuple[str, ...]) -> str:
     env = environment()
-    tools = {"bun": shutil.which("bun"), "node": shutil.which("node")}
+    web = root / "web"
+    search = [web / directory for directory in os.get_exec_path(env)]
+    # Bun runs the package script with local and ancestor bins ahead of PATH.
+    script_bins = [path / "node_modules/.bin" for path in (web, *web.parents)]
+    binaries: dict[str, Any] = {"bun": tool_candidates("bun", search),
+                                "node": tool_candidates("node", script_bins + search)}
     if project == "tooling":
         python = root / ".venv/bin/python"
-        tools["python"] = str(python) if python.is_file() else None
-    binaries = {name: (path, str(Path(path).resolve()), metadata_identity(Path(path))) if path else None
-                for name, path in tools.items()}
+        binaries["python"] = (str(python), str(python.resolve()), metadata_identity(python)) if python.is_file() else None
     variables = {name: value for name, value in env.items()
                  if name in {"CI", "TZ", "LANG", "LANGUAGE", "HOME", "PATH", "NODE_ENV", "NODE_OPTIONS", "NODE_PATH"}
                  or name.startswith(("LC_", "VITE_", "VITEST_", "BUN_", "PLAYWRIGHT_", "PW_"))
-                 or name in {"OCTOPUS_API_PORT", "OCTOPUS_E2E_MODE"}
+                 or name in {"OCTOPUS_API_PORT", "OCTOPUS_E2E_MODE", "OCTOPUS_E2E_SCOPE"}
                  or project == "tooling" and name.startswith(("PYTHON", "OCTOPUS_E2E_"))}
-    return json_digest([argv, binaries, frontend_installation_metadata(root), sorted(os.sched_getaffinity(0)), variables])
+    return json_digest([argv, binaries, frontend_installation_metadata(root), sorted(os.sched_getaffinity(0)),
+                        formal_storage(), variables])
 
 
-def read_pass(path: Path, key: str) -> dict[str, Any] | None:
+def valid_pass(files: object, counts: object) -> bool:
+    return (type(files) is int and files > 0
+            and isinstance(counts, dict) and set(counts) == {"total", "passed", "failed", "skipped", "todo"}
+            and all(type(count) is int and count >= 0 for count in counts.values())
+            and counts["failed"] == 0 and counts["total"] > 0
+            and counts["total"] == counts["passed"] + counts["skipped"] + counts["todo"])
+
+
+def read_ledger(path: Path) -> dict[str, Any]:
+    """One replaceable pass, with outstanding failures independent of its input."""
     try:
         record = json.loads(path.read_text())
-        counts = record["counts"]
-        if (record["version"] == 1 and record["key"] == key and type(record["files"]) is int and record["files"] > 0
-            and isinstance(counts, dict) and set(counts) == {"total", "passed", "failed", "skipped", "todo"}
-            and all(type(count) is int and count >= 0 for count in counts.values())):
-            return record
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-    return None
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(record, dict) or record.get("version") != LEDGER_VERSION or not isinstance(record.get("failures"), dict):
+        return {}
+    key = record.get("key")
+    if (isinstance(key, str) and key not in record["failures"]
+            and valid_pass(record.get("files"), record.get("counts"))):
+        return record
+    return {"version": LEDGER_VERSION, "failures": record["failures"]}
 
 
-def project_evidence(report: Path, run: Path, project: str, row: dict[str, Any]) -> None:
-    native = json.loads(report.read_text())
-    receipts = json.loads(run.read_text())
+def pass_record(key: str, row: dict[str, Any]) -> dict[str, Any]:
+    if not valid_pass(row["executed_files"], row["counts"]):
+        raise ValueError("Invalid Vitest project pass counts")
+    report = row["report"]
+    coverage = json_digest([key, report, row["executed_files"], row["counts"]])
+    return {"version": LEDGER_VERSION, "failures": {}, "key": key, "files": row["executed_files"], "counts": row["counts"],
+            "sources": {report: {"coverage": coverage}}}
+
+
+def pass_evidence(record: dict[str, Any]) -> Evidence | None:
+    sources = record.get("sources")
+    if not isinstance(sources, dict) or len(sources) != 1:
+        return None
+    [(report, source)] = sources.items()
+    coverage = json_digest([record["key"], report, record["files"], record["counts"]])
+    if not isinstance(source, dict) or source.get("coverage") != coverage:
+        return None
+    return Evidence.restore(report, source.get("proof", {}))
+
+
+type Scope = tuple[str, str, tuple[str, ...], str]
+
+
+def position(task: dict[str, Any]) -> str:
+    if location := task.get("location"):
+        return f"{location['line']}:{location['column']}"
+    return ""
+
+
+def scope_of(item: dict[str, Any]) -> Scope:
+    return item["file"], item["kind"], tuple(item["path"]), item["position"]
+
+
+def merge_failures(known: list[dict[str, Any]], row: dict[str, Any]) -> list[dict[str, Any]]:
+    pending = {scope_of(item): item for item in known}
+    first = len(pending)
+    for scope, required in sorted(row["vitest_failed"].items()):
+        file, kind, path, location = scope
+        item = pending.setdefault(scope, {"file": file, "kind": kind, "path": list(path),
+                                          "position": location, "first": row["report"]})
+        item["required"] = max(item.get("required", 0), required)
+        item["latest"] = row["report"]
+    row["keep_failure"] = len(pending) > first
+    return list(pending.values())
+
+
+def confirm_retest(known: list[dict[str, Any]], passed: Counter[Scope]) -> None:
+    missing = [scope_of(item) for item in known if passed[scope_of(item)] < item["required"]]
+    if missing:
+        raise ValueError(f"Vitest did not pass previously failing scopes: {missing[:20]}")
+
+
+def project_evidence(native: dict[str, Any], receipts: dict[str, Any], project: str, row: dict[str, Any]) -> None:
     selected = {(entry["project"], entry["file"]) for entry in receipts["selected"]}
     completed = {(entry["project"], entry["file"]) for entry in receipts["modules"]}
     reported = {entry["name"]: entry for entry in native["testResults"]}
@@ -109,38 +177,82 @@ def project_evidence(report: Path, run: Path, project: str, row: dict[str, Any])
     row["failed_nodes"] = sorted(f"{file}::{name}" for file, name in failures)
     exit_code = row["returncode"]
     reason = receipts["reason"]
-    if exit_code not in (0, 1) or (exit_code == 1 and reason == "interrupted"):
-        return
+    unhandled = receipts["unhandled_errors"]
+    if not isinstance(unhandled, list):
+        raise ValueError("Invalid Vitest unhandled error report")
+    if unhandled:
+        message = f"Vitest reported {len(unhandled)} unhandled error(s)"
+        row["execution_error"] = "; ".join(filter(None, (row.get("execution_error"), message)))
     if (reason not in {"passed", "failed"} or native["success"] is not (reason == "passed")
-        or receipts["unhandled_errors"] != [] or not selected or completed != selected
+        or not selected or completed != selected
         or len(selected) != len(receipts["selected"]) or len(completed) != len(receipts["modules"])
         or any(name != project for name, _ in selected) or reported.keys() != {file for _, file in completed}
         or len(reported) != len(native["testResults"])):
         raise ValueError("Vitest reports do not agree on the complete project")
 
-    failed_files = {file for file, _ in failures}
-    failed_modules = set()
+    totals: Counter[str] = Counter()
+    suites: Counter[str] = Counter()
+    passed: Counter[Scope] = Counter()
+    collected: Counter[Scope] = Counter()
+    failed_scopes: set[Scope] = set()
     for module in receipts["modules"]:
         file = module["file"]
-        state = module["state"]
         entry = reported[file]
-        failed = state == "failed"
-        if (state not in {"passed", "skipped", "failed"}
-            or entry["status"] != ("failed" if failed else "passed")
-            or not isinstance(module["errors"], list) or not isinstance(module["suites"], list)
-            or failed != (file in failed_files or bool(module["errors"] or module["suites"]))
-            or any(case["status"] not in {"passed", "failed", "skipped", "todo"} for case in entry["assertionResults"])):
-            raise ValueError(f"Vitest reports do not agree on a completed result for {file}")
-        if failed:
-            failed_modules.add(file)
+        cases = entry["assertionResults"]
+        counts = Counter(case["status"] for case in cases)
+        if (counts.keys() - {"passed", "failed", "skipped", "todo"}
+                or dict(counts) != module["counts"]
+                or any(type(n) is not int for n in module["counts"].values())):
+            raise ValueError(f"Vitest assertion counts disagree for {file}")
+        totals.update(counts)
+        for case in cases:
+            identity: Scope = (file, "case", (*case["ancestorTitles"], case["title"]), position(case))
+            collected[identity] += 1
+            if case["status"] == "passed":
+                passed[identity] += 1
+            elif case["status"] == "failed":
+                failed_scopes.add(identity)
+        if entry["status"] != ("failed" if module["state"] == "failed" else "passed"):
+            raise ValueError(f"Vitest file status disagrees for {file}")
+        for scope in [module, *module["suites"]]:
+            path = scope.get("path", [])
+            state = scope["state"]
+            if scope is module:
+                child_failed = counts["failed"] or any(s["errors"] for s in module["suites"])
+                child_passed = counts["passed"]
+            else:
+                child_failed = "failed" in scope["children"]
+                child_passed = "passed" in scope["children"]
+            failed = bool(scope["errors"] or child_failed)
+            if (state not in {"passed", "skipped", "failed"} or not isinstance(scope["errors"], list)
+                    or failed != (state == "failed") or scope.get("todo") and state != "skipped"
+                    or state == "skipped" and child_passed):
+                raise ValueError(f"Vitest reports disagree on completed scope {file} {path}")
+            # Vitest includes modules and counts ordinary skipped suites as passed.
+            suites["Failed" if failed else "Pending" if scope.get("todo") else "Passed"] += 1
+            identity = (file, "suite" if path else "module", tuple(path), position(scope))
+            collected[identity] += 1
+            if state == "passed":
+                passed[identity] += 1
+            if scope["errors"]:
+                failed_scopes.add(identity)
+                for item in scope["affected"]:
+                    affected = (file, "case", tuple(item["path"]), position(item))
+                    if affected not in collected:
+                        raise ValueError(f"Vitest did not report affected case {affected}")
+                    failed_scopes.add(affected)
 
-    counts = row["counts"]
-    if reason == "passed":
-        if (failed_modules or not counts["total"] or counts["total"] != sum(
-            counts[key] for key in ("passed", "failed", "skipped", "todo")
-        )):
-            raise ValueError("Vitest reports do not confirm the complete passing project")
-    elif exit_code != 1 or not failed_modules or counts["failed"] != len(failures):
-        raise ValueError("Vitest reports do not confirm the complete failed project")
-    else:
-        row["confirmed_test_failure"] = True
+    expected = {"numTotalTests": totals.total(), "numPassedTests": totals["passed"],
+                "numFailedTests": totals["failed"], "numPendingTests": totals["skipped"],
+                "numTodoTests": totals["todo"], "numTotalTestSuites": suites.total()}
+    expected.update({f"num{state}TestSuites": suites[state] for state in ("Passed", "Failed", "Pending")})
+    if any(type(native[field]) is not int or native[field] != value for field, value in expected.items()):
+        raise ValueError("Vitest project totals disagree with completed results")
+    expected_exit = int(reason == "failed" or bool(row.get("execution_error")))
+    if bool(suites["Failed"]) != (reason == "failed") or exit_code != expected_exit:
+        raise ValueError("Vitest reports do not confirm the project exit")
+    if reason == "passed" and not valid_pass(len(completed), row["counts"]):
+        raise ValueError("Invalid Vitest project pass counts")
+    # When even the source location is identical, a skipped sibling can swap
+    # places with a failure. Require the entire original group on retest.
+    row.update(vitest_failed={scope: collected[scope] for scope in failed_scopes}, vitest_passed=passed)

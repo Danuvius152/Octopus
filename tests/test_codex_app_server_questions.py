@@ -8,6 +8,9 @@ import pytest
 from server.question_resolution import AnswerSource
 from server.sessions.client_submissions import submit_client_message
 from tests import native_app_server as native_tests
+from tests.codex_question_evidence import (
+    native_question_evidence as native_question_evidence,
+)
 from tests.native_app_server import (
     ROOT,
     inject,
@@ -105,7 +108,7 @@ async def test_nonblocking_question_does_not_suspend_idle_retirement(native_runt
     assert closed["tool_use_id"] == question.question_id
 
 
-async def test_two_question_answers_keep_native_ids_and_saved_original_request(native_runtime, tmp_path):
+async def test_two_question_answers_keep_native_ids_and_saved_original_request(native_runtime, tmp_path, native_question_evidence):
     manager, database, session, _, starts, _ = native_runtime
     receipt = await start_output(native_runtime)
     run = session._run.backend
@@ -130,6 +133,8 @@ async def test_two_question_answers_keep_native_ids_and_saved_original_request(n
     assert reply == {"id": ref.server_request_id, "result": {"answers": {
         "description": {"answers": ["Use cobalt"]}, "direction": {"answers": ["South"]},
     }}}
+    stages, _, replies = native_question_evidence
+    assert stages["writeback"] == "passed" and replies == [(run, ref, reply)]
     inject(tmp_path, terminal())
     await wait_dispatch_idle(manager, session.id)
     rows = await database.load_messages(session.id)
@@ -169,7 +174,7 @@ async def test_original_question_answer_uses_server_namespace_and_saved_source(n
 
 
 @pytest.mark.parametrize("close", ["terminal", "resolved", "stop", "disconnect"])
-async def test_closure_at_write_lock_prevents_old_answer(native_runtime, tmp_path, close):
+async def test_closure_at_write_lock_prevents_old_answer(native_runtime, tmp_path, close, native_question_evidence):
     manager, _, session, mode, _, _ = native_runtime
     mode[0] = "control_question"
     await submit_client_message(manager, session.id, "Ask", [], "question", wiki_mode=None)
@@ -196,6 +201,8 @@ async def test_closure_at_write_lock_prevents_old_answer(native_runtime, tmp_pat
         run._write_lock.release()
     await until(lambda: not run._question_replies)
     assert not [frame for frame in wire_frames(tmp_path) if "result" in frame and "method" not in frame]
+    stages, _, replies = native_question_evidence
+    assert stages["writeback"] == "unknown" and not replies
     assert not manager.has_pending_question(session.id, question.question_id)
 
 

@@ -114,8 +114,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "--strict-markers"
 # `real` covers provider and supervisor integration. The ordinary full suite
-# selects hermetic correctness; --run-real enables the real tier. Optional Wiki
-# performance and answer evaluation require their own flags in tests/conftest.py.
+# selects hermetic correctness. Opt-in tiers use separate flags in tests/conftest.py.
 # Provider markers say WHICH
 # CLI a test needs and how strongly: `*_bin` wants only the binary on
 # PATH (a login test must NOT require being logged in), `real_claude` /
@@ -129,6 +128,7 @@ markers = [
     "supervisor: isolated systemd user-unit checks; no provider CLI or production service mutations",
     "knowledge_eval: optional knowledge-answer and maintenance-intent evaluations; requires --run-knowledge-evals",
     "wiki_perf: optional Wiki scale and performance measurements; requires --run-wiki-perf",
+    "gate_selftest: optional tests of the check runner and its gates; requires --run-gate-selftests",
     "real_claude: needs a claude CLI that is installed AND signed in",
     "real_codex: needs a codex CLI that is installed AND signed in",
     "native_codex: real_codex gate uses the configured G0-pinned App Server binary",

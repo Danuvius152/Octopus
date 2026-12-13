@@ -311,6 +311,10 @@ async def _crash_scenario(directory: Path, mode: str, applied: bool) -> None:
     "nested_setup", "nested_failure", "nested_defer", "close", "restore",
 ])
 async def test_complete_manager_command_fails_stop_then_cold_reopen_preserves_facts(tmp_path, mode, applied):
+    from scripts.pytest_capabilities import require
+
+    if mode == "restore":
+        require("pidfd")
     result = subprocess.run(
         [sys.executable, "-m", "tests.test_delegation_restart_recording", str(tmp_path), mode, str(applied)],
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15,

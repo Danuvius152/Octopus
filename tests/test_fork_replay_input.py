@@ -16,6 +16,7 @@ from server.workspace import paths_for
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inject as inject_claude
 from tests.claude_runtime import inputs
+from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import inject, item, terminal, until, wire_frames
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
@@ -399,7 +400,7 @@ async def test_final_frame_revalidates_native_configuration_and_preserves_unsent
     assert sent[0]["params"]["collaborationMode"]["settings"]["model"] == "fixture"
 
 
-async def test_actual_utf8_frame_boundary_includes_enhancements_but_not_other_rpcs(native_runtime, tmp_path, monkeypatch):
+async def test_actual_utf8_frame_boundary_includes_enhancements_but_not_other_rpcs(native_runtime, codex_catalog_peer, tmp_path, monkeypatch):
     from server.attachments import save_upload
     from server.harness import codex_rpc
 

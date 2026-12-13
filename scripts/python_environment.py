@@ -32,18 +32,20 @@ environment = {
     'platform_version': platform.version(), 'python_full_version': version,
     'python_version': '.'.join(platform.python_version_tuple()[:2]), 'sys_platform': sys.platform,
 }
-print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix, 'environment': environment,
-    'packages': [{'name': d.metadata['Name'], 'version': d.version,
-                  'requires': d.requires or [], 'requires_python': d.metadata.get('Requires-Python')}
-                 for d in metadata.distributions()]}))
+packages = []
+for dist in metadata.distributions():
+    info = dist.metadata
+    packages.append({'name': info['Name'], 'version': info['Version'],
+                     'requires': dist.requires or [], 'requires_python': info.get('Requires-Python')})
+print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix, 'environment': environment, 'packages': packages}))
 """
 _ENVIRONMENT_KEYS = ("implementation_name", "python_full_version", "python_version", "sys_platform", "platform_machine")
 
 
-def inspect_environment(python: str) -> dict[str, Any]:
+def inspect_environment(python: str, *, cwd: Path | None = None, env: dict[str, str] | None = None) -> dict[str, Any]:
     """Ask that interpreter, without importing the service or changing packages."""
-    observed = json.loads(subprocess.check_output([python, "-c", _INSPECT], text=True, timeout=30))
-    packages = {}
+    observed = json.loads(subprocess.check_output([python, "-c", _INSPECT], cwd=cwd, env=env, text=True, timeout=30))
+    packages: dict[str, dict[str, Any]] = {}
     for package in observed["packages"]:
         name = canonicalize_name(package["name"])
         if name in packages and packages[name]["version"] != package["version"]:
@@ -118,7 +120,8 @@ def check_environment(project: Path, observed: dict[str, Any], extras: list[str]
     definition = tomllib.loads(source.decode())
     selected = resolve_packages(definition, observed, extras, build=build)
     raw = (project / "constraints-python.txt").read_bytes()
-    pins, environment = {}, None
+    pins: dict[str, str] = {}
+    environment = None
     for line in raw.decode().splitlines():
         if line.startswith("# environment: "):
             environment = json.loads(line.removeprefix("# environment: "))
@@ -129,7 +132,7 @@ def check_environment(project: Path, observed: dict[str, Any], extras: list[str]
         if (requirement.url or requirement.marker or requirement.extras or len(specifiers) != 1
                 or specifiers[0].operator != "==" or "*" in specifiers[0].version):
             raise ValueError(f"Expected an exact dependency pin: {line}")
-        name = canonicalize_name(requirement.name)
+        name: str = canonicalize_name(requirement.name)
         if name in pins:
             raise ValueError(f"Duplicate dependency pin: {name}")
         pins[name] = specifiers[0].version

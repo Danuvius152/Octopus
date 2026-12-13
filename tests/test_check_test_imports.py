@@ -2,7 +2,11 @@
 
 import json
 
+import pytest
+
 from scripts.check_test_imports import check, imports
+
+pytestmark = pytest.mark.gate_selftest
 
 
 def test_static_spellings_nested_relative_and_support_imports(tmp_path):

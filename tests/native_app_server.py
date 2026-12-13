@@ -32,6 +32,66 @@ class NativeRuntime(NamedTuple):
 
 
 @pytest.fixture
+def codex_catalog_peer(tmp_path, monkeypatch, _hermetic_execution_boundary):
+    from server.codex_login import codex_home_for
+    from server.config import settings
+
+    peer = tmp_path / "catalog-peer"
+    peer.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys, time
+from pathlib import Path
+home = Path(os.environ["CODEX_HOME"])
+assert sys.argv[1] == "app-server"
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame["method"]
+    with (home / "requests").open("a") as output:
+        print(method, file=output)
+    if method == "initialized":
+        continue
+    if method == "initialize":
+        result = {"userAgent":"codex-cli/test"}
+    else:
+        assert method == "model/list" and frame["params"]["includeHidden"]
+        if (home / "refresh").exists():
+            (home / "refresh").replace(home / "auth.json")
+        if (home / "hold").exists():
+            (home / "pid").write_text(str(os.getpid()))
+            while (home / "hold").exists():
+                time.sleep(.01)
+            (home / "models_cache.json").write_text(json.dumps({"models": [
+                {"slug": "selected", "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]}
+            ]}))
+        cursor = frame["params"].get("cursor")
+        assert cursor in (None, "more")
+        name = "private" if cursor is None else "selected"
+        if os.environ.get("CODEX_ACCESS_TOKEN") == "ambient-test-login":
+            name = "host"
+        result = {"nextCursor": "more" if cursor is None else None, "data": [{
+            "id": name, "model": name, "displayName": name.title(), "description": "DO_NOT_EXPOSE",
+            "hidden": cursor is None, "isDefault": cursor is not None,
+            "supportedReasoningEfforts": [{"reasoningEffort":"low", "description":"Low"}],
+            "defaultReasoningEffort": "low", "serviceTiers": [{"id":"priority","name":"Fast"}],
+        }]}
+        if (home / "cycle").exists():
+            result["nextCursor"] = "more"
+    print(json.dumps({"id": frame["id"], "result": result}), flush=True)
+""")
+    peer.chmod(0o700)
+    _hermetic_execution_boundary.allow_fake_executable(peer)
+    monkeypatch.setattr(settings, "codex_app_server_binary", str(peer))
+
+    async def sign_in(db, owner, credential_id):
+        await db.save_credential(credential_id, "codex", "Test sign-in", "oauth", "", "2026-01-01", user_id=owner)
+        home = Path(codex_home_for(credential_id))
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text("{}")
+        return home
+
+    return sign_in
+
+
+@pytest.fixture
 async def native_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 0.5)
     mode, starts, events = ["normal"], [], []

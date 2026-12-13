@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.pytest_capabilities import require
 from server import main
 from server.config import settings
 from tests.test_delegation_restart import runtime as runtime
@@ -56,6 +57,7 @@ async def test_invalid_future_receipt_fails_startup_without_leaking_its_database
 async def test_cancelled_startup_joins_its_existing_writer_and_preserves_cancellation_reason(
     runtime, service, monkeypatch,
 ):
+    require("pidfd")
     _, starts = runtime
     seed = seed_unfinished_round(
         Path(settings.db_path), request="held receipt before cancelled startup",

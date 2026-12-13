@@ -7,6 +7,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -15,21 +16,28 @@ import sys
 import tempfile
 import threading
 import tomllib
-import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import date, datetime, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import monotonic
+from typing import Any
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
+from scripts.backend_inputs import json_digest, metadata_identity  # noqa: E402
 from scripts.check_runner import PYTEST_SELECTION_ENVIRONMENT, codex_pytest_target  # noqa: E402
+from scripts.codex_live_evidence import (  # noqa: E402
+    PYTEST_FAILURE,
+    SELECTION,
+    native_selection,
+    pytest_result,
+)
+from server.codex_identity import login_identity, select_home  # noqa: E402
 
-SELECTION = "real and (real_codex or codex_bin) and not real_claude and not knowledge_eval and not wiki_perf"
 PROGRESS_INTERVAL_SECONDS = 15
 UPSTREAM_TIMEOUT = 15
 
@@ -38,6 +46,78 @@ def identity(path: Path) -> tuple:
     target = path.resolve(strict=True)
     info = target.stat()
     return str(target), info.st_dev, info.st_ino, hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def live_path() -> str:
+    return str(Path.home() / ".local" / "bin") + os.pathsep + os.environ.get("PATH", "")
+
+
+def model_cache(home: Path) -> bytes | None:
+    try:
+        return (home / "models_cache.json").read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def catalog_identity(raw: bytes | None) -> str | None:
+    """A concurrent Codex session can refresh the same catalog in the source home."""
+    if raw is None:
+        return None
+    # Only an unambiguous top-level UTC timestamp may vary. Hash all other
+    # bytes, including unknown metadata. Keep opaque caches in a separate domain.
+    stamp = re.search(rb'"fetched_at"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z)"', raw)
+    if not stamp or raw.count(b'"fetched_at"') != 1:
+        return hashlib.sha256(raw).hexdigest()
+    from server.harness.run import _finite_json_number, _unique_object
+
+    try:
+        # JSON escapes can give distinct key spellings the same decoded name.
+        catalog = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
+                             parse_constant=_finite_json_number, parse_float=_finite_json_number)
+        timestamp = stamp[1].decode("ascii")
+        datetime.fromisoformat(timestamp)
+        if (isinstance(catalog, dict) and isinstance(catalog.get("models"), list)
+                and catalog.get("fetched_at") == timestamp):
+            return "catalog:" + hashlib.sha256(raw[:stamp.start(1)] + raw[stamp.end(1):]).hexdigest()
+    except (ValueError, RecursionError):
+        pass
+    return hashlib.sha256(raw).hexdigest()
+
+
+def selected_login(path: Path) -> tuple[str, ...]:
+    """Compare retries by selected home and account. The run itself checks source immutability."""
+    target = path.resolve(strict=True)
+    raw = target.read_bytes()
+    if login := login_identity(raw):
+        return str(target), "chatgpt", *login
+    # Opaque logins have no stable account identity.
+    return str(target), "opaque", hashlib.sha256(raw).hexdigest()
+
+
+def live_inputs(home: Path, config: str, cache: bytes | None) -> tuple[str, set[str]]:
+    """Bind manual comparisons to the login, generated configuration and CLI in use."""
+    from server.config import Settings
+    from server.harness.run import _which_with_fallback
+
+    # Both transports can occur in one matrix. An absent optional CLI must
+    # not erase the identities of the selected login or the other transport.
+    binaries = {}
+    for role, name in (("codex", "codex"), ("native", Settings().codex_app_server_binary)):
+        resolved = shutil.which(name, path=live_path()) or _which_with_fallback(name)
+        if resolved:
+            path = Path(resolved).resolve(strict=True)
+            binaries[role] = (name, str(path), metadata_identity(path))
+    digest = json_digest([selected_login(home / "auth.json"), config, catalog_identity(cache), binaries])
+    return digest, set(binaries)
+
+
+def release_inputs() -> str | None:
+    """Rebuild the release entry's effective inputs after all other gates have finished."""
+    if not os.environ.get("CODEX_HOME"):
+        return None
+    source = Path(os.environ["CODEX_HOME"]).expanduser().resolve(strict=True)
+    digest, _ = live_inputs(source, isolated_config(source / "config.toml"), model_cache(source))
+    return digest
 
 
 def _toml_value(value: object) -> str:
@@ -69,7 +149,10 @@ def isolated_config(source: Path, *, model: str | None = None, service_tier: str
     config.update(overrides)
     # These suites exercise Octopus and the Codex protocol, without downloading
     # the selected account's plugins into each fresh CLI home.
-    config.setdefault("features", {})["plugins"] = False
+    features = config.setdefault("features", {})
+    if not isinstance(features, dict):
+        raise ValueError("Codex features must be a TOML table")
+    features["plugins"] = False
     return "".join(f"{_toml_value(key)} = {_toml_value(value)}\n" for key, value in config.items())
 
 
@@ -389,13 +472,6 @@ def proxy_server(upstream: str | None, audit: Path, max_bytes: int | None = None
         server.server_close()
 
 
-def pytest_summary(path: Path) -> dict:
-    cases = list(ET.parse(path).getroot().iter("testcase"))
-    skipped = sum(case.find("skipped") is not None for case in cases)
-    failed = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
-    return {"passed": len(cases) - skipped - failed, "skipped": skipped, "failed": failed}
-
-
 def browser_summary(path: Path) -> dict:
     report = json.loads(path.read_text())
     stats = report["stats"]
@@ -448,13 +524,13 @@ def run(args, *, max_bytes: int | None = None) -> int:
         selection["pytest"] = {"scope": "targets" if targets else "full", "targets": targets}
     if args.suite in ("browser", "all"):
         selection["browser"] = {"scope": "smoke"}
-    result = {"passed": False, "selected_home": str(source), "selection": selection,
+    result: dict[str, Any] = {"passed": False, "selected_home": str(source), "selection": selection,
               "suites": {}, "execution": {}, "errors": []}
 
     def run_suite(name: str, argv: list[str], environment: dict[str, str], cwd: Path, report: Path,
                   proxy: AuditProxy) -> int | None:
         log = output / f"{name}.log"
-        observation = {"argv": argv, "cwd": str(cwd), "log": str(log), "report": str(report)}
+        observation: dict[str, Any] = {"argv": argv, "cwd": str(cwd), "log": str(log), "report": str(report)}
         result["execution"][name] = observation
         started = monotonic()
         before_up, before_down = proxy.byte_counts()
@@ -494,12 +570,10 @@ def run(args, *, max_bytes: int | None = None) -> int:
             credentials.mkdir()
             (credentials / "selected").symlink_to(home, target_is_directory=True)
             (runtime / "tmp").mkdir()
-            environment = {**os.environ, "CODEX_HOME": str(home), "TMPDIR": str(runtime / "tmp"),
+            environment = {**os.environ, "TMPDIR": str(runtime / "tmp"),
                            "OCTOPUS_CODEX_HOME_DIR": str(credentials), "PYTHONUNBUFFERED": "1"}
-            environment["PATH"] = str(Path.home() / ".local" / "bin") + os.pathsep + environment.get("PATH", "")
-            # The linked login is the only provider identity, including in subprocesses.
-            for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_ACCESS_TOKEN"):
-                environment.pop(key, None)
+            environment["PATH"] = live_path()
+            select_home(environment, str(home))
             with proxy_server(args.upstream_proxy, output / "network.jsonl", max_bytes) as proxy:
                 address = f"http://127.0.0.1:{proxy.server_port}"
                 for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
@@ -511,27 +585,44 @@ def run(args, *, max_bytes: int | None = None) -> int:
                     selection_args = [
                         "-p", "scripts.codex_live_selection", f"--codex-selection-output={selection_report}",
                         *(f"--codex-expect-target={target}" for target in targets),
-                    ] if targets else []
-                    code = run_suite("pytest", [str(ROOT / ".venv/bin/python"), "-m", "pytest", "-c", "pyproject.toml", "-n", "0",
-                                    *(targets or ["tests/"]), *selection_args, "--run-real",
-                                    "--ignore=tests/test_codex_login_real.py", "-m", SELECTION, "-x",
-                                    "-v", f"--junitxml={report}"],
-                                     environment, ROOT, report, proxy)
+                    ]
+                    context = output / "pytest-execution.json"
+                    config = home / "config.toml"
+                    seed = model_cache(home)
+                    inputs, available = live_inputs(home, config.read_text(), seed)
+                    pytest_env = {**environment, "OCTOPUS_FORMAL_PYTEST_ROOT": str(ROOT),
+                                  "PYTHONPATH": os.pathsep.join(map(str, (ROOT / "scripts/pytest_worker", ROOT)))}
+                    code = run_suite("pytest", [
+                        str(ROOT / ".venv/bin/python"), str(Path(__file__).with_name("pytest_diagnostics.py")),
+                        str(context), "--native-backend", "-m", "pytest", "-c", "pyproject.toml", "-n", "0",
+                        *(targets or ["tests/"]), *selection_args, "--run-real",
+                        "--ignore=tests/test_codex_login_real.py", "-m", SELECTION, "-x", "-v", f"--junitxml={report}",
+                    ], pytest_env, ROOT, report, proxy)
                     if code is None:
                         raise RuntimeError("Codex pytest was stopped before launch")
-                    selected = None
-                    if targets:
-                        result["execution"]["pytest"]["selection_report"] = str(selection_report)
-                        if selection_report.exists():
-                            observed = json.loads(selection_report.read_text())
-                            selected = observed["selected"]
-                            if observed["unmatched_targets"]:
-                                raise RuntimeError("Codex live targets matched no eligible cases: "
-                                                   + ", ".join(observed["unmatched_targets"]))
-                    summary = pytest_summary(report)
-                    result["suites"]["pytest"] = {**summary, "exit_code": code}
-                    if code or not accepted(summary) or (targets and (selected is None or len(selected) != summary["passed"])):
-                        raise RuntimeError("Codex pytest did not pass every selected case; inspect pytest.log")
+                    result["execution"]["pytest"].update(selection_report=str(selection_report), context=str(context))
+                    native = native_selection(output, targets)
+                    missing = set(native.selection["required_clis"]) - available
+                    # A result fault must not suppress the input probe, and a
+                    # failed probe must not erase an observed node summary.
+                    try:
+                        summary = result["suites"]["pytest"] = pytest_result(output, native, code)
+                    finally:
+                        # Tests consume the isolated seed. Its exact bytes must
+                        # stay fixed even when the source refreshes its cache.
+                        if model_cache(home) != seed:
+                            result["live_inputs_changed"] = True
+                        final, _ = live_inputs(home, config.read_text(), model_cache(source))
+                        if inputs != final:
+                            result["live_inputs_changed"] = True
+                        elif not missing and not result.get("live_inputs_changed"):
+                            result["live_inputs_sha256"] = inputs
+                    if missing:
+                        raise RuntimeError(f"Unverified Codex executable identity: {sorted(missing)}")
+                    if result.get("live_inputs_changed"):
+                        raise RuntimeError("Codex live inputs changed during execution")
+                    if code or not accepted(summary):
+                        raise RuntimeError(PYTEST_FAILURE)
                 if args.suite in ("browser", "all"):
                     report = output / "browser.json"
                     environment["PLAYWRIGHT_JSON_OUTPUT_FILE"] = str(report)
@@ -551,14 +642,25 @@ def run(args, *, max_bytes: int | None = None) -> int:
             # The context has stopped accepting and retired or failed every
             # started handler before this single final network decision.
             result["network"] = proxy.summary()
-            if not result["network"]["tunnels"] or result["network"]["errors"] or result["network"]["unsettled"]:
+            expected = b"".join((json.dumps(row) + "\n").encode() for row in proxy.records)
+            try:
+                audited = proxy.audit.read_bytes() == expected
+            except OSError:
+                audited = False
+            if (not audited or not result["network"]["tunnels"] or result["network"]["errors"]
+                    or result["network"]["unsettled"]):
                 result["passed"] = False
                 result["errors"].append("Network audit missing, failed or contains unsettled handlers")
+            else:
+                result["network"]["sha256"] = hashlib.sha256(expected).hexdigest()
         try:
             result["selected_login_unchanged"] = all(
                 (identity(path) if path.exists() else None) == original for path, original in originals.items())
         except OSError:
             result["selected_login_unchanged"] = False
+        else:
+            if not result["selected_login_unchanged"]:
+                result["live_inputs_changed"] = True
         if not result["selected_login_unchanged"]:
             result["passed"] = False
             result["errors"].append("Selected login/configuration changed during acceptance")
@@ -568,11 +670,11 @@ def run(args, *, max_bytes: int | None = None) -> int:
             print(traffic_line("run", result["network"]["bytes_from_client"],
                                result["network"]["bytes_from_upstream"]), flush=True)
         outcome = "passed" if result["passed"] else "failed"
-        summary = ", ".join(
+        totals = ", ".join(
             f"{name} {counts['passed']} passed/{counts['failed']} failed/{counts['skipped']} skipped"
             for name, counts in result["suites"].items()
         )
-        print(f"Codex live {outcome}{f' ({summary})' if summary else ''}. Evidence: {report}", flush=True)
+        print(f"Codex live {outcome}{f' ({totals})' if totals else ''}. Evidence: {report}", flush=True)
     return 0 if result["passed"] else 1
 
 

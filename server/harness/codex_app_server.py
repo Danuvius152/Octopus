@@ -706,20 +706,8 @@ class AppServerDriver(RunDriver):
 
     async def _model_metadata(self, model: str | None) -> dict[str, Any]:
         """Resolve the current native default or capability across catalog pages."""
-        matches: list[dict[str, Any]] = []
-        params: dict[str, Any] = {"includeHidden": True}
-        cursors: set[str] = set()
-        while True:
-            page = await self._request("model/list", params)
-            matches.extend(item for item in page["data"] if (
-                item.get("model") == model if model is not None else item.get("isDefault")))
-            cursor = page.get("nextCursor")
-            if cursor is None:
-                break
-            if not isinstance(cursor, str) or not cursor or cursor in cursors:
-                raise NativeProtocolError("Codex model catalog returned an invalid cursor")
-            cursors.add(cursor)
-            params["cursor"] = cursor
+        matches = [item async for item in codex_rpc.list_models(self._request)
+                   if (item["model"] == model if model is not None else item.get("isDefault"))]
         if len(matches) != 1:
             raise NativeProtocolError("Codex did not identify one current model or default")
         return matches[0]

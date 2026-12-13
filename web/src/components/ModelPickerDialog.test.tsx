@@ -709,12 +709,13 @@ it("discards earlier catalog values while a previously selected engine is refres
 });
 
 it("offers retry when the Codex directory is unreadable", async () => {
-  fetchMock.mockResolvedValueOnce(json({ models: [], catalog_error: "Open Codex with this sign-in, then retry." }));
+  const message = "Codex could not load models for this sign-in. Check the connection and retry.";
+  fetchMock.mockResolvedValueOnce(json({ models: [], catalog_error: message }));
   render(<ModelPickerDialog session={session} open onOpenChange={vi.fn()} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent("Open Codex with this sign-in");
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
   fireEvent.click(screen.getByRole("button", { name: "Retry catalog" }));
   expect(await screen.findByRole("option", { name: "Model B" })).toHaveValue("model-b");
-  expect(screen.queryByText("Open Codex with this sign-in, then retry.")).not.toBeInTheDocument();
+  expect(screen.queryByText(message)).not.toBeInTheDocument();
 });
 
 it("clears saved overrides using the known default when the catalog fails", async () => {

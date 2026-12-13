@@ -239,6 +239,9 @@ async def test_owner_failure_ends_app_and_question_waits_without_replaying_input
 async def test_unconfirmed_owner_retirement_exits_70_and_cold_start_keeps_original_input(
     tmp_path,
 ):
+    from scripts.pytest_capabilities import require
+
+    require("pidfd")
     artifacts = tmp_path / "unconfirmed-retirement"
     artifacts.mkdir()
     proof_file = artifacts / "retirement-proof.json"

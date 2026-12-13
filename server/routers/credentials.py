@@ -169,8 +169,12 @@ async def delete_credential(
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ):
+    from ..codex_login import CodexLoginConflict
+
     try:
         row = await session_manager.delete_credential_binding(credential_id, user_id)
+    except CodexLoginConflict as error:
+        raise HTTPException(503, str(error)) from error
     except SessionConfigurationError as error:
         raise HTTPException(error.status_code, str(error)) from error
     if row is None:

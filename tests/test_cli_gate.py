@@ -24,6 +24,8 @@ import pytest
 
 from tests.cli_gate import CliProbeTimeout, _probe
 
+pytestmark = pytest.mark.gate_selftest
+
 _REAL_SUITES = sorted(pathlib.Path(__file__).parent.glob("test_*_real.py"))
 
 

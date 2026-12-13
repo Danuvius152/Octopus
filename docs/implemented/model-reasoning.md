@@ -195,12 +195,27 @@ Agent defaults. A concurrent change returns a conflict and preserves the
 draft. Before sending a prompt the run checks the native options on its own
 connection against the captured settings.
 
-Codex reads its own `models_cache.json` and the model/effort defaults from
-`config.toml`; the response exposes no file paths, tokens or arbitrary config
-values. The next catalog read reflects cache updates. Missing or damaged caches
-return a catalog error with a retry action. Existing overrides can be cleared
-while the catalog is unreadable. The save endpoint validates the resulting
-configuration. Editors keep saved values visible while waiting for metadata and
+Codex takes model and effort defaults from the selected home's `config.toml`.
+For the host sign-in, a readable `models_cache.json` avoids launching the CLI.
+If it is missing or damaged, the editor requests the catalog through a managed
+App Server. Explicit sign-ins always use this path because an earlier process
+can still update the cache after reauthorization. Codex checks cache ownership.
+The probe calls `model/list` across all pages, including hidden models, without
+starting a thread or sending a prompt. When the configuration omits the model,
+the probe uses the default marked in the native catalog. Explicit homes exclude
+ambient provider tokens and API keys. Responses omit paths, tokens and arbitrary
+config values.
+
+The server checks the selected login before discovery and again before returning
+the result. Agent and session saves that rely on the catalog recheck credential
+access in the write transaction and login identity before commit. A token refresh
+can retain the same login owner, account and available user and plan claims.
+For legacy files without a stable owner, replacing the file requires a new read.
+Deletion blocks new lookups and waits for active probes to retire. If that wait
+times out, the credential and home stay in place and deletion can be retried.
+
+If discovery fails, the editor offers retry. Existing overrides can be cleared
+while the catalog is unreadable. Editors keep saved values visible and
 distinguish an unsupported value from an unreadable catalog. The dropdown shows
 the saved model outside the catalog so changes to other settings can preserve it.
 The optional `saved_model` entries look up IDs within the same authorized
@@ -219,11 +234,12 @@ Claude defaults remain unspecified so clearing both overrides follows the CLI.
 The model catalog includes `service_tiers` and `default_service_tier`.
 Codex maps its advertised `priority` tier to Fast and also understands the
 older `additional_speed_tiers` catalog field. Known models only offer Fast
-when the cached catalog advertises it. Missing caches retain Normal/Fast for
+when the catalog advertises it. The picker retains Normal/Fast for
 free-form models, and the runtime remains the authority on actual access.
 Claude Code does not expose speed controls. Invalid tiers and unavailable
 model/tier combinations are rejected before changing any bindings.
-Hidden cached models also constrain validation without appearing in the picker.
+Hidden Codex models also constrain validation. The picker lists a hidden model
+only when it is the current default.
 Agent saves, session saves and execution share the same pure model-control
 validation. Empty supported-control lists do not authorize explicit values.
 Free-form model names preserve backend capability checks; invocation preflight

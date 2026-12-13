@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from scripts.pytest_capabilities import live_reason
 from server.codex_login import codex_home_for
 from server.database import Database
 from server.research import manager as rm_mod
@@ -59,7 +60,7 @@ def _require_signed_in_codex_credential():
     deferral the markers get.
     """
     if _usable_codex_credential() is None:
-        pytest.skip("no signed-in codex credential available for a real research run")
+        pytest.skip(live_reason("research-login", "no signed-in codex credential available for a real research run"))
 
 
 @pytest.mark.asyncio

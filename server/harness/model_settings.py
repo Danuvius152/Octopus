@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from ..database import Database
+    from ..db.base import ConfigurationGuard
+    from ..db.transaction import Transaction
     from .profile import ExecutionBinding
 
 
@@ -39,9 +41,9 @@ async def model_settings_for(
     expected_cwd: os.stat_result | None = None, timeout: float = 15.0,
     publish_under: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
 ) -> ModelSettings:
-    """Read the selected runtime's local catalog without login or refresh."""
+    """Read the selected runtime's catalog under its account and launch authority."""
     from ..credential_bindings import validate_credential_binding
-    from .events import HarnessCredential
+    from .events import HarnessCredential, HarnessOneshotError, HarnessPreparationError
     from .registry import get_harness
 
     await validate_credential_binding(database, credential_id, backend, user_id)
@@ -53,6 +55,28 @@ async def model_settings_for(
         credential = HarnessCredential(backend=backend, auth_type="oauth", home_dir=codex_home_for(credential_id))
     if harness.profile.discover_model_settings is None:
         return await harness.discover_model_settings(credential)
+    track_retirement = require_live.track_retirement if require_live is not None else None
+    check_login: Callable[[], None] | None = None
+    if backend == "codex":
+        if cached_only or user_id is None:
+            return harness.model_settings(credential)
+        if not credential_id:
+            local = harness.model_settings()
+            if not local.catalog_error:
+                return local
+        else:
+            from ..codex_login import codex_login_manager
+
+            login = codex_login_manager.require_catalog_login(credential_id)
+
+            def check_login() -> None:
+                if codex_login_manager.require_catalog_login(credential_id) != login:
+                    raise HarnessOneshotError("unavailable", "The Codex sign-in changed. Try again.")
+
+            def track_retirement(retired: asyncio.Future[None]) -> None:
+                codex_login_manager.track_catalog_read(credential_id, retired)
+                if require_live is not None and require_live.track_retirement is not None:
+                    require_live.track_retirement(retired)
 
     from ..file_viewer import (
         WorkingDirectoryUnavailable,
@@ -60,7 +84,6 @@ async def model_settings_for(
     )
     from ..users import token_digest
     from ..workspace import WorkspaceError, confine, decode_extra_roots, paths_for
-    from .events import HarnessOneshotError, HarnessPreparationError
 
     if user_id is None:
         raise HarnessOneshotError("unauthorized", "Model discovery requires an account")
@@ -69,27 +92,34 @@ async def model_settings_for(
     bearer_hash = token_digest(account_bearer) if account_bearer is not None else None
     execution_binding = require_live.execution_binding if native_defaults_only and require_live is not None else None
 
-    async def grants() -> list[str]:
-        if require_live is not None and require_live.prepare is not None:
-            await require_live.prepare()
+    async def account_roots() -> list[str]:
         if account_bearer is not None:
             from ..deps import resolve_viewer_run_authority
 
             authority = await resolve_viewer_run_authority(account_bearer, owner, credential_id, backend, None)
             if authority is None:
                 raise HarnessOneshotError("unauthorized", "Account is unavailable")
-            roots = authority.extra_roots
-        else:
-            user = await database.get_viewer_run_user(owner, credential_id, backend, token_hash=None, credential_use=None)
-            if user is None:
-                if execution_binding is not None:
-                    raise HarnessPreparationError.pre_send(
-                        "The account or selected credential no longer authorizes this input.", "configuration_changed",
-                    )
-                raise HarnessOneshotError("unauthorized", "Account is unavailable")
-            roots = decode_extra_roots(user["extra_roots"])
+            return authority.extra_roots
+        user = await database.get_viewer_run_user(owner, credential_id, backend, token_hash=None, credential_use=None)
+        if user is None:
+            if execution_binding is not None:
+                raise HarnessPreparationError.pre_send(
+                    "The account or selected credential no longer authorizes this input.", "configuration_changed",
+                )
+            raise HarnessOneshotError("unauthorized", "Account is unavailable")
+        return decode_extra_roots(user["extra_roots"])
+
+    async def grants() -> list[str]:
+        if require_live is not None and require_live.prepare is not None:
+            await require_live.prepare()
+        try:
+            roots = await account_roots()
+        except ValueError as error:
+            raise HarnessOneshotError("unauthorized", "The sign-in is unavailable.") from error
         if require_live is not None:
             require_live.check()
+        if check_login is not None:
+            check_login()
         return roots
 
     def directory_refused() -> HarnessPreparationError:
@@ -131,9 +161,15 @@ async def model_settings_for(
                 scope=(owner, credential_id, expected.st_dev, expected.st_ino), refresh=refresh, cached_only=cached_only,
                 native_defaults_only=native_defaults_only,
                 flight_authority=(bearer_hash, require_live.key if require_live is not None else None), timeout=timeout,
-                track_retirement=require_live.track_retirement if require_live is not None else None,
+                track_retirement=track_retirement,
                 execution_binding=execution_binding,
             )
+            if check_login is not None:
+                def project_login() -> ModelSettings:
+                    check_login()
+                    return catalog
+
+                catalog.current_projection = project_login
             async with publish_under():
                 with open_directory(await grants(), expected):
                     return catalog.check_current()
@@ -388,14 +424,18 @@ async def validate_saved_controls(
     db: Database, backend: str, credential: str | None, user_id: str | None,
     *, model: str | None, effort: str | None, tier: str | None, working_dir: str | None = None,
     account_bearer: str | None = None, require_live: ModelAdmission | None = None,
-) -> Callable[[], None] | None:
+    conflict: Callable[[], Exception],
+) -> ConfigurationGuard | None:
+    from ..db.base import ConfigurationGuard
+    from .events import HarnessOneshotError
+
     antigravity = backend == "antigravity-cli"
     if effort is None and tier is None and (not antigravity or model is None):
         return None
     from .registry import get_harness
 
     harness = get_harness(backend)
-    if tier is not None and harness.profile.discover_model_settings is not None:
+    if tier is not None and antigravity:
         # Dynamic effort has separate evidence. AGY's static settings
         # establish that its account plan is independent of inference speed.
         validate_controls(harness.model_settings(), model, None, tier)
@@ -406,13 +446,24 @@ async def validate_saved_controls(
     if antigravity:
         selected = resolve_antigravity_catalog_model(catalog, model, effort)
         resolve_antigravity_effort(selected, effort, catalog._known_models.get(selected))
+    else:
+        validate_controls(catalog, model, effort, tier)
+    if catalog.current_projection is None:
+        return None
 
-        def verify_saved_controls() -> None:
+    def check() -> None:
+        try:
             catalog.check_current()
+        except HarnessOneshotError as error:
+            raise conflict() from error
 
-        return verify_saved_controls if catalog.current_projection is not None else None
-    validate_controls(catalog, model, effort, tier)
-    return None
+    async def authorize(tx: Transaction) -> None:
+        try:
+            await db.require_run_authority_in(tx, user_id, credential, backend)
+        except ValueError as error:
+            raise conflict() from error
+
+    return ConfigurationGuard(check, authorize if credential else None)
 
 
 def validate_controls(

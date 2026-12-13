@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,27 @@ RPC_ID_PLACEHOLDER = "octopus:" + "0" * 32
 
 class NativeProtocolError(RuntimeError):
     pass
+
+
+async def list_models(request: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]) -> AsyncIterator[dict[str, Any]]:
+    """Include saved, hidden models. A partial list cannot establish capabilities."""
+    params: dict[str, Any] = {"includeHidden": True}
+    cursors: set[str] = set()
+    while True:
+        page = await request("model/list", params)
+        if not isinstance(page.get("data"), list):
+            raise NativeProtocolError("Invalid Codex model list")
+        for item in page["data"]:
+            if not isinstance(item, dict) or not isinstance(item.get("model"), str) or not item["model"]:
+                raise NativeProtocolError("Invalid Codex model entry")
+            yield item
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            return
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise NativeProtocolError("Codex model catalog returned an invalid cursor")
+        cursors.add(cursor)
+        params["cursor"] = cursor
 
 
 class NativeRpcError(NativeProtocolError):

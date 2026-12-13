@@ -62,6 +62,7 @@ pre-commit:
         - "web/bun.lock"
         - "web/patches/*.patch"
         - "tests/fixtures/codex-file-change-result.json"
+        - "tests/fixtures/legacy-message-extension.json"
         - "tests/fixtures/wiki-command-cases.json"
         - "server/app_agent_client.js"
         - "lefthook.yml"

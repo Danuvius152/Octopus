@@ -148,7 +148,18 @@ import asyncio
 import tests.e2e_backend
 from server.harness import RunConfig, get_harness
 async def main():
-    run = get_harness({backend!r}).create_run(RunConfig(mcp_servers=[]))
+    import os
+    from contextlib import nullcontext
+    harness = get_harness({backend!r})
+    fd = os.open({str(tmp_path)!r}, os.O_DIRECTORY)
+    async def authorize():
+        return nullcontext(fd)
+    try:
+        catalog = await harness.discover_model_settings(working_dir={str(tmp_path)!r}, authorize_spawn=authorize)
+        assert catalog.reasoning_efforts
+    finally:
+        os.close(fd)
+    run = harness.create_run(RunConfig(mcp_servers=[]))
     try:
         await run.start('offline', {str(tmp_path)!r})
         events = [event async for event in run.stream()]

@@ -5,6 +5,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -12,6 +13,8 @@ import httpx
 _CLI_NAMES = {"claude", "codex", "agy"}
 _HARNESS = Path(__file__).resolve().parents[1] / "server/harness"
 _AGY_LAUNCH_CHECK = str(_HARNESS / "_agy_mcp_config.py")
+_AGY_LOGIN_HOLDER = str(_HARNESS / "_agy_login_holder.py")
+_PYTHON = Path(sys.executable).resolve()
 _CODEX_TEXT_WORKER = str(_HARNESS / "codex_text.py")
 _CLI_VIOLATION = "Hermetic test attempted a real model CLI; replace its execution boundary or mark the test real"
 
@@ -25,6 +28,55 @@ def _executable_path(command, cwd, env):
     return Path(found).resolve() if found else None
 
 
+def _python_script(arguments):
+    """Return the script and its arguments, stopping at Python's execution mode."""
+    words = iter(arguments)
+    for word in words:
+        if word == "--":
+            return list(words)
+        if not word.startswith("-") or word == "-":
+            return [word, *words]
+        if word == "--check-hash-based-pycs":
+            next(words, None)
+        elif not word.startswith("--"):
+            # In a cluster the first value-taking flag consumes the rest of
+            # the word or the next word. -c and -m end option parsing entirely.
+            flag = re.search("[cmWX]", word)
+            if flag and flag.group() in {"c", "m"}:
+                return []
+            if flag and flag.end() == len(word):
+                next(words, None)
+    return []
+
+
+def _login_target(executable, argv, cwd, env):
+    if "acp" not in argv and _AGY_LOGIN_HOLDER not in argv:
+        return None
+    # Only the mount entry can introduce a holder after --. A direct peer may
+    # itself receive -- and arbitrary data after its ACP arguments.
+    launch = [executable, *argv[1:]]
+    if argv[1:4] == ["--dev-bind", "/", "/"] or os.path.basename(executable) == "bwrap":
+        if "--" not in argv:
+            return None
+        launch = argv[argv.index("--") + 1:]
+    if not launch:
+        return None
+    acp = ["acp", "--process-per-session", "--dangerously-skip-permissions"]
+    if launch[1:4] == acp:
+        return launch
+    if not (os.path.basename(launch[0]).startswith("python") or launch[1:2] == ["-I"]
+            or _executable_path(launch[0], cwd, env) == _PYTHON):
+        return None
+    script = _python_script(launch[1:])
+    if script[:1] == [_AGY_LOGIN_HOLDER]:
+        if (not os.path.isabs(launch[0]) or Path(launch[0]).resolve() != _PYTHON
+                or launch[1:3] != ["-I", _AGY_LOGIN_HOLDER] or script[1:2] not in (["hold"], ["exec"])):
+            return []
+        return script[3:]
+    # Wrapper failure retries the original peer without the holder.
+    return launch if script[1:3] == acp[:2] else None
+
+
 class Guard(list):
     """Violations plus explicitly registered executable test doubles."""
 
@@ -34,6 +86,16 @@ class Guard(list):
 
     def allow_fake_executable(self, path):
         self.fake_executables.add(Path(path).resolve())
+
+    def allows_login_command(self, command):
+        # The holder uses execv after changing directory in the mount namespace.
+        if not command or not os.path.isabs(command[0]):
+            return False
+        target = Path(command[0]).resolve()
+        if target == _PYTHON:
+            return (len(command) >= 3 and command[1] == "-I" and os.path.isabs(command[2])
+                    and Path(command[2]).resolve() in self.fake_executables)
+        return target in self.fake_executables
 
 
 def install(monkeypatch):
@@ -66,6 +128,9 @@ def install(monkeypatch):
             executable = argv[6]
         is_cli = agy_mount_launch or codex_text_launch or os.path.basename(executable) in names
         paths = {name for name in configured if os.path.dirname(name)}
+        login = None if is_cli else _login_target(executable, argv, kwargs.get("cwd"), kwargs.get("env"))
+        if login is not None and not violations.allows_login_command(login):
+            forbidden(_CLI_VIOLATION)
         if shell and any(re.search(r"(?:^|[/\s'\"])" + re.escape(name) + r"(?:[\s'\"\x00]|$)", " ".join(argv))
                          for name in names | paths):
             forbidden(_CLI_VIOLATION)

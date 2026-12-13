@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.pytest_capabilities import live_reason
 from tests.test_wiki_chat_real import ordinary_chat_probe as ordinary_chat_probe
 from tests.test_wiki_query_real import query_probe_context
 from tests.wiki_baseline import CURRENT, UPDATED
@@ -44,7 +45,7 @@ async def registered_query_probe(tmp_path, monkeypatch, request, position):
 
 async def record_case(probe, registration, position, request):
     if position >= len(registration['questions']):
-        pytest.skip('No registered question in this position')
+        pytest.skip(live_reason("wiki-question", "No registered question in this position"))
     configured = request.config.getoption('knowledge_eval_output')
     assert configured, '--knowledge-eval-output must retain baseline evidence'
     item = registration['questions'][position]

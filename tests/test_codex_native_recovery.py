@@ -10,6 +10,7 @@ from server.harness import get_harness
 from server.harness.codex_app_server import _provider_error_code
 from server.runtime_records import CodexAnswerSource
 from tests.native_app_server import ROOT, inject, item, start_output, terminal, until
+from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
@@ -145,7 +146,9 @@ async def test_bound_root_additional_details_participate_in_failure_classificati
 
 
 @pytest.mark.parametrize("effort", ["low", None])
-async def test_recovery_keeps_the_original_agent_and_native_default_model_snapshot(native_runtime, tmp_path, monkeypatch, effort):
+async def test_recovery_keeps_the_original_agent_and_native_default_model_snapshot(
+    native_runtime, codex_catalog_peer, tmp_path, monkeypatch, effort,
+):
     from server.agent_manager import AgentManager
 
     manager, database, session, mode, starts, _ = native_runtime

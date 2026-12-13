@@ -284,6 +284,9 @@ async def _retire_original_test_process(identity):
 
 
 async def _crash_retirement_recording(tmp_path, action, *, committed):
+    from scripts.pytest_capabilities import require
+
+    require("pidfd")
     artifacts = tmp_path / "terminal-transaction-fault"
     artifacts.mkdir()
     process = await asyncio.create_subprocess_exec(

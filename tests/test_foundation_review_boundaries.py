@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from scripts.pytest_capabilities import REQUIREMENTS, reason
 from server import bg_tasks, process_groups
 from server.main import app
 from server.session_manager import session_manager
@@ -315,7 +316,7 @@ async def test_fork_after_a_process_snapshot_cannot_cancel_the_kill_fallback(bac
             os.kill(pid, signal.SIGKILL)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs thread state")
+@pytest.mark.skipif(not REQUIREMENTS["linux-procfs"].available(), reason=reason("linux-procfs"))
 async def test_zombie_leader_with_a_live_thread_is_not_a_retired_group(tmp_path):
     ready = tmp_path / "thread.ready"
     code = "\n".join([

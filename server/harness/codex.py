@@ -15,6 +15,7 @@ the neutral `TurnContext`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ..backend_metadata import BACKEND_CREDENTIAL_STYLES
+from ..codex_identity import select_home
 from .codex_activity import diagnostic_environment
 from .codex_control import controller_message, turn_message
 from .driver import ArgvDriver
@@ -35,10 +37,12 @@ from .login import LoginMethod, OAuthCompletion, OAuthCredentialWriter
 from .model_settings import ModelOption, ModelSettings
 from .profile import (
     EventParser,
+    ManagedProbeRunner,
     OneshotAdapter,
     OneShotContext,
     ParseOutput,
     RuntimeProfile,
+    SpawnAuthorizer,
     TurnContext,
     WebCapability,
 )
@@ -168,15 +172,12 @@ def _apply_home_dir(env: dict[str, str], credential: HarnessCredential | None) -
     login (auth.json) and is where codex persists its own token refresh; a
     per-credential dir overrides the host default ~/.codex."""
     if credential is not None and credential.home_dir:
-        env["CODEX_HOME"] = credential.home_dir
+        select_home(env, credential.home_dir)
 
 
 def read_model_settings(credential: HarnessCredential | None = None) -> ModelSettings:
     """Use Codex's own cached catalog; never guess model names or contact a model."""
-    home = Path(
-        credential.home_dir if credential and credential.home_dir
-        else os.environ.get("CODEX_HOME") or Path.home() / ".codex"
-    )
+    home = _codex_sessions_dir(credential).parent
     config: dict[str, Any] = {}
     try:
         config = tomllib.loads((home / "config.toml").read_text())
@@ -197,11 +198,22 @@ def read_model_settings(credential: HarnessCredential | None = None) -> ModelSet
         # Octopus defaults to normal speed independently of CLI preferences.
         default_service_tier="default",
     )
+    # A previous login's CLI may still write into this directory after
+    # reauthorization. Only Codex can validate its cache's provider identity.
+    if credential is not None and credential.home_dir:
+        # Run preparation defers effort validation to the native thread
+        # handshake, which checks the selected model before submitting input.
+        result.reasoning_effort_support = "unknown"
+        return _populate_catalog(result, None)
     try:
         cached = json.loads((home / "models_cache.json").read_text())
         entries = cached.get("models") if isinstance(cached, dict) else None
     except (OSError, ValueError):
         entries = None
+    return _populate_catalog(result, entries)
+
+
+def _populate_catalog(result: ModelSettings, entries: Any) -> ModelSettings:
     readable = isinstance(entries, list) and not entries
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
@@ -240,9 +252,60 @@ def read_model_settings(credential: HarnessCredential | None = None) -> ModelSet
         for effort in efforts if visible else []:
             if effort not in result.reasoning_efforts:
                 result.reasoning_efforts.append(effort)
-    if not readable:
-        result.catalog_error = "Codex has no readable model catalog for this sign-in. Open Codex with this sign-in, then retry."
+    result.catalog_error = None if readable else "Codex could not load models for this sign-in. Check the connection and retry."
     return result
+
+
+async def _native_catalog(process: asyncio.subprocess.Process) -> list[dict[str, Any]]:
+    from .codex_rpc import list_models
+    from .codex_text import control_request, initialize_control
+
+    await initialize_control(process)
+    identifier = 1
+
+    async def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal identifier
+        identifier += 1
+        return await control_request(process, identifier, method, params)
+
+    entries = []
+    async for item in list_models(request):
+        levels = item.get("supportedReasoningEfforts", [])
+        if not isinstance(levels, list) or not all(isinstance(level, dict) for level in levels):
+            raise ValueError("Invalid Codex reasoning options")
+        entries.append({
+            "slug": item["model"], "display_name": item.get("displayName"),
+            "visibility": "hide" if item.get("hidden") else "list",
+            "supported_reasoning_levels": [{"effort": level.get("reasoningEffort")} for level in levels],
+            "default_reasoning_level": item.get("defaultReasoningEffort"),
+            "service_tiers": item.get("serviceTiers"), "additional_speed_tiers": item.get("additionalSpeedTiers"),
+            "is_default": item.get("isDefault"),
+        })
+    return entries
+
+
+async def discover_models(
+    credential: HarnessCredential | None, cwd: str | None, model: str | None,
+    probe: ManagedProbeRunner, authorize: SpawnAuthorizer | None, /, *, defaults_only: bool = False,
+) -> ModelSettings:
+    from .codex_app_server import ordinary_binary
+    from .codex_rpc import FRAME_LIMIT_BYTES, NativeProtocolError
+
+    result = read_model_settings(credential)
+    if not result.catalog_error or authorize is None:
+        return result
+    env = os.environ.copy()
+    _apply_home_dir(env, credential)
+    try:
+        entries = await probe([ordinary_binary(), "app-server"], {"env": env}, _native_catalog,
+                              interactive=True, stream_limit=FRAME_LIMIT_BYTES)
+    except (OSError, ValueError, NativeProtocolError):
+        # Keep the controls usable without exposing CLI diagnostics to the browser.
+        return result
+    result.reasoning_effort_support = None
+    if not result.default_model:
+        result.default_model = next((entry["slug"] for entry in entries if entry["is_default"]), None)
+    return _populate_catalog(result, entries)
 
 
 def _service_tier_args(tier: str | None) -> list[str]:
@@ -987,6 +1050,7 @@ def select_transport(base: RuntimeProfile, transport: str) -> RuntimeProfile:
 CODEX_WEB_LEAF = RuntimeProfile(
     separate_turn_instructions=True,
     model_settings=read_model_settings,
+    discover_model_settings=discover_models,
     backend="codex",
     binary="codex",
     tools_prompt="",

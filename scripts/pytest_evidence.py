@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from argparse import Namespace
 from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ from _pytest.junitxml import bin_xml_escape, mangle_test_address
 
 from .backend_pytest import NODE_ID_PROPERTY, failure_stream_path, phase_timing_paths
 from .check_runner import atomic_json, write_all
+from .pytest_capabilities import classify
 from .pytest_worker.octopus_pytest_worker import PluginInputs, SessionFinish
 
 if TYPE_CHECKING:
@@ -132,14 +134,18 @@ class DiagnosticPlugin:
             raise
 
 def run_diagnostic_pytest(
-    path: Path, args: list[str], *, native_backend: bool = False,
+    path: Path, args: list[str], *, native_backend: bool = False, focused: bool = False,
 ) -> int:
     # Early plugin imports can fail before a plugin loaded through -p can observe them.
     timing = PhaseTiming(path)
     plugin = DiagnosticPlugin(path, timing, native_backend=native_backend)
+    selection = FocusedSelection()
     status = None
     try:
-        status = pytest.main(args, plugins=[plugin])
+        status = pytest.main(args, plugins=[plugin, selection] if focused else [plugin])
+        if focused:
+            # Required even when the optional diagnostic summary could not be written.
+            atomic_json(path.with_suffix(".selection.json"), vars(selection))
         if native_backend and plugin.execution is not None:
             plugin.execution.finish_execution()
         return status
@@ -147,6 +153,24 @@ def run_diagnostic_pytest(
         if plugin.execution is not None:
             plugin.execution.close()
         timing.finish(status)
+
+
+class FocusedSelection:
+    """Observe the final native selection and completion without changing test imports."""
+
+    def __init__(self) -> None:
+        self.collections: dict[str, list[str]] = {}
+        self.phases: dict[str, list[dict[str, str]]] = {}
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.collections["serial"] = [item.nodeid for item in session.items]
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_node_collection_finished(self, node: WorkerController, ids: list[str]) -> None:
+        self.collections[node.gateway.id] = list(ids)
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        self.phases.setdefault(report.nodeid, []).append({"phase": report.when, "outcome": report.outcome})
 
 
 def exception_location(error: BaseException) -> dict[str, str | int | None] | None:
@@ -221,6 +245,7 @@ class ExecutionEvidence:
             "cpu_affinity_count": len(os.sched_getaffinity(0)),
             "workers_started": 0,
             "worker_crashes": [],
+            "skip_reports": [],
             "failures": [],
             "exit_code": None,
         }
@@ -235,6 +260,11 @@ class ExecutionEvidence:
             session = cast("pytest.Session", args["session"])
             ids = [item.nodeid for item in session.items]
             self.data["collections"]["serial"] = ids
+            if self.config.getoption("codex_selection_output", default=None):
+                self.data["question_nodes"] = [
+                    item.nodeid for item in session.items
+                    if "native_question_evidence" in getattr(item, "fixturenames", ())
+                ]
         elif name == "pytest_xdist_node_collection_finished":
             node = cast("WorkerController", args["node"])
             self.data["collection_workers"].append(node.gateway.id)
@@ -270,9 +300,10 @@ class ExecutionEvidence:
                     "worker": getattr(report, "worker_id", None), "index": getattr(report, "item_index", None),
                     "duration_seconds": report.duration,
                     "teardown_error": getattr(report, "octopus_teardown_error", None),
+                    **({"restored": getattr(report, "octopus_restored", None),
+                        "consumers": getattr(report, "octopus_consumers", None)}
+                       if self.native_backend and hasattr(report, "octopus_restored") else {}),
                 })
-                if self.native_backend and (error := getattr(report, "octopus_teardown_exception", None)):
-                    self.data["raw_teardown_failures"][report.nodeid] = error
 
     def finish_execution(self) -> None:
         # xdist has completed its teardown_nodes call by the time main returns.
@@ -305,6 +336,9 @@ class ExecutionEvidence:
 
         def collectreport(node: WorkerController, rep: pytest.CollectReport | pytest.TestReport) -> None:
             rep.worker_id = node.gateway.id  # type: ignore[union-attr]
+            # DSession deduplicates by longrepr, even for different collectors.
+            if rep.skipped:
+                self.record_skip(rep)
             forward_collection(node, rep)
 
         def internal_error(node: WorkerController, formatted_error: str) -> None:
@@ -315,7 +349,8 @@ class ExecutionEvidence:
         # xdist 3.8.0 dispatches these queue events on the controller with the sender.
         patches = pytest.MonkeyPatch()
         patches.setattr(distributed, "worker_collectreport", collectreport)
-        patches.setattr(distributed, "worker_internal_error", internal_error)
+        if not self.native_backend:
+            patches.setattr(distributed, "worker_internal_error", internal_error)
         self.config.add_cleanup(patches.undo)
 
     def observe_hook(self, name: str, _impls: Sequence[HookImpl], args: Mapping[str, object]) -> None:
@@ -326,7 +361,7 @@ class ExecutionEvidence:
         elif name == "pytest_internalerror":
             self.record_internal_error(cast("ExceptionRepr", args["excrepr"]),
                                        cast("pytest.ExceptionInfo[BaseException]", args["excinfo"]))
-        elif name == "pytest_sessionstart" and not self.native_backend:
+        elif name == "pytest_sessionstart":
             self.observe_worker_reports()
         elif name == "pytest_collection":
             self.exit_phase = "collection"
@@ -344,15 +379,38 @@ class ExecutionEvidence:
             self.data["worker_crashes"].append(crash)
             self.append_failure_event({"kind": "worker_crash", **crash})
 
+    def record_skip(self, report: pytest.TestReport | pytest.CollectReport) -> None:
+        phase = report.when if isinstance(report, pytest.TestReport) else "collection"
+        reason = report.longrepr
+        message = reason[2].removeprefix("Skipped: ") if isinstance(reason, tuple) else ""
+        if hasattr(report, "wasxfail"):
+            category, code = "xfail", "xfail"
+            message = report.wasxfail
+        else:
+            category, code = classify(report.nodeid, phase, message)
+        item = {
+            "file": report.nodeid.partition("::")[0], "nodeid": report.nodeid, "phase": phase,
+            "worker": getattr(report, "worker_id", None), "category": category, "code": code, "reason": message,
+        }
+        if phase == "collection" and isinstance(reason, tuple):
+            item["longrepr"] = reason
+        self.data["skip_reports"].append(item)
+
     def record_report(self, report: pytest.TestReport | pytest.CollectReport) -> None:
-        if not report.failed:
+        if report.skipped and (isinstance(report, pytest.TestReport) or not getattr(report, "worker_id", None)):
+            self.record_skip(report)
+        if self.native_backend and (details := getattr(report, "octopus_teardown_exception", None)):
+            self.data["raw_teardown_failures"][report.nodeid] = details["error"]
+        elif report.failed:
+            details = failure_details(report)
+        else:
             return
-        failure = {"nodeid": report.nodeid, "phase": "collection", "worker": getattr(report, "worker_id", None),
-                   **failure_details(report)}
+        failure = {"nodeid": report.nodeid, "phase": "collection", "worker": getattr(report, "worker_id", None), **details}
         if isinstance(report, pytest.TestReport):
             failure.update(phase=report.when, duration_seconds=report.duration)
             if self.native_backend and report.when == "call":
                 failure["assertion"] = getattr(report, "octopus_test_assertion", False)
+                failure["test_body"] = getattr(report, "octopus_test_body", False)
             if failure["worker"] is None and hasattr(report, "node"):
                 failure["worker"] = report.node.gateway.id
         self.record_failure(failure)
@@ -394,6 +452,7 @@ class ExecutionEvidence:
         try:
             if self.failure_stream is None:
                 self.failure_stream = self.failure_path.open("ab", buffering=0)
+            event["observed_at"] = time.monotonic()
             payload = (json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
             write_all(self.failure_stream, payload)
         except OSError as error:

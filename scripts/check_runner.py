@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -34,32 +35,61 @@ from .backend_inputs import (
     BackendInputs,
     GitCommand,
     GitIndex,
+    StagedWorktree,
     WorktreeInputs,
     backend_environment,
     backend_inputs,
+    backend_uses_path,
+    file_digest,
     formal_backend_environment,
     frontend_installation_metadata,
     git_bytes,
+    git_names,
     json_digest,
     list_worktree_git_files,
     read_git_index,
     read_git_inputs,
+    read_worktree_paths,
+    relevant_input_paths,
     staged_worktree,
     worktree_git_path,
     worktree_inputs,
 )
-from .backend_ledger import Failure, Ledger, read_ledger
+from .backend_ledger import (
+    FileSelection,
+    KnownFailures,
+    Ledger,
+    read_ledger,
+    selection_path,
+    selection_references,
+)
 from .backend_pytest import (
+    complete_failure_stream,
+    complete_timing,
     failure_stream_path,
     native_cases,
     native_worker_inputs,
     phase_timing_paths,
+    require_complete_phases,
+    require_same_nodes,
     validate_execution,
+    verify_skips,
+    worker_impact,
 )
-from .check_temp import RUNTIME_ENV, TMPFS_ENV, CheckTemp, clean_tmp
+from .check_evidence import Evidence
+from .check_temp import (
+    RUNTIME_ENV,
+    TMPFS_ENV,
+    CheckTemp,
+    FilterRetirementError,
+    clean_tmp,
+    probe_directory,
+    probe_environment,
+)
+from .pytest_capabilities import REQUIREMENTS
 from .python_environment import inspect_environment
 
-HERMETIC_PYTEST_SELECTION = "not real and not knowledge_eval and not wiki_perf"
+HERMETIC_PYTEST_SELECTION = "not real and not knowledge_eval and not wiki_perf and not gate_selftest"
 PYTEST_SELECTION_ENVIRONMENT = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
 NATIVE_PYTEST_WORKER_LIMIT = 8
 GATE_PROGRESS_INTERVAL = 30
@@ -81,6 +111,7 @@ class Gate:
     pytest_context: Literal["required", "diagnostic"] | None = None
     codex_targets: tuple[str, ...] = ()
     pytest_selection: Literal["official", "focused"] | None = None
+    pytest_targets: tuple[str, ...] = ()
     tmpfs: Path | None = None
     native_backend: Literal["loadfile", "worksteal"] | None = None
     vitest_project: str | None = None
@@ -131,7 +162,8 @@ def sync_directory(path: Path) -> None:
 
 
 def atomic_json(path: Path, value: Any, *, before_replace: Callable[[], bool] | None = None,
-                sync_parent: bool = True, dispatch_directory: Path | None = None) -> None:
+                sync_parent: bool = True, dispatch_directory: Path | None = None,
+                on_replace: Callable[[], None] | None = None) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -143,18 +175,39 @@ def atomic_json(path: Path, value: Any, *, before_replace: Callable[[], bool] | 
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        if before_replace is not None and not before_replace():
+        if before_replace is None or before_replace():
+            with admit_dispatch(dispatch_directory):
+                # A direct signal must not split a visible rename from the
+                # caller's record of it. Directory sync can still fail later.
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+                try:
+                    os.replace(temporary, path)
+                    if on_replace is not None:
+                        on_replace()
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            if sync_parent:
+                sync_directory(path.parent)
             return
-        with admit_dispatch(dispatch_directory):
-            os.replace(temporary, path)
-        if sync_parent:
-            sync_directory(path.parent)
-    finally:
+    except BaseException as failure:
+        # Discarding an optional ledger must not mask a mandatory receipt
+        # failure or cancellation raised by its pre-replacement check.
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                failure.add_note(f"Could not remove {temporary}: {cleanup_error}")
+        raise
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError as error:
+        # An abandoned proposal must not prevent writing the actual verdict.
+        print(f"Could not remove {temporary}: {error}", file=sys.stderr)
 
 
-def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, Any]:
+def source_identity(
+    root: Path, extra_files: tuple[str, ...] = (), on_files: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     digest = hashlib.sha256()
     git_files = list_worktree_git_files(root)
     linked_inputs = {}
@@ -188,6 +241,8 @@ def source_identity(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, 
             identity = [stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), content]
         file_identities[name] = (identity, linked_inputs.get(name))
         digest.update(json.dumps([name, identity], ensure_ascii=True).encode() + b"\n")
+    if on_files is not None:
+        on_files(file_identities)
     changes = git_bytes(root, "status", "--porcelain=v1", "-z").decode(errors="surrogateescape").split("\0")
     config_names = {"pyproject.toml", "constraints-python.txt", "constraints-wiki.txt", "lefthook.yml",
                     "web/package.json", "web/bun.lock", "web/eslint.config.js", "web/vite.config.ts", "web/playwright.config.ts"}
@@ -220,13 +275,7 @@ def environment_identity(root: Path) -> dict[str, Any]:
                 "VITEST_MAX_WORKERS")}}
 
 
-def capture_inputs(root: Path, extra_files: tuple[str, ...] = ()) -> dict[str, Any]:
-    source = source_identity(root, extra_files)
-    file_identities = source.pop("file_identities")
-    return {"source": source, "environment": environment_identity(root), "file_identities": file_identities}
-
-
-def native_counts(path: Path, kind: str) -> dict[str, int]:
+def native_counts(path: Path, kind: str, native: dict[str, Any] | None = None) -> dict[str, int]:
     def count(value: Any) -> int:
         if isinstance(value, bool) or not str(value).isdigit():
             raise ValueError("Invalid native test count")
@@ -245,7 +294,7 @@ def native_counts(path: Path, kind: str) -> dict[str, int]:
         if result["passed"] < 0:
             raise ValueError("Inconsistent JUnit test counts")
         return result
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text()) if native is None else native
     return {key: count(data[field]) for key, field in (
         ("total", "numTotalTests"), ("passed", "numPassedTests"), ("failed", "numFailedTests"),
         ("skipped", "numPendingTests"), ("todo", "numTodoTests"))}
@@ -256,6 +305,38 @@ def release_counts(values: dict[str, Any], fields: tuple[str, ...]) -> dict[str,
     if any(type(value) is not int or value < 0 for value in counts.values()):
         raise ValueError("Invalid release test count")
     return counts
+
+
+def confirm_codex_release(gate: Gate, report: Path, details: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Keep input verification independent of gate-local result failures."""
+    suite = gate.id.removeprefix("codex-live-")
+    expected = ({"scope": "targets" if gate.codex_targets else "full", "targets": list(gate.codex_targets)}
+                if suite == "pytest" else {"scope": "smoke"})
+    try:
+        row["selection"] = details.get("selection", {}).get(suite)
+        if suite == "pytest":
+            from .codex_live_evidence import release_input_evidence
+
+            if row["selection"] != expected:
+                raise ValueError("Codex pytest selection differs from the request")
+            digest, sources = release_input_evidence(report, details, gate.codex_targets)
+            row.update(live_inputs_sha256=digest, live_sources=sources)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        row["evidence_error"] = f"Codex input evidence unavailable: {error}"
+
+    summary = details["suites"].get(suite)
+    if summary is not None:
+        row["counts"] = {**release_counts(summary, CODEX_LIVE_COUNTS), "exit_code": summary["exit_code"]}
+    row["execution"] = details["execution"].get(suite)
+    if row["evidence_error"]:
+        return False
+    if suite == "pytest":
+        from .codex_live_evidence import release_evidence
+
+        files = release_evidence(report, details, gate.codex_targets, row["returncode"])
+        row.update(live_files=files, live_nodes=summary["nodes"])
+    return bool(summary and summary["exit_code"] == 0 and summary["skipped"] == 0 and row["execution"]
+                and row["execution"]["exit_code"] == 0 and row["selection"] == expected)
 
 
 def subreaper(value: int | None = None) -> int:
@@ -358,12 +439,14 @@ class GateChildren:
             return True
         return False
 
-    def wait(self, process: subprocess.Popen) -> int:
+    def wait(self, process: subprocess.Popen, progress: Callable[[], None] | None = None) -> int:
         while True:
             self.check_caller()
             try:
                 return process.wait(timeout=0.1)
             except subprocess.TimeoutExpired:
+                if progress:
+                    progress()
                 self.reap_exited_orphans()
 
     def retire(self):
@@ -457,9 +540,59 @@ def selection_error(gate: Gate, environment: dict[str, str | None]) -> str | Non
     return None
 
 
+def focused_selection(context: Path, targets: tuple[str, ...], row: dict[str, Any]) -> None:
+    path = context.with_suffix(".selection.json")
+    selection = json.loads(path.read_bytes())
+    collections = selection["collections"]
+    selected: list[str] = next(iter(collections.values()), [])
+    # A parameter ID can itself contain '::' or brackets.
+    counts = row["target_counts"] = dict.fromkeys(targets, 0)
+    for node in selected:
+        base = node.partition("::")[0]
+        suffix = node[len(base):].partition("[")[0]
+        parents = {node, base + suffix}
+        while suffix:
+            suffix = suffix.rpartition("::")[0]
+            parents.add(base + suffix)
+        for target in parents:
+            if target in counts:
+                counts[target] += 1
+    errors = [f"0 selected: {target}" for target, count in counts.items() if not count]
+    if errors:
+        raise ValueError("; ".join(errors))
+    if any(items != selected for items in collections.values()):
+        raise ValueError("Focused pytest worker selections disagree")
+    require_same_nodes(set(selected), selected, "Focused pytest collection")
+    phases = selection["phases"]
+    require_same_nodes(set(selected), list(phases), "Focused pytest execution")
+    for node, reports in phases.items():
+        require_complete_phases(node, reports)
+
+
+def first_pytest_failure(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open("rb") as events:
+            for line in events:
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    event = json.loads(line)
+                    if event["kind"] == "worker_crash":
+                        return {"nodeid": None, "phase": "worker_crash", "worker": event["worker"],
+                                "location": None, "delay_seconds": time.monotonic() - event["observed_at"]}
+                    if event["kind"] == "failure" and isinstance(event.get("location"), (dict, type(None))):
+                        return {**{key: event[key] for key in ("nodeid", "phase", "worker", "location")},
+                                "delay_seconds": time.monotonic() - event["observed_at"]}
+                except (KeyError, ValueError, TypeError):
+                    continue
+    except OSError:
+        pass  # The stream is optional. Validate the final native evidence separately.
+    return None
+
+
 def run_gate(
     gate: Gate, output: Path | None, row: dict[str, Any], save_progress: Callable[[], None] | None = None,
-    *, caller: int | None = None,
+    *, caller: int | None = None, verification: InputVerification | None = None,
 ) -> None:
     argv = list(gate.argv)
     report = None
@@ -496,10 +629,7 @@ def run_gate(
         # Keep the checkout ahead of any editable installation and prevent a
         # previous candidate's timestamp-based cache from executing old code.
         assert output is not None
-        worker_imports = gate.cwd / "scripts/pytest_worker"
-        environment = {**formal_backend_environment(), "PYTHONPATH": os.pathsep.join(map(str, (worker_imports, gate.cwd))),
-                       "OCTOPUS_FORMAL_PYTEST_ROOT": str(gate.cwd)}
-        environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        environment = formal_backend_environment(gate.cwd)
     if output is not None and gate.pytest_context:
         context = output / f"{gate.id}-execution.json"
         row["execution_context"] = str(context)
@@ -510,12 +640,14 @@ def run_gate(
             python, entry = str(gate.cwd / ".venv/bin/python"), argv
         launcher = Path(__file__).resolve().with_name("pytest_diagnostics.py")
         observation = ["--native-backend"] if gate.native_backend else []
+        if gate.pytest_targets:
+            observation = ["--focused"]
         argv = [python, str(launcher), str(context), *observation, *entry]
     row.update(argv=argv, cwd=str(gate.cwd), scope=gate.scope, started_at=now(), returncode=None,
                status="incomplete", counts=None, evidence_error=None, execution_error=None,
                log=None, report=str(report) if report else None)
-    if gate.source_files:
-        row["source_files"] = list(gate.source_files)
+    if gate.native_backend or gate.vitest_project:
+        row["command_sha256"] = json_digest([str(gate.cwd), argv])
     row["selection_environment"] = selection_environment()
     additional = row["selection_environment"]["PYTEST_ADDOPTS"]
     if gate.report == "pytest" and additional:
@@ -559,6 +691,23 @@ def run_gate(
                 if save_progress is not None:
                     save_progress()
                 with log.open("wb", buffering=0) as stream:
+                    def notify_failure() -> None:
+                        if context is None or "first_failure" in row:
+                            return
+                        if notice := first_pytest_failure(failure_stream_path(context)):
+                            row["first_failure"] = notice
+                            location = notice["location"] or {}
+                            message = (
+                                f"\nFirst pytest failure [{row['id']}] {notice['nodeid']} "
+                                f"{notice['phase']} on {notice['worker'] or 'serial'} "
+                                f"at {location.get('file')}:{location.get('line')} "
+                                f"(delay {notice['delay_seconds']:.3f}s)"
+                            )
+                            write_all(stream, (message + "\n").encode(errors="backslashreplace"))
+                            print(message, flush=True)
+                            if save_progress:
+                                save_progress()
+
                     try:
                         with admit_dispatch(directory):
                             process = owner.spawn(argv, cwd=gate.cwd, env=environment,
@@ -573,7 +722,9 @@ def run_gate(
                         last_progress = time.monotonic()
                         while True:
                             owner.check_caller()
-                            if selector.select(timeout=0.1):
+                            readable = selector.select(timeout=0.1)
+                            notify_failure()
+                            if readable:
                                 chunk = os.read(process.stdout.fileno(), 64 * 1024)
                                 if not chunk:
                                     break
@@ -592,19 +743,21 @@ def run_gate(
                                 if elapsed - last_progress >= GATE_PROGRESS_INTERVAL:
                                     print(f"  {gate.name} still running ({elapsed - started:.0f}s), log {log}", flush=True)
                                     last_progress = elapsed
-                    row["returncode"] = owner.wait(process)
+                    row["returncode"] = owner.wait(process, notify_failure)
+                    notify_failure()
                     stream.flush()
                     os.fsync(stream.fileno())
-        row["retired"] = True
-        row["status"] = "passed" if row["returncode"] == 0 else "failed"
-        if report is not None and not gate.native_backend:
+        if gate.native_backend:
+            # The formal controller still has to validate JUnit, worker exits and selection.
+            return
+        if report is not None:
             try:
                 if gate.report in ("offline-e2e", "codex-live"):
-                    suite = gate.id.removeprefix("codex-live-")
                     details = json.loads(report.read_text())
                     if gate.report == "offline-e2e":
                         partitions = row["partitions"] = details["partitions"]
-                        plan = json.loads(report.with_name("run.json").read_text())["partitions"]
+                        row["required_detail"] = report.with_name("run.json")
+                        plan = json.loads(row["required_detail"].read_text())["partitions"]
                         complete_plan = details["state"] == "complete" and plan == [
                             [part["project"], part["scope"]] for part in partitions
                         ]
@@ -618,58 +771,71 @@ def run_gate(
                             for part in partitions
                         )
                     else:
-                        summary = details["suites"].get(suite)
-                        row["execution"] = details["execution"].get(suite)
-                        row["selection"] = details.get("selection", {}).get(suite)
-                        if suite == "pytest":
-                            expected_selection = {
-                                "scope": "targets" if gate.codex_targets else "full",
-                                "targets": list(gate.codex_targets),
-                            }
-                        else:
-                            expected_selection = {"scope": "smoke"}
-                        if summary is not None:
-                            row["counts"] = {**release_counts(summary, CODEX_LIVE_COUNTS), "exit_code": summary["exit_code"]}
-                        confirmed = bool(summary and summary["exit_code"] == 0 and summary["skipped"] == 0 and row["execution"]
-                                         and row["execution"]["exit_code"] == 0 and row["selection"] == expected_selection)
+                        if (gate.id == "codex-live-pytest" and details.get("live_inputs_changed") is True
+                                and verification is not None):
+                            verification.record_drift("Codex live inputs changed during execution", row)
+                        confirmed = confirm_codex_release(gate, report, details, row)
                     totals = row["counts"]
-                    if row["returncode"] == 0 and not (
+                    if row["returncode"] == 0 and not row["evidence_error"] and not (
                         details["passed"] is True and confirmed and totals and totals["passed"] > 0
                         and not any(totals.get(key) for key in ("failed", "errors", "flaky"))
                     ):
                         row["evidence_error"] = "Release report did not confirm a passing execution"
                 else:
                     assert gate.report is not None
-                    totals = row["counts"] = native_counts(report, gate.report)
+                    native = None
+                    if gate.vitest_project:
+                        original = row["evidence"] = Evidence(str(report))
+                        shutdown = Path(row["diagnostics"]) / "shutdown.log"
+                        if shutdown.exists():
+                            row["execution_error"] = original.read(shutdown).decode().strip()
+                        native = json.loads(original.read(report))
+                        if not isinstance(native, dict):
+                            raise ValueError("Invalid Vitest report")
+                    totals = row["counts"] = native_counts(report, gate.report, native)
                     if row["returncode"] == 0 and (totals["failed"] or totals.get("errors")):
                         row["evidence_error"] = "Native report contains failed tests after a zero exit"
                     elif row["returncode"] == 0 and gate.id == "supervisor" and not totals["passed"]:
                         row["evidence_error"] = "Supervisor report contains no passing tests"
-                    if gate.vitest_project and row["evidence_error"] is None:
-                        vitest_project.project_evidence(
-                            report, Path(row["diagnostics"]) / "run.json", gate.vitest_project, row,
-                        )
+                    elif row["returncode"] == 0 and gate.id == "supervisor" and totals["skipped"]:
+                        row["evidence_error"] = "Supervisor report contains skipped tests"
+                    if gate.vitest_project and native is not None and row["evidence_error"] is None:
+                        row["required_detail"] = Path(row["diagnostics"]) / "run.json"
+                        detail = json.loads(original.read(row["required_detail"]))
+                        vitest_project.project_evidence(native, detail, gate.vitest_project, row)
                     if context is not None and gate.pytest_context == "required":
                         context_data = json.loads(context.read_text())
-                        row["execution"] = context_data
+                        if (gate.id == "supervisor" and row["returncode"] == 0 and totals["passed"]
+                                and (context_data["skip_reports"] or ET.parse(report).find(".//testcase/skipped") is not None)):
+                            row["evidence_error"] = "Supervisor report contains skipped tests"
                         if row["returncode"] == 0 and (
                             context_data["exit_code"] != 0 or context_data["failures"]
                             or context_data["worker_crashes"] or not totals["total"]
                         ):
                             row["evidence_error"] = "Pytest execution report did not confirm a passing execution"
             except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as error:
-                row["evidence_error"] = f"Native report unavailable: {error}"
+                message = f"Native report unavailable: {error}"
+                row["evidence_error"] = "; ".join(filter(None, (row["evidence_error"], message)))
+        if gate.pytest_targets and context is not None:
+            try:
+                focused_selection(context, gate.pytest_targets, row)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+                message = f"Focused pytest selection: {error}"
+                row["evidence_error"] = "; ".join(filter(None, (row["evidence_error"], message)))
         if gate.pytest_selection == "focused" and additional:
             override = "Unset PYTEST_ADDOPTS to certify the requested pytest selection"
             row["evidence_error"] = "; ".join(filter(None, (row["evidence_error"], override)))
-        if row["evidence_error"]:
-            row["status"] = "failed"
+        row["status"] = "failed" if row["evidence_error"] or row["execution_error"] or row["returncode"] != 0 else "passed"
     except Interrupted:
         row["status"] = "interrupted"
         raise
     finally:
         if owner.process is not None:
             row["returncode"] = owner.process.returncode
+        if "temporary_directory" in row:
+            row["retired"] = owner.retirement_confirmed
+            if owner.retirement_confirmed and gate.tmpfs is None:
+                del row["temporary_directory"]
         row.update(finished_at=now(), duration_seconds=time.monotonic() - started)
 
 
@@ -679,17 +845,187 @@ def backend_command(gate: Gate, *targets: str) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class NativeBackendResult:
-    files: set[str]
-    failed: dict[str, list[str]]
+    selection: dict[str, FileSelection]
+    failed: dict[str, dict[str, list[str]]]
     can_reuse_files: bool
+    passed_nodes: frozenset[str] = frozenset()
+    gaps: frozenset[str] = frozenset()
+    affected: frozenset[str] = frozenset()
+    workers: int = 0
+    pending_retests: frozenset[str] = frozenset()
+    retests: KnownFailures = dataclass_field(default_factory=list)
+
+    @property
+    def collection_skipped(self) -> bool:
+        return any(entry.nodes is None for entry in self.selection.values())
+
+    @property
+    def files(self) -> set[str]:
+        return set(self.selection)
+
+    @property
+    def verified_files(self) -> set[str]:
+        return self.files.difference(self.failed, self.gaps, self.affected) if self.can_reuse_files else set()
+
+    @property
+    def reusable_files(self) -> set[str]:
+        return self.verified_files - self.pending_retests
+
+    def collection_record(self, inputs: BackendInputs, env_key: str) -> Ledger:
+        return Ledger(inputs.git.head, inputs.shared_key(self.files, env_key), self.files,
+                      selection=self.selection, env_key=env_key)
+
+    def reconcile_collection(
+        self, references: tuple[Ledger, ...], inputs: BackendInputs, env_key: str,
+        path: Path, row: dict[str, Any], shared_key: str,
+    ) -> tuple[Ledger, ...]:
+        matching = tuple(ref for ref in references
+                         if ref.shared_key == shared_key or ref.matches_shared_inputs(inputs, env_key))
+        # Only the active ledger can carry passes. A newly collected file
+        # can reveal a match we could not revoke before dispatch.
+        for ledger in matching:
+            if not ledger.passed or not self.failed:
+                continue
+            scope = self.failed.keys() | self.affected if self.can_reuse_files else ledger.files
+            impacted = ledger.matching_passes(inputs, scope)
+            if impacted:
+                try:
+                    revoke_backend(path, ledger, impacted)
+                except OSError:
+                    revoke_backend(path, ledger, ledger.files)
+                    raise
+                if row.get("reused_evidence"):
+                    row["reused_evidence"] = remaining = [
+                        evidence for evidence in row["reused_evidence"] if evidence.report in ledger.sources
+                    ]
+                    row["sources"] = sorted(evidence.report for evidence in remaining)
+        return matching
+
+    def checked_selection(
+        self, references: tuple[Ledger, ...], inputs: BackendInputs, targets: tuple[str, ...], row: dict[str, Any],
+        shared_key: str,
+    ) -> NativeBackendResult:
+        try:
+            self.check_retest(references, inputs, targets)
+        except ValueError as error:
+            row.update(status="failed", evidence_error=str(error))
+            if not self.failed:
+                return self
+            # Other scopes can reveal collection loss, but only this failure's
+            # own scope can supply its expected nodes. Active comes first.
+            observed = self.selection.copy()
+            # A displaced ledger may leave only a failure from another
+            # worker count. The file version still has the same selection.
+            for scope, name, failure in self.retests:
+                if scope == shared_key and name in observed and failure.collected:
+                    observed[name] = FileSelection(failure.key, failure.collected)
+            same_scope = [ref for ref in references if ref.shared_key == shared_key]
+            for name, entry in self.selection.items():
+                for ref in same_scope:
+                    prior = ref.selection.get(name)
+                    if prior and prior.key == entry.key and prior.nodes is not None:
+                        observed[name] = prior
+                        break
+            return replace(self, selection=observed)
+        return self
+
+    def check_retest(
+        self, references: tuple[Ledger, ...], inputs: BackendInputs, targets: tuple[str, ...],
+    ) -> None:
+        for ledger in references:
+            if targets == ("tests/",) and self.collection_skipped and (
+                ledger.rebuild_reason or (ledger.files - self.files) & inputs.files.keys()
+            ):
+                raise ValueError("Pytest collection skips prevent confirming which files left the selection")
+            ledger.verify_selection(inputs, self.selection, targets)
+        for _, name, prior in self.retests:
+            if targets != ("tests/",) and name not in targets:
+                continue
+            entry = self.selection.get(name)
+            collected = entry.nodes if entry else None
+            if prior.collected and name not in self.gaps:
+                require_same_nodes(set(prior.collected), collected or [],
+                                   f"Pytest selection changed for unchanged {name}")
+            if name in self.failed or name in self.gaps:
+                continue
+            if prior.matches_workers(self.workers):
+                if missing := set(prior.nodes) - self.passed_nodes:
+                    raise ValueError(f"Pytest did not pass previously failing nodes: {sorted(missing)}")
+            else:
+                # A restored version may no longer be in the active selection.
+                # Its nodes must still exist, even when this run cannot close it.
+                if missing := set(prior.nodes).difference(collected or ()):
+                    raise ValueError(f"Pytest did not collect previously failing nodes: {sorted(missing)}")
+
+    def save_failures(
+        self, path: Path, active: Ledger | None, collection: Ledger, row: dict[str, Any],
+    ) -> Ledger:
+        # Required before settlement, even when no pass can be published.
+        saved = active or collection
+        if self.failed:
+            row["keep_failure"] = saved.record_failures(collection, self.failed, row["report"], self.workers)
+            atomic_json(path, saved.as_json(), dispatch_directory=targeted_directory())
+        return saved
+
+    def settle_files(
+        self, updated: Ledger, saved: Ledger | None,
+        inputs: BackendInputs, row: dict[str, Any],
+    ) -> None:
+        if saved:
+            updated.failed = saved.failed
+        if group := updated.failed.get(updated.shared_key):
+            group.files.update(updated.files)
+        covered = self.reusable_files
+        for name in sorted(self.files):
+            key = inputs.files[name]
+            if name in self.gaps:
+                updated.passed.pop(name, None)
+                if (saved and saved.shared_key == updated.shared_key and name in saved.selection
+                        and self.selection[name].nodes is None):
+                    updated.selection[name] = saved.selection[name]
+            elif name in covered:
+                updated.passed[name] = key
+        retests: dict[str, dict[str, Any]] = {}
+        if covered:
+            report = row["report"]
+            updated.sources[report] = {"files": {name: updated.coverage_key(name, report) for name in sorted(covered)}}
+        verified = self.verified_files
+        for scope, name, previous in self.retests:
+            if name not in verified or not previous.matches_workers(self.workers):
+                continue
+            updated.close_failure(scope, name, previous)
+            if name in retests:
+                retests[name].setdefault("additional_failures", []).append(vars(previous))
+            else:
+                retests[name] = vars(previous).copy()
+        if retests:
+            retest_report = Path(row["report"]).with_name("pytest-retests.json")
+            try:
+                atomic_json(retest_report, retests)
+                # Link every closed condition. Only fully covered files are flaky.
+                row.update(pytest_retests=sorted(covered.intersection(retests)), retest_report=str(retest_report))
+            except OSError as error:
+                row["cache_warning"] = f"Could not save backend retest details: {error}"
+        for code, available in row["capabilities"].items():
+            rule = REQUIREMENTS[code]
+            if rule.platform_test and rule.files & self.files:
+                if available:
+                    updated.excluded.discard(code)
+                else:
+                    updated.excluded.add(code)
 
 
 def run_native_backend(
     gate: Gate, output: Path, row: dict[str, Any], snapshot: BackendInputs, save: Callable[[], None],
-    targets: tuple[str, ...], caller: int | None,
+    targets: tuple[str, ...], caller: int | None, known: KnownFailures, previous: Ledger | None, env_key: str,
 ) -> NativeBackendResult | None:
     full = targets == ("tests/",)
+    # Keep the original worker count on retest without adding unrelated
+    # files to the load. Distribution already belongs to the environment key.
+    workers = max((failure.workers for _, _, failure in known), default=0)
     limit = NATIVE_PYTEST_WORKER_LIMIT if full else min(len(targets), NATIVE_PYTEST_WORKER_LIMIT)
+    if workers > 1:
+        limit = min(workers, NATIVE_PYTEST_WORKER_LIMIT)
     argv = backend_command(gate, *targets, "-n", "auto", "--maxprocesses", str(limit),
                            f"--dist={gate.native_backend}", "--max-worker-restart=0")
     run_gate(replace(gate, argv=argv, quiet=True), output, row, save, caller=caller)
@@ -700,12 +1036,21 @@ def run_native_backend(
             raise ValueError("Native pytest retirement was not confirmed")
         execution = Path(row["execution_context"])
         junit = Path(row["report"])
-        execution_bytes = execution.read_bytes()
-        junit_bytes = junit.read_bytes()
+        evidence = row["evidence"] = Evidence(str(junit))
+        execution_bytes = evidence.read(execution)
+        junit_bytes = evidence.read(junit)
         diagnostics = json.loads(execution_bytes)
-        row["failed_nodes"] = sorted({failure["nodeid"] for failure in diagnostics["failures"] if failure["nodeid"]}
-                                     | diagnostics["raw_teardown_failures"].keys())
-        cases = native_cases(diagnostics, allow_empty=not full)
+        row["failed_nodes"] = sorted({failure["nodeid"] for failure in diagnostics["failures"] if failure["nodeid"]})
+        row["required_detail"] = events = execution.with_name(f"{execution.stem}-worker-events.jsonl")
+        event_bytes = evidence.read(events, sync=True)
+        if event_bytes and not event_bytes.endswith(b"\n"):
+            raise ValueError("Native pytest worker diagnostics ended with an incomplete row")
+        worker_events = [json.loads(line) for line in event_bytes.splitlines()]
+        skipped = verify_skips(diagnostics, worker_events, row["capabilities"], row)
+        # A skipped module may be the only target. Verify the native exit 5
+        # and retain the collector identity before rejecting the gate.
+        allow_empty = not full or bool(diagnostics["collection_skips"])
+        cases = native_cases(diagnostics, allow_empty=allow_empty)
         requested = diagnostics["workers_requested"]
         selection = {
             "targets": list(targets), "marker": HERMETIC_PYTEST_SELECTION,
@@ -717,46 +1062,74 @@ def run_native_backend(
                 raise ValueError(f"Actual pytest {key} disagrees with the requested selection: {execution}")
         if diagnostics["keyword"]:
             raise ValueError(f"Unexpected pytest keyword selection: {execution}")
-        row["counts"], _, teardown_failed = validate_execution(
-            cases, diagnostics, row["returncode"], junit_bytes, allow_empty=not full,
+        row["counts"], _, hidden_teardown_error = validate_execution(
+            cases, diagnostics, row["returncode"], junit_bytes, allow_empty=allow_empty,
         )
-        timing, _ = phase_timing_paths(execution)
-        try:
-            timing_complete = json.loads(timing.read_text()).get("complete") is True
-        except (OSError, ValueError, AttributeError):
-            timing_complete = False
-        if not timing_complete:
+        timing, timing_stream = phase_timing_paths(execution)
+        row["timing_files"] = (timing, timing_stream)
+        if not complete_timing(timing, timing_stream, diagnostics, evidence.read):
             row["cache_warning"] = f"Pytest phase timing is incomplete: {timing}"
-        events = execution.with_name(f"{execution.stem}-worker-events.jsonl")
-        with events.open("rb") as stream:
-            event_bytes = stream.read()
-            os.fsync(stream.fileno())
-        if event_bytes and not event_bytes.endswith(b"\n"):
-            raise ValueError("Native pytest worker diagnostics ended with an incomplete row")
-        plugins = native_worker_inputs(diagnostics, [json.loads(line) for line in event_bytes.splitlines()])
-        files = {case.file for case in cases}
+        if not complete_failure_stream(execution, diagnostics["failures"], evidence.read):
+            row["cache_warning"] = "; ".join(filter(None, (row.get("cache_warning"), "Incomplete pytest failure stream")))
+        plugins = native_worker_inputs(diagnostics, worker_events)
+        selected_digest = json_digest(sorted(case.nodeid for case in cases))
+        for observation in worker_events or [diagnostics]:
+            if observation["eligible_sha256"] != selected_digest:
+                raise ValueError("Pytest selection disagrees with discovered offline nodes")
+        files = {case.file for case in cases} | skipped
         if missing := (files | plugins).difference(snapshot.files):
             raise ValueError(f"Cannot verify collected pytest input identities: {', '.join(sorted(missing))}")
         if not full and not files.issubset(targets):
             raise ValueError("Pytest collected files outside the requested incremental selection")
-        if plugins.intersection(files).difference(snapshot.imported | snapshot.dependencies):
+        if plugins.intersection(files).difference(snapshot.shared_cases | snapshot.dependencies):
             raise ValueError("Move pytest plugins out of independently reusable test files")
-        if teardown_failed:
-            raise ValueError("Native pytest recorded an unexpected teardown exception")
-        failed: dict[str, list[str]] = {}
-        can_reuse_files = True
+        failed: dict[str, dict[str, list[str]]] = {}
+        hidden = diagnostics["raw_teardown_failures"]
+        if hidden_teardown_error or hidden:
+            if set(hidden) != {node for node, phases in diagnostics["phases"].items()
+                               if phases[-1]["teardown_error"] and phases[-1]["outcome"] != "failed"}:
+                raise ValueError("Native pytest teardown diagnostics disagree with completed phases")
+            row.update(reason="Native pytest recorded an unexpected teardown exception", keep_failure=True)
+        blocker = "teardown failed" if hidden else None
+        affected = worker_impact(diagnostics) if diagnostics["failures"] else set()
         for failure in diagnostics["failures"]:
-            if failure["phase"] == "call":
-                assertion = failure["assertion"]
-                if not isinstance(assertion, bool):
-                    raise ValueError("Native pytest failure lacks an assertion classification")
-                can_reuse_files &= assertion
-            else:
-                can_reuse_files = False
             node = failure["nodeid"]
-            failed.setdefault(node.partition("::")[0], []).append(node)
-        row["failed_files"] = sorted(failed) if timing_complete else []
-        return NativeBackendResult(files, failed, can_reuse_files)
+            consumers = diagnostics["phases"][node][-1].get("consumers")
+            if failure.get("test_body") is not True:
+                blocker = "failure outside the test body"
+            elif not isinstance(consumers, list) or not set(consumers) <= snapshot.files.keys():
+                blocker = blocker or "unknown write scope"
+            else:
+                affected.update(consumers)
+            failed.setdefault(node.partition("::")[0], {}).setdefault(node, []).append(failure["phase"])
+        row["failed_files"] = sorted(failed)
+        if blocker:
+            row["reuse_blocker"] = blocker
+        gaps = frozenset(item["file"] for item in row["coverage_gaps"])
+        row["status"] = "passed" if row["returncode"] == 0 and not gaps and not failed else "failed"
+        if gaps:
+            row["reason"] = "Pytest coverage gaps: " + ", ".join(sorted(gaps))
+        # Newly collected files no longer count as shared inputs. Reconcile
+        # the actual selection with the failure history before granting passes.
+        if full and previous and previous.failed:
+            known = previous.applicable_failures(snapshot, env_key, snapshot.shared_key(files, env_key))
+        # Restoring a file version can bring back a different parallel run.
+        # Settle matching files now and keep the others pending for the next run.
+        pending = {(name, prior.workers) for _, name, prior in known
+                   if name in files and not prior.matches_workers(diagnostics["workers_started"])}
+        if pending:
+            row["status"] = "failed"
+            row["reason"] += " — still requires retest: " + ", ".join(
+                f"{name} with {count} workers" for name, count in sorted(pending)
+            )
+        passed_nodes = frozenset(node for node, phases in diagnostics["phases"].items()
+                                 if all(phase["outcome"] == "passed" for phase in phases))
+        nodes: dict[str, list[str]] = {}
+        for case in cases:
+            nodes.setdefault(case.file, []).append(case.nodeid)
+        observed = {name: FileSelection(snapshot.files[name], None if name in skipped else nodes[name]) for name in files}
+        return NativeBackendResult(observed, failed, blocker is None, passed_nodes, gaps, frozenset(affected),
+                                   diagnostics["workers_started"], frozenset(name for name, _ in pending), known)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ET.ParseError) as error:
         row.update(status="failed", evidence_error=str(error))
         return None
@@ -774,15 +1147,23 @@ def run_filtered_git(
     argv = ["git", *args]
     owner = GateChildren()
     owner.caller = caller
-    with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output, owner:
+    with (probe_directory() as spool, tempfile.TemporaryFile(dir=spool) as source,
+          tempfile.TemporaryFile(dir=spool) as output):
         if input_bytes is not None:
             source.write(input_bytes)
             source.seek(0)
-        with admit_dispatch(targeted_directory()):
-            process = owner.spawn(argv, cwd=root, env=env, stdin=source, stdout=output)
-        status = owner.wait(process)
-        if status:
-            raise subprocess.CalledProcessError(status, argv)
+        try:
+            with owner:
+                with admit_dispatch(targeted_directory()):
+                    process = owner.spawn(argv, cwd=root, env=probe_environment() if env is None else env,
+                                          stdin=source, stdout=output)
+                status = owner.wait(process)
+                if status:
+                    raise subprocess.CalledProcessError(status, argv)
+        except BaseException as error:
+            if owner.process is not None and not owner.retirement_confirmed:
+                raise FilterRetirementError(str(error)) from error
+            raise
         output.seek(0)
         return output.read()
 
@@ -801,10 +1182,74 @@ def ledger_lock(path: Path, caller: int | None) -> Iterator[None]:
         yield
 
 
+def capability_inputs(root: Path, *scopes: BackendInputs) -> dict[str, bool]:
+    files = sorted({name for rule in REQUIREMENTS.values() for name in rule.files
+                    if any(name in scope.files for scope in scopes)})
+    if not files:
+        return {}
+    with probe_directory() as scratch:
+        env = formal_backend_environment(root)
+        env.update(TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch),
+                   PYTHONPYCACHEPREFIX=os.devnull, PYTHONDONTWRITEBYTECODE="1")
+        result = subprocess.run(
+            [str(root / ".venv/bin/python"), "-m", "scripts.pytest_capabilities", *files],
+            env=env, cwd=root, capture_output=True, timeout=20,
+        )
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").strip()
+            raise ValueError(f"Pytest capability probe failed (exit {result.returncode}): {detail}")
+    observed = json.loads(result.stdout)
+    expected = {code for code, rule in REQUIREMENTS.items() if not rule.files.isdisjoint(files)}
+    if not isinstance(observed, dict) or observed.keys() != expected or any(type(v) is not bool for v in observed.values()):
+        raise ValueError("Incomplete pytest capability probe")
+    return observed
+
+
+def capability_changes(ledger: Ledger, observed: dict[str, bool]) -> set[str]:
+    return {name for code, available in observed.items()
+            if (not available if not REQUIREMENTS[code].platform_test else available == (code in ledger.excluded))
+            for name in REQUIREMENTS[code].files if name in ledger.passed}
+
+
+def changed_consumers(before: dict[str, bool], after: dict[str, bool]) -> set[str]:
+    return {name for code in before.keys() | after.keys() if before.get(code) != after.get(code)
+            for name in REQUIREMENTS[code].files}
+
+
+def revoke_backend(path: Path, ledger: Ledger, files: Iterable[str]) -> None:
+    # Keep collection and pending failures across interruption. Dispatch
+    # requires both the file replacement and its directory sync to succeed.
+    ledger.revoke(files)
+    atomic_json(path, ledger.as_json(), dispatch_directory=targeted_directory())
+
+
+def revoke_gaps(path: Path, inputs: BackendInputs, env_key: str, gaps: set[str]) -> None:
+    """Called with the backend lock, including when a final probe rejects publication."""
+    previous = read_ledger(path)
+    if previous:
+        try:
+            revoke_matching(path, previous, inputs, env_key, gaps)
+        except OSError:
+            # The run has already exposed a shared problem. Keep pending
+            # failures and collection, but withdraw the whole pass set.
+            revoke_backend(path, previous, previous.files)
+            raise
+
+
+def revoke_matching(path: Path, ledger: Ledger, inputs: BackendInputs, env_key: str, scope: set[str]) -> None:
+    if ledger.matches_shared_inputs(inputs, env_key):
+        matched = ledger.matching_passes(inputs, scope)
+        if matched:
+            revoke_backend(path, ledger, matched)
+
+
 def formal_inputs(root: Path, distribution: str) -> str:
-    python = inspect_environment(sys.executable)
+    child = formal_backend_environment(root)
+    # The read-only probe has no run directory. Ignore existing checkout bytecode.
+    python = inspect_environment(str(root / ".venv/bin/python"), cwd=root,
+                                 env={**child, "PYTHONPYCACHEPREFIX": os.devnull, "PYTHONDONTWRITEBYTECODE": "1"})
     python["packages"] = {name: row["version"] for name, row in python["packages"].items()}
-    environment = backend_environment(root, {"python": python, "cpu_affinity_count": len(os.sched_getaffinity(0))})
+    environment = backend_environment(root, child, python)
     return json_digest([distribution, environment])
 
 
@@ -813,29 +1258,90 @@ def input_receipt(inputs: WorktreeInputs, env_key: str) -> dict[str, Any]:
             "inputs_sha256": json_digest(inputs.files), "env_sha256": env_key}
 
 
-def same_formal_inputs(
-    before: BackendInputs, after: BackendInputs, env_changed: bool, row: dict[str, Any], report: dict[str, Any],
-    *, staged_changes: set[str] | None = None,
-) -> bool:
-    paths = before.changed_paths(after)
-    if staged_changes is not None:
-        paths.update(staged_changes)
-    return record_input_changes(paths, before.git.head != after.git.head or env_changed, row, report)
+def source_change_reason(paths: set[str]) -> str:
+    reason = "Verification inputs changed during execution"
+    return reason + ": " + ", ".join(sorted(paths)) if paths else reason
 
 
-def record_input_changes(paths: set[str], changed: bool, row: dict[str, Any] | None, report: dict[str, Any]) -> bool:
-    changed = bool(paths) or changed
-    report["inputs_changed"] = changed or bool(report["inputs_changed"])
-    if changed:
-        report["changed_paths"] = sorted(paths.union(report.get("changed_paths", ())))
-        reason = "Verification inputs changed during execution"
+BackendSample = tuple[BackendInputs, str, dict[str, bool]]
+
+
+@dataclass
+class InputVerification:
+    """Track the run-wide snapshot (None) and separately verified gates."""
+
+    report: dict[str, Any]
+    pending: set[str | None]
+    staged: tuple[StagedWorktree, Callable[[], StagedWorktree]] | None = None
+    diff_paths: set[str] | None = None
+    local_backend: BackendSample | None = None
+
+    def begin_index(self, root: Path) -> GitIndex:
+        index = read_git_index(root)
+        self.report.update(head=index.head, index={"path": str(index.path), "sha256": index.sha256})
+        return index
+
+    def watch_staged(self, observe: Callable[[], StagedWorktree], selected: set[str]) -> None:
+        # Include skipped scopes in both samples, before any checkout filters run.
+        self.staged = observe(), observe
+        self.diff_paths = selected
+
+    def staged_changes(self) -> tuple[set[str], bool]:
+        assert self.staged is not None
+        initial, observe = self.staged
+        settled = observe()
+        return initial.changed_paths(settled), initial.config_sha256 != settled.config_sha256
+
+    def result_after(self, verified: set[str | None]) -> bool | None:
+        if self.report["inputs_changed"] is True:
+            return True
+        return None if self.pending - verified else False
+
+    def confirm(self, verified: set[str | None]) -> None:
+        self.report["inputs_changed"] = self.result_after(verified)
+        self.pending.difference_update(verified)
+
+    def check_environment(self, before: object, after: object, row: dict[str, Any] | None = None) -> bool:
+        if before == after:
+            return True
+        self.record_drift("Verification environment changed during execution", row)
+        return False
+
+    def check_source(self, paths: set[str], changed: bool, row: dict[str, Any] | None = None) -> bool:
+        if not paths and not changed:
+            return True
+        self.record_drift(source_change_reason(paths), row, paths)
+        return False
+
+    def record_drift(self, reason: str, row: dict[str, Any] | None, paths: set[str] | None = None) -> None:
+        # An interrupt may save the report between Python statements. Commit
+        # each observation together with its attribution in one dict update.
+        observation: dict[str, Any] = {"inputs_changed": True}
         if paths:
-            reason += ": " + ", ".join(sorted(paths))
+            observation["changed_paths"] = sorted(paths.union(self.report.get("changed_paths", ())))
+        errors = self.report["evidence_errors"]
+        if reason not in errors:
+            observation["evidence_errors"] = [*errors, reason]
+        self.report.update(observation)
         if row is not None:
-            row.update(status="failed", evidence_error=reason)
-        if reason not in report["evidence_errors"]:
-            report["evidence_errors"].append(reason)
-    return not changed
+            block_gate(self.report, row, reason)
+
+
+def block_gate(report: dict[str, Any], row: dict[str, Any], reason: str) -> None:
+    reasons = report["blockers"].setdefault(row["id"], [])
+    if reason not in reasons:
+        reasons.append(reason)
+    if not row.get("settled"):
+        row.update(status="failed", evidence_error=reason)
+
+
+def preserve_displaced_selection(directory: Path, previous: Ledger, env_key: str) -> None:
+    # Under backend.lock copy only the previously confirmed collection. Even
+    # if replacement is cancelled, this grants no reuse or failure clearance.
+    if previous.env_key != env_key or previous.rebuild_reason:
+        snapshot = replace(previous, passed={}, failed={}, sources={}, rebuild_reason=None)
+        atomic_json(selection_path(directory, snapshot), snapshot.as_json(), sync_parent=False,
+                    dispatch_directory=targeted_directory())
 
 
 @dataclass(frozen=True)
@@ -844,176 +1350,385 @@ class BackendCompletion:
     ledger: tuple[Path, Ledger] | None = None
 
 
+def gate_row(gate: Gate) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": gate.id, "name": gate.name, "scope": gate.scope, "status": "not-run", "returncode": None,
+        "report": None, "execution_context": None, "failure_log": None, "requires_context": gate.pytest_context == "required",
+    }
+    if gate.source_files:
+        row["source_files"] = list(gate.source_files)
+    if gate.pytest_selection == "focused":
+        row["selection_environment"] = selection_environment()
+    return row
+
+
+@dataclass(frozen=True)
+class BackendSelection:
+    ledger: Ledger | None
+    known: KnownFailures
+    reason: str
+    targets: tuple[str, ...] = ("tests/",)
+    gaps: dict[str, set[str]] = dataclass_field(default_factory=dict)
+
+
+def select_backend(
+    root: Path, ledger: Ledger | None, inputs: BackendInputs, env_key: str,
+    capabilities: dict[str, bool], row: dict[str, Any], *, fresh: bool = False,
+) -> BackendSelection:
+    """Decide the first dispatch without revoking or publishing any coverage."""
+    known = ledger.applicable_failures(inputs, env_key) if ledger else []
+    if ledger is None or not ledger.matches_shared_inputs(inputs, env_key):
+        reason = "shared backend inputs changed" if ledger else "no usable backend ledger"
+        return BackendSelection(None, known, "fresh backend gate" if fresh else reason)
+    if fresh and not ledger.rebuild_reason:
+        return BackendSelection(ledger, known, "fresh backend gate")
+
+    reason, targets = ledger.pending(root, inputs)
+    if ledger.rebuild_reason:
+        row["rebuild_reason"] = ledger.rebuild_reason
+    if targets == ("tests/",):
+        return BackendSelection(ledger, known, reason)
+    gaps = {"coverage": set(targets)}
+    if known:
+        reason = "previous pytest failures require verification"
+        gaps["failures"] = {name for _, name, _ in known}
+        # A different collection can classify a shared file as independent.
+        # Rebuild from the original failure scope before trusting that boundary.
+        if not gaps["failures"] <= ledger.files or any(scope != ledger.shared_key for scope, _, _ in known):
+            return BackendSelection(ledger, known, reason)
+    if changed := capability_changes(ledger, capabilities):
+        gaps["capabilities"] = changed
+        reason = "pytest capabilities changed"
+    pending = {name for names in gaps.values() for name in names}
+    if missing := ledger.verify_sources(ledger.passed.keys() - pending, row):
+        gaps["evidence"] = missing
+        pending.update(missing)
+        reason = "missing or changed backend evidence"
+    return BackendSelection(ledger, known, reason, tuple(sorted(pending)), gaps)
+
+
+@contextmanager
+def preview_index(root: Path) -> Iterator[None]:
+    # Even ls-files touches sharedindex.*. Flatten only the copy under a
+    # temporary Git directory. All input reads need the real includeIf.gitdir.
+    directory = worktree_git_path(root, ".")
+    shared = list(directory.glob("sharedindex.*"))
+    if not shared or not (index := worktree_git_path(root, "index")).exists():
+        yield
+        return
+    with probe_directory() as scratch:
+        for path in [*shared, directory / "HEAD"]:
+            shutil.copy2(path, scratch / path.name)
+        copy = scratch / "index"
+        shutil.copy2(index, copy)
+        (scratch / "commondir").write_bytes(git_bytes(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        git_bytes(root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "update-index", "--no-split-index",
+                  env={**probe_environment(), "GIT_DIR": str(scratch), "GIT_WORK_TREE": str(root), "GIT_INDEX_FILE": str(copy)})
+        shutil.copystat(index, copy)
+        previous = os.environ.get("GIT_INDEX_FILE")
+        try:
+            os.environ["GIT_INDEX_FILE"] = str(copy)
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop("GIT_INDEX_FILE", None)
+            else:
+                os.environ["GIT_INDEX_FILE"] = previous
+
+
+def backend_plan(gate: Gate) -> dict[str, Any]:
+    if error := selection_error(gate, selection_environment()):
+        raise ValueError(error)
+    root = gate.cwd
+    directory = worktree_git_path(root, "octopus-check")
+    assert gate.native_backend is not None
+    preview: dict[str, Any] = {"gate": gate.id, "scope": gate.scope, "targets": None, "nodes": None,
+                               "reused_files": [], "sources": []}
+    with ExitStack() as stack:
+        try:
+            lock = stack.enter_context((directory / "backend.lock").open("rb"))
+        except FileNotFoundError:
+            # No writer has created the lock yet. Don't read a racing first publication.
+            ledger = None
+        else:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return dict(preview, status="waiting", reason="backend gate in progress", pending_checks=["selection"])
+            ledger = read_ledger(directory / "backend.json")
+
+        stack.enter_context(preview_index(root))
+        inputs = backend_inputs(root, output=directory, run_filtered=partial(run_filtered_git, None))
+        row: dict[str, Any] = {}
+        env_key = formal_inputs(root, gate.native_backend)
+        plan = select_backend(root, ledger, inputs, env_key, capability_inputs(root, inputs), row)
+        git = inputs.git
+        # Git differences describe this checkout. The ledger has individual
+        # keys for collected files but only a digest for shared inputs.
+        changed = {name for name, entry in ledger.selection.items()
+                   if entry.key != inputs.files.get(name)} if ledger else None
+        local = git.staged | git.unstaged | git.untracked | git.ignored
+
+        def relevant(names: set[str]) -> list[str]:
+            dependencies = inputs.dependencies
+            return sorted(name for name in names if inputs.uses_path(name) or name in dependencies)
+
+        commits = None
+        if ledger and ledger.head and git.head:
+            if ledger.head == git.head:
+                commits = []
+            else:
+                diff = subprocess.run(
+                    ["git", "diff-tree", "-r", "--name-only", "--no-renames", "-z", ledger.head, git.head, "--"],
+                    cwd=root, env=probe_environment(), capture_output=True,
+                )
+                if diff.returncode == 0:
+                    commits = relevant(git_names(diff.stdout))
+
+        paths = {
+            "selection": sorted(changed) if changed is not None else None,
+            "git": relevant(local),
+            "commits": commits,
+            "shared": [] if plan.ledger else None,
+        }
+        checks = ["inputs under lock"]
+        if plan.targets:
+            checks.extend(["test imports", "collection", "execution"])
+        checks.append("final verification")
+        preview.update(status="planned", reason=plan.reason, targets=plan.targets, sources=row.get("sources", []),
+                       gaps={key: sorted(names) for key, names in plan.gaps.items() if names},
+                       changed_paths=paths, environment_changed=ledger.env_key != env_key if ledger else None,
+                       pending_checks=checks)
+        if ledger and plan.targets != ("tests/",):
+            preview["reused_files"] = sorted(ledger.files.difference(plan.targets))
+            if not changed and "capabilities" not in plan.gaps and all(entry.nodes for entry in ledger.selection.values()):
+                preview["nodes"] = sum(len(entry.nodes or ()) for entry in ledger.selection.values())
+        return preview
+
+
 def run_local_backend(
-    gate: Gate, output: Path, row: dict[str, Any], report: dict[str, Any], save: Callable[[], None], *,
-    fresh: bool, staged: ExitStack | None, caller: int | None,
+    gate: Gate, output: Path, position: int, verification: InputVerification, save: Callable[[], None], *,
+    git_dir: Path, fresh: bool, staged: bool, caller: int | None, initial: BackendSample | None,
 ) -> BackendCompletion | None:
     from .check_test_imports import check as check_test_imports
 
+    report = verification.report
+    row = report["gates"][position]
     root = gate.cwd
     assert gate.native_backend is not None
     distribution = gate.native_backend
     row.update(evidence_error=None, execution_error=None)
-    git_dir = worktree_git_path(root, "octopus-check")
-    git_dir.mkdir(mode=0o700, exist_ok=True)
-    run_filtered: GitCommand = partial(run_filtered_git, caller) if staged is not None else git_bytes
+    run_filtered: GitCommand = partial(run_filtered_git, caller) if staged else git_bytes
 
     def check_active() -> None:
         check_git_caller(caller)
         stop_if_requested(targeted_directory())
 
-    with ExitStack() as local:
-        # The hook keeps its lock through the final report and ledger
-        # replacements. Standalone runs settle this gate before the next.
-        (staged if staged is not None else local).enter_context(ledger_lock(git_dir / "backend.lock", caller))
-        path = git_dir / "backend.json"
-        ledger = None
-        if fresh:
-            path.unlink(missing_ok=True)
-        else:
-            ledger = read_ledger(path)
-        before = backend_inputs(root, output=output, run_filtered=run_filtered)
-        if staged is not None:
-            if not before.git.has_staged_backend(root, before.dependencies):
-                def confirm_skip() -> bool:
-                    check_active()
-                    current = read_git_index(root)
-                    check_active()
-                    return record_input_changes(before.git.index_changes(current), before.git.head != current.head, row, report)
+    path = git_dir / "backend.json"
+    previous = read_ledger(path)
+    initial_index = None
+    if staged:
+        initial_index = verification.begin_index(root)
+        paths = initial_index.indexed_inputs(root, backend_uses_path)
+        verification.watch_staged(partial(staged_worktree, root, initial_index, paths, output), paths)
+        if initial_index.staged.isdisjoint(paths):
+            def confirm_skip() -> bool:
+                check_active()
+                unchanged = verification.check_source(*verification.staged_changes(), row)
+                current = read_git_index(root)
+                unchanged &= verification.check_source(initial_index.index_changes(current), not initial_index.matches(current), row)
+                verification.confirm({gate.id})
+                check_active()
+                return unchanged
 
-                row.update(status="passed", action="skip", reason="no staged backend inputs")
-                return BackendCompletion(confirm_skip)
-            if mismatches := before.staged_differences(root, run_filtered, generated_root="web/dist"):
-                raise ValueError("Stage or check out these backend input differences: " + ", ".join(sorted(mismatches)))
-        if error := selection_error(gate, selection_environment()):
-            row.update(status="failed", evidence_error=error)
-            return None
-        env_key = formal_inputs(root, distribution)
-        if report["inputs_before"] is None:
-            report["inputs_before"] = input_receipt(before, env_key)
+            row.update(status="passed", action="skip", reason="no staged backend inputs")
+            return BackendCompletion(confirm_skip)
 
-        def confirm_inputs() -> bool:
-            check_active()
-            try:
-                initial_worktree = staged_worktree(root, before.git, before.dependencies, output) if staged is not None else None
-                # Local runs must finish the environment subprocess before
-                # the last worktree snapshot.
-                context_changed = initial_worktree is None and formal_inputs(root, distribution) != env_key
-                after = backend_inputs(root, output=output, run_filtered=run_filtered)
-                changed_paths: set[str] = set()
-                if initial_worktree is not None:
-                    changed_paths = before.git.index_changes(after.git)
-                    if not changed_paths and before.git.head == after.git.head and before.files == after.files:
-                        changed_paths.update(after.staged_differences(root, run_filtered, generated_root="web/dist"))
-                    context_changed = formal_inputs(root, distribution) != env_key
-                    # All commands that can run filters have retired. Close
-                    # the verification window with read-only Git and stat.
-                    settled_worktree = staged_worktree(root, after.git, after.dependencies, output)
-                    current = read_git_index(root)
-                    changed_paths.update(before.git.index_changes(current))
-                    changed_paths.update(initial_worktree.changed_paths(settled_worktree))
-                    context_changed |= before.git.head != current.head or (
-                        initial_worktree.config_sha256 != settled_worktree.config_sha256
-                    )
-                unchanged = same_formal_inputs(before, after, context_changed, row, report, staged_changes=changed_paths)
-            except OSError as error:
-                raise ValueError(f"Cannot confirm backend inputs: {error}") from error
-            check_active()
-            return unchanged
+    # A later gate can restore the original checkout. Compare each locked
+    # observation with the run-wide inputs as soon as it becomes available.
+    # Record drift at run level so the backend can settle independently.
+    def compare_source(snapshot: WorktreeInputs) -> None:
+        if initial is not None:
+            baseline = initial[0].for_ledger()
+            verification.check_source(baseline.changed_paths(snapshot), baseline.git.head != snapshot.git.head)
 
-        targets: tuple[str, ...] = ("tests/",)
-        reason = "fresh backend gate" if fresh else "no usable backend ledger"
-        preserve_unmatched_pass = False
+    before = backend_inputs(root, output=output, run_filtered=run_filtered, index=initial_index,
+                            diff_paths=verification.diff_paths, on_snapshot=compare_source)
+    if staged:
+        if mismatches := before.staged_differences(root, run_filtered, generated_root="web/dist"):
+            raise ValueError("Stage or check out these backend input differences: " + ", ".join(sorted(mismatches)))
+    if error := selection_error(gate, selection_environment()):
+        row.update(status="failed", evidence_error=error)
+        return None
+    env_key = formal_inputs(root, distribution)
+    if initial is not None:
+        verification.check_environment(initial[1], env_key)
+    capabilities = row["capabilities"] = capability_inputs(root, before)
+    if initial is not None:
+        shared = initial[2].keys() & capabilities.keys()
+        verification.check_environment({code: initial[2][code] for code in shared},
+                                       {code: capabilities[code] for code in shared})
+    verification.local_backend = before, env_key, capabilities
+    row["inputs"] = input_receipt(before, env_key)
+    if "inputs_sha256" not in report:
+        report.update(input_receipt(before, env_key))
+
+    def confirm_inputs(*, final: bool = True) -> bool:
+        check_active()
+        try:
+            # Local runs must finish the environment subprocess before
+            # the last worktree snapshot.
+            current_capabilities = capability_inputs(root, before)
+            unchanged = verification.check_environment(capabilities, current_capabilities, row)
+            if not unchanged:
+                revoke_gaps(path, before, env_key, changed_consumers(capabilities, current_capabilities))
+            if not staged:
+                unchanged &= verification.check_environment(env_key, formal_inputs(root, distribution), row)
+            # Compare the index before invoking Git filters, which can fail.
+            index = read_git_index(root)
+            if not staged:
+                unchanged &= verification.check_source(set(), before.git.head != index.head, row)
+            else:
+                unchanged &= verification.check_source(before.git.index_changes(index), not before.git.matches(index), row)
+
+            def check_snapshot(snapshot: WorktreeInputs) -> None:
+                nonlocal unchanged
+                unchanged &= verification.check_source(before.changed_paths(snapshot), False, row)
+
+            after = backend_inputs(root, output=output, run_filtered=run_filtered, index=index,
+                                   on_snapshot=check_snapshot, diff_paths=verification.diff_paths)
+            if staged:
+                if unchanged:
+                    differences = after.staged_differences(root, run_filtered, generated_root="web/dist")
+                    unchanged &= verification.check_source(differences, False, row)
+                unchanged &= verification.check_environment(env_key, formal_inputs(root, distribution), row)
+                # All commands that can run filters have retired. Close
+                # the verification window with read-only Git and stat.
+                unchanged &= verification.check_source(*verification.staged_changes(), row)
+                current = read_git_index(root)
+                unchanged &= verification.check_source(before.git.index_changes(current), not before.git.matches(current), row)
+            if final:
+                verification.confirm({gate.id})
+        except OSError as error:
+            raise ValueError(f"Cannot confirm backend inputs: {error}") from error
+        check_active()
+        return unchanged
+
+    plan = select_backend(root, previous, before, env_key, capabilities, row, fresh=fresh)
+    reason, targets, known = plan.reason, plan.targets, plan.known
+    ledger = plan.ledger
+    unmatched = previous if ledger is None else None
+    if fresh and not previous:
+        path.unlink(missing_ok=True)
+    if fresh and unmatched and unmatched.passed:
+        # A cold run revokes coverage, never the evidence needed to
+        # verify a later return to these inputs.
+        revoke_backend(path, unmatched, unmatched.files)
+
+    if not targets:
+        assert ledger is not None
+        row.update(status="passed", action="reuse", reason=reason, executed_files=0, reused_files=len(ledger.files))
+        return BackendCompletion(confirm_inputs)
+
+    def dispatch(selected: tuple[str, ...], attempt: Gate) -> NativeBackendResult | None:
+        full = selected == ("tests/",)
+        row.update(action="run" if full else "supplement", reason=reason, capabilities=capabilities)
+        # Revoke pending evidence only in the ledger selected by this run.
+        # An unmatched ledger remains usable by its own inputs.
         if ledger is not None:
-            if not ledger.matches_shared_inputs(before, env_key):
-                reason = "shared backend inputs changed"
-                preserve_unmatched_pass = bool(ledger.passed)
-                ledger = None
-            else:
-                reason, targets = ledger.pending(root, before)
-
-        if not targets:
-            assert ledger is not None
-            row.update(status="passed", action="reuse", reason=reason, executed_files=0, reused_files=len(ledger.files))
-            if staged is not None:
-                return BackendCompletion(confirm_inputs)
-            confirm_inputs()
+            revoke_backend(path, ledger, ledger.files if full else selected)
+        names = (name for name in before.files if name.endswith(".py")
+                 and name.partition("/")[0] in {"server", "tests", "scripts"}) if full else iter(selected)
+        issues = check_test_imports(root, root / TEST_IMPORT_BASELINE, paths=(root / name for name in names))
+        if issues:
+            raise ValueError("New test-case imports:\n" + "\n".join(issues))
+        # Finish fallible snapshot reads under backend.lock before pytest
+        # can produce a first failure that must survive a rebuild.
+        try:
+            references = tuple(selection_references(git_dir, env_key, previous))
+        except (OSError, ValueError) as error:
+            row.update(status="failed", evidence_error=str(error))
             return None
+        check_active()
+        result = run_native_backend(attempt, output, row, before, save, selected, caller, known, previous, env_key)
+        if result is not None:
+            shared_key = before.shared_key(result.files, env_key) if full or ledger is None else ledger.shared_key
+            references = result.reconcile_collection(references, before, env_key, path, row, shared_key)
+            result = result.checked_selection(references, before, selected, row, shared_key)
+            if row.get("evidence_error") and not result.failed:
+                return None
+            if ledger is not None and ledger.shared_key == shared_key:
+                if row.get("evidence_error"):
+                    ledger.rebuild_reason = ledger.rebuild_reason or "pytest evidence conflict requires full verification"
+                    row["rebuild_reason"] = ledger.rebuild_reason
+                ledger.remember_selection(result.selection)
+        return result
 
-        def dispatch(selected: tuple[str, ...], attempt: Gate) -> NativeBackendResult | None:
-            full = selected == ("tests/",)
-            row.update(action="run" if full else "supplement", reason=reason)
-            # Revoke pending evidence only in the ledger selected by this run.
-            # An unmatched ledger remains usable by its own inputs.
-            if full:
-                if ledger is not None:
-                    path.unlink(missing_ok=True)
-            else:
-                assert ledger is not None
-                for name in selected:
-                    ledger.passed.pop(name, None)
-                atomic_json(path, ledger.as_json(), sync_parent=False)
-            names = (name for name in before.files if name.endswith(".py")
-                     and name.partition("/")[0] in {"server", "tests", "scripts"}) if full else iter(selected)
-            issues = check_test_imports(root, root / TEST_IMPORT_BASELINE, paths=(root / name for name in names))
-            if issues:
-                raise ValueError("New test-case imports:\n" + "\n".join(issues))
-            check_active()
-            result = run_native_backend(attempt, output, row, before, save, selected, caller)
-            return result if result is not None and result.can_reuse_files else None
-
-        outcome = dispatch(targets, gate)
-        if outcome is not None and targets != ("tests/",) and outcome.files != set(targets):
-            reason = "an incremental file no longer has selected tests"
+    outcome = dispatch(targets, gate)
+    if outcome is not None and targets != ("tests/",) and ledger is not None and (
+        outcome.files != set(targets) or outcome.failed and any(
+            entry.nodes is None and entry.key != ledger.selection[name].key
+            for name, entry in outcome.selection.items()
+        )
+    ):
+        assert ledger is not None
+        reason = row["rebuild_reason"] = ledger.rebuild_reason or "an incremental file no longer has selected tests"
+        ledger.rebuild_reason = reason
+        # A skipped collector cannot establish an empty selection for new inputs.
+        if not outcome.collection_skipped and not row.get("evidence_error"):
+            for name in set(targets) - outcome.files:
+                ledger.selection[name] = FileSelection(before.files[name], [])
+        row["reason"] = reason
+        if not outcome.failed and (outcome.gaps or row.get("cache_warning")):
+            row.update(status="failed", evidence_error="Cannot rebuild a shrinking pytest selection with incomplete evidence")
+            outcome = None
+        elif not outcome.failed:
             check_active()
             targets = ("tests/",)
+            # Publish a fresh attempt in the same gate slot before any rebuild I/O.
+            row = report["gates"][position] = gate_row(gate)
+            row["rebuild_reason"] = reason
+            row["inputs"] = input_receipt(before, env_key)
             outcome = dispatch(targets, replace(gate, id="pytest-rebuild"))
-        if outcome is not None:
-            row.update(executed_files=len(outcome.files),
-                       reused_files=len(ledger.passed) if ledger and targets != ("tests/",) else 0)
-        if outcome is None or (preserve_unmatched_pass and not outcome.files.difference(outcome.failed)):
-            if staged is not None:
-                return BackendCompletion(confirm_inputs)
-            confirm_inputs()
-            return None
-        observed, failed = outcome.files, outcome.failed
-        if targets == ("tests/",):
-            updated = Ledger(before.git.head, before.shared_key(observed, env_key), observed)
-        else:
-            assert ledger is not None
-            updated = ledger
-        retests = {}
-        for name in sorted(observed):
-            key = before.files[name]
-            if name in failed:
-                updated.failed[name] = Failure(key, failed[name], row["report"])
-                continue
-            previous = ledger.failed.get(name) if ledger is not None else None
-            if previous is not None and previous.key == key:
-                retests[name] = vars(previous)
-            updated.failed.pop(name, None)
-            updated.passed[name] = key
+    if outcome is None:
+        return BackendCompletion(confirm_inputs)
+    row.update(executed_files=len(outcome.files),
+               reused_files=len(ledger.passed) if ledger and targets != ("tests/",) else 0)
+    saved = ledger or unmatched
+    collection = (replace(ledger, selection=outcome.selection) if ledger and targets != ("tests/",)
+                  else outcome.collection_record(before, env_key))
+    if saved is None and not outcome.can_reuse_files:
+        collection.rebuild_reason = "initial failure requires full backend verification"
+    if outcome.failed:
+        # A failing selection only belongs to the sampled inputs if they
+        # survived execution. The receipt still needs its own final check.
+        if not confirm_inputs(final=False):
+            return BackendCompletion(confirm_inputs)
+        saved = outcome.save_failures(path, saved, collection, row)
+    if row.get("evidence_error") or ledger and ledger.rebuild_reason and outcome.failed:
+        return BackendCompletion(confirm_inputs)
+    selection_only = unmatched is not None and not outcome.reusable_files
+    if selection_only:
+        # Preserve the active ledger intact. Only this environment's next
+        # collection may use the snapshot, never its coverage planner.
+        updated = collection
+        path = selection_path(git_dir, updated)
+    elif ledger is None or (targets == ("tests/",) and outcome.can_reuse_files):
+        updated = collection
+    else:
+        updated = ledger
+    if outcome.can_reuse_files and not selection_only:
         updated.head = before.git.head
-        try:
-            if retests:
-                retest_report = output / "pytest-retests.json"
-                atomic_json(retest_report, retests)
-                row.update(retest_passed_files=sorted(retests), retest_report=str(retest_report))
-        except OSError as error:
-            row["cache_warning"] = f"Could not save backend retest details: {error}"
+        outcome.settle_files(updated, saved, before, row)
+    elif saved and not selection_only:
+        updated.failed = saved.failed
 
-        if staged is not None:
-            return BackendCompletion(confirm_inputs, None if row.get("cache_warning") else (path, updated))
-        if row.get("cache_warning"):
-            confirm_inputs()
-        else:
-            try:
-                save()
-                atomic_json(path, updated.as_json(), before_replace=confirm_inputs, sync_parent=False)
-            except OSError as error:
-                row["cache_warning"] = f"Could not publish backend ledger: {error}"
-                confirm_inputs()
-        return None
+    if unmatched is not None and not selection_only and not row.get("cache_warning"):
+        try:
+            preserve_displaced_selection(git_dir, unmatched, env_key)
+        except OSError as error:
+            row["cache_warning"] = f"Could not retain prior pytest selection: {error}"
+    return BackendCompletion(confirm_inputs, None if row.get("cache_warning") else (path, updated))
 
 
 @dataclass
@@ -1035,34 +1750,44 @@ def vitest_uses_path(root: Path, output: Path, project: str, name: str) -> bool:
 
 
 def prepare_vitest_projects(
-    root: Path, output: Path, gates: list[Gate], rows: list[dict[str, Any]], locks: ExitStack,
-    *, cold: bool, index: GitIndex | None, caller: int | None,
+    root: Path, output: Path, gates: list[Gate], verification: InputVerification,
+    *, ledger_dir: Path | None, index: GitIndex | None, caller: int | None,
 ) -> dict[str, VitestCompletion]:
     selected = []
-    for gate, row in zip(gates, rows, strict=True):
+    scopes = []
+    indexed: set[str] = set()
+    selected_paths: set[str] = set()
+    for gate, row in zip(gates, verification.report["gates"], strict=True):
         project = gate.vitest_project
         if project is None:
             continue
         uses_path = partial(vitest_uses_path, root, output, project)
         try:
-            if index is not None and not index.has_staged_inputs(root, set(), uses_path):
-                row.update(status="passed", action="skip", reason=f"no staged {project} inputs")
-                continue
+            if index is not None:
+                project_paths = index.indexed_inputs(root, uses_path)
+                indexed.update(project_paths)
+                scopes.append(uses_path)
+                if index.staged.isdisjoint(project_paths):
+                    row.update(status="passed", action="skip", reason=f"no staged {project} inputs")
+                    continue
+                selected_paths.update(project_paths)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             row.update(status="failed", evidence_error=str(error))
             continue
         selected.append((gate, row, project, uses_path))
+    if index is not None and scopes:
+        def relevant(name: str) -> bool:
+            return any(scope(name) for scope in scopes)
+
+        verification.watch_staged(partial(staged_worktree, root, index, indexed, output,
+                                          relevant, vitest_project.IGNORED_PATHS), selected_paths)
     if not selected:
         return {}
-    ledger_dir = None
-    if not cold:
-        ledger_dir = worktree_git_path(root, "octopus-check")
-        ledger_dir.mkdir(mode=0o700, exist_ok=True)
-        # Take locks in the same order for every combined entry point.
-        for project in sorted(item[2] for item in selected):
-            locks.enter_context(ledger_lock(ledger_dir / f"vitest-{project}.lock", caller))
     run_filtered: GitCommand = partial(run_filtered_git, caller) if index is not None else git_bytes
-    git = read_git_inputs(root, run_filtered, vitest_project.IGNORED_PATHS)
+    current = read_git_index(root)
+    if index is not None:
+        verification.check_source(index.index_changes(current), not index.matches(current))
+    git = read_git_inputs(root, run_filtered, vitest_project.IGNORED_PATHS, index=current, diff_paths=verification.diff_paths)
     prepared = {}
     for gate, row, project, uses_path in selected:
         try:
@@ -1071,7 +1796,7 @@ def prepare_vitest_projects(
             row["inputs"] = input_receipt(inputs, env_key)
             if index is not None:
                 differences = index.index_changes(git) | inputs.staged_differences(root, run_filtered)
-                if differences or index.head != git.head:
+                if differences or not index.matches(git):
                     paths = ", ".join(sorted(differences))
                     raise ValueError(f"Stage or check out these Vitest input differences: {paths}")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1083,21 +1808,13 @@ def prepare_vitest_projects(
 
 
 def confirm_vitest_inputs(
-    root: Path, output: Path, report: dict[str, Any], completed: list[VitestCompletion], caller: int | None,
+    root: Path, output: Path, verification: InputVerification, completed: list[VitestCompletion], caller: int | None,
     *, index: GitIndex | None = None,
 ) -> bool:
+    report = verification.report
     check_git_caller(caller)
     stop_if_requested(targeted_directory())
     run_filtered: GitCommand = partial(run_filtered_git, caller) if index is not None else git_bytes
-    scopes = [item.inputs.uses_path for item in completed]
-
-    def uses_path(name: str) -> bool:
-        return any(scope(name) for scope in scopes)
-
-    initial = None
-    dependencies = set().union(*(item.inputs.dependencies for item in completed))
-    if index is not None and completed:
-        initial = staged_worktree(root, index, dependencies, output, uses_path, vitest_project.IGNORED_PATHS)
     valid = True
 
     def unconfirmed(item: VitestCompletion, error: Exception) -> None:
@@ -1107,17 +1824,32 @@ def confirm_vitest_inputs(
         report["evidence_errors"].append(reason)
         valid = False
 
+    def check_staged(paths: set[str], changed: bool) -> None:
+        nonlocal valid
+        if paths or changed:
+            for row in report["gates"]:
+                verification.check_source(paths, changed, row)
+            valid = False
+
     # Finish environment observation before the final source observation.
-    observed = []
+    observed: list[VitestCompletion] = []
     for item in completed:
         assert item.gate.vitest_project is not None
         try:
-            observed.append((item, vitest_project.environment_key(root, item.gate.vitest_project, item.gate.argv)))
+            env_key = vitest_project.environment_key(root, item.gate.vitest_project, item.gate.argv)
+            valid &= verification.check_environment(item.env_key, env_key, item.row)
+            observed.append(item)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             unconfirmed(item, error)
     if observed:
-        git = read_git_inputs(root, run_filtered, vitest_project.IGNORED_PATHS)
-        for item, env_key in observed:
+        current = read_git_index(root)
+        if index is not None:
+            check_staged(index.index_changes(current), not index.matches(current))
+        else:
+            for item in observed:
+                valid &= verification.check_source(set(), item.inputs.git.head != current.head, item.row)
+        git = read_git_inputs(root, run_filtered, vitest_project.IGNORED_PATHS, index=current, diff_paths=verification.diff_paths)
+        for item in observed:
             try:
                 after = worktree_inputs(root, git, output, item.inputs.uses_path, run_filtered)
                 paths = item.inputs.changed_paths(after)
@@ -1126,66 +1858,151 @@ def confirm_vitest_inputs(
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 unconfirmed(item, error)
                 continue
-            changed = item.inputs.git.head != git.head or item.env_key != env_key
-            valid = record_input_changes(paths, changed, item.row, report) and valid
+            valid &= verification.check_source(paths, False, item.row)
     if index is not None:
-        paths = set()
-        config_changed = False
-        if initial is not None:
-            settled = staged_worktree(root, index, dependencies, output, uses_path, vitest_project.IGNORED_PATHS)
-            paths.update(initial.changed_paths(settled))
-            config_changed = initial.config_sha256 != settled.config_sha256
+        if verification.staged is not None:
+            check_staged(*verification.staged_changes())
         current = read_git_index(root)
-        paths.update(index.index_changes(current))
-        if paths or config_changed or index.head != current.head:
-            for row in report["gates"]:
-                record_input_changes(paths, True, row, report)
-            valid = False
-    check_git_caller(caller)
-    stop_if_requested(targeted_directory())
+        check_staged(index.index_changes(current), not index.matches(current))
     return valid
 
 
 def run_vitest_project(
-    completion: VitestCompletion, output: Path, save: Callable[[], None], *, fresh: bool, caller: int | None,
+    root: Path, completion: VitestCompletion, output: Path, save: Callable[[], None], verification: InputVerification,
+    *, fresh: bool, cold: bool, caller: int | None,
 ) -> None:
     gate, row, ledger = completion.gate, completion.row, completion.ledger
     project = gate.vitest_project
     assert project is not None
-    if ledger is None:
-        row.update(action="run", reason="release or CI cold run", reused_files=0)
-        run_gate(replace(gate, quiet=True), output, row, save, caller=caller)
-        return
     key = completion.key
-    previous = None if fresh else vitest_project.read_pass(ledger, key)
-    if previous is not None:
-        row.update(status="passed", action="reuse", reason=f"{project} project inputs unchanged",
-                   executed_files=0, reused_files=previous["files"], counts=previous["counts"])
-        return
-    # Any failure or interruption after dispatch leaves no pass.
-    ledger.unlink(missing_ok=True)
-    row.update(action="run", reason="fresh project gate" if fresh else "no matching project pass", reused_files=0)
+    previous = vitest_project.read_ledger(ledger) if ledger else {}
+    failures = previous.get("failures", {})
+    known = failures.get(key, [])
+    if previous.get("key") == key and not (fresh or cold):
+        if evidence := vitest_project.pass_evidence(previous):
+            row.update(status="passed", action="reuse", reason=f"{project} project inputs unchanged",
+                       executed_files=0, reused_files=previous["files"], counts=previous["counts"],
+                       sources=[evidence.report], reused_evidence=[evidence])
+            return
+    reason = "fresh project gate" if fresh else "no matching project pass"
+    row.update(action="run", reason="release or CI cold run" if cold else reason, reused_files=0)
     check_git_caller(caller)
-    run_gate(gate, output, row, save, caller=caller)
-    if row["status"] == "passed":
-        completion.cached = {"version": 1, "key": key, "files": row["executed_files"], "counts": row["counts"]}
+    if ledger is not None and "key" in previous and (previous["key"] == key or not cold):
+        previous = {"version": vitest_project.LEDGER_VERSION, "failures": failures}
+        if failures:
+            atomic_json(ledger, previous, dispatch_directory=targeted_directory())
+        else:
+            with admit_dispatch(targeted_directory()):
+                ledger.unlink()
+            sync_directory(ledger.parent)
+    run_gate(replace(gate, quiet=True) if cold else gate, output, row, save, caller=caller)
+    if ledger is None:
+        return
+    if row.get("vitest_failed"):
+        # Bind a failure to the project that ran. Settlement still checks the
+        # entire selection and, for staged checks, the active index.
+        if not confirm_vitest_inputs(root, output, verification, [completion], caller):
+            return
+        failures[key] = vitest_project.merge_failures(known, row)
+        atomic_json(ledger, {**previous, "version": vitest_project.LEDGER_VERSION, "failures": failures},
+                    dispatch_directory=targeted_directory())
+    if row["status"] != "passed":
+        return
+    if known:
+        vitest_project.confirm_retest(known, row["vitest_passed"])
+        report = output / f"{gate.id}-retests.json"
+        try:
+            atomic_json(report, known)
+            row["evidence"].read(report)
+        except OSError as error:
+            row["cache_warning"] = f"Could not save Vitest retest details: {error}"
+            return
+        row.update(vitest_retests=sorted({item["file"] for item in known}), retest_report=str(report))
+        del failures[key]
+    # Only the optional post-receipt replacement closes these failures.
+    completion.cached = {**vitest_project.pass_record(key, row), "failures": failures}
 
 
-def formal_summary(report: dict[str, Any]) -> dict[str, Any]:
-    before = report["inputs_before"] or {}
-    if "source" in before:
-        source = before["source"]
-        before = {key: source[key] for key in ("head", "dirty") if key in source} | {
-            "inputs_sha256": json_digest(source), "env_sha256": json_digest(before["environment"]),
-        }
+def refresh_links(row: dict[str, Any]) -> bool:
+    """Commit lost links and their verdict together, even if interrupted mid-probe."""
+    changes: dict[str, Any] = {}
+    missing = []
+    try:
+        if evidence := row.get("evidence"):
+            if warning := evidence.confirm(row.get("timing_files", ())):
+                changes["cache_warning"] = warning
+        for source in row.get("reused_evidence", ()):
+            source.confirm()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        missing.append(str(error))
+    for field in ("report", "execution_context", "failure_log"):
+        path = row.get(field)
+        if not path or Path(path).is_file():
+            continue
+        changes[field] = None
+        if field == "report" or (field == "execution_context" and row["requires_context"]):
+            missing.append(path)
+    if (detail := row.get("required_detail")) and not detail.is_file():
+        missing.append(str(detail))
+    for source, digest in row.get("live_files", {}).items():
+        try:
+            if file_digest(source) == digest:
+                continue
+        except OSError:
+            pass
+        missing.append(str(source))
+    if missing and row["status"] in ("passed", "failed") and not (row.get("execution_error") or row.get("evidence_error")):
+        changes.update(status="failed", evidence_error="Native report unavailable: " + ", ".join(missing))
+    row.update(changes)
+    return bool(changes)
+
+
+def confirm_retest_files(row: dict[str, Any], confirmed: bool) -> None:
+    # A failed pytest run can still settle independently retested files.
+    # Keep the diagnostic link even when final verification rejects them.
+    files = row.get("pytest_retests") or (row.get("vitest_retests") if row["status"] == "passed" else None)
+    if files and confirmed and not (row.get("evidence_error") or row.get("cache_warning")):
+        row["retest_passed_files"] = files
+    else:
+        row.pop("retest_passed_files", None)
+
+
+def gate_detail(row: dict[str, Any]) -> str | None:
+    if error := row.get("evidence_error") or row.get("execution_error"):
+        return error
+    if row["status"] == "failed" and (failure := row.get("first_failure")):
+        detail = f"{failure['nodeid']} {failure['phase']} on {failure['worker'] or 'serial'}"
+        if blocker := row.get("reuse_blocker"):
+            detail += f" — no partial reuse ({blocker})"
+        return detail
+    return row.get("reason")
+
+
+def refresh_results(report: dict[str, Any], *, confirm_retests: bool) -> None:
+    for row in report["gates"]:
+        if row.get("settled"):
+            # Later gates can lose an earlier report. Keep the committed row.
+            current = row.copy()
+            if refresh_links(current) and current.get("evidence_error"):
+                block_gate(report, row, current["evidence_error"])
+        else:
+            refresh_links(row)
+            confirm_retest_files(row, confirm_retests)
+        if row["status"] != "passed" or row.get("evidence_error"):
+            report["blockers"].setdefault(row["id"], [gate_detail(row) or row["status"]])
+
+
+def results_summary(report: dict[str, Any]) -> dict[str, Any]:
     rows = []
     for row in report["gates"]:
-        if row["id"] == "pytest-focused":
-            rows.append(row)
-            continue
         summary = {key: row[key] for key in ("id", "status", "returncode", "duration_seconds", "counts",
                    "action", "reason", "log", "report", "execution_context", "failure_log", "executed_files",
-                   "reused_files", "retest_report", "cache_warning", "inputs", "diagnostics") if key in row}
+                   "settled", "inputs_changed", "sources", "command_sha256",
+                   "reused_files", "retest_report", "cache_warning", "inputs", "diagnostics", "retired",
+                   "temporary_directory", "execution_error", "evidence_error", "source_files", "target_counts",
+                   "rebuild_reason", "first_failure", "reuse_blocker", "coverage_gaps", "platform_exclusions", "capabilities") if key in row}
+        if "action" not in row:
+            summary.update({key: row[key] for key in ("argv", "cwd", "scope", "selection_environment") if key in row})
         for field in ("failed_nodes", "failed_files", "retest_passed_files"):
             if field in row:
                 values = row[field]
@@ -1194,193 +2011,120 @@ def formal_summary(report: dict[str, Any]) -> dict[str, Any]:
                     summary[field + "_count"] = len(values)
         if reason := row.get("evidence_error") or row.get("execution_error"):
             summary["reason"] = reason
+        if row["id"] == "codex-live-pytest":
+            from .codex_live_evidence import rerun_scope
+
+            summary["live_inputs_sha256"] = row.get("live_inputs_sha256")
+            summary["rerun"] = rerun_scope(report, row)
         rows.append(summary)
-    result = {"format_version": 2, "state": report["state"], "success": report["success"],
-              "exit_code": report["exit_code"], **before, "inputs_changed": report["inputs_changed"],
-              "evidence_errors": report["evidence_errors"], "gates": rows}
-    if report.get("changed_paths"):
-        result["changed_paths"] = report["changed_paths"]
-    return result
+    return {**report, "gates": rows, "blockers": {k: list(v) for k, v in report.get("blockers", {}).items()}}
 
 
-def save_staged_result(output: Path, report: dict[str, Any], completion: BackendCompletion, caller: int | None) -> int:
-    row, = report["gates"]
-    target = output / "results.json"
-    confirmed = False
+def publish_cache(path: Path, value: dict[str, Any], row: dict[str, Any], caller: int | None) -> None:
+    """Only cache a committed result. Losing evidence now cannot revise it."""
+    if row.get("evidence_error") or row.get("cache_warning"):
+        return
 
-    def confirm() -> bool:
-        nonlocal confirmed
-        try:
-            confirmed = completion.confirm_inputs()
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            row.update(status="failed", evidence_error=str(error))
-            confirmed = False
-        return confirmed
-
-    def save_confirmed() -> bool:
-        summary = formal_summary(report)
-        summary["inputs_changed"] = False
-        try:
-            atomic_json(target, summary, before_replace=confirm)
-        except OSError as error:
-            # A mandatory receipt error also prevents ledger publication.
-            raise ValueError(str(error)) from error
+    def ready() -> bool:
         check_git_caller(caller)
-        stop_if_requested(targeted_directory())
-        return confirmed
+        current = row.copy()
+        refresh_links(current)
+        warning = current.get("evidence_error") or current.get("cache_warning")
+        if warning:
+            row["cache_warning"] = warning
+        return not warning
 
-    if completion.ledger is None:
-        save_confirmed()
-    else:
-        path, updated = completion.ledger
-        try:
-            # Prepare both replacements, then check inputs once just before
-            # publishing the receipt. Publish the ledger only if it succeeded.
-            atomic_json(path, updated.as_json(), before_replace=save_confirmed, sync_parent=False)
-        except OSError as error:
-            row["cache_warning"] = f"Could not publish backend ledger: {error}"
-            save_confirmed()
-    if not confirmed:
-        report.update(success=False, exit_code=1)
-        atomic_json(target, formal_summary(report))
-    return int(report["exit_code"])
+    try:
+        if source := value.get("sources", {}).get(row.get("report")):
+            summary = results_summary({"gates": [row]})["gates"][0]
+            source["proof"] = row["evidence"].proof(summary)
+        atomic_json(path, value, before_replace=ready, sync_parent=False, dispatch_directory=targeted_directory())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        row["cache_warning"] = f"Could not publish {path.name}: {error}"
 
 
-def save_vitest_result(
-    root: Path, output: Path, report: dict[str, Any], completed: list[VitestCompletion], index: GitIndex | None,
-    caller: int | None,
-) -> int:
-    target = output / "results.json"
-    confirmed = False
-
-    def confirm() -> bool:
-        nonlocal confirmed
-        try:
-            confirmed = confirm_vitest_inputs(root, output, report, completed, caller, index=index)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            report["evidence_errors"].append(str(error))
-            for row in report["gates"]:
-                row.update(status="failed", evidence_error=str(error))
-        return confirmed
-
-    report["inputs_changed"] = bool(report["inputs_changed"])
-    atomic_json(target, formal_summary(report), before_replace=confirm)
-    if not confirmed:
-        report.update(success=False, exit_code=1)
-        atomic_json(target, formal_summary(report))
-        return 1
-    warned = False
-    for item in completed:
-        check_git_caller(caller)
-        stop_if_requested(targeted_directory())
-        if item.cached is not None:
-            assert item.ledger is not None
-            try:
-                atomic_json(item.ledger, item.cached, sync_parent=False)
-            except OSError as error:
-                item.row["cache_warning"] = f"Could not publish Vitest project pass: {error}"
-                warned = True
-    if warned:
-        atomic_json(target, formal_summary(report))
-    return int(report["exit_code"])
-
-
-def publish_release_ledgers(
-    root: Path, output: Path, report: dict[str, Any], save: Callable[[], None], *,
-    cold_backend: tuple[Gate, dict[str, Any], BackendInputs, str, NativeBackendResult] | None,
-    vitest_runs: list[VitestCompletion], caller: int | None,
-) -> None:
+def release_backend_cache(
+    root: Path, git_dir: Path, initial: BackendInputs, env_key: str, outcome: NativeBackendResult,
+    row: dict[str, Any], backend: Ledger | None,
+) -> tuple[Path, Ledger] | None:
     from .check_test_imports import check as check_test_imports
 
-    eligible_vitest = [
-        item for item in sorted(vitest_runs, key=lambda entry: entry.gate.vitest_project or "")
-        if (item.row["status"] == "passed" or item.row.get("confirmed_test_failure"))
-        and not item.row.get("evidence_error") and not item.row.get("cache_warning")
-    ]
-    if not cold_backend and not eligible_vitest:
-        return
-    warned = False
-    try:
-        git_dir = worktree_git_path(root, "octopus-check")
-        git_dir.mkdir(mode=0o700, exist_ok=True)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        if cold_backend is not None:
-            cold_backend[1]["cache_warning"] = f"Could not publish backend ledger: {error}"
-        for item in eligible_vitest:
-            item.row["cache_warning"] = f"Could not settle Vitest project ledger: {error}"
-        save()
-        return
+    path = git_dir / "backend.json"
+    names = (name for name in initial.files if name.endswith(".py")
+             and name.partition("/")[0] in {"server", "tests", "scripts"})
+    issues = check_test_imports(root, root / TEST_IMPORT_BASELINE, paths=(root / name for name in names))
+    if issues:
+        row["cache_warning"] = "Could not publish backend ledger: new test-case imports"
+        return None
+    prior = backend if backend and backend.matches_shared_inputs(initial, env_key) else None
+    if outcome.can_reuse_files and (outcome.verified_files or outcome.gaps and (backend is None or prior is not None)):
+        if backend is not None:
+            preserve_displaced_selection(git_dir, backend, env_key)
+        updated = outcome.collection_record(initial, env_key)
+        outcome.settle_files(updated, backend, initial, row)
+        return path, updated
+    if backend is not None and (prior is None or not backend.files <= initial.files.keys()):
+        observed = outcome.collection_record(initial, env_key)
+        return selection_path(git_dir, observed), observed
+    updated = backend or outcome.collection_record(initial, env_key)
+    updated.remember_selection(outcome.selection)
+    updated.revoke(updated.files)
+    updated.rebuild_reason = "release failure requires full backend verification"
+    return path, updated
 
-    directory = targeted_directory()
-    if cold_backend is not None:
-        gate, row, initial, env_key, outcome = cold_backend
-        distribution = gate.native_backend
-        assert distribution is not None
-        path = git_dir / "backend.json"
 
-        def confirm_backend() -> bool:
-            if formal_inputs(root, distribution) != env_key:
-                return False
-            current = backend_inputs(root, output=output)
-            return current.git.head == initial.git.head and current.files == initial.files
+def prune_default_runs(output: Path, held: list[str], control: Path | None, rows: list[dict[str, Any]]) -> None:
+    """Called under the ledger locks after the last optional publication."""
+    runs = output.parent
+    # Only default outputs get a marker. Unconfirmed runs and first failures
+    # stay outside the rolling set even after a later successful retest.
+    retain = any(row.get("retired") is False or row.get("keep_failure", bool(row.get("returncode"))) for row in rows)
+    if not retain:
+        atomic_json(output / "completed.json", {
+            "output": str(output), "ledgers": held, "control": str(control) if control else None,
+        })
 
-        try:
-            with ledger_lock(git_dir / "backend.lock", caller):
-                names = (name for name in initial.files if name.endswith(".py")
-                         and name.partition("/")[0] in {"server", "tests", "scripts"})
-                issues = check_test_imports(root, root / TEST_IMPORT_BASELINE, paths=(root / name for name in names))
-                if issues:
-                    row["cache_warning"] = "Could not publish backend ledger: new test-case imports"
-                    warned = True
-                elif outcome.can_reuse_files and (passed := outcome.files - outcome.failed.keys()):
-                    updated = Ledger(
-                        initial.git.head,
-                        initial.shared_key(outcome.files, env_key),
-                        outcome.files,
-                        passed={name: initial.files[name] for name in sorted(passed)},
-                        failed={name: Failure(initial.files[name], nodes, row["report"])
-                                for name, nodes in sorted(outcome.failed.items())},
-                    )
-                    atomic_json(path, updated.as_json(), before_replace=confirm_backend, sync_parent=False,
-                                dispatch_directory=directory)
-                elif (ledger := read_ledger(path)) is not None and ledger.files <= initial.files.keys():
-                    if ledger.matches_shared_inputs(initial, env_key) and confirm_backend():
-                        with admit_dispatch(directory):
-                            path.unlink(missing_ok=True)
-        except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as error:
-            row["cache_warning"] = f"Could not publish backend ledger: {error}"
-            warned = True
+    reports: set[str] = set()
+    for name in held:
+        path = runs.parent / f"{name}.json"
+        if not path.exists():
+            continue
+        if name == "backend":
+            ledger = read_ledger(path)
+            if ledger is None:
+                raise ValueError(f"Cannot read {path}")
+            reports.update(ledger.referenced_reports())
+        else:
+            record = vitest_project.read_ledger(path)
+            if not record or "key" in record and len(record.get("sources", {})) != 1:
+                raise ValueError(f"Cannot identify pass source in {path}")
+            reports.update(record.get("sources", {}))
+            for group in record["failures"].values():
+                for item in group:
+                    reports.update((item["first"], item["latest"]))
+    protected = {Path(report).parent for report in reports}
+    eligible = []
+    for run in runs.iterdir():
+        if run in protected or not run.name.startswith("run-") or run.is_symlink():
+            continue
+        marker = run / "completed.json"
+        if not marker.is_file():
+            continue
+        finished = json.loads(marker.read_text())
+        if (finished["output"] != str(run) or not finished["ledgers"]
+                or not set(finished["ledgers"]).issubset(held)):
+            continue
+        if finished["control"]:
+            if finished["control"] == str(control):
+                continue
+            from .targeted_check import retirement
 
-    for item in eligible_vitest:
-        project = item.gate.vitest_project
-        assert project is not None
-        ledger = git_dir / f"vitest-{project}.json"
-
-        def confirm_vitest(entry: VitestCompletion = item, name: str = project) -> bool:
-            if vitest_project.environment_key(root, name, entry.gate.argv) != entry.env_key:
-                return False
-            git = read_git_inputs(root, git_bytes, vitest_project.IGNORED_PATHS)
-            if git.head != entry.inputs.git.head:
-                return False
-            after = worktree_inputs(root, git, output, entry.inputs.uses_path, git_bytes)
-            return not entry.inputs.changed_paths(after)
-
-        try:
-            with ledger_lock(git_dir / f"vitest-{project}.lock", caller):
-                if item.row["status"] == "passed":
-                    payload = {"version": 1, "key": item.key, "files": item.row["executed_files"],
-                               "counts": item.row["counts"]}
-                    atomic_json(ledger, payload, before_replace=confirm_vitest, sync_parent=False,
-                                dispatch_directory=directory)
-                elif vitest_project.read_pass(ledger, item.key) is not None and confirm_vitest():
-                    with admit_dispatch(directory):
-                        ledger.unlink(missing_ok=True)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            item.row["cache_warning"] = f"Could not settle Vitest project ledger: {error}"
-            warned = True
-
-    if warned:
-        save()
+            proof = retirement(Path(finished["control"]))
+            if not proof or proof["runner_pid"] is None:
+                continue
+        eligible.append((marker.stat().st_mtime_ns, run))
+    for _, run in sorted(eligible)[:-3]:
+        shutil.rmtree(run)
 
 
 def run_checks(
@@ -1392,142 +2136,301 @@ def run_checks(
         raise ValueError("Gate identifiers must be unique safe filenames")
     if any(gate.report not in (None, "pytest", "vitest", "offline-e2e", "codex-live") for gate in gates):
         raise ValueError("Unknown native report format")
-    if output is None and any(gate.report in ("offline-e2e", "codex-live") for gate in gates):
+    if output is None and (cold or any(gate.report in ("offline-e2e", "codex-live") for gate in gates)):
         raise ValueError("Release checks require an evidence directory")
     source_files = tuple(file for gate in gates for file in gate.source_files)
     formal = next((gate for gate in gates if gate.native_backend), None)
     projects = [gate for gate in gates if gate.vitest_project]
     staged_vitest = staged and bool(projects)
-    compact = cold or formal is not None or bool(projects) or any(
+    compact_terminal = cold or formal is not None or bool(projects) or any(
         gate.report in ("offline-e2e", "codex-live") for gate in gates
     )
-    if output is None and (formal is not None or projects):
-        output = Path(tempfile.mkdtemp(prefix="octopus-check-")).resolve()
+    ledger_dir = None
+    if (formal or projects) and (not cold or publish_ledger):
+        ledger_dir = worktree_git_path(root, "octopus-check")
+        ledger_dir.mkdir(mode=0o700, exist_ok=True)
+    local_output = output is None and ledger_dir is not None
+    if local_output:
+        assert ledger_dir is not None
+        runs = ledger_dir / "runs"
+        runs.mkdir(mode=0o700, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix="run-", dir=runs)).resolve()
     elif output is not None:
         output = output.resolve()
         if output.is_relative_to(root.resolve()) and (root / ".git").exists():
-            if subprocess.run(["git", "check-ignore", "-q", str(output)], cwd=root).returncode:
+            if subprocess.run(["git", "check-ignore", "-q", str(output)], cwd=root, env=probe_environment()).returncode:
                 raise ValueError("Evidence must be outside the checkout or in a Git-ignored directory")
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
 
-    report: dict[str, Any] = {"format_version": 1, "state": "incomplete", "success": False, "started_at": now(),
-              "finished_at": None, "inputs_before": None, "inputs_after": None, "inputs_changed": None,
-              "gates": [{"id": gate.id, "name": gate.name, "scope": gate.scope, "status": "not-run"} for gate in gates],
-              "evidence_errors": [], "exit_code": None}
+    report: dict[str, Any] = {"format_version": 3, "state": "incomplete", "success": False, "started_at": now(),
+              "finished_at": None, "inputs_changed": None,
+              "gates": [gate_row(gate) for gate in gates],
+              "evidence_errors": [], "blockers": {}, "exit_code": None}
 
     def save() -> None:
         if output is not None:
-            atomic_json(output / "results.json", formal_summary(report) if compact else report)
+            atomic_json(output / "results.json", results_summary(report))
 
     def interrupt(signum, frame):
         raise Interrupted(signum)
 
     handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     directory = targeted_directory()
-    fixed: tuple[BackendInputs, str] | None = None
+    fixed: BackendSample | None = None
     distribution = formal.native_backend if formal else None
     initial_files: dict[str, Any] = {}
+    initial_identity: tuple[dict[str, Any], dict[str, Any]] | None = None
+    verification = InputVerification(report, {gate.id for gate in projects})
+    if formal and not cold:
+        verification.pending.add(formal.id)
+
+    live = next((row for row in report["gates"] if row["id"] == "codex-live-pytest"), None)
+    if live is not None:
+        verification.pending.add(live["id"])
+
+    def observed_sources() -> tuple[str, ...]:
+        if live is None or output is None:
+            return source_files
+        # The combined backend snapshot already discovers ignored inputs.
+        # Standalone release must discover them on both sides of execution.
+        _, ignored = read_worktree_paths(root)
+        return tuple(sorted(set(source_files) | relevant_input_paths(root, ignored, output, backend_uses_path)))
+
+    def check_fixed_backend() -> bool:
+        assert fixed is not None
+        assert formal is not None and output is not None and distribution is not None
+        initial, env_key, _ = fixed
+        formal_row = report["gates"][gates.index(formal)]
+        # Local reuse or publication can occur between two identical
+        # run-wide samples. Verify both scopes against one final probe.
+        samples = [fixed]
+        if verification.local_backend is not None:
+            samples.append(verification.local_backend)
+        current_caps = capability_inputs(root, *(inputs for inputs, _, _ in samples))
+        revocations = []
+        for inputs, key, observed in samples:
+            final_caps = {code: value for code, value in current_caps.items() if code in observed}
+            if not verification.check_environment(observed, final_caps, formal_row):
+                scope = inputs.for_ledger() if inputs is initial else inputs
+                revocations.append((scope, key, changed_consumers(observed, final_caps)))
+        if revocations and ledger_dir is not None:
+            path = ledger_dir / "backend.json"
+            if path.is_file():
+                for scope, key, gaps in revocations:
+                    revoke_gaps(path, scope, key, gaps)
+        verification.check_environment(env_key, formal_inputs(root, distribution), formal_row)
+        index = read_git_index(root)
+        verification.check_source(set(), initial.git.head != index.head, formal_row)
+
+        def check_snapshot(current: WorktreeInputs) -> None:
+            paths = initial.changed_paths(current)
+            # Record the entire observation before attributing subsets to gates.
+            if verification.check_source(paths, False):
+                return
+            for gate_item, gate_row in zip(gates, report["gates"], strict=True):
+                matched = paths.intersection(gate_item.source_files)
+                if gate_item is formal:
+                    matched.update(name for name in paths if initial.uses_path(name))
+                if matched:
+                    block_gate(report, gate_row, source_change_reason(matched))
+
+        backend_inputs(root, output=output, all_gates=len(gates) > 1, extra_files=source_files,
+                       index=index, on_snapshot=check_snapshot)
+        return not formal_row.get("evidence_error")
 
     def capture_final_inputs() -> None:
         if fixed is not None:
-            assert formal is not None and output is not None and distribution is not None
-            initial, env_key = fixed
-            environment_changed = formal_inputs(root, distribution) != env_key
-            current = backend_inputs(root, output=output, all_gates=len(gates) > 1, extra_files=source_files)
-            paths = initial.changed_paths(current)
-            changed = initial.git.head != current.git.head or environment_changed
-            if paths or changed:
-                backend_paths = {name for name in paths if initial.uses_path(name)}
-                attributed_paths: set[str] = set()
-                for gate_item, gate_row in zip(gates, report["gates"], strict=True):
-                    if gate_item.id == formal.id and (changed or backend_paths):
-                        record_input_changes(backend_paths, changed, gate_row, report)
-                        attributed_paths.update(backend_paths)
-                    elif gate_item.source_files and (matched := paths.intersection(gate_item.source_files)):
-                        record_input_changes(matched, False, gate_row, report)
-                        attributed_paths.update(matched)
-                if remaining := paths - attributed_paths:
-                    record_input_changes(remaining, changed, None, report)
+            check_fixed_backend()
+            verification.confirm({None})
+        elif initial_identity is not None:
+            def check_files(final_files: dict[str, Any]) -> None:
+                paths = {name for name in initial_files.keys() | final_files.keys()
+                         if initial_files.get(name) != final_files.get(name)}
+                verification.check_source(paths, False)
+
+            source = source_identity(root, observed_sources(), check_files)
+            source.pop("file_identities", None)
+            initial_source, initial_environment = initial_identity
+            if not report.get("changed_paths"):
+                verification.check_source(set(), initial_source != source)
+            verification.check_environment(initial_environment, environment_identity(root))
+            verification.confirm({None})
+        if live is not None and live.get("live_sources"):
+            from .codex_live import release_inputs
+
+            current = release_inputs()
+            if current is None:
+                raise ValueError("Could not verify Codex live inputs")
+            verification.check_environment(live["live_inputs_sha256"], current, live)
+            inventory = fixed[0].files if fixed else initial_files
+            missing = live["live_sources"].difference(inventory)
+            if missing:
+                live.update(status="failed", evidence_error=f"Unverified Codex live inputs: {sorted(missing)}")
             else:
-                record_input_changes(set(), False, None, report)
-        elif not formal and report["inputs_before"] is not None:
-            after = capture_inputs(root, source_files)
-            final_files = after.pop("file_identities", {})
-            report["inputs_after"] = after
-            paths = {name for name in initial_files.keys() | final_files.keys()
-                     if initial_files.get(name) != final_files.get(name)}
-            before = report["inputs_before"]
-            source_changed = bool(paths) or before.get("source") != after.get("source")
-            environment_changed = before.get("environment") != after.get("environment")
-            report["inputs_changed"] = source_changed or environment_changed or bool(report["inputs_changed"])
-            if paths:
-                report["changed_paths"] = sorted(paths.union(report.get("changed_paths", ())))
-            if source_changed:
-                report["evidence_errors"].append("Verification inputs changed during execution")
-            if environment_changed:
-                report["evidence_errors"].append("Verification environment changed during execution")
+                verification.confirm({live["id"]})
 
     state = "incomplete"
     completion: BackendCompletion | None = None
     cold_inputs: BackendInputs | None = None
-    cold_backend: tuple[Gate, dict[str, Any], BackendInputs, str, NativeBackendResult] | None = None
+    backend_cache: tuple[Path, Ledger] | None = None
     vitest_index: GitIndex | None = None
     vitest_runs: dict[str, VitestCompletion] = {}
     settlement_locks = ExitStack()
+    ledgers = ["backend"] if formal else []
+    ledgers.extend(sorted({f"vitest-{gate.vitest_project}" for gate in projects}))
+    committed = False
+
+    def mark_committed() -> None:
+        nonlocal committed
+        committed = True
+
+    def settle_local(row: dict[str, Any], result: BackendCompletion) -> None:
+        # A later gate may be interrupted. Persist this gate's verified
+        # result before making it reusable, while retaining the joint locks.
+        assert output is not None and formal is not None
+        if not result.confirm_inputs():
+            return
+        refresh_links(row)
+        if row.get("evidence_error"):
+            return
+        confirm_retest_files(row, True)
+        receipt = results_summary(report)
+        receipt["gates"][gates.index(formal)].update(settled=True, inputs_changed=False)
+        atomic_json(output / "results.json", receipt, dispatch_directory=directory,
+                    on_replace=lambda: row.update(settled=True, inputs_changed=False))
+        if result.ledger:
+            path, updated = result.ledger
+            publish_cache(path, updated.as_json(), row, caller)
 
     def finish(final_state: str, failure: int = 1) -> int:
-        success = (final_state == "complete" and not report["evidence_errors"]
-                   and all(row["status"] == "passed" and not row.get("evidence_error") for row in report["gates"]))
-        exit_code = 0 if success else failure
-        report.update(state=final_state, success=success, finished_at=now(), exit_code=exit_code)
+        if output is None:
+            return 0 if final_state == "complete" and all(r["status"] == "passed" for r in report["gates"]) else failure
+
+        target = output / "results.json"
+        complete = final_state == "complete"
+        verified: set[str | None] = set(vitest_runs)
+        if vitest_index is not None:
+            verified.update(row["id"] for row in report["gates"] if row.get("action") == "skip")
+        if completion is not None and formal:
+            verified.add(formal.id)
+
+        def inputs_confirmed() -> bool:
+            return report["inputs_changed"] is False and not report["evidence_errors"]
+
+        def confirm() -> bool:
+            # The receipt is prepared before the last index / project probes.
+            # Discard the temporary file if the proposed verdict changed.
+            try:
+                if completion is not None:
+                    completion.confirm_inputs()
+                if projects and confirm_vitest_inputs(root, output, verification, list(vitest_runs.values()),
+                                                      caller, index=vitest_index):
+                    verification.confirm(verified)
+                if publish_ledger:
+                    capture_final_inputs()
+                check_git_caller(caller)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                report["evidence_errors"].append(str(error))
+                for row in report["gates"]:
+                    if row["id"] in verified:
+                        block_gate(report, row, str(error))
+            refresh_results(report, confirm_retests=inputs_confirmed())
+            if report["blockers"] or report["evidence_errors"]:
+                report.update(success=False, exit_code=failure)
+            return proposed == results_summary(report)
+
         try:
-            if final_state == "complete" and completion is not None:
-                assert output is not None
-                return save_staged_result(output, report, completion, caller)
-            if final_state == "complete" and projects:
-                assert output is not None
-                exit_code = save_vitest_result(root, output, report, list(vitest_runs.values()), vitest_index, caller)
-            else:
+            refresh_results(report, confirm_retests=complete and not report["evidence_errors"])
+            success = complete and not report["evidence_errors"] and not report["blockers"]
+            report.update(state=final_state, success=success, finished_at=now(),
+                          exit_code=None if final_state == "incomplete" else (0 if success else failure))
+            if not complete:
                 save()
-            if (publish_ledger and final_state == "complete"
-                    and not report["inputs_changed"] and not report["evidence_errors"]):
-                assert output is not None
-                publish_release_ledgers(
-                    root, output, report, save,
-                    cold_backend=cold_backend, vitest_runs=list(vitest_runs.values()), caller=caller,
-                )
-                stop_if_requested(directory)
+                return failure
+            expected = verified | ({None} if publish_ledger else set())
+            pending = verification.pending.copy()
+            proposed = results_summary({**report, "inputs_changed": verification.result_after(expected)})
+            while not committed:
+                atomic_json(target, proposed, before_replace=confirm, dispatch_directory=directory,
+                            on_replace=mark_committed)
+                if not committed:
+                    # A failed run can still certify another project or
+                    # individual backend files. Recheck those scopes too.
+                    proposed = results_summary(report)
+                    if not proposed["success"] and not inputs_confirmed():
+                        atomic_json(target, proposed, dispatch_directory=directory, on_replace=mark_committed)
+                    elif pending:
+                        # A discarded receipt cannot confirm inputs for its replacement.
+                        # Reopen only the scopes checked here, preserving observed drift.
+                        verification.pending.update(pending)
+                        report["inputs_changed"] = verification.result_after(set())
+            # Only the optional cache and warnings remain. A stop here never
+            # changes the result already read by another process.
+            stop_if_requested(directory)
+            warnings = [row.get("cache_warning") for row in report["gates"]]
+            if inputs_confirmed():
+                if backend_cache and formal:
+                    path, updated = backend_cache
+                    publish_cache(path, updated.as_json(), report["gates"][gates.index(formal)], caller)
+                for item in vitest_runs.values():
+                    if item.cached is not None and item.ledger is not None:
+                        publish_cache(item.ledger, item.cached, item.row, caller)
+            if warnings != [row.get("cache_warning") for row in report["gates"]]:
+                try:
+                    save()
+                except OSError as error:
+                    print(f"Could not save cache warning: {error}", file=sys.stderr)
+            stop_if_requested(directory)
+            if local_output:
+                try:
+                    prune_default_runs(output, ledgers, directory, report["gates"])
+                except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+                    print(f"Could not clean up default evidence: {error}", file=sys.stderr)
+            return int(report["exit_code"])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Cannot save verification evidence: {error}", file=sys.stderr)
             return failure
-        return exit_code
 
     try:
         try:
             save()
             stop_if_requested(directory)
+            # Every writer samples and selects under the same lock order.
+            # Keep ownership through the last receipt and cache replacement.
+            if ledger_dir is not None:
+                for name in ledgers:
+                    settlement_locks.enter_context(ledger_lock(ledger_dir / f"{name}.lock", caller))
+                stop_if_requested(directory)
             if staged_vitest:
-                vitest_index = read_git_index(root)
+                vitest_index = verification.begin_index(root)
             if output is not None:
                 if distribution is not None and (cold or len(gates) > 1):
+                    verification.pending.add(None)
                     initial = backend_inputs(root, output=output, all_gates=len(gates) > 1, extra_files=source_files)
                     if cold:
                         # Both coverage scopes must describe the same checkout observation.
                         cold_inputs = initial.for_ledger() if len(gates) > 1 or source_files else initial
                     env_key = formal_inputs(root, distribution)
-                    fixed = (initial, env_key)
-                    report["inputs_before"] = input_receipt(initial, env_key)
+                    # The local backend samples again at dispatch. Keep the
+                    # original scope for comparison at the end of the run.
+                    fixed = (initial, env_key, capability_inputs(root, initial))
+                    report.update(input_receipt(initial, env_key))
                 elif not formal and len(projects) != len(gates):
-                    snapshot = capture_inputs(root, source_files)
-                    initial_files = snapshot.pop("file_identities", {})
-                    report["inputs_before"] = snapshot
+                    verification.pending.add(None)
+                    source = source_identity(root, observed_sources())
+                    initial_files = source.pop("file_identities", {})
+                    environment = environment_identity(root)
+                    initial_identity = source, environment
+                    report.update({key: source[key] for key in ("head", "dirty") if key in source},
+                                  inputs_sha256=json_digest(source), env_sha256=json_digest(environment))
                 if projects:
                     vitest_runs = prepare_vitest_projects(
-                        root, output, gates, report["gates"], settlement_locks,
-                        cold=cold, index=vitest_index, caller=caller,
+                        root, output, gates, verification,
+                        ledger_dir=ledger_dir, index=vitest_index, caller=caller,
                     )
                 save()
-            for gate, row in zip(gates, report["gates"], strict=True):
+            for position, gate in enumerate(gates):
+                row = report["gates"][position]
                 stop_if_requested(directory)
                 print(f"\n── {gate.name}", flush=True)
                 try:
@@ -1535,38 +2438,76 @@ def run_checks(
                         assert output is not None
                         if cold:
                             assert fixed is not None and cold_inputs is not None
-                            row.update(action="run", reason="release or CI cold run")
-                            outcome = run_native_backend(gate, output, row, cold_inputs, save, ("tests/",), None)
+                            row["inputs"] = input_receipt(cold_inputs, fixed[1])
+                            row.update(action="run", reason="release or CI cold run", capabilities=fixed[2])
+                            references: tuple[Ledger, ...] = ()
+                            prior = None
+                            known: KnownFailures = []
+                            if ledger_dir is not None:
+                                path = ledger_dir / "backend.json"
+                                prior = read_ledger(path)
+                                references = tuple(selection_references(ledger_dir, fixed[1], prior))
+                                if prior:
+                                    known = prior.applicable_failures(cold_inputs, fixed[1])
+                                    revoke_matching(path, prior, cold_inputs, fixed[1], prior.files)
+                            outcome = run_native_backend(gate, output, row, cold_inputs, save, ("tests/",), None,
+                                                         known, prior, fixed[1])
                             if outcome is not None:
                                 row.update(executed_files=len(outcome.files), reused_files=0)
-                                if (publish_ledger and outcome.files
+                                shared_key = cold_inputs.shared_key(outcome.files, fixed[1])
+                                if ledger_dir is not None:
+                                    references = outcome.reconcile_collection(
+                                        references, cold_inputs, fixed[1], path, row, shared_key,
+                                    )
+                                save_failure = ledger_dir is not None and outcome.failed and check_fixed_backend()
+                                outcome = outcome.checked_selection(references, cold_inputs, ("tests/",), row, shared_key)
+                                if save_failure:
+                                    collection = outcome.collection_record(cold_inputs, fixed[1])
+                                    prior = outcome.save_failures(path, prior, collection, row)
+                                if (ledger_dir is not None and outcome.files
                                         and not row.get("evidence_error") and not row.get("cache_warning")):
-                                    cold_backend = (gate, row, cold_inputs, fixed[1], outcome)
+                                    try:
+                                        backend_cache = release_backend_cache(
+                                            root, ledger_dir, cold_inputs, fixed[1], outcome, row, prior,
+                                        )
+                                    except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as error:
+                                        row["cache_warning"] = f"Could not publish backend ledger: {error}"
                         else:
+                            assert ledger_dir is not None
                             completion = run_local_backend(
-                                gate, output, row, report, save, fresh=fresh,
-                                staged=settlement_locks if staged else None, caller=caller,
+                                gate, output, position, verification, save, fresh=fresh, initial=fixed,
+                                git_dir=ledger_dir, staged=staged, caller=caller,
                             )
                     elif gate.vitest_project:
                         assert output is not None
                         if project_run := vitest_runs.get(gate.id):
-                            run_vitest_project(project_run, output, save, fresh=fresh, caller=caller)
+                            run_vitest_project(root, project_run, output, save, verification,
+                                               fresh=fresh, cold=cold, caller=caller)
+                    elif gate.pytest_targets and output is None:
+                        with tempfile.TemporaryDirectory(prefix="octopus-focused-") as private:
+                            run_gate(gate, Path(private), row)
                     else:
-                        run_gate(replace(gate, quiet=True) if cold and gate.report != "codex-live" else gate, output, row, save)
-                except Interrupted:
-                    row["status"] = "interrupted"
-                    raise
+                        run_gate(replace(gate, quiet=True) if cold and gate.report != "codex-live" else gate,
+                                 output, row, save, verification=verification)
                 except OSError as error:
+                    row = report["gates"][position]
                     if row["status"] == "incomplete":
                         row["evidence_error"] = str(error)
                         raise
                     row.update(status="failed", evidence_error=str(error))
                 except (SyntaxError, ValueError, subprocess.SubprocessError) as error:
-                    row.update(status="failed", evidence_error=str(error))
+                    report["gates"][position].update(status="failed", evidence_error=str(error))
                 save()
+                if gate.native_backend and completion is not None:
+                    if not staged and len(gates) > 1:
+                        settle_local(report["gates"][position], completion)
+                        completion = None
+                    else:
+                        backend_cache = completion.ledger
             stop_if_requested(directory)
             check_git_caller(caller)
-            capture_final_inputs()
+            if not publish_ledger:
+                capture_final_inputs()
             state = "complete"
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report["evidence_errors"].append(str(error))
@@ -1576,9 +2517,11 @@ def run_checks(
         for sig in handlers:
             signal.signal(sig, signal.SIG_IGN)
         for row in report["gates"]:
-            if row["status"] == "incomplete" or staged and (completion is not None or staged_vitest):
+            if row["status"] == "incomplete":
                 row["status"] = "interrupted"
-        exit_code = finish("interrupted", 128 + error.signum)
+        exit_code = 128 + error.signum
+        if not committed:
+            exit_code = finish("interrupted", exit_code)
     finally:
         settlement_locks.close()
         for sig, previous in handlers.items():
@@ -1588,16 +2531,16 @@ def run_checks(
     for row in report["gates"]:
         code = row.get("returncode")
         exit_detail = f" (exit {code})" if code not in (None, 0) else ""
-        detail = row.get("evidence_error") or row.get("reason")
+        detail = gate_detail(row)
         counts = ""
         if "executed_files" in row:
             counts = f"  {row['executed_files']} files run, {row['reused_files']} reused"
-        elif compact and (totals := row.get("counts")):
+        elif compact_terminal and (totals := row.get("counts")):
             counts = "  " + ", ".join(f"{number} {label}" for label, number in totals.items() if label != "exit_code")
         print(f"  {row['status']}  {row['name']}{exit_detail}{counts}" + (f" — {detail}" if detail else ""))
-        if compact and row["status"] == "failed" and row.get("log"):
+        if compact_terminal and row["status"] == "failed" and row.get("log"):
             print(f"    Log: {row['log']}")
-        if row.get("retest_report"):
+        if row.get("retest_passed_files") and (committed or row.get("settled")):
             print(f"    ⚠ FLAKY: {len(row['retest_passed_files'])} previously failing files passed on retest. "
                   f"Original failures: {row['retest_report']}")
         if row.get("cache_warning"):
@@ -1642,8 +2585,6 @@ def commit_gates(root: Path, e2e: bool, *, cold_typecheck: bool = False) -> list
         Gate("hook", "commit hook installed", (str(root / "scripts/setup-hooks.sh"), "--check"), root, "pre-commit installation"),
         Gate("ruff", "backend lint (ruff)", (str(root / ".venv/bin/ruff"), "check", "."), root, "repository Python"),
         mypy_gate(root),
-        Gate("pytest", "backend unit (full hermetic selection)", (python, "-m", "pytest"),
-             root, backend, "pytest", pytest_context="required", pytest_selection="official", native_backend="loadfile"),
         Gate("eslint", "frontend lint (eslint)", ("bun", "run", lint), root / "web", "ESLint configuration"),
         *(Gate(f"vitest-{project}", f"Vitest {project} project", ("bun", "run", f"test:{project}", "--config", "vite.config.ts"),
                 root / "web", f"complete {project} project", "vitest", vitest_project=project)
@@ -1651,6 +2592,8 @@ def commit_gates(root: Path, e2e: bool, *, cold_typecheck: bool = False) -> list
         Gate("tsc", typecheck, ("bun", "run", typecheck), root / "web", "app, node and E2E TypeScript projects"),
         Gate("contracts", "generated contracts in sync", (str(root / "scripts/check-contracts.sh"),), root, "OpenAPI TypeScript contracts"),
         Gate("docs-index", "docs indexes in sync", (python, "scripts/gen-docs-index.py", "--check"), root, "contract and plan indexes"),
+        Gate("pytest", "backend unit (full hermetic selection)", (python, "-m", "pytest"),
+             root, backend, "pytest", pytest_context="required", pytest_selection="official", native_backend="loadfile"),
     ]
     if cold_typecheck:
         gates.insert(3, test_import_gate(root))
@@ -1727,6 +2670,7 @@ def main() -> int:
     mode.add_argument("--staged-backend", action="store_true", help="verify the active Git index from pre-commit")
     mode.add_argument("--staged-vitest", action="store_true", help="verify staged inputs for the affected Vitest projects")
     mode.add_argument("--fresh", action="store_true", help="run the selected full test gates and replace their local passes")
+    mode.add_argument("--plan", action="store_true", help="preview --gate pytest as JSON without starting pytest")
     parser.add_argument("--pytest-target", action="append", metavar="FILE_OR_NODE_ID",
                         type=lambda target: pytest_target(root, target),
                         help="run focused hermetic pytest (serial by default, repeat to select more tests)")
@@ -1748,6 +2692,8 @@ def main() -> int:
     parser.add_argument("--clean-tmp", nargs="?", const="", metavar="RUN",
                         help="list expired runs or remove a named run after confirming its processes are gone")
     args = parser.parse_args()
+    if args.plan and (args.gate != ["pytest"] or args.output or args.pytest_target):
+        parser.error("--plan requires --gate pytest without --output or focused targets")
     if args.gate and "vitest" in args.gate:
         args.gate = [name for name in args.gate if name != "vitest"] + [f"vitest-{project}" for project in vitest_project.PROJECTS]
     if args.clean_tmp is not None:
@@ -1817,6 +2763,7 @@ def main() -> int:
                 source_files=pytest_source_files(targets, args.pytest_input),
                 pytest_context="required" if args.release else "diagnostic",
                 pytest_selection="focused",
+                pytest_targets=targets,
                 tmpfs=args.tmpfs,
             ))
     elif args.release or args.ci:
@@ -1832,6 +2779,16 @@ def main() -> int:
     if args.pytest_dist:
         gates = [replace(gate, native_backend=args.pytest_dist) if gate.native_backend else gate for gate in gates]
     try:
+        if args.plan:
+            try:
+                with GateChildren() as owner:
+                    # Probes use subprocess.run directly, including Git's clean filters.
+                    owner.deferred = False
+                    plan = backend_plan(gates[0])
+            except Interrupted as error:
+                return 128 + error.signum
+            print(json.dumps(plan))
+            return 0
         if args.staged_backend or args.staged_vitest:
             return run_staged_checks(root, gates, args.output)
         if args.release or args.ci or args.fresh:
@@ -1840,7 +2797,7 @@ def main() -> int:
                 publish_ledger=args.release and not args.ci,
             )
         return run_checks(root, gates, args.output)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1
 

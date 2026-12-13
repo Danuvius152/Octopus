@@ -31,6 +31,7 @@ from server.research.orchestrator import ResearchProgress, ResearchReport
 from server.session_manager import SessionManager
 from tests.accounts import create_account
 from tests.harness_profiles import oneshot_with_builder
+from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.submission import accepted_receipt
 
 
@@ -1646,7 +1647,7 @@ async def test_research_waiting_for_configuration_cannot_admit_after_shutdown(rm
 @pytest.mark.parametrize("backend", ["claude-code", "codex"])
 @pytest.mark.parametrize("revoke_after_scope", [False, True])
 async def test_queued_research_passes_original_choices_to_every_leaf(
-    rm, mgr, db, monkeypatch, tmp_path, override, backend, revoke_after_scope,
+    rm, mgr, db, monkeypatch, tmp_path, override, backend, revoke_after_scope, codex_catalog_peer,
 ):
     from server.agent_manager import AgentManager
     from server.codex_login import codex_home_for
@@ -1707,6 +1708,7 @@ async def test_queued_research_passes_original_choices_to_every_leaf(
         return [sys.executable, "-c", program], {"cwd": context.working_dir}
 
     profile = process_profile(web_native, binary=sys.executable,
+        discover_model_settings=native.discover_model_settings,
         oneshot=OneshotAdapter.strict(reason_argv, str), build_turn_argv=web_argv,
         activity_observer=None, prepare_resume=None,
         select_transport=(lambda profile, transport: profile) if backend == "codex" else None)

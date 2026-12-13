@@ -20,11 +20,11 @@ from server.harness.run import HarnessRun
 from server.routers.sessions import router
 from server.sessions import SessionManager
 from tests.accounts import create_account
-from tests.harness_profiles import process_profile
+from tests.harness_profiles import PrivateModel, process_profile
 
 
 @pytest.fixture
-async def held_rewind(tmp_path, monkeypatch, request):
+async def held_rewind(tmp_path, monkeypatch, request, octopus_write_consumers):
     directory = tmp_path / "original"
     directory.mkdir()
     source = directory / "source.txt"
@@ -46,31 +46,24 @@ async def held_rewind(tmp_path, monkeypatch, request):
         "time.sleep(float(sys.argv[4]))\n"
         "Path(sys.argv[3]).write_text(json.dumps({'eof_at':began,'exited_at':time.monotonic()}))\n"
     )
+    peer = PrivateModel(model, monkeypatch, octopus_write_consumers)
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, new_driver=ClaudeDriver, can_steer=True, reusable=True,
         activity_observer=None, prepare_resume=None,
         build_turn_argv=lambda context: (
-            [sys.executable, "-u", str(model), str(identity_path), str(input_path),
-             str(retirement_path), str(request.param)],
+            peer.argv(str(identity_path), str(input_path), str(retirement_path), str(request.param)),
             {"cwd": context.working_dir},
         ),
     ))
-    spawn, stream = asyncio.create_subprocess_exec, HarnessRun.stream
-    processes, readers = [], set()
-
-    async def capture_spawn(*args, **kwargs):
-        process = await spawn(*args, **kwargs)
-        if str(model) in args:
-            processes.append(process)
-        return process
+    stream = HarnessRun.stream
+    processes, readers = peer.processes, set()
 
     async def capture_stream(run):
         readers.add(asyncio.current_task())
         async for event in stream(run):
             yield event
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_spawn)
     monkeypatch.setattr(HarnessRun, "stream", capture_stream)
     database = Database(str(tmp_path / "rewind.sqlite3"))
     await database.initialize()
@@ -118,9 +111,6 @@ async def held_rewind(tmp_path, monkeypatch, request):
                 await manager.drain_turns(timeout=7)
                 await manager.stop_all_held_processes()
             finally:
-                for process in processes:
-                    if process.returncode is None:
-                        process.kill()
-                    await asyncio.wait_for(process.wait(), 3)
+                await peer.retire()
                 await database.close()
                 await asyncio.gather(*readers, return_exceptions=True)

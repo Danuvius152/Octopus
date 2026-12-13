@@ -1143,6 +1143,7 @@ async def test_archive_agent_retirement_refusal_keeps_agent_and_session_live(tmp
 async def _cold_archive_fault(tmp_path, mode):
     from fastapi import FastAPI
 
+    from scripts.pytest_capabilities import require
     from server.deps import get_session_manager
     from server.routers import sessions as sessions_mod
     from server.sessions import SessionManager
@@ -1151,6 +1152,7 @@ async def _cold_archive_fault(tmp_path, mode):
         submit_client_message,
     )
 
+    require("pidfd")
     artifacts = tmp_path / "agent-archive-fault"
     artifacts.mkdir()
     process = await asyncio.create_subprocess_exec(

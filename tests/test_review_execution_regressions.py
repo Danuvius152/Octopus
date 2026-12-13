@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sys
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -285,7 +286,9 @@ async def test_f12_stop_retires_redirected_children_after_parent_exit(tmp_path, 
             assert state.process is None and state.state == STOPPED
         child_pid = int(ready.read_text())
         stat = Path(f"/proc/{child_pid}/stat")
-        assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] in {"Z", "X"}
+        # The child can be reaped while /proc is being read.
+        with suppress(FileNotFoundError, ProcessLookupError):
+            assert stat.read_text().rsplit(")", 1)[1].split()[0] in {"Z", "X"}
         size = writes.stat().st_size
         await asyncio.sleep(0.04)
         assert writes.stat().st_size == size, "retired child kept writing"

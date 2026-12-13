@@ -112,7 +112,7 @@ For backend coverage and live-provider selection, follow the
 
 ```bash
 # Focused development checks
-.venv/bin/pytest <affected-files-or-node-ids> -m "not real and not knowledge_eval and not wiki_perf" -q
+.venv/bin/pytest <affected-files-or-node-ids> -m "not real and not knowledge_eval and not wiki_perf and not gate_selftest" -q
 .venv/bin/ruff check <changed-python-files>
 .venv/bin/mypy
 (cd web && bun run test <affected-test-files>)

@@ -28,7 +28,7 @@ from ..conversation_handoff import (
 )
 from ..credential_bindings import validate_credential_binding
 from ..db.applications import ApplicationDeleting, application_deletion_blocks_session
-from ..db.base import DatabaseBusy
+from ..db.base import ConfigurationGuard, DatabaseBusy
 from ..db.schedules import ScheduleFire, ScheduleFireDeletionPending
 from ..db.sessions import prepare_imported_message_rows, transcript_result_content
 from ..db.users import owner_is_available as owner_is_available_in_transaction
@@ -639,7 +639,7 @@ class LifecycleMixin(SessionManagerBase):
                     credential = model_settings.effective_settings(destination, agent)["credential_id"]
                     await validate_credential_binding(db, credential, destination.backend, destination.user_id)
                     if verify_evidence is not None:
-                        verify_evidence()
+                        verify_evidence.check()
                 async with db.transaction(write=False) as tx:
                     snapshot_source = await require_handoff_source(tx, handoff_source, destination.user_id,
                                                                    destination.working_dir)
@@ -771,7 +771,7 @@ class LifecycleMixin(SessionManagerBase):
 
     async def _finalize_session_creation(
         self, session: Session, agent: dict[str, Any] | None, *, persist: bool,
-        verify_evidence: Callable[[], None] | None = None,
+        verify_evidence: ConfigurationGuard | None = None,
         handoff_source: ConversationHandoffSource | None = None,
     ) -> Session:
         if self.db:

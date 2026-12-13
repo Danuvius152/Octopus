@@ -31,6 +31,7 @@ from typing import Any, Literal
 
 from .aio import complete_cleanup
 from .codex_credentials import CodexCredentials
+from .codex_identity import login_identity, select_home
 from .config import settings
 from .database import Database
 from .harness.run import _which_with_fallback, augmented_path
@@ -170,6 +171,7 @@ class CodexLoginManager:
         self._sessions: dict[str, CodexLoginSession] = {}
         self._targets: dict[str, CodexLoginSession] = {}
         self._deletions: dict[str, _CredentialDeletion] = {}
+        self._catalog_reads: dict[str, set[asyncio.Future[None]]] = {}
         self._credentials = CodexCredentials(db) if db is not None else None
         self._shutting_down = False
 
@@ -203,7 +205,7 @@ class CodexLoginManager:
         login_home = tempfile.mkdtemp(prefix=f".{credential_id}-login-", dir=codex_home_root())
 
         env = os.environ.copy()
-        env["CODEX_HOME"] = login_home
+        select_home(env, login_home)
         # codex is a `#!/usr/bin/env node` script; make sure the child finds
         # node even when the service PATH omits the nvm bin (else exit 127).
         env["PATH"] = augmented_path(env.get("PATH"), os.path.dirname(argv[0]))
@@ -452,6 +454,35 @@ class CodexLoginManager:
         return (self.target_for(credential_id, user_id) is not None
                 or deletion is not None and deletion.user_id == user_id)
 
+    def require_catalog_login(self, credential_id: str) -> tuple[str, ...] | tuple[int, int, int]:
+        """Old login files without an owner can only be compared as file revisions."""
+        from .harness.events import HarnessOneshotError
+
+        if credential_id not in self._deletions:
+            try:
+                with (Path(codex_home_for(credential_id)) / "auth.json").open("rb") as source:
+                    if login := login_identity(source.read()):
+                        return login
+                    auth = os.fstat(source.fileno())
+                    return auth.st_dev, auth.st_ino, auth.st_ctime_ns
+            except OSError:
+                pass
+        raise HarnessOneshotError("unauthorized", "The selected Codex sign-in is unavailable.")
+
+    def track_catalog_read(self, credential_id: str, retired: asyncio.Future[None]) -> None:
+        """The CLI can still write its cache after a reader disconnects."""
+        self.require_catalog_login(credential_id)
+        reads = self._catalog_reads.setdefault(credential_id, set())
+        reads.add(retired)
+
+        def finished(done: asyncio.Future[None]) -> None:
+            if done.exception() is None:
+                reads.discard(done)
+                if not reads:
+                    del self._catalog_reads[credential_id]
+
+        retired.add_done_callback(finished)
+
     async def delete_credential(
         self, credential_id: str, user_id: str | None,
         remove: Callable[[], Awaitable[dict[str, Any] | None]],
@@ -488,6 +519,12 @@ class CodexLoginManager:
         if deletion.phase == "retiring_login":
             if deletion.login is not None:
                 await self.cancel(deletion.login.id)
+            if reads := self._catalog_reads.get(deletion.credential_id):
+                done, pending = await asyncio.wait(reads, timeout=_REAP_TIMEOUT_SECONDS)
+                if pending:
+                    raise CodexLoginConflict("Codex is still closing a model lookup. Retry deletion.")
+                for retired in done:
+                    retired.result()
             deletion.phase = "deleting_binding"
         if deletion.phase == "deleting_binding":
             try:

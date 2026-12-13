@@ -15,6 +15,8 @@ import pytest
 
 from scripts.check_runner import GateChildren
 
+pytestmark = pytest.mark.gate_selftest
+
 SOURCE = Path(__file__).resolve().parents[1]
 CLI = (sys.executable, "-m", "scripts.targeted_check")
 
@@ -36,8 +38,8 @@ def check_fixture(tmp_path):
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy2(SOURCE / "scripts/check.sh", scripts)
-    for module in ("backend_pytest.py", "backend_inputs.py", "backend_ledger.py", "check_runner.py", "check_temp.py",
-                   "check_test_imports.py", "python_environment.py"):
+    for module in ("backend_pytest.py", "backend_inputs.py", "backend_ledger.py", "check_runner.py", "check_evidence.py", "check_temp.py",
+                   "check_test_imports.py", "pytest_capabilities.py", "python_environment.py"):
         shutil.copy2(SOURCE / "scripts" / module, scripts)
     venv_bin = root / ".venv/bin"
     venv_bin.mkdir(parents=True)
@@ -169,6 +171,8 @@ if __name__ == "__main__":""" + main_call)
             assert report["success"] == (outcome == "pass")
             if outcome == "unconfirmed":
                 assert "injected unconfirmed gate retirement" in diagnostic and directory in diagnostic
+                [gate] = report["gates"]
+                assert gate["temporary_directory"] == directory and not gate.get("retired")
         finally:
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
@@ -239,6 +243,15 @@ if {phase!r} == "dispatch":
         proof = json.loads((state / "retirement.json").read_text())
         assert not proc_exists(proof["runner_pid"])
         report = json.loads((output / "results.json").read_text())
+        assert proof["format_version"] == 1 and report["format_version"] == 3
+        assert proof["stop_requested"] == (phase != "complete")
+        assert report["exit_code"] == (0 if phase == "complete" else 128 + signal.SIGTERM)
+        if phase == "dispatch":
+            # After the interrupted receipt, the resumed owner can still signal the exiting runner.
+            assert proof["returncode"] in (-signal.SIGTERM, 128 + signal.SIGTERM)
+            assert [row["status"] for row in report["gates"]] == ["passed", "not-run"]
+        else:
+            assert proof["returncode"] == report["exit_code"]
         assert report["state"] == ("complete" if phase == "complete" else "interrupted")
         assert later.exists() == (phase in {"inputs-after", "complete"})
     finally:

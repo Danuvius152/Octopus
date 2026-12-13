@@ -1,5 +1,6 @@
 """Acceptance failures must stay failures even when the test command exits zero."""
 
+import base64
 import errno
 import json
 import math
@@ -15,6 +16,40 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import codex_live
+
+pytestmark = pytest.mark.gate_selftest
+
+
+def test_live_retry_follows_the_selected_account_and_configuration(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    auth = tmp_path / "auth.json"
+    config = tmp_path / "config.toml"
+    config.write_text('model="chosen"')
+    def login(owner="one", user="first", plan="pro", account="a", access="renewed"):
+        claims = {"https://api.openai.com/auth": {"chatgpt_user_id": user, "chatgpt_plan_type": plan}}
+        data = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        auth.write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "account_id": account, "login_owner_id": owner, "access_token": access, "id_token": f"x.{data}.y",
+        }}))
+
+    login(access="old")
+    first = codex_live.release_inputs()
+    assert first
+    monkeypatch.setenv("HTTPS_PROXY", "http://localhost:8002")
+    monkeypatch.setenv("https_proxy", "http://localhost:8003")
+    assert codex_live.release_inputs() == first
+    login()
+    assert codex_live.release_inputs() == first
+    config.write_text('model="chosen"\nservice_tier="fast"')
+    assert codex_live.release_inputs() != first
+    config.write_text('model="chosen"')
+    for change in ({"account": "b"}, {"owner": "two"}, {"user": "second"}, {"plan": "free"}):
+        login(**change)
+        assert codex_live.release_inputs() != first, change
+    login(owner=None)
+    opaque = codex_live.release_inputs()
+    login(owner=None, access="unknown")
+    assert codex_live.release_inputs() != opaque
 
 
 @pytest.fixture
@@ -578,13 +613,7 @@ def test_failed_connect_never_counts_as_a_forwarded_or_client_closed_tunnel(tmp_
             assert not thread.is_alive()
 
 
-def test_report_requires_actual_passes_without_skips_or_hidden_failures(tmp_path):
-    report = tmp_path / "results.xml"
-    for body, wanted in [("", False), ('<testcase><skipped/></testcase>', False),
-                         ('<testcase><error/></testcase>', False), ('<testcase/>', True),
-                         ('<testcase/><testcase><skipped/></testcase>', False)]:
-        report.write_text(f"<testsuites><testsuite>{body}</testsuite></testsuites>")
-        assert codex_live.accepted(codex_live.pytest_summary(report)) is wanted
+def test_browser_report_rejects_hidden_failures(tmp_path):
     browser = tmp_path / "browser.json"
     browser.write_text(json.dumps({"stats": {"expected": 1, "unexpected": 0, "skipped": 0, "flaky": 0},
                                    "errors": [{"message": "teardown failed"}]}))
@@ -593,10 +622,11 @@ def test_report_requires_actual_passes_without_skips_or_hidden_failures(tmp_path
 
 @pytest.mark.parametrize("failure", [
     "none", "client_closed", "only_client_closed", "source_changed", "all_skipped", "auth_attempt",
-    "late_audit_error", "no_network", "command_failed", "summary_output_closed",
+    "late_audit_error", "no_network", "command_failed", "summary_output_closed", "lost_audit",
 ])
 @pytest.mark.usefixtures("clean_pytest_selection")
-def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path, monkeypatch, capsys, failure):
+def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path, monkeypatch, capsys, failure, live_checkout):
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "ambient-test-login")
     source = tmp_path / "source"
     source.mkdir()
     (source / "auth.json").write_text("stand-in-login")
@@ -606,21 +636,24 @@ def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path,
     def no_child(*args, **kwargs):
         pytest.fail("A latched audit failure must prevent launching the browser")
 
-    monkeypatch.setattr(codex_live.subprocess, "Popen", no_child)
+    (live_checkout / "tests/test_live.py").write_text(
+        'import pytest\n@pytest.mark.real\n@pytest.mark.real_codex\ndef test_live():\n'
+        + ('    pytest.skip()\n' if failure == "all_skipped" else '    pass\n')
+    )
 
     def stand_in(argv, *, env, log, cwd, proxy):
         if "pytest" not in argv:
+            monkeypatch.setattr(codex_live.subprocess, "Popen", no_child)
             if failure == "late_audit_error":
                 proxy.record("models.example", 443, "proxy_error")
             return execute(argv, env=env, log=log, cwd=cwd, proxy=proxy)
         assert "pytest" in argv and "-x" in argv
         home = codex_live.Path(env["CODEX_HOME"])
+        assert "CODEX_ACCESS_TOKEN" not in env
         assert (home / "auth.json").resolve() == source / "auth.json"
         assert tomllib.loads((home / "config.toml").read_text())["cli_auth_credentials_store"] == "file"
         assert env["HTTPS_PROXY"] == env["https_proxy"]
-        report = codex_live.Path(next(value.removeprefix("--junitxml=") for value in argv if value.startswith("--junitxml=")))
-        body = '<testcase><skipped/></testcase>' if failure == "all_skipped" else '<testcase/>'
-        report.write_text(f"<testsuites><testsuite>{body}</testsuite></testsuites>")
+        assert execute(argv, env=env, log=log, cwd=cwd, proxy=proxy) == 0
         if failure == "source_changed":
             (source / "auth.json").write_text("changed-by-child")
         if failure not in ("no_network", "only_client_closed"):
@@ -630,7 +663,8 @@ def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path,
                 proxy.record("models.example", 443, "forwarded")
         if failure in ("client_closed", "only_client_closed"):
             proxy.record("models.example", 443, "client_closed")
-        log.write_text("stand-in results\n")
+        if failure == "lost_audit":
+            proxy.audit.unlink()
         return 1 if failure == "command_failed" else 0
 
     monkeypatch.setattr(codex_live, "execute", stand_in)
@@ -673,14 +707,13 @@ def test_existing_evidence_directory_is_not_reused(tmp_path):
         codex_live.run(SimpleNamespace(codex_home=str(tmp_path), output=str(tmp_path)))
 
 
-@pytest.mark.parametrize("selection", ["overlap", "deselected", "unknown-node", "bad-import"])
-@pytest.mark.usefixtures("clean_pytest_selection")
-def test_real_pytest_certifies_all_targets_without_masking_native_errors(
-    tmp_path, monkeypatch, selection,
-):
+@pytest.fixture
+def live_checkout(tmp_path, monkeypatch, clean_pytest_selection):
     source = tmp_path / "login"
     source.mkdir()
     (source / "auth.json").write_text("stand-in")
+    (source / "codex").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(source) + os.pathsep + os.environ["PATH"])
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     (checkout / ".venv").symlink_to(codex_live.ROOT / ".venv", target_is_directory=True)
@@ -691,25 +724,177 @@ def test_real_pytest_certifies_all_targets_without_masking_native_errors(
         'def pytest_addoption(parser):\n    parser.addoption("--run-real", action="store_true")\n'
     )
     (checkout / "tests").mkdir()
+    (checkout / "scripts").symlink_to(codex_live.ROOT / "scripts", target_is_directory=True)
+    monkeypatch.setattr(codex_live, "ROOT", checkout)
+    return checkout
+
+
+@pytest.mark.parametrize("failure", ["sixth", "gap", "skip", "teardown", "empty"])
+def test_full_live_matrix_preserves_only_a_verified_ordered_prefix(tmp_path, monkeypatch, live_checkout, failure):
+    path = "tests/test_matrix.py"
+    (live_checkout / path).write_text(
+        'import pytest\n'
+        'pytestmark = [pytest.mark.real, pytest.mark.real_codex]\n'
+        '@pytest.fixture(autouse=True)\ndef cleanup():\n    yield\n'
+        f'    assert {failure != "teardown"}\n'
+        '@pytest.mark.parametrize("index", range(20), ids=lambda n: f"item::[{n}]")\n'
+        'def test_live(index):\n'
+        f'    if {failure == "skip"}: pytest.skip()\n'
+        '    assert index != 5\n' if failure != "empty" else "def test_offline(): pass\n"
+    )
+    execute = codex_live.execute
+
+    def controlled(argv, *, env, log, cwd, proxy):
+        proxy.record("models.example", 443, "forwarded")
+        code = execute(argv, env=env, log=log, cwd=cwd, proxy=proxy)
+        if failure == "gap":
+            for name in ("pytest-selection.json", "pytest-execution.json"):
+                file = log.parent / name
+                data = json.loads(file.read_text())
+                ids = data["selected"] if "selected" in data else data["collections"]["serial"]
+                ids.insert(1, ids.pop(10))
+                file.write_text(json.dumps(data))
+        return code
+
+    monkeypatch.setattr(codex_live, "execute", controlled)
+    args = SimpleNamespace(codex_home=tmp_path / "login", output=tmp_path / "evidence", model=None,
+                           service_tier=None, upstream_proxy=None, suite="pytest", pytest_target=None)
+    assert codex_live.run(args) == 1
+    result = json.loads((args.output / "result.json").read_text())
+    assert result["selection"]["pytest"] == {"scope": "full", "targets": []}
+    if failure == "sixth":
+        ids = [f"{path}::test_live[item::[{i}]]" for i in range(20)]
+        assert result["suites"]["pytest"]["nodes"] == {
+            "passed": ids[:5], "failed": ids[5:6], "unexecuted": ids[6:], "skipped": [],
+        }
+    elif failure == "gap":
+        assert "prefix" in result["errors"][0]
+    elif failure == "skip":
+        assert result["suites"]["pytest"]["skipped"] == 20
+    elif failure == "teardown":
+        assert not result["suites"]["pytest"]["clean_teardown"]
+    elif failure == "empty":
+        assert "no selected tests" in result["errors"][0]
+
+
+@pytest.mark.parametrize("outcome", ["skip", "fail"])
+def test_question_setup_before_fixture_preserves_the_matrix(tmp_path, live_checkout, monkeypatch, outcome):
+    path = "tests/test_probe.py"
+    (live_checkout / path).write_text(
+        'import pytest\n'
+        'pytestmark = [pytest.mark.real, pytest.mark.real_codex]\n'
+        'def test_prior(): pass\n'
+        '@pytest.fixture\ndef probe():\n'
+        f'    pytest.{outcome}("capability unavailable")\n'
+        '@pytest.fixture\ndef native_question_evidence(probe):\n'
+        '    pytest.fail("must not reach question observation")\n'
+        'def test_question(native_question_evidence): pass\n'
+        'def test_later(): pass\n'
+    )
+    execute = codex_live.execute
+
+    def controlled(argv, *, env, log, cwd, proxy):
+        proxy.record("models.example", 443, "forwarded")
+        return execute(argv, env=env, log=log, cwd=cwd, proxy=proxy)
+
+    monkeypatch.setattr(codex_live, "execute", controlled)
+    args = SimpleNamespace(codex_home=tmp_path / "login", output=tmp_path / "evidence", model=None,
+                           service_tier=None, upstream_proxy=None, suite="pytest", pytest_target=None)
+    assert codex_live.run(args) == 1
+    result = json.loads((args.output / "result.json").read_text())
+    summary = result["suites"]["pytest"]
+    question, prior, later = [f"{path}::test_{name}" for name in ("question", "prior", "later")]
+    assert summary["questions"] == {question: {"request": "unknown", "writeback": "unknown",
+                                              "persistence": "unknown", "retirement": "unknown"}}
+    assert summary["nodes"] == {
+        "passed": [prior, later] if outcome == "skip" else [prior],
+        "failed": [] if outcome == "skip" else [question],
+        "skipped": [question] if outcome == "skip" else [],
+        "unexecuted": [] if outcome == "skip" else [later],
+    }
+
+
+@pytest.mark.parametrize("fault", ["missing-record", "drop-failed", "retirement", "drop-passed", "drop-both"])
+def test_question_evidence_matches_native_collection_and_wire_stages(tmp_path, live_checkout, monkeypatch, fault):
+    path = "tests/test_question.py"
+    passed = fault in {"drop-passed", "drop-both"}
+    stages = dict.fromkeys(("request", "writeback", "persistence", "retirement"), "passed")
+    if not passed:
+        stages.update(persistence="failed", retirement="unknown")
+    (live_checkout / path).write_text(
+        'import pytest\n'
+        'pytestmark = [pytest.mark.real, pytest.mark.real_codex]\n'
+        '@pytest.fixture\ndef native_question_evidence(request):\n'
+        '    yield\n'
+        f'    request.node.user_properties.append(("octopus.codex.question", {json.dumps(stages)!r}))\n'
+        f'def test_question(native_question_evidence): assert {passed}, "question_request missing"\n'
+        'def test_later(native_question_evidence): pass\n'
+    )
+    execute = codex_live.execute
+
+    def controlled(argv, *, env, log, cwd, proxy):
+        proxy.record("models.example", 443, "forwarded")
+        code = execute(argv, env=env, log=log, cwd=cwd, proxy=proxy)
+        selection = log.parent / "pytest-selection.json"
+        data = json.loads(selection.read_text())
+        if fault.startswith("drop-"):
+            del data["questions"][f"{path}::test_question"]
+        if fault == "drop-both":
+            import xml.etree.ElementTree as ET
+            junit = log.with_suffix(".xml")
+            tree = ET.parse(junit)
+            properties = tree.find(".//testcase/properties")
+            properties.remove(properties.find("property[@name='octopus.codex.question']"))
+            tree.write(junit)
+        if fault == "retirement":
+            data["questions"][f"{path}::test_question"]["retirement"] = "passed"
+        selection.write_text(json.dumps(data))
+        return code
+
+    monkeypatch.setattr(codex_live, "execute", controlled)
+    args = SimpleNamespace(codex_home=tmp_path / "login", output=tmp_path / "evidence", model=None,
+                           service_tier=None, upstream_proxy=None, suite="pytest", pytest_target=None)
+    assert codex_live.run(args) == 1
+    result = json.loads((args.output / "result.json").read_text())
+    if fault == "missing-record":
+        questions = result["suites"]["pytest"]["questions"]
+        assert questions[f"{path}::test_question"] == {
+            "request": "passed", "writeback": "passed", "persistence": "failed", "retirement": "unknown",
+        }
+        assert set(questions[f"{path}::test_later"].values()) == {"unknown"}
+    else:
+        assert "question evidence" in result["errors"][0] and not result["suites"]
+
+
+@pytest.mark.parametrize("selection", ["overlap", "deselected", "unknown-node", "bad-import", "substitution", "full-substitution"])
+def test_real_pytest_certifies_all_targets_without_masking_native_errors(
+    tmp_path, monkeypatch, selection, live_checkout,
+):
+    checkout = live_checkout
+    source = tmp_path / "login"
     (checkout / "tests/test_capability.py").write_text(
         'import pytest\n'
         '@pytest.mark.real\n@pytest.mark.real_codex\n'
         'def test_eligible(): print("eligible capability executed")\n'
         'def test_offline(): pytest.fail("must be deselected")\n'
     )
-    project = codex_live.ROOT
-    monkeypatch.setattr(codex_live, "ROOT", checkout)
     execute = codex_live.execute
 
     def execute_local_pytest(argv, *, env, log, cwd, proxy):
         proxy.record("models.example", 443, "forwarded")
-        return execute(argv, env={**env, "PYTHONPATH": str(project)}, log=log, cwd=cwd, proxy=proxy)
+        code = execute(argv, env=env, log=log, cwd=cwd, proxy=proxy)
+        if selection.endswith("substitution"):
+            report = log.with_suffix(".xml")
+            xml = report.read_text()
+            assert 'name="test_eligible"' in xml
+            report.write_text(xml.replace('name="test_eligible"', 'name="test_other"'))
+        return code
 
     monkeypatch.setattr(codex_live, "execute", execute_local_pytest)
     target = "tests/test_capability.py"
     eligible = f"{target}::test_eligible"
     deselected = f"{target}::test_offline"
-    targets = [target, eligible]
+    targets = [] if selection == "full-substitution" else [target, eligible]
     other = "tests/test_other.py"
     if selection == "deselected":
         targets.append(deselected)
@@ -721,15 +906,18 @@ def test_real_pytest_certifies_all_targets_without_masking_native_errors(
         targets.append(other)
     output = tmp_path / "evidence"
     args = SimpleNamespace(codex_home=str(source), output=str(output), model=None, service_tier=None,
-                           upstream_proxy=None, suite="pytest", pytest_target=targets)
+                           upstream_proxy=None, suite="pytest", pytest_target=targets + targets)
     assert codex_live.run(args) == int(selection != "overlap")
     result = json.loads((output / "result.json").read_text())
-    assert result["selection"] == {"pytest": {"scope": "targets", "targets": targets}}
+    assert result["selection"] == {"pytest": {"scope": "targets" if targets else "full", "targets": targets}}
     report = output / "pytest-selection.json"
     log = (output / "pytest.log").read_text()
-    if selection in {"overlap", "deselected"}:
+    if selection.endswith("substitution"):
+        assert "JUnit" in result["errors"][0]
+    elif selection in {"overlap", "deselected"}:
         selected = json.loads(report.read_text())
-        assert selected == {"selected": [eligible], "unmatched_targets": [deselected] if selection == "deselected" else []}
+        assert selected["selected"] == [eligible]
+        assert selected["unmatched_targets"] == ([deselected] if selection == "deselected" else [])
     else:
         assert not report.exists()
         expected = "not found:" if selection == "unknown-node" else "No module named 'octopus_missing_live_fixture'"
@@ -761,11 +949,15 @@ def test_direct_live_pytest_refuses_selection_overrides(tmp_path, monkeypatch, s
 
 
 @pytest.mark.usefixtures("clean_pytest_selection")
-def test_runner_cannot_pass_while_a_started_proxy_handshake_is_unsettled(tmp_path, monkeypatch):
+def test_runner_cannot_pass_while_a_started_proxy_handshake_is_unsettled(tmp_path, monkeypatch, live_checkout):
     source = tmp_path / "source"
     source.mkdir()
     (source / "auth.json").write_text("stand-in-login")
     clients = []
+    (live_checkout / "tests/test_live.py").write_text(
+        'import pytest\n@pytest.mark.real\n@pytest.mark.real_codex\ndef test_live(): pass\n'
+    )
+    execute = codex_live.execute
     held, release = threading.Event(), threading.Event()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -785,6 +977,8 @@ def test_runner_cannot_pass_while_a_started_proxy_handshake_is_unsettled(tmp_pat
                         release.wait(5)
 
         def completed_suite(argv, *, env, log, cwd, proxy):
+            assert execute(argv, env=env, log=log, cwd=cwd, proxy=proxy) == 0
+            thread.start()
             address = codex_live.urlsplit(env["HTTPS_PROXY"])
             for index in range(2):
                 client = socket.create_connection((address.hostname, address.port), timeout=2)
@@ -797,14 +991,10 @@ def test_runner_cannot_pass_while_a_started_proxy_handshake_is_unsettled(tmp_pat
                     assert client.recv(7, socket.MSG_WAITALL) == b"metered"
                     client.close()
             assert held.wait(2), "The second CONNECT is blocked in the real upstream handshake"
-            report = codex_live.Path(next(value.removeprefix("--junitxml=") for value in argv if value.startswith("--junitxml=")))
-            report.write_text('<testsuites><testsuite><testcase/></testsuite></testsuites>')
-            log.write_text("The selected suite completed successfully.\n")
             return 0
 
         monkeypatch.setattr(codex_live, "execute", completed_suite)
         thread = threading.Thread(target=upstream)
-        thread.start()
         try:
             args = SimpleNamespace(codex_home=str(source), output=str(tmp_path / "evidence"), model=None,
                                    service_tier=None, suite="pytest", pytest_target=None,
@@ -812,6 +1002,7 @@ def test_runner_cannot_pass_while_a_started_proxy_handshake_is_unsettled(tmp_pat
             assert codex_live.run(args) == 1
             result = json.loads((tmp_path / "evidence/result.json").read_text())
             assert not result["passed"] and result["network"]["unsettled"] > 0
+            assert result["suites"]["pytest"]["passed"] == 1
             assert result["execution"]["pytest"]["network_bytes"] == {
                 "bytes_from_client": 7, "bytes_from_upstream": 7,
             }
@@ -820,5 +1011,6 @@ def test_runner_cannot_pass_while_a_started_proxy_handshake_is_unsettled(tmp_pat
             release.set()
             for client in clients:
                 client.close()
-            thread.join(timeout=3)
+            if thread.ident is not None:
+                thread.join(timeout=3)
             assert not thread.is_alive()

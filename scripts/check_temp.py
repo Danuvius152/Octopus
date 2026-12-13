@@ -22,6 +22,14 @@ MIN_TMPFS_BYTES = 128 * 1024 * 1024
 STALE_SECONDS = 24 * 60 * 60
 
 
+def probe_environment() -> dict[str, str]:
+    """Input probes must not inherit paths replaced by the formal pytest launcher."""
+    env = dict(os.environ)
+    for key in ("TMPDIR", "TEMP", "TMP", RUNTIME_ENV, TMPFS_ENV, "PYTEST_DEBUG_TEMPROOT", "PYTHONPYCACHEPREFIX"):
+        env.pop(key, None)
+    return env
+
+
 def filesystem_type(path: Path) -> str:
     path = path.resolve()
     mount = Path("/")
@@ -54,6 +62,12 @@ def temp_base(tmpfs: Path | None = None) -> Path:
     if not tmpfs.is_dir() or filesystem_type(tmpfs) != "tmpfs":
         raise ValueError(f"Expected a tmpfs directory: {tmpfs}")
     return tmpfs / f"octopus-check-{os.getuid()}"
+
+
+def formal_storage() -> tuple[str, str]:
+    """Formal gates use the disk root. Only focused pytest can request tmpfs."""
+    base = temp_base()
+    return str(base), str(base.resolve())
 
 
 @contextmanager
@@ -132,6 +146,24 @@ class CheckTemp:
                     raise OSError(f"Cannot remove check temporary directory {self.path}: {error}") from error
         finally:
             self.locks.close()
+
+
+class FilterRetirementError(OSError):
+    """Git descendants may still be using the stream and checkout directories."""
+
+
+@contextmanager
+def probe_directory() -> Iterator[Path]:
+    """Keep Git's index copies and filter streams on the same disk as the formal runs."""
+    scratch = CheckTemp()
+    retired = True
+    try:
+        yield scratch.path
+    except FilterRetirementError:
+        retired = False
+        raise
+    finally:
+        scratch.close(retired=retired)
 
 
 def clean_tmp(run: str, tmpfs: Path | None = None) -> None:

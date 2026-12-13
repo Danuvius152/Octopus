@@ -1,6 +1,9 @@
-"""Shared SQLite and HTTP setup for preparing an original fork."""
+"""Shared Git, SQLite and HTTP setup for fork tests."""
 
 from __future__ import annotations
+
+import subprocess
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -11,6 +14,10 @@ from server.deps import get_session_manager
 from server.routers.sessions import router
 from server.sessions import SessionManager
 from tests.accounts import create_account
+
+
+def run_git(cwd: Path | str, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
 
 
 @pytest.fixture

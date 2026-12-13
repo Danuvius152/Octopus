@@ -267,6 +267,9 @@ async def test_subscriber_archive_drains_captured_held_output_behind_its_origina
 
 @pytest.mark.parametrize("operation", ["stop", "reaper"])
 async def test_idle_retirement_failure_seals_the_original_owner_without_starting_queued_work(tmp_path, operation):
+    from scripts.pytest_capabilities import require
+
+    require("pidfd")
     artifacts = tmp_path / "idle-retirement"
     artifacts.mkdir()
     process = await asyncio.create_subprocess_exec(

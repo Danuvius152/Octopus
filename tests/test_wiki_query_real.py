@@ -182,6 +182,9 @@ async def query_probe_context(tmp_path, monkeypatch, registration=None):
         if credential_id:
             await db.save_credential(credential_id, 'codex', 'Registered evaluation home', 'oauth', '',
                                      '2026-10-30T00:00:00+00:00', user_id=owner['id'])
+            credential = await manager.resolve_credential_by_id(credential_id, backend='codex', user_id=owner['id'])
+            assert credential is not None, 'selected credential unavailable; default-login fallback forbidden'
+            monkeypatch.setattr(manager, '_resolve_credential', guarded_credential(manager, credential_id, credential.home_dir))
         profile = registration['profile'] if registration else {}
         agent = await AgentManager(db).create_agent(name="Weber", backend="codex", system_prompt=guide("curator"),
                                                     credential_id=credential_id, **profile,
@@ -193,9 +196,6 @@ async def query_probe_context(tmp_path, monkeypatch, registration=None):
                                'profile': profile, 'source_manifest_sha256': registration.get('source_manifest_sha256') if registration else None,
                                'blind': False, 'extra_cli_availability_model_probe': False}
         if credential_id:
-            credential = await manager.resolve_credential_by_id(credential_id, backend='codex', user_id=owner['id'])
-            assert credential is not None, 'selected credential unavailable; default-login fallback forbidden'
-            monkeypatch.setattr(manager, '_resolve_credential', guarded_credential(manager, credential_id, credential.home_dir))
             observe_invocations(monkeypatch, probe)
         observe_model_measurements(monkeypatch, probe)
         original_result = manager._handle_result_event

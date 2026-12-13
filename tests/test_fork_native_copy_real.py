@@ -21,6 +21,7 @@ import uuid
 
 import pytest
 
+from scripts.pytest_capabilities import live_reason
 from server.harness import claude_code as cc
 from server.harness.run import _which_with_fallback
 
@@ -43,7 +44,7 @@ def _skip_if_env_failure(proc: subprocess.CompletedProcess, what: str) -> None:
         return
     blob = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
     if any(m in blob for m in _ENV_FAIL_MARKERS):
-        pytest.skip(f"{what}: environmental CLI failure (auth/rate-limit)")
+        pytest.skip(live_reason("provider-limit", f"{what}: environmental CLI failure (auth/rate-limit)"))
 
 
 @pytest.mark.claude_bin

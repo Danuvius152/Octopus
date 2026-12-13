@@ -29,7 +29,7 @@ from .credential_bindings import (
 )
 from .database import Database
 from .db.agents import AgentDeleteRefused, AgentDeletionPending
-from .db.base import DatabaseBusy
+from .db.base import ConfigurationGuard, DatabaseBusy
 from .harness import RunConfig, get_harness, has_backend, model_settings
 from .session_operations import is_utf8_text
 
@@ -98,30 +98,21 @@ class AgentManager:
 
     async def _validate_controls(
         self, backend: str, fields: dict[str, Any], user_id: str | None, bearer: str | None,
-    ) -> Callable[[], None] | None:
+    ) -> ConfigurationGuard | None:
         from .harness.events import HarnessOneshotError
         from .workspace import WorkspaceError
 
         try:
-            guard = await model_settings.validate_saved_controls(
+            return await model_settings.validate_saved_controls(
                 self.db, backend, fields.get("credential_id"), user_id, model=fields.get("model"),
                 effort=fields.get("reasoning_effort"), tier=fields.get("service_tier"),
                 account_bearer=bearer,
+                conflict=lambda: AgentConfigurationConflict("The model directory changed. Review the settings before saving."),
             )
         except model_settings.ModelControlError as error:
             raise AgentError(error.describe(backend, inherited=True), field=error.field) from error
         except (HarnessOneshotError, WorkspaceError) as error:
             raise AgentError(f"Model settings cannot be verified right now. {error}") from error
-        if guard is None:
-            return None
-
-        def verify() -> None:
-            try:
-                guard()
-            except HarnessOneshotError as error:
-                raise AgentConfigurationConflict("The model directory changed. Review the settings before saving.") from error
-
-        return verify
 
     async def list_agents(
         self, *, include_archived: bool = False, user_id: str | None = None
@@ -187,7 +178,7 @@ class AgentManager:
     @_memory_mutation
     async def _save_new_agent(
         self, user_id: str | None, fields: dict[str, Any], revision: Hashable | None,
-        verify_evidence: Callable[[], None] | None,
+        verify_evidence: ConfigurationGuard | None,
     ) -> dict[str, Any]:
         name, backend, credential_id = fields["name"], fields["backend"], fields["credential_id"]
         if revision != self._model_revision(backend, fields, user_id):
@@ -257,12 +248,12 @@ class AgentManager:
                     return await complete_cleanup(self._update_agent(
                         agent, fields, verify_evidence=verify_evidence, configuration_committed=configuration_committed,
                     ))
-                live = has_backend(backend) and get_harness(backend).profile.discover_model_settings is not None
+                live = has_backend(backend) and get_harness(backend).profile.model_discovery_identity is not None
                 if checked is not None and (checked_live or live):
                     raise AgentConfigurationConflict("The Agent defaults or model directory changed. Review the current settings before saving.")
 
-            # Legacy catalogs can revalidate the new merge if a concurrent
-            # edit commits while the local preflight is in progress.
+            # Catalogs without a working-directory revision can revalidate
+            # the merged fields if another edit commits during preflight.
             checked, checked_live = snapshot, live
             preflight_error = None
             try:
@@ -271,7 +262,7 @@ class AgentManager:
                 preflight_error = error
 
     async def _update_agent(
-        self, agent: dict[str, Any], fields: dict[str, Any], *, verify_evidence: Callable[[], None] | None = None,
+        self, agent: dict[str, Any], fields: dict[str, Any], *, verify_evidence: ConfigurationGuard | None = None,
         configuration_committed: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         agent_id = agent["id"]

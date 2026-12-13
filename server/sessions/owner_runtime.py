@@ -36,7 +36,7 @@ from ..conversation_handoff import (
 )
 from ..credential_bindings import CredentialBindingError
 from ..db.applications import ApplicationDeleting, require_application_writable
-from ..db.base import DatabaseBusy
+from ..db.base import ConfigurationGuard, DatabaseBusy
 from ..db.schedules import (
     ScheduleAdmission,
     ScheduleAdmissionInterrupted,
@@ -261,7 +261,7 @@ class UpdateConfiguration:
     user_id: str | None
     snapshot: ConfigurationSnapshot | None
     preflight_error: ValueError | None
-    verify_evidence: Callable[[], None] | None = None
+    verify_evidence: ConfigurationGuard | None = None
 
 
 @dataclass(frozen=True)
@@ -3268,7 +3268,7 @@ class OwnerRuntime:
         if not harness.profile.validates_model_on_connection:
             effective = effective_settings(configured, agent)
             try:
-                catalog = await harness.discover_model_settings(credential)
+                catalog = harness.model_settings(credential)
                 validate_controls(catalog, effective["model"], effective["reasoning_effort"], effective["service_tier"],
                                   allow_unknown=True)
             except ModelControlError as error:

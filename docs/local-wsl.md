@@ -312,6 +312,16 @@ pytest 在首个用例失败后停止。pytest 失败或审计已记录首错时
 隔离副本解析 TOML 后，只覆盖本节指定的配置项，保留其他值。
 引用键、多行指令、嵌套表及数组按 TOML 值处理。宿主原文件保持原样。
 
+发布门禁的 `codex-live-pytest` 行给出 `rerun` 建议。若 `scope` 为
+`targets`，核对原报告、代码和环境指纹及 `live_inputs_sha256` 后，可用
+`--codex-live-target` 逐个补跑失败和未执行节点。若为 `full` 或输入已变，
+重新验证完整范围。每轮都要独立通过网络审计。
+
+实机输入包括选定登录路径与身份、隔离配置、模型目录内容及 CLI。换代理、
+同一登录正常轮换令牌或仅更新目录提取时间，均可保留其他条件相同的通过证据。
+登录身份包括登录所有者、工作区及可用的用户和订阅信息。缺少稳定身份时按
+登录文件内容区分。单轮执行期间对源文件的保护仍然生效。
+
 ```bash
 cd ~/Octopus
 : "${CODEX_HOME:?Set CODEX_HOME to the current conversation's selected login}"

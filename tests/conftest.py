@@ -140,9 +140,18 @@ def short_process_shutdown(monkeypatch):
     shorten_harness_shutdown(monkeypatch)
 
 
-@pytest.fixture(scope="session")
+_WORKER_MASTER_KEY = secrets.token_urlsafe(32)
+
+
+@pytest.fixture
 def _worker_master_key():
-    return secrets.token_urlsafe(32)
+    return _WORKER_MASTER_KEY
+
+
+@pytest.fixture
+def octopus_write_consumers():
+    """File consumers for bounded writes and retired launch counts for private peers."""
+    return {}
 
 
 @pytest.fixture
@@ -303,13 +312,19 @@ def _is_pure_rule_test(item):
     return item.get_closest_marker("pure_rules") is not None and item.get_closest_marker("real") is None
 
 
+@pytest.fixture
+def octopus_private_account(request, tmp_path_factory):
+    root = Path(tempfile.mkdtemp(prefix="octopus-state-", dir=tmp_path_factory.getbasetemp()))
+    request.node.stash[_ACCOUNT_ROOT] = root
+    return root
+
+
 @pytest.fixture(autouse=True)
-def _account_state_stays_in_tmp(request, tmp_path_factory, monkeypatch):
+def _account_state_stays_in_tmp(request, octopus_private_account, monkeypatch):
     """Redirect every test's paths and prepare services for installation tests."""
     from server.config import settings
 
-    root = Path(tempfile.mkdtemp(prefix="octopus-state-", dir=tmp_path_factory.getbasetemp()))
-    request.node.stash[_ACCOUNT_ROOT] = root
+    root = octopus_private_account
     real = request.node.get_closest_marker("real") is not None
     pure = _is_pure_rule_test(request.node)
     if not real:
@@ -441,6 +456,8 @@ def _no_cli_left_behind(request):
 def pytest_addoption(parser):
     parser.addoption("--update-ws-fixtures", action="store_true", default=False,
                      help="Explicitly regenerate the shared Python/TypeScript WS producer samples")
+    parser.addoption("--run-gate-selftests", action="store_true",
+                     help="Enable tests of the check runner and its gates")
     integration = parser.getgroup("live integration")
     integration.addoption(
         "--run-real", action="store_true", default=False,
@@ -484,6 +501,7 @@ def pytest_collection_modifyitems(config, items):
         ("real", "run_real"),
         ("knowledge_eval", "run_knowledge_evals"),
         ("wiki_perf", "run_wiki_perf"),
+        ("gate_selftest", "run_gate_selftests"),
     ) if not config.getoption(option)]
     selected, deselected = [], []
     for item in items:
@@ -543,7 +561,9 @@ def pytest_runtest_setup(item):
         if item.get_closest_marker(marker) and not is_available():
             import pytest
 
-            pytest.skip(reason)
+            from scripts.pytest_capabilities import live_reason
+
+            pytest.skip(live_reason(marker, reason))
 
 
 @pytest.fixture

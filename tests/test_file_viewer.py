@@ -28,6 +28,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from scripts.pytest_capabilities import REQUIREMENTS, reason
 from server import deps, file_viewer
 from server.application_resources import data_dir_for
 from server.config import settings
@@ -1400,7 +1401,7 @@ async def test_implicit_open_rejects_a_saved_source_through_a_dangling_link(clie
     assert reopened.status_code == 200 and reopened.text == "repository report"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can traverse the directory with its execute bits cleared")
+@pytest.mark.skipif(not REQUIREMENTS["unprivileged-viewer"].available(), reason=reason("unprivileged-viewer"))
 async def test_viewer_keeps_reading_cwd_when_another_source_is_not_traversable(client, session_with_files, monkeypatch):
     sid, cwd = session_with_files
     owner = session_manager.get_session(sid).user_id

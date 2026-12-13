@@ -91,10 +91,11 @@ def test_turn_argv_web_research_uses_readonly_sandbox_and_web_search(tmp_path):
     assert "resume" not in argv  # new turn here, but the ordering invariant holds
 
 
-def test_turn_argv_full_config(tmp_path):
+def test_turn_argv_full_config(tmp_path, monkeypatch):
     """A rich config renders the expected `codex exec --json` command + the
     CODEX_HOME credential dir. (Faithful-port equivalence vs the legacy backend
     was proven during the migration; this is the standing snapshot.)"""
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "ambient-test-login")
     home = str(tmp_path / "codexhome")
     ctx = _assemble_ctx(
         prompt="hello", wd=str(tmp_path), resume="resume-1",
@@ -113,6 +114,7 @@ def test_turn_argv_full_config(tmp_path):
     # the native RPCs, verified by test_codex_app_server_configuration.py.
     assert "hello" not in argv and "resume-1" not in argv
     assert kw["env"]["CODEX_HOME"] == home
+    assert kw["env"].get("CODEX_ACCESS_TOKEN") is None
 
 
 def test_turn_argv_new_turn_and_no_home(tmp_path):

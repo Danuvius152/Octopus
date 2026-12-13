@@ -18,12 +18,16 @@ import pytest
 
 from scripts import check_runner as runner
 from scripts import check_temp
+from scripts.pytest_capabilities import require
 from tests import conftest as pytest_config
+
+pytestmark = pytest.mark.gate_selftest
 
 
 @pytest.fixture
 def fixed_inputs(monkeypatch):
-    monkeypatch.setattr(runner, "capture_inputs", lambda *_: {"source": "fixed", "environment": "fixed"})
+    monkeypatch.setattr(runner, "source_identity", lambda *_: {})
+    monkeypatch.setattr(runner, "environment_identity", lambda *_: {})
 
 
 def gate(root, identifier, program, *, report=None):
@@ -114,15 +118,17 @@ def test_staged_temp_cleanup_requires_removing_registered_worktree_first(tmp_pat
     assert not registered.exists()
 
 
+TMPFS_CASES = "tests/_fixtures/tmpfs_cases.py"
+
+
 @pytest.mark.parametrize(("node", "passed", "message"), [
-    ("tests/test_subprocess_path.py::test_augmented_path_prepends_extra_then_fallbacks_then_base", True, ""),
-    ("tests/test_account_file_durability.py", False, "Selected tests require disk-backed storage"),
+    (f"{TMPFS_CASES}::test_opted_in", True, ""),
+    (f"{TMPFS_CASES}::test_disk_only", False, "Selected tests require disk-backed storage"),
 ])
 def test_focused_tmpfs_requires_opted_in_tests_and_retires_runtime(tmp_path, node, passed, message):
     root = Path(__file__).resolve().parents[1]
     shm = Path("/dev/shm")
-    if not shm.is_dir() or shutil.disk_usage(shm).free < 128 * 1024**2:
-        pytest.skip("needs an available tmpfs with 128 MiB free")
+    require("tmpfs")
     output = tmp_path / "evidence"
     result = subprocess.run(
         ["./scripts/check.sh", "--tmpfs", str(shm), "--pytest-target", node, "--output", str(output)],
@@ -132,6 +138,7 @@ def test_focused_tmpfs_requires_opted_in_tests_and_retires_runtime(tmp_path, nod
     assert message in result.stdout + result.stderr
     [gate] = json.loads((output / "results.json").read_text())["gates"]
     runtime = Path(gate["temporary_directory"])
+    assert gate["retired"] is True
     assert runtime.is_relative_to(shm) and not runtime.exists()
 
 
@@ -171,13 +178,12 @@ def test_direct_pytest_validates_the_tmpfs_run_and_actual_basetemp(tmp_path, mon
 def test_direct_pytest_rejects_the_shared_tmpfs_mount_during_startup():
     root = Path(__file__).resolve().parents[1]
     shm = Path("/dev/shm")
-    if not shm.is_dir() or shutil.disk_usage(shm).free < 128 * 1024**2:
-        pytest.skip("needs an available tmpfs with 128 MiB free")
+    require("tmpfs")
     with tempfile.TemporaryDirectory(dir=shm) as temporary:
         env = {**os.environ, "OCTOPUS_CHECK_RUNTIME": str(shm), "OCTOPUS_TEST_TMPFS": str(shm), "TMPDIR": temporary}
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "--collect-only", "--basetemp", str(Path(temporary) / "pytest"),
-             "tests/test_subprocess_path.py::test_augmented_path_prepends_extra_then_fallbacks_then_base"],
+             f"{TMPFS_CASES}::test_opted_in"],
             cwd=root, env=env, capture_output=True, text=True, timeout=20,
         )
     assert result.returncode == 4, result.stdout + result.stderr
@@ -192,6 +198,10 @@ def test_cli_default_runs_the_commit_gate_set(monkeypatch, arguments, include_e2
     assert runner.main() == 0
     root, gates, output = execute.call_args.args
     assert gates == runner.commit_gates(root, e2e=include_e2e)
+    order = [gate.id for gate in gates]
+    assert order.index("pytest") > max(order.index(name) for name in (
+        "eslint", "vitest-frontend", "vitest-tooling", "tsc", "contracts", "docs-index",
+    ))
     assert next(gate for gate in gates if gate.id == "tsc").argv == ("bun", "run", "typecheck")
     assert any(gate.id == "e2e" for gate in gates) == include_e2e
     assert output is None
@@ -264,7 +274,9 @@ def test_cli_records_focused_pytest_as_a_separate_selection(monkeypatch, tmp_pat
     focused = gates[-1]
     assert focused.id == "pytest-focused" and focused.report == "pytest"
     assert focused.pytest_context == "diagnostic"
-    assert focused.argv[1:] == (node, module, "-m", "not real and not knowledge_eval and not wiki_perf", "-q")
+    assert focused.argv[1:] == (
+        node, module, "-m", "not real and not knowledge_eval and not wiki_perf and not gate_selftest", "-q",
+    )
     assert node in focused.scope and module in focused.scope
     assert output == destination
 
@@ -279,6 +291,39 @@ def ignored_pytest_root(tmp_path, monkeypatch):
                     "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
     monkeypatch.setattr(runner, "environment_identity", lambda root: {})
     return root
+
+
+@pytest.mark.parametrize("probe_failure", ["status", "environment", None])
+def test_new_ignored_conftest_is_reported_even_if_later_probe_fails(
+    ignored_pytest_root, tmp_path, monkeypatch, probe_failure,
+):
+    root = ignored_pytest_root
+    target = "tests/.agents/test_local.py"
+    fixture = "tests/.agents/conftest.py"
+    (root / target).touch()
+    probe = replace(gate(root, "edit", f"from pathlib import Path; Path({fixture!r}).touch()"),
+                    source_files=runner.pytest_source_files((target,)))
+
+    check_output = subprocess.check_output
+
+    def status(command, *args, **kwargs):
+        if probe_failure == "status" and command[:2] == ["git", "status"] and (root / fixture).exists():
+            raise OSError("fixture status unavailable")
+        return check_output(command, *args, **kwargs)
+
+    def environment(checkout):
+        if probe_failure == "environment" and (checkout / fixture).exists():
+            raise OSError("fixture environment unavailable")
+        return {}
+
+    monkeypatch.setattr(subprocess, "check_output", status)
+    monkeypatch.setattr(runner, "environment_identity", environment)
+    output = tmp_path / "evidence"
+    assert runner.run_checks(root, [probe], output) == 1
+    report = json.loads((output / "results.json").read_text())
+    assert report["inputs_changed"] is True and report["changed_paths"] == [fixture]
+    if probe_failure:
+        assert f"fixture {probe_failure} unavailable" in report["evidence_errors"]
 
 
 @pytest.mark.parametrize("edited", ["test_local.py", "conftest.py", "helper.py"])
@@ -302,6 +347,7 @@ def test_focused_evidence_rejects_edits_to_ignored_pytest_files(tmp_path, ignore
     assert row["returncode"] == 0 and row["status"] == "passed"
     assert dependency in row["source_files"]
     assert report["inputs_changed"] and not report["success"]
+    assert report["changed_paths"] == [dependency]
 
 
 @pytest.mark.parametrize("edited", [
@@ -335,8 +381,8 @@ def test_edit(value):
     python.chmod(0o700)
     project_scripts = Path(runner.__file__).parent
     scripts = root / "scripts"
-    for filename in ("check_runner.py", "check_temp.py", "pytest_diagnostics.py", "pytest_evidence.py", "backend_inputs.py", "backend_ledger.py", "vitest_project.py",
-                     "backend_pytest.py", "staged_source.py", "python_environment.py", "pytest_worker/octopus_pytest_worker.py"):
+    for filename in ("check_runner.py", "check_evidence.py", "check_temp.py", "pytest_diagnostics.py", "pytest_evidence.py", "backend_inputs.py", "backend_ledger.py", "vitest_project.py",
+                     "backend_pytest.py", "pytest_capabilities.py", "staged_source.py", "python_environment.py", "pytest_worker/octopus_pytest_worker.py"):
         destination = scripts / filename
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(project_scripts / filename, destination)
@@ -377,6 +423,33 @@ def test_cli_rejects_invalid_selections_before_running_checks(monkeypatch, argum
     execute.assert_not_called()
 
 
+def test_focused_inputs_visible_before_dispatch(tmp_path, monkeypatch):
+    output = tmp_path / "evidence"
+    target = "tests/test_check_runner.py::test_selection_environment_changes_verification_identity"
+    extra = "docs/testing.md"
+    writes = []
+    original = os.replace
+
+    def cancel_after_capture(source, path):
+        original(source, path)
+        if path == output / "results.json":
+            writes.append(json.loads(path.read_text()))
+            if len(writes) == 2:
+                signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(os, "replace", cancel_after_capture)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k selected")
+    monkeypatch.setattr(sys, "argv", ["check.sh", "--gate", "ruff", "--pytest-target", target,
+                                     "--pytest-input", extra, "--output", str(output)])
+    assert runner.main() == 128 + signal.SIGTERM
+    assert writes[1]["head"] and writes[-1]["state"] == "interrupted"
+    for report in writes:
+        _, focused = report["gates"]
+        assert focused["status"] == "not-run" and "argv" not in focused
+        assert target in focused["scope"] and extra in focused["source_files"]
+        assert focused["selection_environment"]["PYTEST_ADDOPTS"] == "-k selected"
+
+
 def test_failure_is_preserved_and_later_gate_runs_with_its_own_cwd(tmp_path, fixed_inputs):
     other = tmp_path / "other"
     other.mkdir()
@@ -386,6 +459,10 @@ def test_failure_is_preserved_and_later_gate_runs_with_its_own_cwd(tmp_path, fix
     assert runner.run_checks(tmp_path, gates, output) == 1
     report = json.loads((output / "results.json").read_text())
     assert report["state"] == "complete" and not report["success"]
+    assert report["format_version"] == 3 and report["exit_code"] == 1
+    assert report["started_at"] <= report["finished_at"] and report["inputs_changed"] is False
+    assert {"inputs_before", "inputs_after"}.isdisjoint(report)
+    assert report["inputs_sha256"] and report["env_sha256"]
     assert [row["returncode"] for row in report["gates"]] == [7, 0]
     assert [row["status"] for row in report["gates"]] == ["failed", "passed"]
     assert report["gates"][0]["argv"] == list(gates[0].argv)
@@ -438,7 +515,50 @@ out.mkdir()
     assert live["status"] == "passed" and live["counts"]["passed"] == 1
 
 
-@pytest.mark.parametrize("mode", ["matching", "missing", "different", "changed-input", "changed-environment"])
+def controlled_live_command(tmp_path, filename, monkeypatch, *, fail=False, full=False):
+    """Run the live entry on an isolated matrix without an installed model or network."""
+    root = tmp_path / ("checkout" if full else "sample")
+    (root / filename).parent.mkdir(parents=True, exist_ok=True)
+    project = Path(runner.__file__).resolve().parents[1]
+    for entry in (".venv", "scripts"):
+        (root / entry).symlink_to(project / entry, target_is_directory=True)
+    login = tmp_path / "selected"
+    login.mkdir()
+    (login / "auth.json").write_text("fixture")
+    (login / "codex").symlink_to(sys.executable)
+    monkeypatch.setenv("CODEX_HOME", str(login))
+    monkeypatch.setenv("PATH", str(login) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    (root / "conftest.py").write_text('def pytest_addoption(parser): parser.addoption("--run-real", action="store_true")\n')
+    (root / filename).write_text(
+        'import pytest\n@pytest.mark.real\n@pytest.mark.real_codex\n'
+        '@pytest.mark.parametrize("n", range(20))\ndef test_live(n):\n'
+        f'    assert n != {5 if fail else -1}\n'
+    )
+    return f'''import json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, {str(project)!r})
+from scripts import codex_live
+root = codex_live.ROOT = Path({str(root)!r})
+execute = codex_live.execute
+def controlled(*args, **kwargs):
+    kwargs["proxy"].record("models.example", 443, "forwarded")
+    return execute(*args, **kwargs)
+codex_live.execute = controlled
+out = Path(sys.argv[-1])
+code = codex_live.run(SimpleNamespace(codex_home=os.environ["CODEX_HOME"], output=out, model=None, service_tier=None,
+                                      upstream_proxy=None, suite="pytest", pytest_target={[] if full else [filename]!r}))
+report = out / "result.json"
+details = json.loads(report.read_text())
+'''
+
+
+@pytest.mark.parametrize("mode", ["matching", "missing", "different", "changed-input", "changed-environment",
+                                  "early", "early-drift", "early-mismatch", "lost-audit", "independent",
+                                  "invalid-count", "missing-execution"])
 def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, monkeypatch, mode):
     root = tmp_path / "checkout"
     root.mkdir()
@@ -457,40 +577,220 @@ def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, mo
     subprocess.run(["git", "check-ignore", "-q", filename], cwd=root, check=True)
     environments = iter(({}, {"test-tool": "changed"} if mode == "changed-environment" else {}))
     monkeypatch.setattr(runner, "environment_identity", lambda *_: next(environments))
-    selection = {"scope": "targets", "targets": [filename]}
-    details = {
-        "passed": True,
-        "execution": {"pytest": {"exit_code": 0}},
-        "suites": {"pytest": {"passed": 1, "failed": 0, "skipped": 0, "exit_code": 0}},
-    }
-    if mode != "missing":
-        details["selection"] = {"pytest": selection if mode != "different" else {"scope": "full", "targets": []}}
-    program = f'''import json, sys
-from pathlib import Path
-out = Path(sys.argv[-1])
-out.mkdir()
-(out / "result.json").write_text(json.dumps({details!r}))
-'''
-    if mode == "changed-input":
+    early = mode.startswith("early") or mode in ("lost-audit", "independent")
+    program = controlled_live_command(tmp_path, filename, monkeypatch, fail=early)
+    if mode == "missing":
+        program += 'del details["selection"]\n'
+    if mode == "invalid-count":
+        program += 'details["suites"]["pytest"]["passed"] = -1\n'
+    if mode == "missing-execution":
+        program += 'del details["execution"]\n'
+    if mode in {"different", "early-mismatch"}:
+        program += 'details["selection"]["pytest"] = {"scope": "full", "targets": []}\n'
+    if mode in {"changed-input", "early-drift"}:
         program += f'Path({filename!r}).write_text("# changed during execution\\n")\n'
+    program += 'report.write_text(json.dumps(details))\nsys.exit(code)\n'
     [live] = [gate for gate in runner.release_gates(root, supervisor=False, codex_targets=(filename,))
               if gate.id == "codex-live-pytest"]
     assert filename in live.source_files and str(conftest.relative_to(root)) in live.source_files
     output = tmp_path / "report"
-    assert runner.run_checks(root, [replace(live, argv=(sys.executable, "-c", program))], output) == int(mode != "matching")
+    gates = [replace(live, argv=(sys.executable, "-c", program))]
+    if mode in {"lost-audit", "independent"}:
+        audit = output / "codex-live-pytest/network.jsonl"
+        other = f"import os; os.unlink({str(audit)!r})" if mode == "lost-audit" else "raise SystemExit(1)"
+        gates.append(gate(root, "independent", other))
+    assert runner.run_checks(root, gates, output) == int(mode != "matching")
     report = json.loads((output / "results.json").read_text())
-    assert report["inputs_changed"] == mode.startswith("changed-")
-    assert report.get("changed_paths", []) == ([filename] if mode == "changed-input" else [])
+    if mode in {"missing", "different", "early-mismatch"}:
+        assert report["inputs_changed"] is None
+    else:
+        assert report["inputs_changed"] == (mode.startswith("changed-") or mode == "early-drift")
+    assert report.get("changed_paths", []) == ([filename] if mode in {"changed-input", "early-drift"} else [])
     if mode == "changed-environment":
         assert report["evidence_errors"] == ["Verification environment changed during execution"]
     assert {"inputs_before", "inputs_after"}.isdisjoint(report)
     assert report["head"] and report["inputs_sha256"] and report["env_sha256"]
-    [row] = report["gates"]
-    assert json.loads(Path(row["report"]).read_text()) == details
-    assert bool(row.get("reason")) == (mode in {"missing", "different"})
+    row = report["gates"][0]
+    assert json.loads(Path(row["report"]).read_text())["passed"] is not early
+    assert bool(row.get("reason")) == (mode in {"missing", "different", "early-mismatch", "lost-audit",
+                                                "invalid-count", "missing-execution"})
+    if mode in {"invalid-count", "missing-execution"}:
+        assert row["live_inputs_sha256"] and row["returncode"] == 0 and row["status"] == "failed"
+        if mode == "invalid-count":
+            assert row["counts"] is None
+        else:
+            assert row["counts"]["passed"] == 20
+    if mode in {"early", "independent"}:
+        assert row["rerun"] == {"scope": "targets", "targets": [f"{filename}::test_live[{i}]" for i in range(5, 20)]}
+    elif mode != "matching":
+        assert row["rerun"] == {"scope": "full"}
 
 
-def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", ["none", "case", "fixture", "config", "login", "missing-login",
+                                    "bad-config", "bad-features", "missing-digest", "null-digest", "drift-and-missing-login",
+                                    "child-login", "child-config", "unreadable-cache"])
+def test_full_codex_release_rechecks_discovered_inputs_and_login(tmp_path, monkeypatch, change):
+    root = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / ".gitignore").write_text("test-results/\n__pycache__/\n.pytest_cache/\n")
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
+    filename = "tests/test-results/test_capability.py"
+    program = controlled_live_command(tmp_path, filename, monkeypatch, full=True, fail=True)
+    fixture = (root / filename).with_name("conftest.py")
+    fixture.write_text("# live fixture\n")
+    login = tmp_path / "selected"
+    monkeypatch.setattr(runner, "environment_identity", lambda *_: {})
+    [live] = [g for g in runner.release_gates(root, supervisor=False, codex_full=True) if g.id == "codex-live-pytest"]
+    changed = {"case": root / filename, "fixture": fixture,
+               "config": login / "config.toml", "login": login / "auth.json"}.get(change)
+    if changed:
+        program += f'Path({str(changed)!r}).write_text(\'model = "changed"\')\n'
+    if change in {"child-login", "child-config"}:
+        # Restore the original before the outer probe. Only the child saw drift.
+        path = login / ("auth.json" if change == "child-login" else "config.toml")
+        path.write_text('model = "original"')
+        case = root / filename
+        case.write_text(case.read_text() + "    from pathlib import Path\n"
+                        f'    Path({str(path)!r}).write_text(\'model = "new"\')\n')
+        program += f'Path({str(path)!r}).write_text(\'model = "original"\')\n'
+    if change == "unreadable-cache":
+        case = root / filename
+        case.write_text(case.read_text() + "    from pathlib import Path\n"
+                        f'    Path({str(login / "models_cache.json")!r}).mkdir(exist_ok=True)\n')
+    if change.endswith("missing-login"):
+        program += 'Path(os.environ["CODEX_HOME"], "auth.json").unlink()\n'
+    if change == "drift-and-missing-login":
+        program += f'Path({str(fixture)!r}).write_text("# changed")\n'
+    if change in {"bad-config", "bad-features"}:
+        invalid = "invalid=" if change == "bad-config" else "features = false"
+        program += f'Path(os.environ["CODEX_HOME"], "config.toml").write_text({invalid!r})\n'
+    if change.endswith("-digest"):
+        program += ('del details["live_inputs_sha256"]\n' if change == "missing-digest"
+                    else 'details["live_inputs_sha256"] = None\n')
+        program += 'report.write_text(json.dumps(details))\n'
+    output = tmp_path / "release"
+    assert runner.run_checks(root, [replace(live, argv=(sys.executable, "-c", program + "sys.exit(code)"))], output) == 1
+    report = json.loads((output / "results.json").read_text())
+    row, = report["gates"]
+    assert row["counts"]["passed"] == 5 and row["counts"]["failed"] == 1
+    if change.startswith("child-"):
+        assert report["inputs_changed"] is True and report["evidence_errors"]
+        assert json.loads(Path(row["report"]).read_text())["live_inputs_changed"] is True
+    if change == "none":
+        assert row["rerun"] == {"scope": "targets", "targets": [f"{filename}::test_live[{i}]" for i in range(5, 20)]}
+    else:
+        assert row["rerun"] == {"scope": "full"}
+        if change in {"missing-login", "bad-config", "bad-features", "missing-digest", "null-digest", "unreadable-cache"}:
+            assert report["inputs_changed"] is None
+            assert report["finished_at"] and not report["success"] and (row.get("evidence_error") or report["evidence_errors"])
+        else:
+            assert report["inputs_changed"] is True
+
+
+@pytest.mark.parametrize("change", ["refresh", "late-refresh", "models", "identity", "invalid-time", "seed",
+                                    "opaque", "nested", "escaped-duplicate", "NaN", "Infinity", "-Infinity", "1e999"])
+def test_codex_release_rechecks_model_catalog(tmp_path, monkeypatch, change):
+    root = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    filename = "tests/test_native.py"
+    program = controlled_live_command(tmp_path, filename, monkeypatch, full=True)
+    cache = tmp_path / "selected/models_cache.json"
+    catalog = {"fetched_at": "2026-12-12T23:49:10.312930271Z", "etag": "catalog",
+               "identity": "fixture", "client_version": "1", "models": [{"slug": "a"}]}
+
+    def serialize():
+        data = {"models": [catalog]} if change == "nested" else catalog
+        if change == "escaped-duplicate":
+            return r'{"\u0066etched_at":"2026-12-12T23:48:00Z",' + json.dumps(data)[1:]
+        if change in {"NaN", "Infinity", "-Infinity", "1e999"}:
+            return '{"extra":' + change + ',' + json.dumps(data)[1:]
+        return json.dumps(data) + ("!" if change == "opaque" else "")
+
+    cache.write_text(serialize())
+    catalog["fetched_at"] = "2026-12-12T23:51:20.368863494Z"
+    if change == "models":
+        catalog["models"] = [{"slug": "b"}]
+    elif change == "identity":
+        catalog["identity"] = "other"
+    elif change == "invalid-time":
+        catalog["fetched_at"] = "unknown"
+    if change in {"late-refresh", "identity", "Infinity"}:
+        program += f'Path({str(cache)!r}).write_text({serialize()!r})\n'
+    else:
+        destination = 'Path(os.environ["CODEX_HOME"]) / "models_cache.json"' if change == "seed" else f"Path({str(cache)!r})"
+        with (root / filename).open("a") as stream:
+            stream.write(f'    import os\n    from pathlib import Path\n    ({destination}).write_text({serialize()!r})\n')
+    monkeypatch.setattr(runner, "environment_identity", lambda *_: {})
+    [live] = [g for g in runner.release_gates(root, supervisor=False, codex_full=True) if g.id == "codex-live-pytest"]
+    output = tmp_path / "release"
+    code = runner.run_checks(root, [replace(live, argv=(sys.executable, "-c", program + "sys.exit(code)"))], output)
+    report = json.loads((output / "results.json").read_text())
+    row, = report["gates"]
+    stable = change in {"refresh", "late-refresh"}
+    assert row["counts"]["passed"] == 20
+    assert code == int(not stable) and report["success"] is stable
+    assert report["inputs_changed"] is (not stable)
+    assert row["rerun"] == (None if stable else {"scope": "full"})
+
+
+@pytest.mark.parametrize("change", ["stable", "config", "login", "missing-app", "fallback"])
+def test_native_release_binds_the_configured_app_server_without_a_path_codex(tmp_path, monkeypatch, change):
+    root = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    filename = "tests/test_native.py"
+    program = controlled_live_command(tmp_path, filename, monkeypatch, full=True)
+    target = root / filename
+    target.write_text(target.read_text().replace("@pytest.mark.real_codex", "@pytest.mark.real_codex\n@pytest.mark.native_codex"))
+    login = tmp_path / "selected"
+    (login / "codex").unlink()
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert shutil.which("codex") is None
+    binary = Path.home() / ".npm-global/bin/app-test"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    if change != "missing-app":
+        binary.symlink_to(sys.executable)
+    monkeypatch.setenv("OCTOPUS_CODEX_APP_SERVER_BINARY", binary.name if change == "fallback" else str(binary))
+    monkeypatch.setattr(runner, "environment_identity", lambda *_: {})
+    if change in {"config", "login"}:
+        file = login / ("config.toml" if change == "config" else "auth.json")
+        program += f'Path({str(file)!r}).write_text(\'model = "other"\')\n'
+    [live] = [g for g in runner.release_gates(root, supervisor=False, codex_full=True) if g.id == "codex-live-pytest"]
+    output = tmp_path / "release"
+    passed = change in {"stable", "fallback"}
+    code = runner.run_checks(root, [replace(live, argv=(sys.executable, "-c", program + "sys.exit(code)"))], output)
+    report = json.loads((output / "results.json").read_text())
+    row, = report["gates"]
+    assert code == int(not passed) and report["success"] is passed
+    assert row["counts"]["passed"] == 20
+    if passed:
+        assert report["inputs_changed"] is False and row["live_inputs_sha256"] and row["rerun"] is None
+    else:
+        assert row["rerun"] == {"scope": "full"}
+        assert report["inputs_changed"] is (None if change == "missing-app" else True)
+
+
+def test_codex_rerun_requires_settled_outer_evidence():
+    row = {"id": "codex-live-pytest", "status": "failed", "returncode": 1, "retired": True,
+           "live_files": {"pytest.xml": "sample"}, "live_inputs_sha256": "a" * 64,
+           "live_nodes": {"failed": ["failed"], "unexecuted": ["later"]}}
+    evidence = dict(head="fixed", state="complete", inputs_changed=False, inputs_sha256="inputs",
+                    env_sha256="env", evidence_errors=[], gates=[row])
+    assert runner.results_summary(evidence)["gates"][0]["rerun"]["targets"] == ["failed", "later"]
+    for changed in ({"state": "interrupted"}, {"inputs_changed": None}, {"evidence_errors": ["incomplete"]},
+                    {"gates": [{**row, "retired": False}]}, {"gates": [{**row, "live_inputs_sha256": None}]},
+                    {"gates": [{**row, "returncode": -15}]}):
+        assert runner.results_summary({**evidence, **changed})["gates"][0]["rerun"] == {"scope": "full"}
+
+
+@pytest.mark.parametrize("edit_backend", [False, True])
+def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(tmp_path, monkeypatch, edit_backend):
     root = tmp_path / "checkout"
     root.mkdir()
     subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -511,24 +811,18 @@ def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(t
     subprocess.run(["git", "check-ignore", "-q", ignored_extra], cwd=root, check=True)
     monkeypatch.setattr(runner, "formal_inputs", lambda *_, **__: "fixed-env")
 
-    def fake_native(gate, output, row, snapshot, save, targets, caller):
+    def fake_native(gate, output, row, snapshot, save, targets, *_):
         row.update(status="passed", returncode=0, counts={"total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0})
-        return runner.NativeBackendResult({"tests/test_ok.py"}, {}, can_reuse_files=True)
+        name = "tests/test_ok.py"
+        selection = {name: runner.FileSelection(snapshot.files[name], [name + "::test_ok"])}
+        return runner.NativeBackendResult(selection, {}, can_reuse_files=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
-    details = {
-        "passed": True,
-        "execution": {"pytest": {"exit_code": 0}},
-        "suites": {"pytest": {"passed": 1, "failed": 0, "skipped": 0, "exit_code": 0}},
-        "selection": {"pytest": {"scope": "targets", "targets": ["tests/test_ok.py"]}},
-    }
-    program = f'''import json, sys
-from pathlib import Path
-out = Path(sys.argv[-1])
-out.mkdir()
-(out / "result.json").write_text(json.dumps({details!r}))
+    program = controlled_live_command(tmp_path, "tests/test_ok.py", monkeypatch) + f'''
 Path({ignored_extra!r}).write_text('{{"v": 2}}\\n')
 '''
+    if edit_backend:
+        program += 'Path("tests/test_ok.py").write_text("# changed")\n'
     formal_gate = runner.Gate(
         "pytest", "backend", (sys.executable,), root, "backend", "pytest",
         pytest_context="required", pytest_selection="official", native_backend="loadfile",
@@ -541,12 +835,18 @@ Path({ignored_extra!r}).write_text('{{"v": 2}}\\n')
     assert runner.run_checks(root, [formal_gate, live_gate], output, cold=True) == 1
     report = json.loads((output / "results.json").read_text())
     assert not report["success"] and report["inputs_changed"]
-    assert report["changed_paths"] == [ignored_extra]
-    assert any(ignored_extra in err for err in report["evidence_errors"])
+    paths = ["tests/test_ok.py", ignored_extra] if edit_backend else [ignored_extra]
+    assert report["changed_paths"] == paths
+    assert report["evidence_errors"] == ["Verification inputs changed during execution: " + ", ".join(paths)]
     rows = {row["id"]: row for row in report["gates"]}
-    assert rows["pytest"]["status"] == "passed"
+    assert rows["pytest"]["status"] == ("failed" if edit_backend else "passed")
+    if edit_backend:
+        assert "tests/test_ok.py" in rows["pytest"]["reason"] and ignored_extra not in rows["pytest"]["reason"]
     assert rows["codex-live-pytest"]["status"] == "failed"
     assert ignored_extra in rows["codex-live-pytest"]["reason"]
+    assert "tests/test_ok.py" not in rows["codex-live-pytest"]["reason"]
+    if edit_backend:
+        return
 
     outside = tmp_path / "outside.json"
     outside.write_text("{}\n")
@@ -652,8 +952,16 @@ out.mkdir()
     assert json.loads(Path(offline["report"]).read_text())["partitions"] == completed
 
 
-@pytest.mark.parametrize("skip_all", [False, True])
-def test_supervisor_uses_repo_config_and_requires_a_passing_case(tmp_path, fixed_inputs, monkeypatch, skip_all):
+def read_execution(row):
+    assert "execution" not in row
+    path = Path(row["execution_context"])
+    assert path.is_absolute() and path.is_file()
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("scenario", ["failure", "skip-all", "mixed", "hidden"])
+def test_supervisor_uses_repo_config_and_requires_a_passing_case(tmp_path, fixed_inputs, monkeypatch, scenario):
+    skip_all = scenario == "skip-all"
     for selector in runner.PYTEST_SELECTION_ENVIRONMENT:
         monkeypatch.delenv(selector, raising=False)
     root = tmp_path / "checkout"
@@ -668,6 +976,14 @@ def test_supervisor_uses_repo_config_and_requires_a_passing_case(tmp_path, fixed
         "def pytest_addoption(parser):\n    parser.addoption('--run-real', action='store_true')\n"
     )
     (root / "tests/test_service_logging.py").touch()
+    if scenario == "hidden":
+        with (root / "tests/conftest.py").open("a") as stream:
+            stream.write("""
+def pytest_unconfigure(config):
+    from pathlib import Path
+    xml = Path(config.option.xmlpath)
+    xml.write_text(xml.read_text().replace('skipped="1"', 'skipped="0"'))
+""")
     skip = "pytest.skip('fixture unavailable')"
     (root / "tests/test_other_supervisor.py").write_text(
         "import pytest\npytestmark = [pytest.mark.real, pytest.mark.supervisor]\n"
@@ -676,7 +992,7 @@ def test_supervisor_uses_repo_config_and_requires_a_passing_case(tmp_path, fixed
     (root / "tests/test_service_supervisor.py").write_text(
         "import pytest\npytestmark = [pytest.mark.real, pytest.mark.supervisor]\n"
         f"def test_preserved():\n    {skip if skip_all else 'pass'}\n"
-        f"def test_filtered():\n    {skip if skip_all else 'pytest.fail()'}\n"
+        f"def test_filtered():\n    {skip if scenario != 'failure' else 'pytest.fail()'}\n"
     )
     plugin_root = Path(runner.__file__).resolve().parents[1]
     monkeypatch.setenv("PYTHONPATH", str(plugin_root), prepend=os.pathsep)
@@ -690,10 +1006,14 @@ def test_supervisor_uses_repo_config_and_requires_a_passing_case(tmp_path, fixed
         assert observed["returncode"] == 0
         assert counts["passed"] == 0 and counts["skipped"] == 3
         assert observed["evidence_error"] == "Supervisor report contains no passing tests"
+    elif scenario in {"mixed", "hidden"}:
+        assert observed["returncode"] == 0 and counts["skipped"] == int(scenario == "mixed")
+        assert read_execution(observed)["skip_reports"][0]["nodeid"].endswith("::test_filtered")
+        assert observed["evidence_error"] == "Supervisor report contains skipped tests"
     else:
         assert observed["returncode"] == 1
         assert counts["passed"] == 2 and counts["failed"] == 1
-        assert observed["execution"]["failures"][0]["nodeid"].endswith("::test_filtered")
+        assert read_execution(observed)["failures"][0]["nodeid"].endswith("::test_filtered")
 
 
 def test_pytest_evidence_distinguishes_xdist_failure_from_serial_pass(tmp_path, fixed_inputs):
@@ -713,12 +1033,13 @@ def test_pytest_evidence_distinguishes_xdist_failure_from_serial_pass(tmp_path, 
                     root, "one file", "pytest", pytest_context="required"),
     ], output) == 1
     parallel, serial = json.loads((output / "results.json").read_text())["gates"]
-    observed = parallel["execution"]
+    observed = read_execution(parallel)
     assert observed["workers_started"] == 2 and observed["distribution"] == "loadfile"
     [failure] = observed["failures"]
     assert failure["nodeid"].endswith("test_sensitive.py::test_sensitive")
     assert failure["worker"] in ("gw0", "gw1")
-    assert serial["execution"]["workers_started"] == 0 and serial["execution"]["failures"] == []
+    serial_details = read_execution(serial)
+    assert serial_details["workers_started"] == 0 and serial_details["failures"] == []
     assert serial["status"] == "passed" and parallel["status"] == "failed"
 
     for gate_id, sources, exit_code in (("parallel", [failing, other], 1), ("serial", [failing], 0)):
@@ -765,8 +1086,9 @@ def test_pytest_evidence_identifies_the_crashed_worker(tmp_path, fixed_inputs):
     output = tmp_path / "evidence"
     assert runner.run_checks(root, [probe], output) == 1
     [observed] = json.loads((output / "results.json").read_text())["gates"]
-    assert observed["returncode"] == 1 and observed["execution"]["workers_started"] == 2
-    [failure] = observed["execution"]["failures"]
+    execution = read_execution(observed)
+    assert observed["returncode"] == 1 and execution["workers_started"] == 2
+    [failure] = execution["failures"]
     assert failure["nodeid"].endswith("test_worker_crash.py::test_crash")
     assert failure["worker"] in ("gw0", "gw1")
     assert f"worker {failure['worker']!r} crashed while running" in (output / "crash.log").read_text()
@@ -808,7 +1130,7 @@ def pytest_collection_modifyitems(config, items):
     [observed] = json.loads((output / "results.json").read_text())["gates"]
     assert observed["returncode"] == 0 and observed["status"] == "failed"
     assert observed["counts"]["total"] == 0
-    [crash] = observed["execution"]["worker_crashes"]
+    [crash] = read_execution(observed)["worker_crashes"]
     assert crash["worker"] == "gw0" and crash["error"]
 
 
@@ -826,7 +1148,7 @@ def test_pytest_evidence_attributes_collection_errors_to_the_reporting_worker(tm
     output = tmp_path / "evidence"
     assert runner.run_checks(root, [probe], output) == 1
     [observed] = json.loads((output / "results.json").read_text())["gates"]
-    [failure] = [item for item in observed["execution"]["failures"] if item["nodeid"].endswith(source.name)]
+    [failure] = [item for item in read_execution(observed)["failures"] if item["nodeid"].endswith(source.name)]
     assert failure["phase"] == "collection" and failure["worker"] == "gw0"
     assert "RuntimeError: collection error" in failure["error"]
     assert Path(failure["location"]["file"]).name == source.name
@@ -856,18 +1178,29 @@ def test_missing_tool_is_a_failed_gate_and_later_checks_still_run(tmp_path, fixe
 
 
 def test_result_write_failure_leaves_incomplete_evidence(tmp_path, fixed_inputs, monkeypatch):
-    original = runner.atomic_json
+    original = os.replace
+    writes = []
 
-    def fail_complete(path, report):
+    def fail_complete(source, path):
+        report = json.loads(Path(source).read_text())
         if report["state"] == "complete":
             raise OSError("result storage unavailable")
-        return original(path, report)
+        original(source, path)
+        writes.append(json.loads(path.read_text()))
 
-    monkeypatch.setattr(runner, "atomic_json", fail_complete)
+    monkeypatch.setattr(os, "replace", fail_complete)
     output = tmp_path / "evidence"
     assert runner.run_checks(tmp_path, [gate(tmp_path, "good", "print('pass')")], output) == 1
     report = json.loads((output / "results.json").read_text())
     assert report["state"] == "incomplete" and not report["success"]
+    assert writes[0]["gates"][0]["status"] == "not-run"
+    assert report == writes[-1] and report["gates"][0]["status"] == "passed"
+    assert not list(output.glob(".results-*"))
+    for progress in writes:
+        assert progress["format_version"] == 3 and progress["started_at"]
+        assert progress["finished_at"] is None and progress["exit_code"] is None
+        assert progress["inputs_changed"] is None and not progress["success"]
+        assert {"inputs_before", "inputs_after"}.isdisjoint(progress)
 
 
 @pytest.mark.parametrize("kind", ["pytest", "vitest"])
@@ -907,6 +1240,57 @@ def test_missing_or_malformed_success_report_is_evidence_failure(tmp_path, fixed
     row = report["gates"][0]
     assert row["returncode"] == 0 and row["counts"] is None
     assert row["evidence_error"] and not report["success"]
+    assert row["report"] == (None if content is None else str(output / "tests.xml"))
+
+
+@pytest.mark.parametrize(("removed", "context", "required"), [
+    ("first.xml", "diagnostic", True),
+    ("first-execution.json", "required", True),
+    ("first-execution.json", "diagnostic", False),
+])
+def test_final_links_reflect_evidence_left_by_later_gates(tmp_path, fixed_inputs, removed, context, required):
+    root = Path(runner.__file__).resolve().parents[1]
+    source = tmp_path / "test_ok.py"
+    source.write_text("def test_ok(): pass\n")
+    output = tmp_path / "evidence"
+    first = runner.Gate("first", "first", (sys.executable, "-m", "pytest", "-q", str(source)),
+                        root, "one test", "pytest", pytest_context=context)
+    later = gate(root, "later", f"import os; os.unlink({str(output / removed)!r})")
+    assert runner.run_checks(root, [first, later], output) == int(required)
+    report = json.loads((output / "results.json").read_text())
+    row, last = report["gates"]
+    assert last["status"] == "passed" and row["returncode"] == 0
+    assert row["status"] == ("failed" if required else "passed")
+    assert report["success"] == (not required)
+    if required:
+        assert removed in row["evidence_error"]
+    assert row["report"] == (None if removed.endswith(".xml") else str(output / "first.xml"))
+    assert row["execution_context"] == (None if removed.endswith(".json") else str(output / "first-execution.json"))
+    assert row["failure_log"] is None
+
+
+def test_interrupted_link_check_keeps_missing_report_error(tmp_path, fixed_inputs, monkeypatch):
+    root = Path(runner.__file__).resolve().parents[1]
+    source = tmp_path / "test_ok.py"
+    source.write_text("def test_ok(): pass\n")
+    output = tmp_path / "evidence"
+    first = runner.Gate("first", "first", (sys.executable, "-m", "pytest", "-q", str(source)),
+                        root, "one test", "pytest", pytest_context="required")
+    later = gate(root, "later", f"import os; os.unlink({str(output / 'first.xml')!r})")
+    is_file = Path.is_file
+
+    def interrupt_between_links(path):
+        if path == output / "first-execution.json" and (output / "later.log").exists():
+            monkeypatch.setattr(Path, "is_file", is_file)
+            signal.raise_signal(signal.SIGTERM)
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", interrupt_between_links)
+    assert runner.run_checks(root, [first, later], output) == 128 + signal.SIGTERM
+    report = json.loads((output / "results.json").read_text())
+    row, other = report["gates"]
+    assert report["state"] == "interrupted" and other["status"] == "passed"
+    assert row["status"] == "failed" and row["report"] is None and "first.xml" in row["evidence_error"]
 
 
 def test_log_creation_failure_does_not_run_a_gate_or_publish_success(tmp_path, fixed_inputs, monkeypatch):
@@ -923,6 +1307,8 @@ def test_log_creation_failure_does_not_run_a_gate_or_publish_success(tmp_path, f
     assert runner.run_checks(tmp_path, [gate(tmp_path, "bad", f"open({str(marker)!r}, 'w').close()")], output) == 1
     report = json.loads((output / "results.json").read_text())
     assert report["state"] == "incomplete" and not report["success"]
+    assert report["finished_at"] and report["exit_code"] is None
+    assert report["gates"][0]["report"] is None
     assert not marker.exists()
 
 
@@ -1045,11 +1431,10 @@ def test_source_identity_detects_replacing_the_frontend_installation_link(tmp_pa
     assert before["working_tree_sha256"] != after["working_tree_sha256"]
 
 
-def test_changed_inputs_make_otherwise_passing_evidence_unusable(tmp_path, monkeypatch):
-    identities = iter([{"source": "before"}, {"source": "after"}])
-    monkeypatch.setattr(runner, "capture_inputs", lambda *_: next(identities))
+def test_changed_inputs_make_otherwise_passing_evidence_unusable(tmp_path, ignored_pytest_root):
+    root = ignored_pytest_root
     output = tmp_path / "evidence"
-    assert runner.run_checks(tmp_path, [gate(tmp_path, "good", "print('pass')")], output) == 1
+    assert runner.run_checks(root, [gate(root, "good", "open('new.py', 'w').close()")], output) == 1
     report = json.loads((output / "results.json").read_text())
     assert report["gates"][0]["status"] == "passed"
     assert report["inputs_changed"] and not report["success"]
@@ -1088,7 +1473,7 @@ from functools import partial
 from pathlib import Path
 from scripts import check_runner as r
 
-r.capture_inputs = lambda *_: {{}}
+r.source_identity = r.environment_identity = lambda *_: {{}}
 if {parent_exits!r}:
     retiring = Path({str(retiring)!r})
     fully_reaped = r.GateChildren.fully_reaped
@@ -1164,7 +1549,7 @@ def test_parent_exit_retires_session_descendant_and_restores_subreaper(tmp_path,
     output = f"Path({str(tmp_path / 'evidence')!r})" if save_evidence else "None"
     program = (
         "import json,sys; from pathlib import Path; from scripts import check_runner as r; "
-        f"r.subreaper({original}); r.capture_inputs=lambda *_: {{}}; "
+        f"r.subreaper({original}); r.source_identity=r.environment_identity=lambda *_: {{}}; "
         f"g=r.Gate('child','child',(sys.executable,'-c',{child!r}),Path({str(tmp_path)!r}),'test'); "
         f"code=r.run_checks(Path({str(tmp_path)!r}),[g],{output}); "
         f"assert code=={original}; assert r.subreaper()=={original}; assert not r.children()"
@@ -1224,7 +1609,7 @@ def test_repeated_cancel_retires_generation_spawned_during_term(tmp_path):
              "time.sleep(60)")
     program = (
         "import sys; from functools import partial; from pathlib import Path; from scripts import check_runner as r; "
-        "r.capture_inputs=lambda *_: {}; "
+        "r.source_identity=r.environment_identity=lambda *_: {}; "
         "r.GateChildren=partial(r.GateChildren,term_grace=2); "
         f"g=[r.Gate('child','child',(sys.executable,'-c',{child!r}),Path({str(tmp_path)!r}),'test'),"
         f"r.Gate('later','later',(sys.executable,'-c',\"open({str(later)!r},'w').close()\"),Path({str(tmp_path)!r}),'test')]; "

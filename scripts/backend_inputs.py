@@ -14,14 +14,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from graphlib import TopologicalSorter
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
 from typing import Any, Protocol
-from urllib.request import getproxies
+
+from .check_temp import formal_storage, probe_directory, probe_environment
+from .staged_source import staged_tree
 
 FRONTEND_INSTALLATION = Path("web/node_modules")
 CROSS_DIRECTORY_INPUTS = frozenset({
     "web/bun.lock", "web/package.json", "web/bunfig.toml", "web/release-entry-assets.mjs",
+    "web/tests/vitestEvidence.ts",
     "web/src/lib/agyAnswerOutcomeReplay.json", "web/src/lib/browserProjectionReplay.json",
     "web/src/lib/recordingReplay.json", "web/src/lib/researchEvidenceFixtures.json",
     "web/src/lib/steeringReplay.json", "web/src/lib/typedImportReplyReplay.json",
@@ -35,6 +38,8 @@ FRONTEND_ONLY_FILES = frozenset({
 IGNORED_INPUTS = ("conftest.py", "server", "scripts", "tests", "deploy", "docs/reference", "web/dist")
 GENERATED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 TEST_IMPORT_BASELINE = "scripts/test-case-imports-baseline.json"
+# test_service_layout runs the account race by node ID in a separate pytest process.
+SUBPROCESS_CASES = frozenset({"tests/test_account_setup.py"})
 BACKEND_IGNORED_PATHS = (*IGNORED_INPUTS, *sorted(CROSS_DIRECTORY_INPUTS))
 BACKEND_TOOLS = ("bash", "git", "node", "bun", "lefthook", "python3")
 SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
@@ -56,7 +61,8 @@ def backend_uses_path(name: str) -> bool:
 
 
 def git_bytes(root: Path, *args: str, input_bytes: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
-    return subprocess.check_output(["git", *args], cwd=root, input=input_bytes, env=env)
+    return subprocess.check_output(["git", *args], cwd=root, input=input_bytes,
+                                   env=probe_environment() if env is None else env)
 
 
 class GitCommand(Protocol):
@@ -81,41 +87,43 @@ def worktree_git_path(root: Path, name: str) -> Path:
 @dataclass(frozen=True)
 class GitIndex:
     head: str
+    path: Path
+    sha256: str
     entries: dict[str, tuple[str, str, str]]
     staged: set[str]
     conflicts: set[str]
 
-    def has_staged_backend(self, root: Path, dependencies: set[str]) -> bool:
-        return self.has_staged_inputs(root, dependencies, backend_uses_path)
-
-    def has_staged_inputs(self, root: Path, dependencies: set[str], uses_path: Callable[[str], bool]) -> bool:
+    def indexed_inputs(self, root: Path, uses_path: Callable[[str], bool]) -> set[str]:
         if self.conflicts:
             raise ValueError("Unmerged index paths: " + ", ".join(sorted(self.conflicts)))
-        if any(uses_path(name) or name in dependencies for name in self.staged):
-            return True
-        if not self.staged:
-            return False
+        paths = {name for name in self.entries.keys() | self.staged if uses_path(name)}
 
-        # A worktree link may point away from a staged fixture. Read the
-        # index links when the known paths would otherwise allow a skip.
+        # A worktree link may point away from a staged fixture.
         @cache
         def read_index_link(path: Path) -> str | None:
-            entry = self.entries.get(path.relative_to(root).as_posix())
+            name = path.relative_to(root).as_posix()
+            # A deleted or replaced intermediate link no longer has mode 120000.
+            if name in self.staged:
+                paths.add(name)
+            entry = self.entries.get(name)
             if entry is not None and entry[1] == "120000":
                 return os.fsdecode(git_bytes(root, "cat-file", "blob", entry[2]))
             return None
 
         for name, (_, mode, _) in self.entries.items():
-            if mode == "120000" and uses_path(name):
+            if mode == "120000" and name in paths:
                 target, links = link_dependencies(root, root / name, read_index_link)
-                if self.staged.intersection(links) or target.relative_to(root).as_posix() in self.staged:
-                    return True
-        return False
+                paths.update(links)
+                paths.add(target.relative_to(root).as_posix())
+        return paths
+
+    def matches(self, after: GitIndex) -> bool:
+        return (self.head, self.path, self.sha256) == (after.head, after.path, after.sha256)
 
     def index_changes(self, after: GitIndex) -> set[str]:
         changed = {name for name in self.entries.keys() | after.entries.keys()
                    if self.entries.get(name) != after.entries.get(name)}
-        return changed | (self.staged ^ after.staged) | after.conflicts
+        return changed | (self.staged ^ after.staged) | (self.conflicts ^ after.conflicts)
 
 
 @dataclass(frozen=True)
@@ -126,12 +134,17 @@ class GitInputs(GitIndex):
 
 
 def read_git_index(root: Path) -> GitIndex:
-    head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root, capture_output=True, check=False)
+    head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root, env=probe_environment(),
+                          capture_output=True, check=False)
     if head.returncode not in (0, 1):
         raise ValueError("Cannot read the Git HEAD")
     entries = {}
     conflicts = set()
-    for record in git_bytes(root, "ls-files", "-v", "--stage", "-z").split(b"\0")[:-1]:
+    path = worktree_git_path(root, "index")
+    # Git emits ordered, NUL-delimited logical entries, independent of the
+    # index's stat cache, storage version and cache-tree extension.
+    records = git_bytes(root, "ls-files", "-v", "--stage", "-z")
+    for record in records.split(b"\0")[:-1]:
         metadata, raw_name = record.split(b"\t", 1)
         flag, mode, oid, stage = metadata.decode("ascii").split()
         name = os.fsdecode(raw_name)
@@ -141,18 +154,43 @@ def read_git_index(root: Path) -> GitIndex:
             conflicts.add(name)
     staged = git_names(git_bytes(root, "diff", "--cached", "--no-ext-diff", "--name-only", "--no-renames",
                                  "--ita-invisible-in-index", "-z", "--"))
-    return GitIndex(head.stdout.decode("ascii").strip(), entries, staged, conflicts)
+    digest = hashlib.sha256(records)
+    digest.update(b"\0")
+    for name in sorted(staged):
+        digest.update(os.fsencode(name) + b"\0")
+    return GitIndex(head.stdout.decode("ascii").strip(), path, digest.hexdigest(), entries, staged, conflicts)
 
 
 def read_git_inputs(
     root: Path, run_filtered: GitCommand, ignored_paths: tuple[str, ...] | None = None,
+    *, index: GitIndex | None = None, diff_paths: set[str] | None = None,
 ) -> GitInputs:
-    index = read_git_index(root)
-    unstaged = git_names(run_filtered(root, "diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", "--"))
+    if index is None:
+        index = read_git_index(root)
+    # Git can run clean filters even for --name-only. A staged check must
+    # restrict this command itself, including links outside the usual scope.
+    tracked = sorted(diff_paths.intersection(index.entries)) if diff_paths is not None else []
+    unstaged: set[str] = set()
+    if diff_paths is None or tracked:
+        # Even with --no-optional-locks, git diff can refresh stat-only changes
+        # in the index. Disabling autoRefreshIndex reports them as dirty instead.
+        with probe_directory() as scratch:
+            copy = scratch / "index"
+            if index.path.exists():
+                # Git rechecks same-size edits racing the index's mtime.
+                shutil.copy2(index.path, copy)
+            # A stat refresh of the copy must not create a shared index in the checkout.
+            unstaged = git_names(run_filtered(
+                root, "-c", "core.splitIndex=false", "--literal-pathspecs", "diff",
+                "--no-ext-diff", "--name-only", "--no-renames", "-z", "--",
+                *tracked, env={**probe_environment(), "GIT_INDEX_FILE": str(copy)},
+            ))
     # A staged deletion can leave an ignored file behind on disk.
-    unstaged.update(name for name in index.staged.difference(index.entries) if os.path.lexists(root / name))
+    unstaged.update(name for name in index.staged.difference(index.entries)
+                    if (diff_paths is None or name in diff_paths) and os.path.lexists(root / name))
     untracked, ignored = read_worktree_paths(root, ignored_paths)
-    return GitInputs(index.head, index.entries, index.staged, index.conflicts, unstaged, untracked, ignored)
+    return GitInputs(index.head, index.path, index.sha256, index.entries, index.staged, index.conflicts,
+                     unstaged, untracked, ignored)
 
 
 def read_worktree_paths(root: Path, ignored_paths: tuple[str, ...] | None = None) -> tuple[set[str], set[str]]:
@@ -181,7 +219,7 @@ def conversion_attributes(root: Path, names: set[str], *, cached: bool = False) 
 
 def converted_paths(root: Path, tracked: set[str], *, cached: bool = False) -> set[str]:
     autocrlf = subprocess.run(["git", "config", "--get", "core.autocrlf"],
-                              cwd=root, capture_output=True, check=False)
+                              cwd=root, env=probe_environment(), capture_output=True, check=False)
     if autocrlf.returncode not in (0, 1):
         raise ValueError("Cannot read Git's newline configuration")
     if autocrlf.stdout.strip().lower() not in (b"", b"false", b"no", b"off", b"0"):
@@ -195,14 +233,17 @@ def filtered_index_blobs(root: Path, names: set[str], algorithm: str, run_filter
         return {}
     # Ask Git to use checkout conversions from the active index's attributes.
     # Export only inputs with conversion rules, including binary filters.
-    tree = git_bytes(root, "write-tree").decode("ascii").strip()
-    with TemporaryDirectory(prefix="octopus-converted-inputs-") as directory:
+    with probe_directory() as temporary:
+        index = temporary / "index"
+        directory = temporary / "files"
+        environment = probe_environment()
+        tree = staged_tree(root, index, env=environment)
         run_filtered(root, "checkout-index", f"--prefix={directory}/", "--stdin", "-z",
                      input_bytes=b"".join(os.fsencode(name) + b"\0" for name in sorted(names)),
-                     env={**os.environ, "GIT_ATTR_SOURCE": tree})
+                     env={**environment, "GIT_INDEX_FILE": str(index), "GIT_ATTR_SOURCE": tree})
         blobs = {}
         for name in names:
-            identity = worktree_blob(Path(directory) / name, algorithm)
+            identity = worktree_blob(directory / name, algorithm)
             if identity is None:
                 raise ValueError(f"Cannot read staged checkout bytes: {name}")
             blobs[name] = identity[1]
@@ -314,7 +355,7 @@ class WorktreeInputs:
 
 @dataclass(frozen=True)
 class BackendInputs(WorktreeInputs):
-    imported: set[str]
+    shared_cases: set[str]
 
     def for_ledger(self) -> BackendInputs:
         listed = self.git.entries.keys() | self.git.untracked | self.git.ignored
@@ -322,10 +363,10 @@ class BackendInputs(WorktreeInputs):
                  if name in listed and backend_uses_path(name)}
         links = {name: paths for name, paths in self.links_by_file.items()
                  if name in files and name not in self.explicit_base_keys}
-        return BackendInputs(self.git, files, links, backend_uses_path, {}, self.imported)
+        return BackendInputs(self.git, files, links, backend_uses_path, {}, self.shared_cases)
 
     def shared_key(self, selected: set[str], env_key: str) -> str:
-        independent = selected - self.imported - self.dependencies
+        independent = selected - self.shared_cases - self.dependencies
         return json_digest([env_key, {name: key for name, key in self.files.items() if name not in independent}])
 
 
@@ -357,12 +398,12 @@ class StagedWorktree:
 
 
 def staged_worktree(
-    root: Path, index: GitIndex, dependencies: set[str], output: Path,
+    root: Path, index: GitIndex, indexed: set[str], output: Path,
     uses_path: Callable[[str], bool] = backend_uses_path, ignored_paths: tuple[str, ...] | None = None,
 ) -> StagedWorktree:
     """Observe Git conversion rules and file versions without running a filter."""
     untracked, ignored = read_worktree_paths(root, ignored_paths)
-    paths = relevant_input_paths(root, index.entries.keys() | untracked | ignored, output, uses_path) | dependencies
+    paths = relevant_input_paths(root, untracked | ignored, output, uses_path) | indexed
     regular = {name for name in paths.intersection(index.entries)
                if index.entries[name][1] in {"100644", "100755"}}
     cached = conversion_attributes(root, regular, cached=True)
@@ -389,7 +430,7 @@ def worktree_inputs(
     transformed = converted_paths(root, tracked)
     algorithm = object_format(root)
     file_mode = subprocess.run(["git", "config", "--bool", "--get", "core.filemode"],
-                               cwd=root, capture_output=True, check=False)
+                               cwd=root, env=probe_environment(), capture_output=True, check=False)
     if file_mode.returncode not in (0, 1):
         raise ValueError("Cannot read Git's file mode configuration")
     files: dict[str, str] = {}
@@ -447,14 +488,17 @@ def worktree_inputs(
 
 def backend_inputs(
     root: Path, *, output: Path, all_gates: bool = False, run_filtered: GitCommand = git_bytes,
-    extra_files: tuple[str, ...] = (),
+    extra_files: tuple[str, ...] = (), index: GitIndex | None = None,
+    on_snapshot: Callable[[WorktreeInputs], None] | None = None, diff_paths: set[str] | None = None,
 ) -> BackendInputs:
     def uses_path(name: str) -> bool:
         return backend_uses_path(name) or all_gates and not personal_dotenv(name)
 
-    snapshot = worktree_inputs(
-        root, read_git_inputs(root, run_filtered), output, uses_path, run_filtered, extra_files=extra_files,
-    )
+    git = read_git_inputs(root, run_filtered, index=index, diff_paths=diff_paths)
+    snapshot = worktree_inputs(root, git, output, uses_path, run_filtered, extra_files=extra_files)
+    if on_snapshot is not None:
+        # The file identities are usable even if the new baseline cannot be parsed.
+        on_snapshot(snapshot)
 
     baseline = root / TEST_IMPORT_BASELINE
     imports = json.loads(baseline.read_text())
@@ -462,7 +506,7 @@ def backend_inputs(
         raise ValueError(f"Invalid test-case import baseline: {TEST_IMPORT_BASELINE}")
     imported = {item.split(":")[1].replace(".", "/") + ".py" for item in imports}
     return BackendInputs(snapshot.git, snapshot.files, snapshot.links_by_file, backend_uses_path,
-                         snapshot.explicit_base_keys, imported)
+                         snapshot.explicit_base_keys, imported | SUBPROCESS_CASES)
 
 
 def json_digest(value: Any) -> str:
@@ -483,6 +527,10 @@ def checkout_argument(root: Path, value: str) -> str:
 
 def metadata_identity(path: Path, *, follow_symlinks: bool = True) -> list[int]:
     observed = path.stat(follow_symlinks=follow_symlinks)
+    return stat_identity(observed)
+
+
+def stat_identity(observed: os.stat_result) -> list[int]:
     return [observed.st_dev, observed.st_ino, observed.st_mode, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns]
 
 
@@ -493,45 +541,94 @@ def python_package_directories() -> set[Path]:
     return directories
 
 
-def frontend_installation_metadata(root: Path) -> dict[str, Any] | None:
+def backend_node_tools(base: Path) -> list[Path]:
+    """The hook fixtures run Vitest and the contract generator, including their installed imports."""
+    pending = {base / "vitest", base / "openapi-typescript"}
+    seen: set[Path] = set()
+    paths = [base / ".bin/openapi-typescript"]
+    while pending:
+        package = pending.pop()
+        if package in seen or not package.exists():
+            continue
+        seen.add(package)
+        if package.parent == base or package.parent.parent == base:
+            paths.append(package)
+        manifest = package / "package.json"
+        if manifest.is_file():
+            info = json.loads(manifest.read_bytes())
+            # Nested packages are already scanned with their parent but
+            # their own dependencies can be hoisted to the installation root.
+            nested = package / "node_modules"
+            for key in ("dependencies", "optionalDependencies", "peerDependencies"):
+                pending.update(base / name for name in info.get(key, {}))
+                if nested.is_dir():
+                    pending.update(nested / name for name in info.get(key, {}))
+    return sorted(path for path in paths if path.exists())
+
+
+def frontend_installation_metadata(root: Path, *, backend: bool = False) -> dict[str, Any] | None:
     base = (root / FRONTEND_INSTALLATION).resolve()
     if not base.is_dir():
         return None
     info = base.stat()
-    entries: dict[str, list[int] | dict[str, str | list[int] | None]] = {}
-    for entry in base.iterdir():
-        # Vite creates caches in the installation during an ordinary test run.
-        if entry.name in {".vite", ".vite-temp"}:
-            continue
-        if entry.is_symlink():
-            target = entry.resolve()
-            entries[entry.name] = {"link": os.readlink(entry), "metadata": metadata_identity(target) if target.exists() else None}
-        else:
-            entries[entry.name] = metadata_identity(entry)
-    return {"path": str(base), "directory": [info.st_dev, info.st_ino, info.st_mode], "entries": entries}
+    # An in-place edit of an installed module leaves its parent directory
+    # unchanged. Observe the files themselves, including linked packages.
+    digest = hashlib.sha256()
+    visited = {(info.st_dev, info.st_ino)}
+
+    def observe(entry: Path | os.DirEntry[str]) -> None:
+        observed = entry.stat(follow_symlinks=False)
+        digest.update(os.fsencode(entry.name) + b"\0")
+        digest.update(str(stat_identity(observed)).encode())
+        if stat.S_ISLNK(observed.st_mode):
+            entry = Path(entry).resolve()
+            digest.update(os.fsencode(entry) + b"\0")
+            try:
+                observed = entry.stat()
+            except FileNotFoundError:
+                return
+            digest.update(str(stat_identity(observed)).encode())
+        identity = observed.st_dev, observed.st_ino
+        if stat.S_ISDIR(observed.st_mode) and identity not in visited:
+            visited.add(identity)
+            with os.scandir(entry) as children:
+                for child in sorted(children, key=lambda item: item.name):
+                    observe(child)
+            digest.update(b"\0")
+
+    for package in backend_node_tools(base) if backend else sorted(base.iterdir()):
+        if package.name not in {".vite", ".vite-temp"}:
+            digest.update(os.fsencode(package.relative_to(base)) + b"\0")
+            observe(package)
+    return {"path": str(base), "directory": [info.st_dev, info.st_ino, info.st_mode], "entries": digest.hexdigest()}
 
 
 @cache
 def git_local_variables() -> frozenset[str]:
-    return frozenset(subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).splitlines())
+    return frozenset(subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True,
+                                             env=probe_environment()).splitlines())
 
 
-def without_git_context() -> dict[str, str]:
+def without_git_context(environment: dict[str, str]) -> dict[str, str]:
     local = git_local_variables()
-    return {name: value for name, value in os.environ.items()
+    return {name: value for name, value in environment.items()
             if name not in local and name not in {"GIT_EDITOR", "GIT_PAGER"}
             and not name.startswith(("GIT_CONFIG_", "GIT_AUTHOR_", "GIT_COMMITTER_"))}
 
 
-def formal_backend_environment() -> dict[str, str]:
-    environment = without_git_context()
+def formal_backend_environment(root: Path) -> dict[str, str]:
+    environment = without_git_context(probe_environment())
+    environment.pop("PYTHONDONTWRITEBYTECODE", None)
+    environment.update(PYTHONPATH=os.pathsep.join(map(str, (root / "scripts/pytest_worker", root))),
+                       OCTOPUS_FORMAL_PYTEST_ROOT=str(root))
     search = os.get_exec_path(environment)
     environment["PATH"] = fixture_search_path(search)
     for name in tuple(environment):
-        if (name.startswith(("LC_", "OCTOPUS_MCP_BEARER_"))
+        if (name.lower().endswith("_proxy") or name.startswith(("LC_", "OCTOPUS_MCP_BEARER_"))
                 or name in {"LANGUAGE", "OCTOPUS_VITEST_OUTPUT", "OCTOPUS_VITEST_EVIDENCE_DIR"}):
             del environment[name]
-    # Hermetic subprocesses use a UTF-8 locale and each fixture's Git config.
+    # Offline tests supply their own proxy fixtures. A live retry can change
+    # the host route without changing the environment of any pytest child.
     environment.update(LANG="C.UTF-8", LC_ALL="C.UTF-8")
     environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull,
                        OCTOPUS_ENV_FILE=os.devnull,
@@ -555,70 +652,73 @@ def fixture_search_path(search: list[str]) -> str:
     ) | dict.fromkeys(system)
     custom = sorted(retained.keys() - set(system))
     precedence: dict[str, set[str]] = {directory: set() for directory in (*custom, *system)}
-    previous: dict[str, str] = {}
+    locations: dict[str, list[str]] = {}
     try:
         for directory in retained:
             try:
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        if os.access(entry.path, os.F_OK | os.X_OK) and not entry.is_dir():
-                            if earlier := previous.get(entry.name):
-                                precedence[directory].add(earlier)
-                            previous[entry.name] = directory
+                for name in os.listdir(directory):
+                    locations.setdefault(name, []).append(directory)
             except (FileNotFoundError, NotADirectoryError):
                 continue
     except PermissionError:
         # An execute-only directory can participate in lookup without being listable.
         return os.pathsep.join(retained)
-    # Keep the entire search order for a name. Launch can fall through an
-    # existing executable, for example when its shebang interpreter is absent.
+    # Only collisions constrain PATH. A missing shebang interpreter can
+    # make launch fall through to a later executable with the same name.
+    for name, directories in locations.items():
+        if len(directories) > 1:
+            matches = (d for d in directories if shutil.which(name, path=d))
+            for earlier, later in pairwise(matches):
+                precedence[later].add(earlier)
     ordered = TopologicalSorter({directory: sorted(before) for directory, before in precedence.items()})
     return os.pathsep.join(ordered.static_order())
 
 
 @cache
 def git_exec_path() -> str:
-    return subprocess.check_output(["git", "--exec-path"], text=True).rstrip("\n")
+    return subprocess.check_output(["git", "--exec-path"], text=True, env=probe_environment()).rstrip("\n")
 
 
-def backend_environment(
-    root: Path, environment: dict[str, Any],
-) -> dict[str, Any]:
-    python = environment["python"]
+def tool_candidates(name: str, search: list[Path]) -> list[dict[str, Any]]:
+    """Record all possible launches in order, including fallbacks after a broken shebang."""
+    candidates = []
+    for directory in search:
+        if path := shutil.which(name, path=str(directory)):
+            launch = Path(path)
+            resolved = launch.resolve(strict=True)
+            tool: dict[str, Any] = {
+                "launch": [path, metadata_identity(launch, follow_symlinks=False)],
+                "target": [str(resolved), metadata_identity(resolved)],
+            }
+            if name == "python3":
+                tool["venv"] = {str(config): file_digest(config) for parent in (launch.parent, launch.parent.parent)
+                                if (config := parent / "pyvenv.cfg").is_file()}
+            candidates.append(tool)
+    return candidates
+
+
+def backend_environment(root: Path, child_environment: dict[str, str], python: dict[str, Any]) -> dict[str, Any]:
     executable = Path(python["executable"]).resolve(strict=True)
-    child_environment = formal_backend_environment()
     configuration = subprocess.run(
-        ["git", "config", "--null", "--includes", "--list"], cwd=root, env=child_environment,
+        ["git", "config", "--null", "--includes", "--get-regexp", r"^(core|filter|extensions|index|splitindex)\."],
+        cwd=root, env=child_environment,
         capture_output=True, timeout=10,
     )
-    if configuration.returncode:
+    if configuration.returncode not in (0, 1):
         raise ValueError("Cannot verify the checkout's effective Git configuration")
     # Raw values may contain credentials. Include their comparable identity only.
     variables = {
         name: json_digest(checkout_argument(root, value))
         for name, value in child_environment.items()
         if name not in {"OCTOPUS_TARGETED_CHECK_DIR", "OCTOPUS_PYTEST_OUTPUT", "OCTOPUS_PYTEST_WORKER_EVIDENCE",
-                        "OCTOPUS_PYTEST_WORKER_EVENTS", "OCTOPUS_FORMAL_PYTEST_ROOT",
-                        "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "PYTEST_CURRENT_TEST"}
+                        "OCTOPUS_PYTEST_WORKER_EVENTS", "PYTEST_CURRENT_TEST"}
         and (name.lower() != "octopus_env_file" or name == "OCTOPUS_ENV_FILE")
-        and (name.lower().startswith("octopus_") or name.lower().endswith("_proxy")
+        and (name.lower().startswith("octopus_")
              or name.startswith(("PYTHON", "PYTEST", "MYPY", "LC_", "XDG_", "LD_", "GIT_"))
-             or name in {"PATH", "HOME", "TZ", "LANG", "CI", "TMPDIR", "TEMP", "TMP", "NODE_OPTIONS", "MCP_TIMEOUT"})
+             or name in {"PATH", "HOME", "TZ", "LANG", "CI", "NODE_OPTIONS", "MCP_TIMEOUT"})
     }
-    fixture_tools: dict[str, list[dict[str, Any]]] = {name: [] for name in BACKEND_TOOLS}
-    for directory in os.get_exec_path(child_environment):
-        for name in BACKEND_TOOLS:
-            if path := shutil.which(name, path=directory):
-                launch = Path(path)
-                resolved = launch.resolve(strict=True)
-                tool: dict[str, Any] = {
-                    "launch": [path, metadata_identity(launch, follow_symlinks=False)],
-                    "target": [str(resolved), metadata_identity(resolved)],
-                }
-                if name == "python3":
-                    tool["venv"] = {str(config): file_digest(config) for parent in (launch.parent, launch.parent.parent)
-                                    if (config := parent / "pyvenv.cfg").is_file()}
-                fixture_tools[name].append(tool)
+    search = [root / directory for directory in os.get_exec_path(child_environment)]
+    fixture_tools = {name: tool_candidates(name, search) for name in BACKEND_TOOLS}
     entrypoints = {}
     for name in ("pytest", "mypy"):
         entry = root / ".venv/bin" / name
@@ -630,11 +730,13 @@ def backend_environment(
     return {
         "python": {**python, "executable": [str(executable), file_digest(executable)],
                    "prefix": str(Path(python["prefix"]).resolve())},
-        "entrypoints": entrypoints, "installed_python": python_install, "installed_frontend": frontend_installation_metadata(root),
+        "entrypoints": entrypoints, "installed_python": python_install,
+        "installed_frontend": frontend_installation_metadata(root, backend=True),
         "git_configuration": hashlib.sha256(configuration.stdout).hexdigest(),
-        "cpu_affinity_count": environment["cpu_affinity_count"], "variables": variables, "tools": fixture_tools,
-        # Settings lowercases keys and uses the last spelling; HTTPX uses
-        # urllib's proxy resolution, including its NO_PROXY precedence.
+        "storage": formal_storage(),
+        # The outer interpreter imports the runner before pytest's checkout fence is installed.
+        "runner_pythonpath": json_digest(os.environ.get("PYTHONPATH")),
+        "cpu_affinity_count": len(os.sched_getaffinity(0)), "variables": variables, "tools": fixture_tools,
+        # Settings lowercases keys and uses the last spelling.
         "settings_precedence": {name.lower(): name for name in variables if name.lower().startswith("octopus_")},
-        "proxies": json_digest(getproxies()),
     }

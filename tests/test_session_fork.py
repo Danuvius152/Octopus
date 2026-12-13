@@ -34,6 +34,7 @@ from server.sessions.publication import WorkPublication
 from server.sessions.runtime_types import SessionAdmissionClosed
 from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
+from tests.session_fork_support import run_git as _git
 
 
 @pytest.fixture
@@ -698,10 +699,6 @@ async def test_unarchive_restores_fork_fields(manager):
 
 
 # ------------------------------------------------------------------ revert via saga
-
-
-def _git(cwd, *args):
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
 
 
 async def _rewind_repository(manager, tmp_path, name, *, subdirectory=False):

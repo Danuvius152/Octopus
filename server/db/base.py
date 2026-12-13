@@ -13,7 +13,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager, nullcontext
-from typing import Any
+from typing import Any, NamedTuple
 
 import aiosqlite
 
@@ -31,6 +31,13 @@ from .schema import initialize_main_storage, require_current_main_format
 from .transaction import Transaction
 
 logger = logging.getLogger(__name__)
+
+
+class ConfigurationGuard(NamedTuple):
+    """Recheck database grants under BEGIN IMMEDIATE and runtime evidence at COMMIT."""
+
+    check: Callable[[], None]
+    authorize: Callable[[Transaction], Awaitable[None]] | None = None
 
 
 class DatabaseBusy(TimeoutError):
@@ -205,6 +212,13 @@ class DatabaseBase:
         if self._conn is None or self._write_owner or self._write_lock.locked() or self._agent_memory_lock.locked() or self.configuration_lock.locked():
             return ("writer or exclusive operation",)
         return ()
+
+    @asynccontextmanager
+    async def configuration_write(self, guard: ConfigurationGuard | None) -> AsyncIterator[Transaction]:
+        async with self.transaction(write=True, before_commit=guard.check if guard else None) as tx:
+            if guard is not None and guard.authorize is not None:
+                await guard.authorize(tx)
+            yield tx
 
     @asynccontextmanager
     async def transaction(self, *, write: bool = True, timeout: float = 5.0,

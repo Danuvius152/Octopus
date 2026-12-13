@@ -9,15 +9,17 @@ from collections.abc import Iterator
 from pathlib import Path
 
 
-def staged_tree(root: Path, index_copy: Path) -> str:
+def staged_tree(root: Path, index_copy: Path, *, env: dict[str, str] | None = None) -> str:
+    if env is None:
+        env = dict(os.environ)
     index = Path(os.fsdecode(subprocess.check_output(
-        ["git", "rev-parse", "--path-format=absolute", "--git-path", "index"], cwd=root,
+        ["git", "rev-parse", "--path-format=absolute", "--git-path", "index"], cwd=root, env=env,
     ).removesuffix(b"\n")))
     index_copy.unlink(missing_ok=True)
     if index.exists():
         shutil.copyfile(index, index_copy)
     return subprocess.check_output(
-        ["git", "write-tree"], cwd=root, env={**os.environ, "GIT_INDEX_FILE": str(index_copy)},
+        ["git", "write-tree"], cwd=root, env={**env, "GIT_INDEX_FILE": str(index_copy)},
     ).decode().strip()
 
 

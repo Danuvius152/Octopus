@@ -27,8 +27,8 @@ from tests.native_app_server import (
     wait_until,
     wire_frames,
 )
+from tests.session_fork_support import run_git as _git
 from tests.session_runtime import wait_dispatch_idle
-from tests.test_session_fork import _git
 
 native_runtime = native_tests.native_runtime
 

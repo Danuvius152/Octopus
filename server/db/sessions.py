@@ -130,7 +130,7 @@ from .applications import (
     require_application_writable,
     retain_application_session_owner,
 )
-from .base import DatabaseBase
+from .base import ConfigurationGuard, DatabaseBase
 from .bg_tasks import read_resume_bg_starts
 from .client_submissions import (
     _BATCH_NOT_REPLACED,
@@ -1356,11 +1356,11 @@ class SessionsMixin(DatabaseBase):
         model: str | None = None,
         reasoning_effort: str | None = None,
         service_tier: str | None = None,
-        verify_configuration: Callable[[], None] | None = None,
+        verify_configuration: ConfigurationGuard | None = None,
         fork_metadata: str | None = None,
         handoff_source: ConversationHandoffSource | None = None,
     ) -> None:
-        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
+        async with self.configuration_write(verify_configuration) as tx:
             if handoff_source is not None:
                 from ..conversation_handoff import require_handoff_source
 
@@ -2393,9 +2393,9 @@ class SessionsMixin(DatabaseBase):
     async def update_session_field(
         self, session_id: str, *, require_current_directory: Callable[[], None] | None = None,
         configuration_precondition: tuple[str, int] | None = None,
-        verify_configuration: Callable[[], None] | None = None, **fields: Any,
+        verify_configuration: ConfigurationGuard | None = None, **fields: Any,
     ) -> int | None:
-        async with self.transaction(write=True, before_commit=verify_configuration) as tx:
+        async with self.configuration_write(verify_configuration) as tx:
             allowed = {
                 "name",
                 "working_dir",

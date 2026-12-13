@@ -1520,6 +1520,9 @@ async def test_rest_cancel_running(api_client):
     import os
     import select
 
+    from scripts.pytest_capabilities import require
+
+    require("pidfd")
     client, wd = api_client
     sess = await session_manager.create_session(
         (await session_manager.db.get_system_agent())["id"], name="rest", working_dir=str(wd)

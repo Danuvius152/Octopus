@@ -275,7 +275,8 @@ async def test_disabled_account_keeps_results_and_ends_automatic_return(jobs, re
 
 
 async def test_omitted_job_still_contributes_unconfirmed_recording_and_settlement(jobs, returning):
-    batch = [submitted(jobs, returning, f"bounded-{number}") for number in range(11)]
+    # Keep the original SessionOwner's transaction moving during the batch of disk writes.
+    batch = [await asyncio.to_thread(submitted, jobs, returning, f"bounded-{number}") for number in range(11)]
     await finish_original(returning)
     for job in batch:
         complete(jobs, job)

@@ -1,6 +1,7 @@
 """Reasoning overrides change the next invocation and preserve its conversation."""
 
 import asyncio
+import base64
 import json
 import sys
 from dataclasses import asdict, replace
@@ -22,6 +23,7 @@ from server.routers import agents
 from server.session_manager import SessionManager, session_manager
 from server.users import UserManager
 from tests.harness_profiles import native_submission, process_profile
+from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 from tests.native_app_server import native_runtime as native_runtime
 from tests.native_app_server import wire_frames
 
@@ -168,6 +170,175 @@ async def client(catalog_home):
     await db.close()
     session_manager.sessions.clear()
     session_manager._admission_closed = False
+
+
+@pytest.fixture
+async def selected_codex_home(client, codex_catalog_peer):
+    db = session_manager.db
+    owner = await db.get_user_by_username("models-owner")
+    return await codex_catalog_peer(db, owner["id"], "other")
+
+
+async def test_codex_switch_discovers_selected_login_and_validates_saves(client, selected_codex_home, monkeypatch):
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "ambient-test-login")
+    home = selected_codex_home
+    path = "/api/backends/codex/models"
+    selected = path + "?credential_id=other&saved_model=private"
+    warm = await client.get(path)
+    assert [item["id"] for item in warm.json()["models"]] == ["model-a", "model-b"]
+    assert not (home / "requests").exists()
+    response = await client.get(selected)
+    assert response.status_code == 200, response.text
+    catalog = response.json()
+    assert catalog["catalog_error"] is None and "DO_NOT_EXPOSE" not in response.text
+    assert [item["id"] for item in catalog["saved_model_options"]] == ["private"]
+    item, = catalog["models"]
+    assert item["id"] == "selected" and item["reasoning_efforts"] == ["low"]
+    assert item["service_tiers"] == ["default", "fast"]
+    assert (home / "requests").read_text().splitlines() == ["initialize", "initialized", "model/list", "model/list"]
+    (home / "models_cache.json").write_text("damaged")
+    agent = {"name": "Current", "backend": "codex", "model": "selected", "credential_id": "other"}
+    rejected = await client.post("/api/agents", json={**agent, "reasoning_effort": "high"})
+    assert rejected.status_code == 400 and "high" in rejected.text
+    saved = await client.post("/api/agents", json={**agent, "reasoning_effort": "low", "service_tier": "fast"})
+    assert saved.status_code == 201, saved.text
+
+
+@pytest.mark.parametrize("claims", [None, {"chatgpt_user_id": "user"}, {"chatgpt_plan_type": "pro"}])
+async def test_codex_refresh_preserves_the_same_login(client, selected_codex_home, claims):
+    home = selected_codex_home
+    identity = {"account_id": "team", "login_owner_id": "login"}
+    if claims is not None:
+        data = json.dumps({"https://api.openai.com/auth": claims}).encode()
+        identity["id_token"] = "e30." + base64.urlsafe_b64encode(data).decode().rstrip("=") + ".c2ln"
+    for name, value in (("auth.json", "old"), ("refresh", "new")):
+        (home / name).write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+            **identity, "access_token": value,
+        }}))
+    response = await client.get("/api/backends/codex/models?credential_id=other")
+    assert response.status_code == 200 and response.json()["models"][0]["id"] == "selected"
+    assert not (home / "refresh").exists()
+
+
+async def test_codex_delete_can_retry_unfinished_catalog_retirement(client, selected_codex_home, monkeypatch):
+    from server import codex_login
+
+    manager = codex_login.codex_login_manager
+    monkeypatch.setattr(codex_login, "_REAP_TIMEOUT_SECONDS", .05)
+    retired = asyncio.get_running_loop().create_future()
+    manager.track_catalog_read("other", retired)
+    release = asyncio.get_running_loop().call_later(.6, retired.set_result, None)
+    try:
+        response = await asyncio.wait_for(client.delete("/api/credentials/other"), 1)
+        assert response.status_code == 503
+        assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
+        assert (await client.get("/api/backends/codex/models?credential_id=other")).status_code == 403
+    finally:
+        release.cancel()
+        if not retired.done():
+            retired.set_result(None)
+        retry = await client.delete("/api/credentials/other")
+    assert retry.status_code == 204 and not selected_codex_home.exists()
+
+
+@pytest.mark.parametrize("change", ["reconnect", "replace", "cancel", "delete"])
+async def test_codex_catalog_cannot_outlive_its_login_or_reader(client, selected_codex_home, change):
+    home = selected_codex_home
+    hold = home / "hold"
+    hold.touch()
+    request = asyncio.create_task(client.get("/api/backends/codex/models?credential_id=other"))
+    try:
+        async with asyncio.timeout(3):
+            while not (home / "pid").exists() and not request.done():
+                await asyncio.sleep(.01)
+        pid = (home / "pid").read_text()
+        if change == "cancel":
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        else:
+            if change == "delete":
+                from server.codex_login import codex_login_manager
+
+                owner = await session_manager.db.get_user_by_username("models-owner")
+                deletion = asyncio.create_task(client.delete("/api/credentials/other"))
+                async with asyncio.timeout(3):
+                    while not codex_login_manager.owns_credential("other", owner["id"]) and not deletion.done():
+                        await asyncio.sleep(.01)
+                assert not deletion.done()
+            elif change == "reconnect":
+                await session_manager.db.update_credential("other", needs_reconnect=True)
+            else:
+                replacement = home / "new"
+                replacement.write_text("{}")
+                replacement.replace(home / "auth.json")
+            hold.unlink(missing_ok=True)
+            response = await request
+            assert response.status_code in (403, 503) and "models" not in response.json()
+            if change == "delete":
+                assert (await deletion).status_code == 204
+                assert not home.exists()
+            else:
+                again = await client.get("/api/backends/codex/models?credential_id=other")
+                if change == "reconnect":
+                    assert again.status_code == 403
+                else:
+                    assert again.json()["models"][0]["reasoning_efforts"] == ["low"]
+                    stale = await client.post("/api/agents", json={
+                        "name": "Stale", "backend": "codex", "model": "selected",
+                        "credential_id": "other", "reasoning_effort": "high",
+                    })
+                    assert stale.status_code == 400
+        assert not Path("/proc", pid).exists()
+    finally:
+        hold.unlink(missing_ok=True)
+        await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.parametrize("target", ["agent", "session"])
+@pytest.mark.parametrize("change", ["reconnect", "replace"])
+async def test_codex_save_rechecks_login_at_write(client, selected_codex_home, target, change, monkeypatch):
+    home = selected_codex_home
+    db = session_manager.db
+    agent = {"name": "Stale", "backend": "codex", "model": "selected", "credential_id": "other"}
+    method = "save_agent" if target == "agent" else "update_session_field"
+    write = getattr(db, method)
+
+    async def invalidate(*args, **kwargs):
+        if change == "reconnect":
+            await db.update_credential("other", needs_reconnect=True)
+        else:
+            replacement = home / "new"
+            replacement.write_text("{}")
+            replacement.replace(home / "auth.json")
+        return await write(*args, **kwargs)
+
+    if target == "agent":
+        monkeypatch.setattr(db, method, invalidate)
+        response = await client.post("/api/agents", json={**agent, "reasoning_effort": "low"})
+        assert response.status_code == 409, response.text
+        assert all(row["name"] != "Stale" for row in await db.load_agents())
+    else:
+        created = await client.post("/api/agents", json=agent)
+        conversation = await client.post("/api/sessions", json={"agent_id": created.json()["id"], "backend": "codex"})
+        path = "/api/sessions/" + conversation.json()["id"]
+        monkeypatch.setattr(db, method, invalidate)
+        response = await client.patch(path, json={
+            "expected_backend": "codex", "expected_configuration_version": conversation.json()["configuration_version"],
+            "reasoning_effort": "low",
+        })
+        assert response.status_code == 409, response.text
+        assert (await client.get(path)).json()["reasoning_effort"] is None
+
+
+async def test_codex_catalog_retry_never_publishes_a_partial_page(client, selected_codex_home):
+    path = "/api/backends/codex/models?credential_id=other"
+    broken = selected_codex_home / "cycle"
+    broken.touch()
+    response = await client.get(path)
+    assert response.json()["catalog_error"] and response.json()["models"] == []
+    broken.unlink()
+    assert (await client.get(path)).json()["models"][0]["id"] == "selected"
 
 
 @pytest.mark.asyncio

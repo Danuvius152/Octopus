@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from websockets.asyncio.client import connect
 
+from scripts.pytest_capabilities import require
 from server import mcp_http
 from server.harness import get_harness
 from server.harness._agy_acp_codec import AcpCapabilities
@@ -46,17 +47,15 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+from tests.hermetic_guard import install
 
 
 @pytest.fixture(scope="module")
 def bwrap():
+    require("pidfd")
+    require("mount")
     wrapper = shutil.which("bwrap", path=os.defpath)
-    if wrapper is None or not hasattr(os, "pidfd_open"):
-        pytest.skip("The mount integration requires bubblewrap and pidfds")
-    result = subprocess.run([wrapper, "--ro-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "/bin/true"],
-                            capture_output=True, timeout=5)
-    if result.returncode:
-        pytest.skip("The mount integration requires a private mount and PID namespace")
+    assert wrapper
     return wrapper
 
 
@@ -70,11 +69,82 @@ def _native_home(home: Path) -> Path:
     return native
 
 
+@pytest.mark.parametrize("options", [
+    ("-I", "-W", "ignore"), ("-I", "-B", "--"), ("--",),
+    ("-IBX", "dev", "--check-hash-based-pycs", "default"),
+])
+def test_offline_login_rejects_unregistered_python_script_after_options(tmp_path, monkeypatch, options):
+    marker = tmp_path / "started"
+    script = tmp_path / "peer.py"
+    script.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    with monkeypatch.context() as patch:
+        guard = install(patch)
+        with pytest.raises(AssertionError, match="model CLI"):
+            subprocess.run([sys.executable, *options, script, *ACP_ARGS], check=True, timeout=3)
+        assert guard.pop() and not marker.exists()
+
+
+@pytest.mark.parametrize("arguments", [ACP_ARGS, ("--label", *ACP_ARGS)])
+def test_offline_login_allows_python_diagnostic_arguments(arguments):
+    command = [sys.executable, "-c", "import sys; print(*sys.argv[1:])", *arguments]
+    assert subprocess.check_output(command, timeout=3, text=True).strip() == " ".join(arguments)
+
+
+async def test_offline_login_checks_the_final_command_before_spawn(tmp_path, monkeypatch, _hermetic_execution_boundary):
+    _native_home(tmp_path)
+    wrapper = tmp_path / "unavailable-bwrap"
+    marker = tmp_path / "started"
+    wrapper.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+    wrapper.chmod(0o700)
+    script = tmp_path / "peer.py"
+    script.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    python = Path(sys.executable).resolve()
+    direct = [str(python), "-I", str(script), *ACP_ARGS]
+    view = AntigravityLoginView(str(wrapper), tmp_path)
+    try:
+        wrapped = view.materialize(direct, working_dir=str(tmp_path),
+                                   executable=PreparedExecutable(str(python), file_revision(python.stat())))
+        holder = wrapped[wrapped.index("--") + 1:]
+        prefix = wrapped[:-len(direct)]
+        fake = tmp_path / "registered"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o700)
+        _hermetic_execution_boundary.allow_fake_executable(fake)
+        with monkeypatch.context() as patch:
+            guard = install(patch)
+            guard.allow_fake_executable(fake)
+            for argv in (
+                wrapped, direct, [*holder[:3], "exec", *holder[4:]],
+                [*direct, "--", *holder[:5], str(fake)],
+                [*prefix, str(tmp_path / "cat")],
+                [*prefix, str(python), "-I", str(script), str(fake)],
+                [*prefix, str(python), "-I", fake.name],
+                [*prefix, str(python), str(fake)],
+                [*prefix, str(python), "-I", "-c", "pass", str(fake)],
+            ):
+                with pytest.raises(AssertionError, match="model CLI"):
+                    subprocess.run(argv, cwd=tmp_path, timeout=3)
+                assert guard.pop() and not marker.exists()
+        subprocess.run(["git", "diff", "--", holder[2]], cwd=Path(__file__).resolve().parents[1], check=True)
+        assert subprocess.check_output(["printf", "%s", *ACP_ARGS]) == "".join(ACP_ARGS).encode()
+        subprocess.run([*prefix, str(fake)], check=True, timeout=3)
+        assert marker.exists()
+        _hermetic_execution_boundary.allow_fake_executable(script)
+        for argv in (wrapped, direct):
+            marker.unlink()
+            subprocess.run(argv, check=True, timeout=3)
+            assert marker.exists()
+    finally:
+        view.close()
+
+
 @pytest.mark.parametrize("change", [None, "revoked", "cwd", "history", "holder", "high-fd"])
-async def test_sealed_view_verifies_launch_and_retires_with_its_holder(tmp_path, bwrap, change, monkeypatch):
+async def test_sealed_view_verifies_launch_and_retires_with_its_holder(
+    tmp_path, bwrap, change, monkeypatch, _hermetic_execution_boundary,
+):
     limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if change == "high-fd" and limits[1] != resource.RLIM_INFINITY and limits[1] < 1026:
-        pytest.skip("The process cannot allocate a pidfd above the select limit")
+    if change == "high-fd":
+        require("high-fd")
     if change is None:
         long_scratch = tmp_path / ("long-check-directory-" + "a" * 110)
         long_scratch.mkdir()
@@ -83,7 +153,8 @@ async def test_sealed_view_verifies_launch_and_retires_with_its_holder(tmp_path,
     native = _native_home(home)
     work = tmp_path / "work"
     work.mkdir()
-    executable = Path(shutil.which("cat") or "/bin/cat").resolve()
+    executable = Path(shutil.which("cat", path=os.defpath) or "/bin/cat").resolve(strict=True)
+    _hermetic_execution_boundary.allow_fake_executable(executable)
     invalidated = asyncio.Event()
     view = AntigravityLoginView(bwrap, home, invalidated.set)
     await view.prepare(deadline=None, track_retirement=lambda _: None, processes=None)
@@ -169,6 +240,7 @@ async def test_sealed_view_verifies_launch_and_retires_with_its_holder(tmp_path,
 
 @pytest.mark.parametrize("case", [
     "approved", "revoked", "unlisted", "different-config", "different-routes", "wrapper-unavailable", "wrapper-revoked",
+    "updates-disabled", "update-mismatch", "wrapper-unregistered",
     "wrapper-backpressure", "restricted-resume", "history-at-open", "history-at-prompt",
     "history-aba", "history-aba-in-group", "stop-after-permit",
 ])
@@ -177,6 +249,7 @@ async def test_sealed_view_uses_the_owner_launch_guard(acp_installation, monkeyp
     owner = (await db.get_agent(agent_id))["user_id"]
     home = tmp_path / "home"
     native = _native_home(home)
+    monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "true" if case in {"updates-disabled", "update-mismatch"} else "false")
     if case.startswith("wrapper-"):
         wrapper = tmp_path / "unavailable-bwrap"
         if case == "wrapper-backpressure":
@@ -202,7 +275,7 @@ async def test_sealed_view_uses_the_owner_launch_guard(acp_installation, monkeyp
     capabilities = AcpCapabilities(close=True, load=True, resume=True, http_mcp=True, append_system_prompt=True)
     release = AcpSteerRelease(
         "fixture-private-login", digest,
-        f"{current.sysname.lower()}-{current.machine}", arguments, False,
+        f"{current.sysname.lower()}-{current.machine}", arguments, case == "updates-disabled",
         (None,) * len(STEER_CONFIG), capabilities, {"session": {"compaction": {}}}, "session/new", "fixture", "low", {}, (),
         sealed_login_view=True,
     )
@@ -223,10 +296,13 @@ async def test_sealed_view_uses_the_owner_launch_guard(acp_installation, monkeyp
         new_driver=partial(AntigravityDriver, steer_releases=(release,)),
     ))
     reservations = []
+    retry_guard = None
+    before_retry = []
     permit_sent = asyncio.Event()
     confirm = AntigravityLoginView.confirm_launch
 
     async def confirm_after_authority_change(view, process, admit):
+        nonlocal retry_guard
         reservations.append((view, process.pid))
 
         async def after_ready(permit):
@@ -240,6 +316,10 @@ async def test_sealed_view_uses_the_owner_launch_guard(acp_installation, monkeyp
         try:
             await confirm(view, process, after_ready)
         except AntigravityLoginWrapperExited:
+            if case == "wrapper-unregistered":
+                # A fresh boundary has no registration for the script being retried.
+                before_retry.extend(_wire(work))
+                retry_guard = install(monkeypatch)
             if case == "wrapper-revoked":
                 await db.update_user_field(owner, extra_roots="[]")
             if case == "wrapper-backpressure":
@@ -335,6 +415,10 @@ async def test_sealed_view_uses_the_owner_launch_guard(acp_installation, monkeyp
             assert not any("prompt" in frame for frame in _wire(launch_dir))
             return
         outcome = events[-1]["content"]
+        if case == "wrapper-unregistered":
+            assert outcome["status"] == "failed" and retry_guard and "model CLI" in retry_guard[0]
+            assert _wire(work) == before_retry
+            return
         assert outcome["status"] == ("failed" if case in {"revoked", "wrapper-revoked"} or history_changed else "success"), outcome
         if history_changed:
             assert outcome["provider_code"] == "agy_login_view_unavailable"
@@ -352,7 +436,7 @@ async def test_sealed_view_uses_the_owner_launch_guard(acp_installation, monkeyp
             assert [frame["eager_mcp"] for frame in resumed if "eager_mcp" in frame] == [None]
             assert [frame["prompt"] for frame in resumed if "prompt" in frame] == ["fixture response"]
             return
-    if case in {"unlisted", "different-config", "different-routes"}:
+    if case in {"unlisted", "different-config", "different-routes", "update-mismatch"}:
         assert not reservations
     else:
         (view, pgid), = reservations

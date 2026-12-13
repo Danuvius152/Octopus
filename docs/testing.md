@@ -4,7 +4,7 @@ Authoritative verification policy. [AGENTS.md](../AGENTS.md#verification) holds 
 
 ## Verification
 
-Run affected checks during development and the full gate at the delivery batch's code-commit boundary. `knowledge_eval` and `wiki_perf` are independent opt-in tiers outside commit and release gates.
+Run affected checks during development and the full gate at the delivery batch's code-commit boundary. Gate self-tests, knowledge evaluation and Wiki performance are independent opt-in tiers outside commit and release gates.
 
 **Offline correctness covers Claude Code, Codex and Antigravity.** Include each backend's affected configuration, protocol, session lifecycle and simulated-process cases when changing shared behavior, and keep all three in the full hermetic gate via controlled fixtures, fake CLI subprocesses or local HTTP mocks (no real provider CLI, model call or login). Excluding Claude from live checks must never become a filename filter or skip in the offline gate.
 
@@ -32,7 +32,7 @@ Manual compact regressions (`tests/test_codex_compact.py`, `tests/test_claude_co
 
 Start with the smallest check that exercises the change:
 
-- **Backend:** `.venv/bin/pytest <affected-files-or-node-ids> -m "not real and not knowledge_eval and not wiki_perf" -q`, then `.venv/bin/ruff check <changed-files>` and `.venv/bin/mypy`.
+- **Backend:** `.venv/bin/pytest <affected-files-or-node-ids> -m "not real and not knowledge_eval and not wiki_perf and not gate_selftest" -q`, then `.venv/bin/ruff check <changed-files>` and `.venv/bin/mypy`.
 - **Frontend:** `(cd web && bun run test <affected-test-files>)`, `bun run lint` (incremental ESLint cache; cold release/CI runs `lint:cold`), and `bun run typecheck` (incremental `tsc -b` across app, tooling and E2E; cold release/CI runs `typecheck:cold` with `--force`).
 - **Integration:** add an offline API/browser regression for the changed boundary; run live checks only when the question requires the installed CLI or provider.
 
@@ -68,28 +68,28 @@ Command selection via `scripts/check.sh`:
 
 ### Completing the hermetic backend gate
 
-Run `./scripts/check.sh --gate pytest` for formal offline backend coverage. Each worktree keeps a private ledger under `.git/octopus-check/`. The gate reuses passing files for current inputs and passes only missing/changed files to one native pytest controller (full hit starts 0 pytest). Use `--gate pytest --fresh` to clear local coverage and run cold; use `--pytest-target` for diagnostics separate from formal coverage.
+Use `./scripts/check.sh --gate pytest --plan` to preview the first dispatch as JSON. The preview reads the checkout and the worktree ledger under Git's `octopus-check/` directory. It leaves the index, ledger and reports untouched, runs no collection or tests and rejects `--output`.
 
-**Release and CI cold runs:** `--release` and `--ci` always execute the full selected gate. Only a **local `--release`** can settle the worktree ledgers. Settlement requires a completed run, a final input sample with zero drift and no run-level evidence error. Each test gate settles independently after validating its own evidence and rechecking its inputs under that ledger's lock. Reports retain the original outcome of each run.
+- `status=waiting` means another backend check holds the lock. With `status=planned`, `targets` lists the files to run. `["tests/"]` requests full collection and `[]` indicates a coverage hit. `nodes` counts the entire known selection or is null pending collection.
+- `reason`, `gaps`, `reused_files` and `sources` explain the decision. `changed_paths` separates checkout changes, commit differences and changes against recorded file versions. Unknown comparisons are null. `pending_checks` lists work still needed for a verdict.
 
-- A gate-local evidence error preserves that gate's ledger. Other eligible gates can still settle. CI preserves the local ledgers.
-- Results for the same inputs take effect in ledger commit order. A pass that finished testing earlier can publish after a later failure if it commits last and its inputs still match.
-- Soft stop is ordered against the atomic replacement or deletion for each ledger. A registered stop prevents pending commits, and already committed changes remain effective. The runner writes an interrupted summary, including when the last recheck skips the pending operation due to drift.
+Run `./scripts/check.sh --gate pytest` for formal coverage. Both this command and the staged backend check recompute the selection under the execution lock. A full hit starts zero pytest processes. Use `--fresh` for a cold run or `--pytest-target` for diagnostics separate from formal coverage.
 
-**Backend settlement** requires confirming native test phases, JUnit, worker exits and complete timing:
+**Release and CI cold runs.** Both execute the full selected gates. CI leaves local ledgers untouched. A local release revokes matching backend and Vitest passes before dispatch. Interruption or incomplete evidence leaves those gaps open. A completed release can publish verified coverage for independent gates even when another test fails. Publication requires matching final inputs, valid evidence and a committed receipt. An optional cache write failure produces a `cache_warning`.
 
-- A clean `pytest` pass publishes all observed files to `backend.json` so an immediately following `git commit` or `--gate pytest` reuses it with 0 duplicate pytest runs.
-- A confirmed partial assertion failure fails the release and publishes reusable passing files and failed files to the single backend ledger. This write can replace a record from another execution environment. The next matching staged or local gate reruns the failed files and reports `⚠ FLAKY` if they pass on unchanged inputs.
-- If every file fails, or confirmed `setup` or `call` errors make the run ineligible for file reuse, the release retains the failed files and nodes in its report and revokes a ledger only if its shared input identity still matches. The check uses the file set of the actual record under lock and the execution environment of the settling run.
-- The final backend recheck probes the environment before sampling source inputs and compares additions, modifications and removals over the backend scope. Drift, worker crashes, inconsistent or missing reports and incomplete timing leave the prior record in place. Ledger write failures are reported as `cache_warning`.
+**Backend coverage.** The runner checks native phases, JUnit, worker exits, cleanup and timing. A verified pass in `backend.json` can satisfy the next staged check. Keep the original reports. Missing or changed evidence puts the affected files back in the selection.
 
-[Cold-run and staged regression tests](../tests/test_check_hooks.py)
+- A failure inside a test or its helper can leave other files reusable. The runner excludes the failing file, consumers of shared writes and subsequent work on a worker whose state was not restored. Unknown write scope, setup errors or unexpected teardown failures prevent partial reuse. A private directory can contain links to shared files, so the observer resolves write destinations during execution.
+- The next matching check repeats whole failed files. Closing a parallel failure requires the original worker count and passing the original failing nodes. A successful retest on unchanged inputs reports `⚠ FLAKY` and links the original failures.
+- Collection snapshots guard against missing or duplicate cases in unchanged files. Failures for the same file version and shared inputs retain the same expected nodes across worker counts, even if the run cannot publish coverage. When collections conflict, the active ledger takes precedence among matching records. Only verified passes count toward coverage. A capability gap fails the gate unless a declared platform restriction accounts for the skip.
+
+To check the gate itself, run the [opt-in gate self-tests](#test-coverage). For a focused run, use `.venv/bin/pytest --run-gate-selftests tests/test_check_selection.py -q` with the relevant file or node. This tier covers [staged hooks and plans](../tests/test_check_hooks.py), [collection and recovery](../tests/test_check_selection.py), [file reuse](../tests/test_check_reuse.py), [release settlement](../tests/test_check_release.py) and [focused diagnostics and Vitest evidence](../tests/test_check_evidence.py).
 
 Production sources, shared fixtures, config, dependencies, cross-directory backend inputs, historical case-import baseline modules (`scripts/test-case-imports-baseline.json`) and non-offline test files invalidate the full selection. `check_test_imports.py` inspects changed independent test files before caching. Additions, deletions, renames, a file dropping to 0 selected cases, or switching to a revision with different backend inputs rebuild the selection. Formal pytest rejects nonempty `PYTEST_ADDOPTS`, `PYTEST_PLUGINS` or `PYTEST_DISABLE_PLUGIN_AUTOLOAD` and binds an empty dotenv before import (tests may still supply their own dotenv).
 
-Before pytest starts, pending passes are revoked only from a ledger that matches the current shared inputs. A full run for different shared inputs can replace the older pass when it produces reusable coverage for at least one file. An interrupted run, unusable evidence or all-failed run leaves the unmatched pass available for its own inputs. The all-failed result remains in its run receipt. `--fresh` explicitly clears local coverage. Publication requires complete native results, clean teardown and process retirement, temp-dir cleanup and matching final inputs. Ordinary assertion failures retain coverage for other completed files. A pass reports `⚠ FLAKY` with original node IDs and report links when the ledger holds the matching failure.
+Local checks revoke pending passes for matching inputs before dispatch. A cold check for different shared inputs can replace the active selection when it produces reusable coverage. Failure records remain associated with their original inputs. Use `--fresh` to discard local passes while retaining failure history.
 
-Formal pytest launches and fingerprints the same environment. It uses a fixed UTF-8 locale and a search path made from directories providing fixture tools and standard system directories. Standard system aliases share one entry. Within the retained directories, all executable entries with the same name keep their lookup order, including fallback entries. Other directory order is stable across equivalent inputs. The tool fingerprint includes fixture launch paths, executable targets and Python virtual environment configuration. Account MCP credentials and Vitest report destinations stay outside pytest. Dependencies and settings consumed by the suite remain fingerprinted. [Backend input rules](../scripts/backend_inputs.py)
+Formal pytest fingerprints the environment it launches. It sets a fixed UTF-8 locale, isolates Git configuration and drops host proxy variables, account MCP credentials and Vitest report destinations. Offline proxy tests supply their own settings. The search path includes fixture tools and standard system directories, merges equivalent system aliases and preserves lookup order for same-name executables including fallbacks. Fingerprints include executable targets, the Python virtual environment and the installed tools and dependencies used by backend tests. [Backend input rules](../scripts/backend_inputs.py)
 
 Vite's optimizer, ESLint (`lint` vs `lint:cold`) and TypeScript (`typecheck` vs `typecheck:cold`) write incremental caches under `web/.cache/` (accounts browser keeps its own optimizer cache there) so `web/node_modules` stays immutable during combined gates. Release and CI run `lint:cold` and `typecheck:cold`.
 
@@ -98,19 +98,25 @@ Vite's optimizer, ESLint (`lint` vs `lint:cold`) and TypeScript (`typecheck` vs 
 `frontend` and `tooling` projects (`web/vite.config.ts`) reuse complete project passes from the worktree's Git directory based on project source, shared config, installed dependencies, effective runtime settings and command selection. `--fresh` replaces local passes. The local cold-release rules above apply to each project ledger (`vitest-frontend.json`, `vitest-tooling.json`).
 
 - A clean exit and agreeing native JSON and run-end reports qualify a passing project to publish.
-- A confirmed test failure revokes the old pass for matching project inputs. Both reports must agree on the project, complete selection and completion, and confirm an attributable test failure. A coordinator shutdown error alone, incomplete results or disagreeing reports preserve the pass. The next staged check runs only projects without usable evidence.
+- Before running a project, the gate removes its matching pass. A shutdown error or incomplete evidence leaves the project pending. Confirmed failures remain tied to their inputs until the complete project passes with the original cases accounted for. The next staged check runs only projects without usable evidence.
 
 Pre-commit binds both projects to the active index (including removals/renames), verifies the index again after completion, and fails listing paths if checkout bytes differ or extra source files exist. `tooling` includes `server/app_agent_client.js`, shared fixtures, Playwright runner/config and native collection resources; the two shared fixtures imported by component tests also invalidate `frontend`. [Project input rules](../scripts/vitest_project.py)
 
-Stale passes are revoked before local non-release execution. Combined runs capture and verify both projects together. After a staged pass and final index verification, an optional ledger write failure emits `cache_warning` in the terminal and final `results.json`. The gate passes if the mandatory receipt is saved. Outer verification owns cancellation and retirement. Tooling child fixtures run without targeted Playwright reservation.
+Combined runs capture and verify both projects together. Staged checks publish only after final index verification. Outer verification owns cancellation and retirement. Tooling child fixtures run without targeted Playwright reservation.
 
 ### Reading execution evidence
 
-Write evidence to a new directory outside the worktree (preferably the account workspace) or a Git-ignored path inside it. Formal `results.json` records compact fingerprints, gate statuses, executed/reused counts, reasons and links to logs and native reports; ordinary failures let independent gates run.
+Write evidence to a new directory outside the worktree (preferably the account workspace) or a Git-ignored path inside it. Keep each original directory when [reusing evidence](#selecting-checks-and-reusing-evidence). The runner replaces `results.json` atomically at startup, during progress and at shutdown. Each version uses `format_version: 3`. After a write failure the last successful replacement remains visible, so check the command's actual exit status too.
 
-For pytest with execution diagnostics, the controller appends each failure or worker crash as one JSONL line to `<gate>-execution-failures.jsonl` (`failure_log`), writes `<gate>-execution.json` on completion/fatal termination, and streams setup/call/teardown durations and timestamps to `<gate>-execution-timing.jsonl` + summary `<gate>-execution-timing.json` (`complete: true` required to publish new local coverage; incomplete timing leaves coverage pending while keeping native verdict).
+Read the run and its gates separately.
 
-`results.json` starts `incomplete`, updates atomically per gate, and becomes `complete` only after final input capture. A `complete`, fixed-input run with `success=true` and exit 0 proves every listed gate passed; reuse still-valid passing gates across reruns and keep each original evidence directory.
+- **Outcome.** A fixed-input pass requires `state=complete`, `success=true`, `exit_code=0` and `inputs_changed=false`. A complete run can fail. Check `evidence_errors` and individual gates. An `incomplete` run has `success=false` and `exit_code=null` even if an error ended the run and set `finished_at`. An `interrupted` run retains observed results and the cancellation code.
+- **Inputs.** Use `head`, `dirty`, `inputs_sha256` and `env_sha256` when available. Vitest-only runs may have just per-project `inputs`. Any observed drift makes `inputs_changed` true (see `changed_paths` and reasons in `evidence_errors`). Only matching final checks of all required inputs yield false. Otherwise the value is null, including after partial verification or a failed probe. Matching fingerprints later cannot supply a missing final check.
+- **Gate decisions.** Compare native `returncode` with `status`, `execution_error` and `evidence_error`. Ordinary failures allow independent gates to continue. For formal tests, read `action` (`run`, `supplement`, `reuse` or `skip`), `reason`, `executed_files`, `reused_files`, `retest_report` and any `cache_warning`. Ordinary commands record `argv` and `cwd`. Focused rows identify targets in `scope`, overrides in `selection_environment` and observed paths in `source_files` even before dispatch.
+
+Follow the absolute paths in the gate row. Progress can show expected paths. At shutdown `report`, `execution_context` and `failure_log` link only to existing files, with `null` for absent files. Reuse can pass without a new report. Missing required evidence fails the gate. Vitest retains its `diagnostics` directory and live reports retain their native execution details.
+
+For pytest, open `execution_context` for node and worker details. Use the recorded path because a full rerun after a supplement can change the filename. The controller appends one JSONL record per failure or worker crash to `failure_log` and writes the execution detail on completion or fatal termination. Ordinary focused diagnostics are optional. Release and formal pytest require the detail. The controller streams setup, call and teardown durations and timestamps to `<gate>-execution-timing.jsonl`. Publishing new local coverage requires `complete: true` in `<gate>-execution-timing.json`. Incomplete timing leaves coverage pending and preserves the native verdict.
 
 Sequential gates require Linux subreaper support, default `SIGCHLD` handling and no preexisting runner children. On success, failure or cancellation, the runner terminates and reaps remaining descendants (including orphans and inner sessions) before deleting its private gate directory and restoring the subreaper setting; unconfirmed retirement fails the run. Account tests delete their directory after teardown and report teardown/removal errors alongside test errors (including xfail). Cancellation marks `interrupted` and skips later gates. Log/result I/O errors fail the runner; final ledger write failure warns and preserves the verified outcome.
 
@@ -128,7 +134,7 @@ Wrap focused checks that may need retirement under the coordinator from the exec
 
 Pass `PYTHONPATH=/path/to/checkout` when running from outside repo root (e.g. direct Bun from `web/`). Use a fresh control directory and separate report directories per run. The coordinator holds the runner through toolchain setup, direct Bun entry points and final input capture; `stop` prevents further gate/partition dispatch.
 
-After the runner and descendants retire, the coordinator records child PID and exit code before releasing the reservation (`130` for `SIGINT`, `143` for `SIGTERM`/soft stop; unconfirmed retirement leaves reservation intact and exits `1`). Cleanup errors after recording retirement keep the exit code and record; retry `.venv/bin/python -m scripts.targeted_check cleanup "$control"` if Playwright cleanup remains pending.
+After the runner and descendants retire, the coordinator writes `retirement.json` (format 1) with `runner_pid`, raw child `returncode` and `stop_requested` before releasing the reservation. The coordinator exits `130` for `SIGINT` or `143` for `SIGTERM` or a soft stop. A child killed by `SIGTERM` can have `returncode=-15` even after writing an interrupted report with `exit_code=143`. Unconfirmed retirement leaves the reservation intact and exits `1`. Cleanup errors preserve the retirement record. Retry `.venv/bin/python -m scripts.targeted_check cleanup "$control"` if Playwright cleanup remains pending.
 
 If a parallel check fails during review, preserve candidate and evidence and wait for Vera's verdict before changing it. When review requires edits, soft-stop remaining checks, poll `status` until retirement is recorded (an interrupted report or background-task status alone is insufficient), then pin the replacement, rerun failures/affected paths first, and follow [ticket review reuse/replacement rules](agents/issue-tracker.md#review-stages).
 
@@ -166,7 +172,7 @@ Headless main projects share one runner-owned Vite server while each native phas
 
 ## Full checks before code commits
 
-Run [`scripts/check.sh`](../scripts/check.sh) once on the final candidate before the delivery batch's code commit (add `--e2e` for Playwright). Choose one executor (combined script or hook + uncovered checks) and reuse still-valid results under the policy above.
+Run [`scripts/check.sh`](../scripts/check.sh) once on the final candidate before the delivery batch's code commit (add `--e2e` for Playwright). Frontend checks, generated contracts and documentation indexes run before the full backend suite. Choose one executor (combined script or hook + uncovered checks) and reuse still-valid results under the policy above.
 
 To skip hook commands that already have valid passing evidence for the exact candidate, use `LEFTHOOK_EXCLUDE=<comma-separated-command-names> git commit ...` (names from [`lefthook.yml`](../lefthook.yml)) and link that evidence in the acceptance record. Leave uncovered commands and `backend-evidence` enabled so active-index coverage stays verified.
 
@@ -204,6 +210,7 @@ Use `.venv/bin/pytest tests/ --collect-only -q` with the relevant marker/opt-in 
 | Suite | Command | Scope and execution boundary |
 |-------|---------|------------------------------|
 | Backend hermetic | `./scripts/check.sh --gate pytest` | Full correctness for **Claude Code, Codex and Antigravity** (simulated CLIs, Wiki, permissions, transactions, recovery). No live model/external network; guards block real model CLIs and callback port 8000. |
+| Gate self-tests (opt-in) | `.venv/bin/pytest tests/ --run-gate-selftests -m gate_selftest -n 8 --dist loadfile -q` | Tests the runner, Git hooks, evidence, import checks, tier selection and live CLI probes using isolated fixtures. The gates themselves still run at their usual entry points. |
 | Wiki performance (opt-in) | `.venv/bin/pytest tests/ --run-wiki-perf -m wiki_perf -v -s` | Large-dataset projection/grant cost measurements. Outside commit/release gates. |
 | Live Codex pytest | `.venv/bin/python scripts/codex_live.py --suite pytest --output "$CODEX_EVIDENCE_DIR"` | Full live Codex selection with `CODEX_HOME` and new evidence dir ([live setup](local-wsl.md#live-凭据与网络)); excludes device auth and optional tiers. |
 | Supervisor integration | `.venv/bin/pytest tests/ --run-real -m "real and supervisor" -v` | Isolated systemd user units: ownership, env/token handling, retirement, managed restart. No provider CLI or production mutation. |
@@ -231,7 +238,7 @@ Select the smallest check that can disprove the changed behavior; domain contrac
 | Sign-out and reauthentication | [Account sign-out](implemented/frontend-interaction-state.md#账户注销) | `App.signOut.test.tsx`, `accounts.spec.ts` |
 | Fork/rewind, creation uncertainty and file attribution | [Fork](implemented/session-fork.md), [rewind](implemented/session-rewind.md), [storage](implemented/current-storage-format.md) | `test_session_fork.py`, `test_session_owner_rewind_retirement.py` |
 | Reads, WS, reconnect and deletion | [Frontend](implemented/frontend-list-reconciliation.md), [socket delivery](implemented/multi-tenancy.md#websocket-delivery) | `test_ws_delivery.py`, `test_browser_session_restoration.py`, `sessionList.test.ts`, `ArchivedSessionsDialog.test.tsx`, `ChatView.test.tsx`, `session-deletion.spec.ts` |
-| Focused failure evidence and retirement | [Fixed candidates](#fixed-candidates-and-parallel-acceptance), [retirement](#retiring-a-candidates-checks) | `test_check_runner.py`, `test_check_hooks.py`, `test_targeted_check.py`, `e2eEvidence.test.ts` |
+| Focused failure evidence and retirement | [Fixed candidates](#fixed-candidates-and-parallel-acceptance), [retirement](#retiring-a-candidates-checks) | `test_check_runner.py`, `test_check_evidence.py`, `test_targeted_check.py`, `e2eEvidence.test.ts` |
 | MCP original-command/waiter retirement | [MCP retirement](implemented/harness-layer.md#mcp-question-retirement) | `test_mcp_question_cancellation.py`, `test_ask_mcp.py` |
 | Exact cancelled-input exception and root presentation | [Root completion](implemented/codex-backend.md#root-completion-and-selected-answer) | `test_mcp_input_completion.py`, `test_codex_app_server_completion.py` |
 | Page question draft and answer association | [Question drafts](implemented/frontend-interaction-state.md#页面问题草稿与原回执), [settlement](implemented/input-reliability.md#问题结算) | `QuestionLifecycle.test.tsx`, `test_question_resolution.py`, `question-interaction.spec.ts` |
@@ -267,7 +274,7 @@ Use [`tests/accounts.py`](../tests/accounts.py) for already-owned business tests
 ## Native protocol fixture scope
 
 - Ordinary App Server has no transport opt-in; `OCTOPUS_CODEX_APP_SERVER_BINARY` selects the [native executable](implemented/codex-backend.md#opt-in-app-server-start-and-precise-resume). Live exec-origin history is seeded externally and resumed via product path (no ordinary exec fallback).
-- The native question smoke enables `features.default_mode_request_user_input` only inside that test; its evidence does not imply Default-mode availability or replace HTTP MCP question tests. The live Default-mode fixture carries `isBlocking:false` (assert optional delivery); blocking/idle suspension is verified synthetically in `test_work_interaction_policy.py`.
+- Both [native question tests](../tests/test_codex_app_server_real.py) enable `features.default_mode_request_user_input` locally and ask Codex to find `message_user.request_user_input` through tool search if needed. This leaves product defaults unchanged. The live human question uses `isBlocking:false` to verify optional delivery. Keep separate coverage for HTTP MCP questions and for blocking and idle suspension in `test_work_interaction_policy.py`.
 - [`codex-app-server-0.166-contracts.json`](../tests/fixtures/codex-app-server-0.166-contracts.json) comes from `app-server generate-json-schema --experimental`. Schema replay and pinned HTTP 503 probes are offline protocol/fault evidence, not live model calls or outages.
 
 ## App, login and delegation ownership regressions
@@ -302,7 +309,7 @@ octopus_coverage_root=$(mktemp -d "$octopus_test_base/coverage.XXXXXX")
 mkdir "$octopus_coverage_root/tmp"
 export TMPDIR="$octopus_coverage_root/tmp"
 export COVERAGE_FILE="$octopus_coverage_root/.coverage"
-.venv/bin/pytest tests/ -m "not real and not knowledge_eval and not wiki_perf" \
+.venv/bin/pytest tests/ -m "not real and not knowledge_eval and not wiki_perf and not gate_selftest" \
   -n 4 --dist=loadfile --max-worker-restart=0 -q --cov=server --cov-branch \
   --cov-report=term --cov-report=json:"$octopus_coverage_root/backend.json" \
   --cov-report=html:"$octopus_coverage_root/backend"
@@ -318,7 +325,7 @@ Record revision, dependency versions, selection and excluded fixtures alongside 
 - **Persistent state stays in temporary test roots** (hermetic pytest isolates `HOME` per test). Live tests reference existing selected credentials without copying secrets. Before installation/migration/supervisor write tests, resolve all resources and loaded `EnvironmentFiles` outside managed installation and account workspaces.
 - **Browser E2E buckets:** `@llm` selects live cases (run Codex browser with 1 worker); offline excludes `@llm`; `bun run test:e2e` needs both providers—use release selection instead.
 - **Default Codex live checks use `low` effort** (`tests/conftest.py`). Assert protocol events, tool data and persisted effects (never grade Wiki prose or require optional reasoning records).
-- **Opt-in switches are cumulative:** `real`, `knowledge_eval` and `wiki_perf` require `--run-real`, `--run-knowledge-evals` and `--run-wiki-perf` respectively, and optional tiers stay out of `scripts/check.sh` and pre-commit.
+- **Opt-in switches are cumulative.** Each optional marker requires its own switch. Use `--run-real` for `real`, `--run-knowledge-evals` for `knowledge_eval`, `--run-wiki-perf` for `wiki_perf` and `--run-gate-selftests` for `gate_selftest`. The default backend gate and pre-commit exclude all four.
 
 ## Wiki evaluation method
 

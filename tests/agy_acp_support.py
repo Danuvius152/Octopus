@@ -91,7 +91,7 @@ async def acp_installation(acp_peer, tmp_path, monkeypatch, request, _worker_mas
     await AgentManager(db).create_agent(name="Fixture helper", backend=BACKEND, user_id=account["id"])
     @asynccontextmanager
     async def boot(observe_manager=None, *, database=db, with_applications=False, mcp: bool = True,
-                   previous_writers_retired: bool = False):
+                   previous_writers_retired: bool = False, private_callbacks=False):
         monkeypatch.setattr(agents, "_manager", AgentManager(database))
         set_user_manager(UserManager(database))
         manager = SessionManager()
@@ -120,6 +120,7 @@ async def acp_installation(acp_peer, tmp_path, monkeypatch, request, _worker_mas
         api = await start_callback_api(
             sessions.router, ws.router, bg_tasks.router, research.router, questions.router, delegations.router,
             backends.router, agents.router, files.router, *app_routes, mcp=mcp, websocket=True,
+            private_callbacks=private_callbacks,
             overrides={get_session_manager: lambda: manager},
             readiness_token=mint("readiness", user_id=account["id"]),
         )

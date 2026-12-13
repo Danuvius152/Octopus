@@ -8,7 +8,8 @@ def main() -> int:
     evidence, entry, *args = sys.argv[1:]
     os.environ.pop("OCTOPUS_PYTEST_WORKER_EVENTS", None)
     native_backend = entry == "--native-backend"
-    if native_backend:
+    focused = entry == "--focused"
+    if native_backend or focused:
         entry, *args = args
     module_entry = entry == "-m"
     if not sys.flags.safe_path:
@@ -39,7 +40,7 @@ def main() -> int:
     package.__path__ = [str(scripts)]
     sys.modules[package.__name__] = package
     plugin = import_module(f"{package.__name__}.pytest_evidence")
-    return int(plugin.run_diagnostic_pytest(Path(evidence), args, native_backend=native_backend))
+    return int(plugin.run_diagnostic_pytest(Path(evidence), args, native_backend=native_backend, focused=focused))
 
 
 if __name__ == "__main__":

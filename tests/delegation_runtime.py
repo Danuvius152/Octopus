@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,11 +16,11 @@ from server.harness.claude_code import ClaudeDriver
 from server.mcp_identity import verify
 from server.sessions import SessionManager
 from tests.accounts import create_account
-from tests.harness_profiles import process_profile, session_turn_argv
+from tests.harness_profiles import PrivateModel, process_profile, session_turn_argv
 
 
 @pytest.fixture
-async def notification_runtime(tmp_path, monkeypatch):
+async def notification_runtime(tmp_path, monkeypatch, octopus_write_consumers):
     database = Database(str(tmp_path / "delegations.sqlite3"))
     await database.initialize()
     owner, _ = await create_account(database, extra_roots=[tmp_path])
@@ -41,7 +40,8 @@ async def notification_runtime(tmp_path, monkeypatch):
         "while not gate.exists(): time.sleep(.005)\n"
         "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_tokens':1}}),flush=True)\n"
     )
-    starts, processes, receipts, frames = [], [], [], []
+    peer = PrivateModel(model, monkeypatch, octopus_write_consumers)
+    starts, receipts, frames = [], [], []
     questioned = set()
     question_entered, release_question = asyncio.Event(), asyncio.Event()
     controls = SimpleNamespace(enabled=True, archive_error=None, command_error=None)
@@ -52,19 +52,14 @@ async def notification_runtime(tmp_path, monkeypatch):
         scope = verify(next(entry.credential for entry in context.mcp_servers if entry.key == "bg"))
         assert scope is not None
         starts.append((scope, context))
-        return [sys.executable, "-u", str(model), scope.session_id, str(tmp_path / f"{scope.run_lease_id}.result")], {"cwd": context.working_dir}
+        command = peer.argv(scope.session_id, str(tmp_path / f"{scope.run_lease_id}.result"))
+        return command, {"cwd": context.working_dir}
 
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, prepare_resume=None, activity_observer=None,
         new_driver=ClaudeDriver, can_steer=True, reusable=True, build_turn_argv=session_turn_argv(harness.profile, argv),
     ))
-    spawn, submit = asyncio.create_subprocess_exec, manager.start_message
-
-    async def observe_spawn(*args, **kwargs):
-        process = await spawn(*args, **kwargs)
-        if str(model) in args:
-            processes.append(process)
-        return process
+    submit = manager.start_message
 
     async def observe_submission(session_id, content, **kwargs):
         receipt = await submit(session_id, content, **kwargs)
@@ -87,7 +82,6 @@ async def notification_runtime(tmp_path, monkeypatch):
             await release_question.wait()
             raise failure
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
     monkeypatch.setattr(manager, "start_message", observe_submission)
     manager.on_broadcast("observe-original-delegation", observe)
     manager.on_broadcast("fail-original-delegation-question", fail_original_question, required=True)
@@ -133,12 +127,7 @@ async def notification_runtime(tmp_path, monkeypatch):
         finally:
             delegations.shutdown()
             await database.close()
-            for process in processes:
-                if process.returncode is None:
-                    process.kill()
-                await asyncio.wait_for(process.wait(), 3)
-            assert all(not Path(f"/proc/{process.pid}").exists() for process in processes)
-            print("original-processes", [(process.pid, process.returncode) for process in processes])
+            await peer.retire()
 
 
 async def release_model(runtime, rec):

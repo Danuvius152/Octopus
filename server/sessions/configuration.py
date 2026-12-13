@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Hashable
+from collections.abc import Hashable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import Any
@@ -12,7 +12,7 @@ from ..aio import complete_cleanup
 from ..context_models import align_context, context_target, invalidate_context
 from ..credential_bindings import validate_credential_binding
 from ..database import Database
-from ..db.base import DatabaseBusy
+from ..db.base import ConfigurationGuard, DatabaseBusy
 from ..db.credentials import CredentialOwnerUnavailable
 from ..harness import all_backends, get_harness, has_backend, model_settings
 from ..harness.events import HarnessOneshotError
@@ -70,13 +70,13 @@ def configuration_snapshot(candidate: Session, agent: dict[str, Any] | None) -> 
 async def validate_session_settings(
     db: Database, candidate: Session, agent: dict[str, Any] | None, *, bearer: str | None,
     require_live: model_settings.ModelAdmission | None = None,
-) -> Callable[[], None] | None:
+) -> ConfigurationGuard | None:
     effective, sources = model_settings.settings_with_sources(candidate, agent)
     try:
-        verify = await model_settings.validate_saved_controls(
+        return await model_settings.validate_saved_controls(
             db, candidate.backend, effective["credential_id"], candidate.user_id, working_dir=candidate.working_dir,
             model=effective["model"], effort=effective["reasoning_effort"], tier=effective["service_tier"],
-            account_bearer=bearer, require_live=require_live,
+            account_bearer=bearer, require_live=require_live, conflict=SessionConfigurationConflict,
         )
     except model_settings.ModelControlError as error:
         if candidate.backend == "antigravity-cli":
@@ -86,17 +86,6 @@ async def validate_session_settings(
         )) from error
     except (HarnessOneshotError, WorkspaceError) as error:
         raise SessionConfigurationError(f"Model settings cannot be verified right now. {error}") from error
-
-    if verify is None:
-        return None
-
-    def verify_commit() -> None:
-        try:
-            verify()
-        except HarnessOneshotError as error:
-            raise SessionConfigurationConflict() from error
-
-    return verify_commit
 
 
 def validate_session_tool_policy(backend: str, agent: dict[str, Any] | None) -> None:
@@ -267,7 +256,7 @@ class ConfigurationMixin(SessionManagerBase):
     async def _save_session_configuration(
         self, session_id: str, fields: dict[str, Any], user_id: str | None,
         snapshot: ConfigurationSnapshot | None, preflight_error: ValueError | None,
-        verify_evidence: Callable[[], None] | None = None,
+        verify_evidence: ConfigurationGuard | None = None,
     ) -> SessionInfo:
         session = self.get_session(session_id, user_id)
         if session is None:

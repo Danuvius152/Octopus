@@ -44,6 +44,7 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+from tests.native_app_server import codex_catalog_peer as codex_catalog_peer
 
 
 async def test_antigravity_rejects_text_parsers_without_spawning(acp_installation, tmp_path, monkeypatch):
@@ -861,7 +862,7 @@ async def test_antigravity_same_authority_refreshes_share_one_probe(acp_installa
     ("model", "high"), ("model", "invalid"), ("reasoning_effort", "high"),
     ("service_tier", "high"), ("credential_id", "high"),
 ])
-async def test_antigravity_stale_inherited_control_does_not_block_output_or_stop(acp_installation, changed, effort):
+async def test_antigravity_stale_inherited_control_does_not_block_output_or_stop(acp_installation, codex_catalog_peer, changed, effort):
     boot, db, work, agent_id = acp_installation
     async with boot(mcp=False) as (client, address):
         agent_path = f"/api/agents/{agent_id}"
@@ -1512,13 +1513,13 @@ async def test_antigravity_cold_resume_with_explicit_controls_uses_only_its_conn
         ]
 
 
-async def test_antigravity_old_session_uses_host_login_and_same_memory_after_agent_switch(acp_installation):
+async def test_antigravity_old_session_uses_host_login_and_same_memory_after_agent_switch(acp_installation, codex_catalog_peer):
     boot, db, work, agent_id = acp_installation
     agent = await db.get_agent(agent_id)
     assert agent is not None
     owner = agent["user_id"]
     (work / "expected-agent-memory").write_text(str(agent_memory_dir(agent_id, owner)))
-    await db.save_credential("fixture-codex", "codex", "Test sign-in", "oauth", "", "2026-01-01", user_id=owner)
+    await codex_catalog_peer(db, owner, "fixture-codex")
     async with boot(mcp=False) as (client, address):
         sid = await _conversation(client, work, agent_id, model="fixture", reasoning_effort="high")
         assert (await _turn(address, sid, "first", "Keep this history"))[-1]["content"]["status"] == "success"
@@ -1687,12 +1688,12 @@ async def test_antigravity_model_without_its_own_default_requires_an_explicit_ef
         assert [(frame["model"], frame["effort"]) for frame in _wire(work) if "prompt" in frame] == [("fixture", "low")]
 
 
-async def test_antigravity_old_session_can_detach_defaults_to_use_a_fixed_budget_model(acp_installation):
+async def test_antigravity_old_session_can_detach_defaults_to_use_a_fixed_budget_model(acp_installation, codex_catalog_peer):
     boot, db, work, agent_id = acp_installation
     agent = await db.get_agent(agent_id)
     assert agent is not None
     owner = agent["user_id"]
-    await db.save_credential("fixture-codex", "codex", "Test sign-in", "oauth", "", "2026-01-01", user_id=owner)
+    await codex_catalog_peer(db, owner, "fixture-codex")
     async with boot(mcp=False) as (client, address):
         sid = await _conversation(client, work, agent_id)
         assert (await _turn(address, sid, "first", "Keep the history"))[-1]["content"]["status"] == "success"

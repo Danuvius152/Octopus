@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.pytest_capabilities import reason
 from server import fork_git
 from server import fork_helpers as fh
 from server.database import Database
@@ -1239,7 +1240,7 @@ async def test_linked_reftable_stash_store_uses_the_bound_repository(tmp_path, m
     main.mkdir()
     created = subprocess.run(["git", "init", "-q", "--ref-format=reftable"], cwd=main, capture_output=True, text=True)
     if created.returncode and "unknown option" in created.stderr:
-        pytest.skip("Installed Git has no reftable support")
+        pytest.skip(reason("reftable"))
     created.check_returncode()
     _git(main, "config", "user.name", "T")
     _git(main, "config", "user.email", "t@example.invalid")
@@ -1573,7 +1574,7 @@ async def test_git_view_keeps_native_named_helper_fallback(git_repo, tmp_path, m
         exec_dir.chmod(0o111)
         request.addfinalizer(lambda: exec_dir.chmod(0o755))
         if os.access(exec_dir, os.R_OK):
-            pytest.skip("Test requires a search-only helper directory")
+            pytest.skip(reason("search-only"))
     monkeypatch.setenv("GIT_EXEC_PATH", str(exec_dir))
 
     (git_repo / ".gitattributes").write_text("a.py filter=probe\n")
@@ -1697,7 +1698,7 @@ async def test_git_view_restore_preserves_ignored_hook_advice(git_repo, advice, 
         if access != "no-execute":
             directory.chmod(0o600)
             if os.access(directory, os.X_OK):
-                pytest.skip("Test requires a hook directory without search permission")
+                pytest.skip(reason("no-search"))
         _git(git_repo, "rm", path.name)
         native = subprocess.run(["git", *args], cwd=git_repo, text=True, capture_output=True)
         assert native.returncode == 0

@@ -539,8 +539,10 @@ async def test_terminate_process_group_stops_original_child(tmp_path):
     import select
     import signal as _signal
 
+    from scripts.pytest_capabilities import require
     from server.harness.run import _terminate_process_group, prepare_spawn
 
+    require("pidfd")
     # Parent starts a backgrounded `sleep`, prints its pid, then waits — so the
     # child shares the parent's new process group.
     argv, kwargs = prepare_spawn(

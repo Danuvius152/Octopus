@@ -34,6 +34,29 @@ def response_events(response: httpx.Response) -> Iterator[dict[str, Any]]:
             yield event
 
 
+async def control_request(proc: asyncio.subprocess.Process, identifier: int, method: str, params: dict) -> dict:
+    """One sequential control reply. The caller owns the process and deadline."""
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write((json.dumps({"id": identifier, "method": method, "params": params}) + "\n").encode())
+    await proc.stdin.drain()
+    while line := await proc.stdout.readline():
+        frame = json.loads(line)
+        if not isinstance(frame, dict):
+            raise ValueError("Invalid Codex control response")
+        if frame.get("id") == identifier:
+            if "error" in frame or not isinstance(frame.get("result"), dict):
+                raise ValueError("Codex native control request failed")
+            return frame["result"]
+    raise ValueError("Codex native control ended without a reply")
+
+
+async def initialize_control(proc: asyncio.subprocess.Process) -> None:
+    await control_request(proc, 1, "initialize", {"clientInfo": {"name": "octopus_text", "version": "1"}})
+    assert proc.stdin is not None
+    proc.stdin.write(b'{"method":"initialized","params":{}}\n')
+    await proc.stdin.drain()
+
+
 async def native(binary: str, home: Path, method: str, params: dict) -> dict:
     """Read native settings or refresh native auth; never start a model thread.
 
@@ -48,25 +71,10 @@ async def native(binary: str, home: Path, method: str, params: dict) -> dict:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             limit=1024 * 1024,
         )
-        assert proc.stdin is not None and proc.stdout is not None
-
-        async def request(identifier, operation, values):
-            proc.stdin.write((json.dumps({"id": identifier, "method": operation, "params": values}) + "\n").encode())
-            await proc.stdin.drain()
-            while line := await proc.stdout.readline():
-                result = json.loads(line)
-                if result.get("id") == identifier:
-                    if "error" in result:
-                        raise ValueError("Codex native control request failed")
-                    return result["result"]
-            raise ValueError("Codex native control ended without a reply")
-
         try:
             async with asyncio.timeout(30):
-                await request(1, "initialize", {"clientInfo": {"name": "octopus_text", "version": "1"}})
-                proc.stdin.write(b'{"method":"initialized","params":{}}\n')
-                await proc.stdin.drain()
-                return await request(2, method, params)
+                await initialize_control(proc)
+                return await control_request(proc, 2, method, params)
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):

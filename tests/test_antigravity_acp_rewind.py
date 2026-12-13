@@ -22,6 +22,7 @@ from server.harness import (
     antigravity_history,
 )
 from server.harness.antigravity_acp import AntigravityDriver
+from server.harness.antigravity_models import ACP_ARGS
 from server.harness.run import HarnessRun
 from server.mcp_identity import (
     current_scope,
@@ -47,6 +48,7 @@ from tests.agy_acp_support import (
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
 from tests.agy_acp_support import concurrent_acp_profile as concurrent_acp_profile
+from tests.harness_profiles import PrivateModel
 
 
 @pytest.mark.parametrize(("order", "confirmed"), [
@@ -650,13 +652,25 @@ async def test_non_acp_readers_refuse_versioned_acp_history_observation(acp_inst
                 verify_main(stored)
 
 
+@pytest.fixture
+async def installation_peer(acp_peer, monkeypatch, octopus_write_consumers):
+    # Group installation uses the fixture workspace and its own callback host.
+    binary = acp_peer.parent / "agy"
+    peer = PrivateModel(binary, monkeypatch, octopus_write_consumers, workspace=acp_peer)
+    peer.commands.add((str(binary), *ACP_ARGS))
+    yield
+    await peer.retire()
+
+
 @pytest.mark.parametrize("failure", ["timeout", "stop", "stop-before-commit", "probe5c", "private-error",
                                      "mixed-id", "extra-unkeyed-pair", "ambiguous-repeat", "none",
                                      "compact", "stop-before-spawn", "eof"])
 async def test_acp_handoff_checks_and_reports_original_group_installation(
-    acp_installation, concurrent_acp_profile, caplog, monkeypatch, failure,
+    installation_peer, acp_installation, concurrent_acp_profile, caplog, monkeypatch, failure,
 ):
     boot, db, work, agent_id = acp_installation
+    # Keep the optional draft read from expiring before it reports the history probe's result.
+    monkeypatch.setattr("server.conversation_handoff._HANDOFF_READ_SECONDS", 1.0)
     managers = []
     (work / "save-group-install").touch()
     if failure in {"probe5c", "private-error", "mixed-id", "extra-unkeyed-pair", "ambiguous-repeat"}:
@@ -696,7 +710,7 @@ async def test_acp_handoff_checks_and_reports_original_group_installation(
 
         monkeypatch.setattr(db, "confirm_acp_history_members", confirm_after_stop)
     caplog.set_level(logging.INFO, logger="server.harness.run")
-    async with boot(managers.append) as (client, address), connect(address) as socket:
+    async with boot(managers.append, private_callbacks=True) as (client, address), connect(address) as socket:
         parent = await _conversation(client, work, agent_id)
         await _send(socket, parent, "opening", "fixture steering marked group-install")
         await _events(socket, lambda event: event.get("session_id") == parent and event["type"] == "assistant_delta")
@@ -712,7 +726,7 @@ async def test_acp_handoff_checks_and_reports_original_group_installation(
             assert compact.is_success, compact.text
             await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
 
-    async with boot(managers.append, previous_writers_retired=True) as (client, _):
+    async with boot(managers.append, previous_writers_retired=True, private_callbacks=True) as (client, _):
         draft_result = await client.get(f"/api/sessions/{parent}/handoff-draft")
         assert draft_result.status_code == 200, draft_result.text
         draft = draft_result.json()
