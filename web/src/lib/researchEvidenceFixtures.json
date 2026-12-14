@@ -76,5 +76,55 @@
       "Refuted claims are excluded from recommendations; counterevidence is retained below.",
       "Evidence gaps: some checks did not provide their supporting or contradicting source URLs."
     ]
+  },
+  "duplicate_vote": {
+    "version": 1,
+    "searches": [
+      {
+        "angle": "performance",
+        "status": "findings",
+        "findings": 1,
+        "reason": ""
+      }
+    ],
+    "claims": [
+      {
+        "claim": "Always reliable",
+        "url": "https://vendor.test/claim",
+        "angle": "performance",
+        "status": "unverified",
+        "support": 1,
+        "refute": 0,
+        "unverified": 0,
+        "failed": 2,
+        "votes": [
+          {
+            "status": "support",
+            "note": "Measured",
+            "conditions": "",
+            "sources": []
+          },
+          {
+            "status": "failed",
+            "note": "Invalid verification output",
+            "conditions": "",
+            "sources": []
+          },
+          {
+            "status": "failed",
+            "note": "lost response",
+            "conditions": "",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "votes_per_claim": 3,
+    "scope_note": "",
+    "omitted": false,
+    "notices": [
+      "Insufficient evidence: no claim has positive majority support.",
+      "Evidence gaps: some checks did not provide their supporting or contradicting source URLs."
+    ]
   }
 }

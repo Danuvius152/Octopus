@@ -2,7 +2,8 @@ import { useCallback, useMemo, useState, useSyncExternalStore, type ClipboardEve
 import { IconArrowUp, IconPaperclip, IconPlayerStop } from "@tabler/icons-react";
 import type { useComposerHistory } from "../hooks/useComposerHistory";
 import { caretWantsHistory } from "../lib/composerHistory";
-import { isImeComposing } from "../lib/composerKeys";
+import { composerCommand, isImeComposing } from "../lib/composerKeys";
+import { inputHints } from "../lib/sessionDispatch";
 import type { TextDraft } from "../lib/textDrafts";
 import { useSessionStore } from "../stores/sessionStore";
 import { filterSlashCommands, SlashCommandMenu, type SlashCommand } from "./SlashCommandMenu";
@@ -27,15 +28,15 @@ const noDraftSubscription = () => () => {};
 // Read the actual device capabilities when a hardware keyboard sends Enter.
 function isTouchDevice() { return typeof window !== "undefined" && (window.matchMedia?.("(hover: none)").matches ?? false); }
 
-export function ChatComposer({ sessionId, editor, contextMeter, running, canSteer, children }: {
+export function ChatComposer({ sessionId, editor, contextMeter, running, children }: {
   sessionId: string;
   editor?: ComposerEditor;
   contextMeter: ReactNode;
   running: boolean;
-  canSteer: boolean;
   children?: ReactNode;
 }) {
-  const dispatchPaused = useSessionStore((state) => !!state.dispatchStates[sessionId]?.paused);
+  const dispatch = useSessionStore((state) => state.dispatchStates[sessionId]);
+  const dispatchPaused = dispatch?.paused;
   const draft = editor?.draft;
   const readText = useCallback(() => draft?.store.getState().text ?? "", [draft]);
   const input = useSyncExternalStore(draft?.store.subscribe ?? noDraftSubscription, readText);
@@ -92,10 +93,28 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, canStee
     }
   };
   const trimmed = input.trim();
+  const local = composerCommand(trimmed);
+  const localLabel = local && {
+    "/model": "Open model settings", "/rewind": "Open rewind dialog", "/showme": "Open viewer",
+    "/reset": "Reset session", "/archive": "Archive session", "/fork": "Fork session",
+    "/schedule": "Manage schedules", "/research": "Start research",
+  }[local];
+  const action = dispatch?.input_action ?? (running ? "queued" : "send");
+  // eslint-disable-next-line no-control-regex -- Python str.split includes the four information separators.
+  const [command, verb] = input.split(/[\p{White_Space}\u001c-\u001f]+/u, 3).filter(Boolean);
+  const maintenance = command === "/wiki维护" || (command === "/wiki" && (verb === "维护" || verb === "maintain"));
+  const draftHint = editor?.hasAttachments || editor?.uploadPending ? "Queue attachments for a separate turn."
+    : maintenance ? inputHints.wiki : command === "/compact" ? "Queue compaction." : undefined;
+  const canSteer = action === "steer" && !draftHint;
+  const queue = !canSteer && action !== "send" && action !== "paused";
+  const hint = localLabel ?? (action === "steer" && draftHint ? draftHint : inputHints[action]);
+  const priority = action === "paused" || (!dispatch?.input_action && !dispatch?.items.some(item => item.priority));
+  const placeholder = canSteer ? "Send to the running turn…" : queue ? (running
+    ? "Send to queue, or press Esc to interrupt…" : "Send to queue…") : "Send a message…";
   return (
     <div className="chat-input-bar mt-auto shrink-0 bg-background px-6 pb-5 pt-2">
       {dispatchPaused && <p className="dispatch-pause-hint mb-2 text-xs text-muted-foreground">
-        Your next message takes priority. Pending results stay paused until you resume processing.
+        {priority && !local && "Your next message takes priority. "}Pending results stay paused until you resume processing.
       </p>}
       <div className="relative">
         {showSlashMenu && <SlashCommandMenu commands={slashCommands} activeIndex={slashIndex}
@@ -106,7 +125,7 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, canStee
           {editor?.history.error && <p role="alert" className="px-3 text-xs text-destructive">{editor.history.error}</p>}
           <textarea ref={editor?.textarea} value={input} readOnly={!editor} onChange={(event) => edit(event.target.value)}
             onKeyDown={handleKeyDown} onPaste={editor?.paste}
-            placeholder={running ? "Send to queue, or press Esc to interrupt…" : "Send a message…"}
+            placeholder={placeholder}
             rows={1} enterKeyHint={isTouchDevice() ? "enter" : "send"}
             className="w-full resize-none field-sizing-content bg-transparent px-3 pt-2 pb-0 text-sm text-foreground placeholder:text-muted-foreground/50 border-0 outline-none focus:outline-none focus:ring-0 max-h-48" />
           <div className="composer-actions flex items-center justify-between gap-2 px-1.5 pb-1.5">
@@ -127,8 +146,8 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, canStee
                 disabled={!editor || editor.history.waiting
                   || (editor.uploadPending && !/^\/compact(?:\s|$)/.test(trimmed))
                   || (!trimmed && !editor.hasAttachments)}
-                aria-label={running ? canSteer ? "Send to running turn" : "Queue message" : "Send message"}
-                title={running ? canSteer ? "Send into the running turn — the agent gets it at its next step" : "Queue (current turn is running)" : "Send"}>
+                aria-label={localLabel ?? (canSteer ? "Send to running turn" : queue ? "Queue message" : "Send message")}
+                title={hint}>
                 <IconArrowUp size={16} />
               </Button>
             </div>

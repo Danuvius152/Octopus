@@ -138,6 +138,8 @@ class UsersMixin(DatabaseBase):
             if not fields:
                 return
             assignments = ", ".join(f"{name} = ?" for name in fields)
+            if "disabled_at" in fields:
+                tx.tool_users.add(user_id)
             await tx.execute(
                 f"UPDATE users SET {assignments} WHERE id = ?",
                 (*fields.values(), user_id),
@@ -165,6 +167,7 @@ class UsersMixin(DatabaseBase):
             cursor = await tx.execute(
                 "UPDATE users SET disabled_at = ? WHERE id = ?", (at, user_id),
             )
+            tx.tool_users.add(user_id)
             if not cursor.rowcount:
                 return False
             if at is not None:

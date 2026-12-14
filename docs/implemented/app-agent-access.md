@@ -174,8 +174,10 @@ supply the original identity. Valid fields in both channels must agree, even if
 only one channel supplies a complete pair. A mismatch or a conflicting
 recovery URL raises `sse_protocol_error` without a queryable receipt. On EOF,
 network failure or abort, `error.receipt` carries `operation_terminal=false` and any confirmed
-identity. Without that identity the outcome remains unknown. An immutable
-abort reason is retained as `cause`. The parser handles chunked UTF-8 and
+identity. Without that identity the outcome remains unknown. The receipt belongs to that stream's
+error. Concurrent streams sharing an abort signal never store receipts on
+its reason. A wrapped abort preserves the original reason as `cause`.
+Recovery URLs must match the origin, app, conversation and request. The parser handles chunked UTF-8 and
 LF/CR/CRLF frames and releases its reader before a timeout lookup.
 
 Backend consumers can pass `baseUrl: process.env.OCTOPUS_AGENT_API` and

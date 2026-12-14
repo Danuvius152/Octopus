@@ -1,15 +1,17 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
-import { controlWikiJob, loadWikiJobDetail, reconcileWikiJobs, refreshWikiJobs } from "./wikiJobs";
+import { controlWikiJob, loadWikiJobDetail, reconcileWikiJobs, refreshWikiJobs, wikiJobsAwaitingConfirmation } from "./wikiJobs";
 import { wikiJob } from "./wikiJobs.fixture";
 import { useSessionStore } from "../stores/sessionStore";
 import { handleWsMessage } from "../hooks/useWebSocket";
+import { deferred } from "../test-support/deferred";
+import { applySessionSnapshot } from "./hydrateSession";
 
 beforeEach(() => useSessionStore.setState({
-  token: "token-a", wikiJobs: {}, wikiJobDirty: {}, wikiJobReadErrors: {}, activeSessionId: "original", dispatchGeneration: "service-a",
+  token: "token-a", wikiJobs: {}, wikiJobDirty: {}, wikiJobConfirmations: {}, wikiJobReadErrors: {}, activeSessionId: "original", dispatchGeneration: "service-a",
   dispatchStates: {}, retiredDispatchGenerations: [], messages: {}, lastAppliedSeq: { original: 9 },
 }));
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { useSessionStore.setState({ token: "" }); vi.unstubAllGlobals(); });
 
 it("does not classify an old service's 404 as a missing task in the new service", async () => {
   let finish!: (response: Response) => void;
@@ -79,9 +81,119 @@ it("sends the displayed attempt and vault once, then reports a stale control", a
   await expect(controlWikiJob("original", wikiJob(), "cancel")).rejects.toThrow("task changed");
   await refreshWikiJobs("original");
   const post = fetcher.mock.calls.find(([url]) => String(url).includes("/cancel"));
-  expect(JSON.parse((post as unknown as [string, RequestInit])[1].body as string)).toEqual({ expected_attempt: 1, expected_vault_id: "vault-1" });
+  expect(JSON.parse((post as unknown as [string, RequestInit])[1].body as string)).toEqual({
+    expected_attempt: 1, expected_vault_id: "vault-1", operation_id: expect.stringMatching(/^[a-f\d-]{36}$/),
+  });
   expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/cancel"))).toHaveLength(1);
   expect(useSessionStore.getState().wikiJobs.original[0].attempt).toBe(2);
+});
+
+it("retires an archived control when its context proves a service change before dispatch", async () => {
+  useSessionStore.setState({ dispatchGeneration: null, contextStates: {} });
+  const archive = { archived: true, messages: [], context_generation: "G", context_state: null };
+  applySessionSnapshot("original", archive);
+  const response = deferred<Response>();
+  const fetcher = vi.fn().mockReturnValueOnce(response.promise).mockResolvedValue(Response.json([]));
+  vi.stubGlobal("fetch", fetcher);
+  const original = controlWikiJob("original", wikiJob(), "cancel");
+  applySessionSnapshot("original", { ...archive, context_generation: "H" });
+  expect(useSessionStore.getState().dispatchGeneration).toBeNull();
+  response.resolve(Response.json({}));
+  expect(await original).toEqual({ state: "obsolete" });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it.each(["G", "H"])("matches an archived verification to the first dispatch generation %s", async (generation) => {
+  useSessionStore.setState({ dispatchGeneration: null, contextStates: {} });
+  const archive = { archived: true, messages: [], context_generation: "G", context_state: null };
+  applySessionSnapshot("original", archive);
+  expect(useSessionStore.getState().contextStates.original.generation).toBe("G");
+  expect(useSessionStore.getState().dispatchGeneration).toBeNull();
+  const card = wikiJob({ status: "cancelled", settlement_phase: "confirmed" });
+  const ids: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json([card]);
+    ids.push(JSON.parse(String(init.body)).operation_id);
+    if (ids.length === 1) throw new TypeError("lost response");
+    return Response.json({ id: card.job_id, attempt: card.attempt });
+  }));
+  const verify = () => controlWikiJob("original", card, "verify");
+  await expect(verify()).rejects.toThrow("lost response");
+  useSessionStore.setState({ activeSessionId: "live" });
+  applySessionSnapshot("live", { messages: [], active_attempt: null, dispatch_state: {
+    generation, revision: 1, paused: false, active_request_id: null, active_operation: null, items: [],
+  } });
+  expect(useSessionStore.getState().dispatchGeneration).toBe(generation);
+  useSessionStore.setState({ activeSessionId: "original" });
+  applySessionSnapshot("original", { ...archive, context_generation: generation });
+  expect(ids).toHaveLength(1);
+  const result = await verify();
+  if (result.state !== "accepted") throw new Error("Expected a verification receipt");
+  await result.refresh;
+  expect(ids).toEqual([expect.any(String), expect.any(String)]);
+  if (generation === "G") expect(ids[1]).toBe(ids[0]);
+  else expect(ids[1]).not.toBe(ids[0]);
+});
+
+it.each([
+  { dispatchGeneration: "service-b" }, { accountGeneration: 999 }, { token: "token-b" }, { activeSessionId: "another" },
+])("isolates late cancellation receipts after leaving and returning via %j", async (away) => {
+  const original = deferred<Response>();
+  const ids: string[] = [];
+  let reads = 0;
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method !== "POST") { reads++; return Response.json([wikiJob()]); }
+    ids.push(JSON.parse(String(init.body)).operation_id);
+    if (ids.length === 1) return original.promise;
+    if (ids.length === 3) throw new TypeError("unconfirmed");
+    return Response.json({});
+  }));
+  const cancel = () => controlWikiJob("original", wikiJob(), "cancel");
+  const first = cancel();
+  const { accountGeneration } = useSessionStore.getState();
+  useSessionStore.setState(away);
+  useSessionStore.setState({ dispatchGeneration: "service-a", token: "token-a", accountGeneration, activeSessionId: "original" });
+  const confirmed = await cancel();
+  if (confirmed.state !== "accepted") throw new Error("Expected a cancellation receipt");
+  await confirmed.refresh;
+  if ("activeSessionId" in away) expect(ids[1]).toBe(ids[0]);
+  else expect(ids[1]).not.toBe(ids[0]);
+  await expect(cancel()).rejects.toThrow("unconfirmed");
+  expect(ids[2]).not.toBe(ids[1]);
+  const before = reads;
+  original.resolve(Response.json({}));
+  expect(await first).toEqual({ state: "obsolete" });
+  expect(reads).toBe(before);
+  expect(wikiJobsAwaitingConfirmation(useSessionStore.getState(), "original")).toBe(false);
+  useSessionStore.setState({ connected: false });
+  useSessionStore.setState({ connected: true });
+  expect(ids).toHaveLength(3);
+  const retried = await cancel();
+  expect(ids[3]).toBe(ids[2]);
+  if (retried.state === "accepted") await retried.refresh;
+});
+
+it("matches unconfirmed controls by vault, job, action and the submitted readmission scope", async () => {
+  const ids: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json([]);
+    ids.push(JSON.parse(String(init.body)).operation_id);
+    return Response.json({}, { status: 503 });
+  }));
+  const scope = { paths: ["A.md"], creation: { purpose: "requested_knowledge_page" as const, paths: ["New.md"] } };
+  const send = async (...args: Parameters<typeof controlWikiJob>) => {
+    await expect(controlWikiJob(...args)).rejects.toThrow("503");
+  };
+  await send("original", wikiJob(), "readmit", scope);
+  await send("original", wikiJob({ vault_id: "other" }), "readmit", scope);
+  await send("original", wikiJob({ job_id: "other" }), "readmit", scope);
+  await send("original", wikiJob(), "readmit", { ...scope, paths: ["B.md"] });
+  await send("original", wikiJob(), "readmit", { ...scope, creation: { ...scope.creation, paths: ["Other.md"] } });
+  await send("original", wikiJob(), "retry");
+  await send("original", wikiJob(), "verify");
+  expect(new Set(ids).size).toBe(7);
+  await send("original", wikiJob({ state_version: 2 }), "readmit", scope);
+  expect(ids[7]).toBe(ids[0]);
 });
 
 it("clears another account's cached cards and rejects malformed card data", async () => {
@@ -143,6 +255,28 @@ it("keeps a newer invalidation received while its exact GET is in flight", async
   await pending;
   expect(useSessionStore.getState().wikiJobs.original[0].state_version).toBe(4);
   expect(useSessionStore.getState().wikiJobs.original[0].status).toBe("completed");
+});
+
+it("does not let a different service confirm an accepted task or repeat it from a stale handler", async () => {
+  const card = wikiJob();
+  useSessionStore.getState().mergeWikiJobs("original", [card]);
+  let posts = 0;
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === "POST") { posts++; return Response.json({}); }
+    return useSessionStore.getState().dispatchGeneration === "service-a"
+      ? Response.json({}, { status: 503 }) : Response.json([card]);
+  }));
+  const cancel = () => controlWikiJob("original", card, "cancel");
+  const result = await cancel();
+  if (result.state !== "accepted") throw new Error("Expected cancellation receipt");
+  expect(await result.refresh).toBe(false);
+  useSessionStore.setState({ dispatchGeneration: "service-b" });
+  await refreshWikiJobs("original");
+  expect(wikiJobsAwaitingConfirmation(useSessionStore.getState(), "original")).toBe(false);
+  useSessionStore.setState({ dispatchGeneration: "service-a" });
+  expect(wikiJobsAwaitingConfirmation(useSessionStore.getState(), "original")).toBe(true);
+  await expect(cancel()).rejects.toThrow(/refresh/i);
+  expect(posts).toBe(1);
 });
 
 it("recovers a failed control refresh using GET without repeating the POST", async () => {

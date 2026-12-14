@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -104,6 +105,16 @@ def _log_turn_watchdogs() -> None:
         if policy.global_below_profile:
             logger.warning("OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS=%d overrides the %ss idle profile for %s",
                            policy.hard, profile.idle_timeout_seconds, profile.backend)
+
+
+def _begin_shutdown(app: FastAPI) -> None:
+    sampler_task = getattr(app.state, "metrics_sampler", None)
+    if sampler_task is not None:
+        # Pending cancellation hasn't necessarily reached the sampler's finally.
+        app.state.sampling_stop.set()
+        if not sampler_task.cancelling():
+            sampler_task.cancel()
+    app.state.service_health.begin_shutdown()
 
 
 @asynccontextmanager
@@ -253,19 +264,22 @@ async def lifespan(app: FastAPI):
         backend_supervisor.start_reaper()
         session_manager.start_reaper()
         metrics.start()
+        app.state.sampling_stop = threading.Event()
         sampler_task = asyncio.create_task(
             metrics_sampler.run(
                 settings.db_path,
-                held_process_count=lambda: len(getattr(session_manager, "_held", {}) or {}),
+                held_process_count=session_manager.held_process_count,
+                stopping=app.state.sampling_stop,
             ), name="metrics-sampler",
         )
+        app.state.metrics_sampler = sampler_task
         logger.info("MCP namespaces served in-process: %s", ", ".join(_mcp_mounts))
         yield
     except BaseException as exc:
         original = exc
         raise
     finally:
-        service_health.begin_shutdown()
+        _begin_shutdown(app)
         cancelled_mcp_startup = mcp_owner is not None and not ready.done()
         if cancelled_mcp_startup and mcp_owner is not None:
             mcp_owner.cancel("service-startup-aborted")
@@ -377,7 +391,6 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
         await attempt("tunnel", tunnel.stop())
     await attempt("WebSockets", shutdown_connections())
     if sampler_task is not None:
-        sampler_task.cancel()
         try:
             await sampler_task
         except asyncio.CancelledError:
@@ -690,7 +703,7 @@ async def quiesce_installation(request: Request, user: deps.CurrentUser):
         with registry.handoff_guard():
             if blockers := _installation_blockers(request):
                 return JSONResponse({"detail": "Installation still has work; wait for natural completion", "blockers": blockers}, status_code=409)
-            health.begin_shutdown()
+            _begin_shutdown(request.app)
             for harness in all_harnesses():
                 harness.begin_shutdown()
             session_manager.close_admission()

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ClientSubmissionStatus, ClientSubmissionSummary, SubmissionRecoveryPage } from "../api";
 import { accountFetch as fetch } from "../lib/accountFetch";
 import { chatDraft } from "../lib/chatDraft";
+import { submissionUrl } from "../lib/submission";
 import { useSessionStore } from "../stores/sessionStore";
 import { Button } from "./ui/button";
 
@@ -59,9 +60,9 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
   const generation = useSessionStore((s) => s.dispatchGeneration);
   const [list, setList] = useState<RecoveryList>({ first: { items: [] }, additional: [], pending: null, error: "" });
   const [dismissal, setDismissal] = useState<Dismissal | null>(null);
-  const [details, setDetails] = useState<Record<string, ClientSubmissionStatus>>({});
+  const [details, setDetails] = useState(new Map<string, ClientSubmissionStatus>());
   const [busy, setBusy] = useState<string | null>(null);
-  const [missingFiles, setMissingFiles] = useState<Record<string, boolean>>({});
+  const [missingFiles, setMissingFiles] = useState(new Set<string>());
   const [refresh, setRefresh] = useState(0);
   const listVersion = useRef(0);
   const pendingRefresh = useRef<AbortController | null>(null);
@@ -153,9 +154,11 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
     clearItemFeedback(dismissing ? undefined : item);
     if (dismissing) setDismissal({ notice: item });
     try {
-      const url = `${api}/${encodeURIComponent(item.client_request_id)}`;
+      const clientId = item.client_request_id;
       if (dismissing) {
-        const response = await fetch(`${url}/recovery`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
+        const response = await fetch(submissionUrl(sessionId, clientId, "recovery"), {
+          method: "DELETE", headers: { Authorization: `Bearer ${token}` }, signal: controller.signal,
+        });
         if (!response.ok) throw new Error(`Couldn't dismiss saved input (${response.status})`);
         if (!controller.signal.aborted) {
           // Reads already in flight may still describe the list before this write.
@@ -177,18 +180,22 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
         }
         return;
       }
-      const saved = await readSavedInput<ClientSubmissionStatus>(url, token, controller.signal);
+      const saved = await readSavedInput<ClientSubmissionStatus>(submissionUrl(sessionId, clientId), token, controller.signal);
       if (controller.signal.aborted) return;
-      setDetails((old) => ({ ...old, [item.client_request_id]: saved }));
+      if (saved.session_id !== sessionId || saved.client_request_id !== clientId || saved.request_id !== item.request_id ||
+          saved.operation !== item.operation || (saved.input && saved.input.kind !== item.operation)) {
+        throw new Error("Saved input does not match the original request.");
+      }
+      setDetails((old) => new Map(old).set(clientId, saved));
       if (operation === "review") return;
       if (!saved.execution.recoverable_input || !saved.input || saved.input.kind !== "message") throw new Error("This input cannot be restored. Review its current execution status.");
       const files: File[] = [];
       for (const meta of saved.input.attachments) {
-        const response = await fetch(`${url}/attachments/${encodeURIComponent(meta.id)}`, {
+        const response = await fetch(submissionUrl(sessionId, clientId, { attachmentId: meta.id }), {
           headers: { Authorization: `Bearer ${token}` }, signal: controller.signal,
         });
         if (!response.ok) {
-          setMissingFiles((old) => ({ ...old, [item.client_request_id]: true }));
+          setMissingFiles((old) => new Set(old).add(clientId));
           throw new Error("A required attachment is unavailable or changed. The saved input was kept; re-upload the complete files before sending.");
         }
         const blob = await response.blob();
@@ -241,7 +248,8 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
   return <section aria-label="Saved inputs" className="shrink-0 max-h-72 overflow-auto px-6 py-2 text-sm">
     {Array.from(items.values(), (item) => {
       const native = item.execution.native_inputs ?? [];
-      const savedInput = details[item.client_request_id]?.input;
+      const detail = details.get(item.client_request_id);
+      const savedInput = detail?.input;
       const waiting = item.execution.state === "running" && native.some(
         (input) => input.kind === "steer" && (input.state === "not_sent" || input.state === "unknown"),
       );
@@ -262,8 +270,8 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
         <p className="text-xs text-muted-foreground">A session preparation change is unconfirmed. Review the native history before continuing.</p>}
       <p className="my-2 whitespace-pre-wrap break-words">{item.preview || "Attachment-only input"}</p>
       {item.attachment_count > 0 && <p>{item.attachment_count} required attachment(s)</p>}
-      {details[item.client_request_id] && <div className="my-2">
-        {details[item.client_request_id].message && <p>{details[item.client_request_id].message}</p>}
+      {detail && <div className="my-2">
+        {detail.message && <p>{detail.message}</p>}
         {savedInput?.kind === "message" && <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words">{savedInput.content}</pre>}
         {(savedInput?.kind === "message" ? savedInput.attachments : []).map((file) => <p key={file.id}>
           {file.filename} · {file.size} bytes
@@ -273,11 +281,11 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
         <Button size="sm" variant="outline" disabled={readingOrActing} onClick={() => void action(item, "review")}>Review saved input</Button>
         {!waiting && item.execution.recoverable_input && <Button size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}
           onClick={() => void action(item, "restore")}>{busy === item.client_request_id ? "Loading…" : "Restore to input"}</Button>}
-        {!waiting && missingFiles[item.client_request_id] && details[item.client_request_id]?.execution.recoverable_input && <Button
+        {!waiting && missingFiles.has(item.client_request_id) && detail?.execution.recoverable_input && <Button
           size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}
           onClick={() => {
             clearItemFeedback(item);
-            onRestore(details[item.client_request_id], []);
+            onRestore(detail, []);
           }}>Restore text and re-attach files</Button>}
         <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => void action(item, "dismiss")}>Dismiss notice</Button>
       </div>

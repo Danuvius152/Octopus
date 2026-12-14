@@ -10,7 +10,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } 
 import { AgentFormPage } from "./AgentFormPage";
 import { handleWsMessage, useWebSocket } from "../hooks/useWebSocket";
 import { connectorInstallations } from "../lib/connectorInstallations";
-import { backendCatalogFixture } from "../test-support/backendCatalog";
+import { antigravityCatalogFixture, backendCatalogFixture } from "../test-support/backendCatalog";
 import { deferred } from "../test-support/deferred";
 import { Socket } from "../test-support/socket";
 import { refreshAgents } from "../lib/refreshAgents";
@@ -82,6 +82,41 @@ afterEach(() => {
 });
 
 describe("AgentFormPage", () => {
+  it("retains each engine draft and rechecks an effort-only edit on return to Antigravity", async () => {
+    const saved = agent({ backend: "antigravity-cli", model: "model-a" });
+    const returning = deferred<Response>();
+    const verified = { models_verified: true, selected_model_verified: true, models: [{
+      id: "model-a", name: "Model A", reasoning_effort_support: "supported",
+      reasoning_efforts: ["high"], reasoning_effort_labels: { high: "Deep" },
+    }] };
+    let visits = 0;
+    fetchMock.mockImplementation(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, window.location.origin);
+      if (init?.method === "PATCH") return json({ ...saved, reasoning_effort: "high" });
+      if (url.searchParams.has("candidates_only")) return json({ models: [] });
+      if (url.pathname.endsWith("antigravity-cli/models")) return ++visits === 1 ? json(verified) : returning.promise;
+      if (url.pathname.endsWith("codex/models")) return json({ models: [{ id: "other", name: "Other" }] });
+      return emptyRead(input);
+    });
+    mount(saved.id, [saved]);
+    await act(async () => useSessionStore.setState({ backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } }));
+    fireEvent.click(screen.getByText("Model defaults", { exact: true }));
+    await screen.findByRole("option", { name: "Deep" });
+    fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "high" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Codex" }));
+    await screen.findByRole("option", { name: "Other" });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "other" } });
+    fireEvent.click(screen.getByRole("radio", { name: /Antigravity/ }));
+    expect(screen.getByLabelText("Model")).toHaveValue("model-a");
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+    const save = screen.getByRole("button", { name: "Save Agent" });
+    expect(save).toBeDisabled();
+    await act(async () => returning.resolve(json(verified)));
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(patchBody()).toEqual({ reasoning_effort: "high" }));
+  });
+
   it("waits for Antigravity to confirm the target from its model list before saving", async () => {
     const saved = agent({ backend: "antigravity-cli", model: "model-a" });
     fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
@@ -105,8 +140,7 @@ describe("AgentFormPage", () => {
     expect(screen.getByLabelText("Reasoning effort")).toHaveDisplayValue("Engine default (Deep)");
     fireEvent.change(model, { target: { value: "model-b" } });
     await screen.findByText("Antigravity could not verify the selected model.");
-    fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
-    expect(await screen.findByText("Wait for the model catalog or retry its request.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save Agent" })).toBeDisabled();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
     fireEvent.change(model, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));

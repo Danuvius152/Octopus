@@ -107,9 +107,10 @@
       "active_operation": "message",
       "active_request_id": "request",
       "generation": "service",
+      "input_action": "preparing",
       "items": [],
       "paused": true,
-      "revision": 15
+      "revision": 18
     },
     "queue_length": 0,
     "request_id": "request",
@@ -121,11 +122,20 @@
       "active_operation": null,
       "active_request_id": null,
       "generation": "service",
-      "items": [],
-      "paused": false,
-      "revision": 2
+      "input_action": "paused",
+      "items": [
+        {
+          "operation": "message",
+          "priority": false,
+          "request_id": "request",
+          "source": "human",
+          "summary": "Retained original input"
+        }
+      ],
+      "paused": true,
+      "revision": 5
     },
-    "session_id": "archive-source",
+    "session_id": "session",
     "type": "dispatch_state"
   },
   "question_request": {
@@ -144,6 +154,7 @@
       "active_operation": null,
       "active_request_id": null,
       "generation": "service",
+      "input_action": "queued",
       "items": [
         {
           "operation": "message",
@@ -154,7 +165,7 @@
         }
       ],
       "paused": true,
-      "revision": 14
+      "revision": 17
     },
     "queue_length": 1,
     "request_id": "request",
@@ -260,9 +271,10 @@
       "active_operation": null,
       "active_request_id": null,
       "generation": "service",
+      "input_action": "paused",
       "items": [],
       "paused": true,
-      "revision": 9
+      "revision": 10
     },
     "name": "Contract session",
     "new_session_id": null,
@@ -281,6 +293,7 @@
       "active_operation": null,
       "active_request_id": null,
       "generation": "service",
+      "input_action": "send",
       "items": [],
       "paused": false,
       "revision": 3
@@ -298,9 +311,10 @@
       "active_operation": null,
       "active_request_id": null,
       "generation": "service",
+      "input_action": "paused",
       "items": [],
       "paused": true,
-      "revision": 10
+      "revision": 11
     },
     "name": "Contract session",
     "session": {
@@ -328,6 +342,7 @@
       "handoff_source": null,
       "has_inputs": true,
       "id": "session",
+      "input_action": "send",
       "message_count": 0,
       "model": "context-model",
       "name": "Contract session",
@@ -343,7 +358,11 @@
     "type": "session_unarchived"
   },
   "status": {
+    "can_steer": false,
+    "generation": "service",
+    "input_action": "paused",
     "operation": null,
+    "revision": 5,
     "session_id": "session",
     "status": "idle",
     "type": "status"

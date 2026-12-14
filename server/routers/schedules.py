@@ -65,9 +65,7 @@ def _get_runner():
 
 
 def to_schedule_info(row: dict) -> ScheduleInfo:
-    """Build the API model from a DB/row dict, always populating the
-    human-readable recurrence label (derived for legacy rows that predate it)
-    and the live next-fire time from the scheduler."""
+    """Project the definition and the Runner's actual next fire separately."""
     next_run_at = None
     if _runner is not None:
         next_run_at = _runner.next_run_at(row["id"])
@@ -123,7 +121,6 @@ async def create_schedule_for_agent(
     interval_seconds: int | None = None,
     cron: str | None = None,
     tz: str | None = None,
-    recurrence_label: str | None = None,
     origin_session_id: str | None = None,
     run_at: str | None = None,
     wiki_mode: str | None = None,
@@ -159,7 +156,6 @@ async def create_schedule_for_agent(
         raise HTTPException(403, "Schedule knowledge belongs to another account")
     wiki_mode = knowledge_context.mode
     now = datetime.now(UTC).isoformat()
-    label = recurrence_label or parsed.recurrence_label
     row = {
         "id": schedule_id,
         "agent_id": agent_id,
@@ -169,7 +165,7 @@ async def create_schedule_for_agent(
         "interval_seconds": interval_seconds,
         "cron": cron,
         "timezone": tz,
-        "recurrence_label": label,
+        "recurrence_label": parsed.recurrence_label,
         "enabled": True,
         "created_at": now,
         "run_at": run_at,
@@ -186,7 +182,7 @@ async def create_schedule_for_agent(
             interval_seconds=interval_seconds,
             cron=cron,
             timezone=tz,
-            recurrence_label=label,
+            recurrence_label=parsed.recurrence_label,
             origin_session_id=origin_session_id,
             run_at=run_at,
             wiki_mode=wiki_mode,
@@ -243,7 +239,9 @@ def schedule_updates(existing: dict, req: UpdateScheduleRequest) -> dict:
     schedule that used to run every 30m and now runs at 9am would still carry
     its old interval and fire on whichever the runner reads first. So any
     recurrence field (or a bare `timezone`, which re-reads the existing cron
-    in a new zone) revalidates the whole thing and writes all four columns.
+    in a new zone) revalidates the whole thing. Enabling also validates the
+    saved timing but does not rewrite it. A stored one-time string is part of
+    the delivery ID, so a zone change must preserve its exact spelling.
     """
     fields = req.model_dump(exclude_none=True)
     updates = {k: v for k, v in fields.items() if k in ("name", "prompt", "enabled")}
@@ -258,7 +256,7 @@ def schedule_updates(existing: dict, req: UpdateScheduleRequest) -> dict:
             "Pass exactly one of `cron`, `interval_seconds` or `run_at` "
             f"(got: {', '.join(sorted(given))})."
         )
-    if not given and "timezone" not in fields:
+    if not given and "timezone" not in fields and not updates.get("enabled"):
         return updates
 
     reused = not given
@@ -279,6 +277,13 @@ def schedule_updates(existing: dict, req: UpdateScheduleRequest) -> dict:
         # change, say) must not fail on its own stored value.
         require_future=not reused,
     )
+    if reused and "timezone" not in fields:
+        return updates
+    # Paused schedules skip registration. Retire the timing error with the
+    # validated replacement, without lifting unrelated restrictions.
+    reason = (existing.get("invalid_reason") or "").partition(":")[0]
+    if reason in {"invalid_recurrence", "invalid_run_at"}:
+        updates["invalid_reason"] = None
     updates.update(
         cron=parsed.cron,
         interval_seconds=parsed.interval_seconds,

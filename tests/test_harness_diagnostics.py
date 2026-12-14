@@ -40,6 +40,82 @@ PRIVATE_TOKEN = "PRIVATE-TOKEN-46-credential"
 PRIVATE_TAIL = "PRIVATE-TAIL-46-原生后续"
 
 
+def test_known_values_cannot_disable_log_credential_detection():
+    text = "Denied access_token=legacy-private-value and Bearer other-private-value in region east\n"
+    secrets = ("token", "Bear")
+    expected = "Denied access_[redacted]=[redacted] and [redacted]er [redacted] in region east\n"
+    assert diagnostic_text(text, secrets=secrets) == expected
+    stream = DiagnosticStream(secrets)
+    assert "".join(stream.feed(text[:15]) + stream.feed(text[15:], final=True)) == expected
+
+
+def test_cookie_body_cannot_start_a_credential_in_the_next_log_line():
+    text = "Cookie: session=private; token=\nVisible detail"
+    assert diagnostic_text(text, secrets=("token",)) == "Cookie: [redacted]\nVisible detail"
+
+
+@pytest.mark.parametrize("secrets", [(), ("X-Api-Key",), ("X-Api", "Api-Key")])
+def test_stderr_cuts_respect_overlapping_labels_and_values(secrets):
+    text = "X-Api-Key=opaque-private-value\nRegion east".ljust(257, ".")
+    stream = DiagnosticStream(secrets)
+    logged = "".join(stream.feed(text) + stream.feed("", final=True))
+    assert "opaque-private-value" not in logged
+    assert "[redacted]" in logged and "Region east" in logged
+
+
+def test_stderr_overlap_preserves_unfinished_quoted_value_across_reads():
+    stream = DiagnosticStream(("X-Api-Key",))
+    logged = "".join(stream.feed('X-Api-Key="'.ljust(257, "s"))
+                     + stream.feed(' private tail"\nRegion east', final=True))
+    assert "private tail" not in logged and "s" * 10 not in logged
+    assert "[redacted]" in logged and "Region east" in logged
+
+
+@pytest.mark.parametrize("split", [0, 1, 3])
+def test_stderr_masked_suffix_can_start_a_field_in_the_next_read(split):
+    secret = "a" * 253 + "X"
+    secrets = (secret, "X-Api")
+    first = secret + "-Api"
+    tail = "-Key=opaque-private-value\nRegion east"
+    expected = diagnostic_text(first + tail, secrets=secrets)
+    assert expected == "[redacted]-Key=[redacted]\nRegion east"
+    stream = DiagnosticStream(secrets)
+    logged = stream.feed(first + tail[:split]) + stream.feed(tail[split:], final=True)
+    assert "".join(logged) == expected
+
+
+def test_continuous_stderr_overlaps_do_not_republish_consumed_text():
+    stream = DiagnosticStream(("abab", "baba"))
+    logged = stream.feed("ab" * 200)
+    assert logged == ["[redacted]"]
+    for _ in range(32):
+        logged.extend(stream.feed("ab" * 200))
+    logged.extend(stream.feed("ab\nRegion east", final=True))
+    assert "".join(logged) == "[redacted]\nRegion east"
+
+
+def test_stderr_overlapping_authorization_waits_for_the_bearer_scheme():
+    secret = "a" * 253 + "X"
+    for split in range(1, len("Bearer") + 1):
+        stream = DiagnosticStream((secret, "X-Auth"))
+        first = stream.feed(secret + "-Authorization: " + "Bearer"[:split])
+        tail = stream.feed("Bearer"[split:] + " opaque-private-value\nRegion east", final=True)
+        logged = "".join(first + tail)
+        assert "opaque-private-value" not in logged and "Region east" in logged
+        assert "a" * 10 not in logged and "X-Auth" not in logged
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_stderr_cookie_continuation_cannot_restore_a_registered_label(final):
+    stream = DiagnosticStream(("Set-Cookie",))
+    logged = "".join(stream.feed("Set-Cookie: ".ljust(257, "s"), final=final))
+    if not final:
+        logged += "".join(stream.feed(" private tail\nRegion east", final=True))
+        assert "Region east" in logged
+    assert "Set-Cookie" not in logged and "private tail" not in logged and "s" * 10 not in logged
+    assert "[redacted]" in logged
+
+
 @pytest.mark.parametrize("name", ["Cookie", "Set-Cookie"])
 def test_cookie_headers_mask_complete_values_across_diagnostic_reads(name):
     secret = "private-cookie-payload-" * 1000

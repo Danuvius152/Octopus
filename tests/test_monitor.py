@@ -10,13 +10,15 @@ break the thing it measures.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import aiosqlite
 import pytest
 
-from server.monitor import Event, MetricsStore, Sample, query
+from server.monitor import Event, MetricsStore, Sample, query, sampler
 from server.monitor.sampler import collect, collect_db
 
 
@@ -282,7 +284,6 @@ class TestSampler:
         import os
 
         from server.config import settings
-        from server.monitor import sampler
 
         cli = tmp_path / "bin"
         cli.mkdir()
@@ -334,7 +335,6 @@ class TestSampler:
         import os
 
         from server.config import settings
-        from server.monitor import sampler
 
         monkeypatch.setattr(settings, "codex_app_server_binary", "/engines/native-model")
         monkeypatch.setattr(settings, "antigravity_cli_binary", "/engines/agy-custom")
@@ -355,8 +355,6 @@ class TestSampler:
     async def test_resource_report_does_not_turn_unreadable_engine_memory_into_zero(self, store, conn,
                                                                                  tmp_path, monkeypatch):
         import os
-
-        from server.monitor import sampler
 
         proc = tmp_path / "proc"
         child = proc / "123"
@@ -507,49 +505,179 @@ async def test_cli_keeps_native_diagnostics_on_demand(store, monkeypatch, capsys
             assert "diagnostic-request" not in output and "diagnostic-input" not in output
 
 
-async def test_sampler_run_executes_off_event_loop_without_overlapping(monkeypatch):
-    import threading
+@pytest.fixture
+async def sampling(monkeypatch):
+    """Advance one interval at a time, independently of the real worker thread."""
+    loop = asyncio.get_running_loop()
+    sleep, submit = asyncio.sleep, loop.run_in_executor
+    intervals = asyncio.Queue()
+    workers = []
+    readings = []
 
-    from server.monitor import sampler
+    async def pause(delay, result=None):
+        if asyncio.current_task() is not task or delay != sampler.SAMPLE_INTERVAL_SECONDS:
+            return await sleep(delay, result)
+        resume = loop.create_future()
+        intervals.put_nowait(resume)
+        await resume
 
-    entered = threading.Event()
-    release = threading.Event()
-    calls = 0
-    active = 0
-    max_active = 0
-    recorded: list[Sample] = []
+    def observe_submission(*args):
+        worker = submit(*args)
+        workers.append(worker)
+        return worker
 
-    def slow_collect():
-        nonlocal calls, active, max_active
-        calls += 1
-        active += 1
-        max_active = max(max_active, active)
-        entered.set()
-        release.wait(timeout=2.0)
-        active -= 1
-        return [Sample("server_pss_mb", 42.0)]
+    async def interval():
+        return await asyncio.wait_for(intervals.get(), 2)
 
-    monkeypatch.setattr(sampler, "SAMPLE_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(sampler, "SAMPLE_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(sampler, "collect", slow_collect)
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    monkeypatch.setattr(loop, "run_in_executor", observe_submission)
+    monkeypatch.setattr(sampler, "SAMPLE_TIMEOUT_SECONDS", 0.03)
     monkeypatch.setattr(sampler, "collect_db", lambda _p: [])
-    monkeypatch.setattr(sampler, "sample", recorded.append)
-
-    task = asyncio.create_task(sampler.run("unused.db"))
+    monkeypatch.setattr(sampler, "sample", lambda s: readings.append((s.metric, s.value)))
+    task = asyncio.create_task(sampler.run("unused.db", held_process_count=lambda: 7))
     try:
-        # Wait until slow_collect is running in the worker thread; event loop stays responsive.
-        while not entered.is_set():
-            await asyncio.sleep(0.005)
-        await asyncio.sleep(0.09)  # Exceeds timeout + interval; must not spawn a second overlap.
-        assert max_active == 1 and calls == 1
-        release.set()
-        for _ in range(50):
-            if recorded:
-                break
-            await asyncio.sleep(0.01)
-        assert any(s.metric == "server_pss_mb" and s.value == 42.0 for s in recorded)
+        yield SimpleNamespace(interval=interval, workers=workers, readings=readings, task=task)
     finally:
-        release.set()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+async def test_sampler_does_not_start_queued_collection_after_shutdown(sampling, monkeypatch):
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    release = threading.Event()
+    started = threading.Event()
+    monkeypatch.setattr(sampler, "collect", lambda: started.set() or [])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(release.wait, 5)
+        monkeypatch.setattr(loop, "run_in_executor", lambda _, *args: submit(pool, *args))
+        try:
+            (await sampling.interval()).set_result(None)
+            await sampling.interval()
+            assert len(sampling.workers) == 1 and not sampling.workers[0].done()
+            sampling.task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(sampling.task, 1)
+        finally:
+            release.set()
+    assert not started.is_set() and not sampling.readings
+
+
+async def test_sampler_consumes_a_slow_reading_before_collecting_again(sampling, monkeypatch):
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    starts = []
+
+    def collect_reading():
+        starts.append(sampling.readings.copy())
+        if len(starts) == 1:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            return [Sample("server_pss_mb", 42.0)]
+        return [Sample("server_pss_mb", 84.0)]
+
+    monkeypatch.setattr(sampler, "collect", collect_reading)
+    try:
+        (await sampling.interval()).set_result(None)
+        await asyncio.wait_for(entered.wait(), 2)
+        (await sampling.interval()).set_result(None)
+        resume = await sampling.interval()
+        assert len(sampling.workers) == 1 and not sampling.readings
+        release.set()
+        # Finish between polls, including delivery of the result to the loop.
+        await asyncio.wait(sampling.workers, timeout=2)
+        assert sampling.workers[0].done()
+        resume.set_result(None)
+        resume = await sampling.interval()
+        first = [("server_pss_mb", 42.0), ("held_process_count", 7.0)]
+        assert sampling.readings == first
+        monkeypatch.setattr(sampler, "SAMPLE_TIMEOUT_SECONDS", 2)
+        resume.set_result(None)
+        await sampling.interval()
+        assert starts == [[], first]
+        assert sampling.readings == first + [("server_pss_mb", 84.0), ("held_process_count", 7.0)]
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("error,slow", [(TimeoutError, False), (OSError, False), (TimeoutError, True)])
+async def test_sampler_reports_collection_failure_once_and_recovers(sampling, monkeypatch, caplog, error, slow):
+    attempts = 0
+    release = threading.Event()
+
+    def fail_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if slow:
+                assert release.wait(3)
+            raise error("collector failed")
+        return [Sample("server_pss_mb", 21.0)]
+
+    monkeypatch.setattr(sampler, "collect", fail_once)
+    if slow:
+        try:
+            (await sampling.interval()).set_result(None)
+            resume = await sampling.interval()
+        finally:
+            release.set()
+        assert len(sampling.workers) == 1
+        await asyncio.wait(sampling.workers, timeout=2)
+        assert sampling.workers[0].done()
+    else:
+        resume = await sampling.interval()
+    monkeypatch.setattr(sampler, "SAMPLE_TIMEOUT_SECONDS", 2)
+    resume.set_result(None)
+    resume = await sampling.interval()
+    assert attempts == 1 and not sampling.readings
+    resume.set_result(None)
+    await sampling.interval()
+    records = [r for r in caplog.records if r.name == sampler.__name__]
+    assert len(records) == 1 + int(slow)
+    failures = [r for r in records if r.exc_info]
+    assert len(failures) == 1
+    assert isinstance(failures[0].exc_info[1], error)
+    assert sampling.readings == [("server_pss_mb", 21.0), ("held_process_count", 7.0)]
+
+
+@pytest.mark.parametrize("late,fail", [(False, True), (True, True), (True, False)])
+async def test_sampler_shutdown_observes_failure_but_never_publishes(sampling, monkeypatch, caplog, late, fail):
+    release = threading.Event()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def finish():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        if fail:
+            raise OSError("shutdown collection failed")
+        return [Sample("server_pss_mb", 11.0)]
+
+    monkeypatch.setattr(sampler, "collect", finish)
+    try:
+        (await sampling.interval()).set_result(None)
+        await asyncio.wait_for(entered.wait(), 2)
+        await sampling.interval()
+        if not late:
+            release.set()
+            await asyncio.wait(sampling.workers, timeout=2)
+            assert sampling.workers[0].done()
+        cancelled_at = loop.time()
+        sampling.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(sampling.task, 1)
+        if late:
+            assert loop.time() - cancelled_at >= sampler.SAMPLE_TIMEOUT_SECONDS - 0.002
+            assert not sampling.workers[0].done()
+            release.set()
+            await asyncio.wait(sampling.workers, timeout=2)
+            assert sampling.workers[0].done()
+        assert len(sampling.workers) == 1 and not sampling.readings
+        errors = [r for r in caplog.records if r.name == sampler.__name__ and r.exc_info]
+        assert [str(r.exc_info[1]) for r in errors] == (["shutdown collection failed"] if fail else [])
+        assert all(r.thread != threading.get_ident() for r in errors)
+        assert caplog.text.count("still running at shutdown") == int(late)
+    finally:
+        release.set()

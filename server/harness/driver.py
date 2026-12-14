@@ -19,11 +19,12 @@ from .profile import EventParser, ParseOutput, RuntimeProfile, TurnContext
 if TYPE_CHECKING:
     from ..mcp_identity import McpInputBinding
     from ..runtime_records import AcpAnswerSource, AcpInputGroup, AcpResumeExit
-    from ..submission_models import AcpHistoryInstallation
+    from ..submission_models import AcpHistoryInstallation, AcpNativeInputEvidence
     from .driver_host import NativeReply, NativeRequest
     from .events import HarnessEvent, NativeQuestionRef, QuestionCleanupTarget
 
 MAX_PENDING_STEERS = 8
+SteeringBlock = Literal["unsupported", "resume", "restricted", "configuration_changed"]
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,11 @@ class RunDriver(ABC):
     retains_retirement_output = False
     closes_observations_without_exit_proof = False
     stdout_line_limit_bytes: int | None = None
+    # An observation can span several RPCs while only its replay is metered.
+    abort_stdout_observation: Callable[[], None] | None = None
+    charge_stdout_frame: Callable[[int], None] | None = None
+    history_root: str | None = None
+    history_deadline: float | None = None
     requires_live_history_commit = False
     mcp_input_binding: McpInputBinding | None = None
 
@@ -96,8 +102,9 @@ class RunDriver(ABC):
         """Return the exact resumable identity only with saved opening-input proof."""
         return None
 
-    def installed_acp_members(self) -> dict[str, AcpHistoryInstallation]:
-        return {}
+    def installed_acp_history(self) -> tuple[AcpNativeInputEvidence | None, dict[str, AcpHistoryInstallation]]:
+        """Return any opening response corroborated only by this load, and verified members."""
+        return None, {}
 
     def continue_configuration(self, previous: RunDriver) -> None:
         """Carry native-resolved defaults across an Owner-authorized recovery.
@@ -204,7 +211,11 @@ class RunDriver(ABC):
         return self.profile.can_steer
 
     @property
-    def observes_acp_release_configuration(self) -> bool:
+    def steering_block(self) -> SteeringBlock | None:
+        return None if self.can_steer else "unsupported"
+
+    @property
+    def observes_acp_configuration(self) -> bool:
         return False
 
     def invalidate_steering(self) -> None:
@@ -219,6 +230,10 @@ class RunDriver(ABC):
     def pending_steer_inputs(self) -> frozenset[str]:
         """Original inputs still owned by an asynchronous steer writer or RPC."""
         return frozenset()
+
+    def steer_retention_full(self, reservations: set[str]) -> bool:
+        """Whether another input would exceed this attempt's retained history."""
+        return False
 
     async def steer(self, io: DriverHost, text: str, *, input_id: str | None,
                     target: InputTarget | None) -> InputDispatch:
@@ -242,7 +257,7 @@ class RunDriver(ABC):
     def receive_frame_batches(self, io: DriverHost, obj: dict[str, Any], *, raw: str) -> Iterable[ParseOutput]:
         return (self.receive_frame(io, obj, raw=raw),)
 
-    def diagnostic_secrets(self, context: TurnContext) -> tuple[str, ...]:
+    def diagnostic_secrets(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
         return ()
 
     @property
@@ -251,6 +266,10 @@ class RunDriver(ABC):
 
     def begin_retirement(self) -> None:
         """Cancel provisional local work while keeping established evidence."""
+        return None
+
+    def retirement_escalated(self) -> None:
+        """The Run signalled the group while leader exit or reader closure was pending."""
         return None
 
     async def interrupt(self, io: DriverHost) -> None:

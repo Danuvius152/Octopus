@@ -68,12 +68,33 @@ class TestDiscoverSessions:
             "cwd": "/test",
             "message": {"role": "user", "content": "hello world"},
         }
-        (tmp_path / "abc-123.jsonl").write_text(json.dumps(data) + "\n")
+        (tmp_path / "abc-123.jsonl").write_text(
+            '{"type":"summary"}\n'
+            '{"type":"user","message":{"content":[{"type":"tool_result","content":"tool output"}]}}\n'
+            + json.dumps(data) + "\n"
+        )
 
         sessions = discover_sessions(tmp_path)
         assert len(sessions) == 1
         assert sessions[0]["session_id"] == "abc-123"
         assert sessions[0]["preview"] == "hello world"
+
+    @pytest.mark.parametrize("role", ["assistant", "user"])
+    def test_later_broken_text_block_invalidates_the_message_preview(self, tmp_path, role):
+        blocks = [{"type": "text", "text": "first"}, {"type": "text", "text": 42}]
+        (tmp_path / "broken.jsonl").write_text(
+            json.dumps({"type": role, "message": {"role": role, "content": blocks}})
+            + '\n{"type":"user","message":{"role":"user","content":"later"}}'
+        )
+
+        assert discover_sessions(tmp_path)[0]["preview"] == "(no preview)"
+
+    def test_unusable_json_values_get_no_preview(self, tmp_path):
+        (tmp_path / "empty.jsonl").write_text('{"type":"user","message":{"content":""}}')
+        (tmp_path / "integer.jsonl").write_text("9" * 5000)
+        (tmp_path / "surrogate.jsonl").write_text(r'{"type":"user","message":{"content":"\ud800"}}')
+
+        assert [row["preview"] for row in discover_sessions(tmp_path)] == ["(no preview)"] * 3
 
     def test_ignores_non_jsonl(self, tmp_path):
         (tmp_path / "notes.txt").write_text("not a session")

@@ -11,7 +11,7 @@ from dataclasses import asdict
 import anyio.to_thread
 import httpx
 import pytest
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
@@ -27,6 +27,21 @@ from server.routers import wiki as wiki_routes
 from server.users import UserManager
 from server.wiki.store import WikiError
 from tests.callback_api import start_callback_api
+
+
+async def test_directly_mounted_sync_tool_checks_entry_from_a_worker():
+    server = FastMCP("direct")
+    workers = []
+
+    @server.tool()
+    def probe() -> str:
+        workers.append(threading.get_ident())
+        return "ok"
+
+    mcp_http.mount_all(FastAPI(), {"direct": server})
+    await server.call_tool("probe", {})
+    worker, = workers
+    assert worker != threading.get_ident()
 
 
 @contextlib.asynccontextmanager

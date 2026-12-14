@@ -288,6 +288,7 @@ async def test_second_stop_pauses_human_messages_accepted_before_it(dispatch):
 @pytest.mark.parametrize("dispatch", [True], indirect=True)
 async def test_stop_releases_blocked_steering_and_preserves_undelivered_message(dispatch, monkeypatch):
     from server import fork_helpers
+    from server.sessions.client_submissions import submission_status
 
     manager, session, started, holds = dispatch
     await manager.start_message(session.id, "first")
@@ -302,22 +303,32 @@ async def test_stop_releases_blocked_steering_and_preserves_undelivered_message(
         return await capture(*args, **kwargs)
 
     monkeypatch.setattr(fork_helpers, "capture_git_anchor", blocked_anchor)
-    await manager.start_message(session.id, "undelivered steer", steerable=True)
+    await manager.start_message(session.id, "undelivered steer", steerable=True, client_request_id="preparing")
     await asyncio.wait_for(entered.wait(), 2)
+    await manager.start_message(session.id, "waiting behind it", steerable=True, client_request_id="waiting")
     await manager.interrupt(session.id)
     assert not holds["frame entered"].is_set()
     release.set()
     await manager.start_message(session.id, "fresh correction", steerable=True)
     assert await asyncio.wait_for(started.get(), 1) == "fresh correction"
     assert [item["summary"] for item in manager.dispatch_snapshot(session.id)["items"]] == [
-        "undelivered steer",
+        "undelivered steer", "waiting behind it",
     ]
+    for key in ("preparing", "waiting"):
+        row = await manager.db.get_client_submission(session.id, key)
+        assert (row["execution_state"], row["execution_owner"], row["receipt"]["disposition"]) == ("pending", None, "steered")
+        status = await submission_status(manager, session.id, key)
+        assert (status["request_id"], status["disposition"]) == (row["request_id"], "accepted")
     await manager.resume_dispatch(session.id)
     retried = await asyncio.wait_for(started.get(), 2)
     assert retried.endswith("undelivered steer")
+    assert (await asyncio.wait_for(started.get(), 2)).endswith("waiting behind it")
+    for key in ("preparing", "waiting"):
+        row = await manager.db.get_client_submission(session.id, key)
+        assert (row["execution_owner"], row["receipt"]["disposition"]) == (row["request_id"], "accepted")
     assert holds["resume ids"][-1] == "context"
     assert [row["content"] for row in await manager.db.load_messages(session.id)
-            if row["role"] == "user"] == ["first", "fresh correction", "undelivered steer"]
+            if row["role"] == "user"] == ["first", "fresh correction", "undelivered steer", "waiting behind it"]
 
 
 async def test_deleting_running_session_does_not_leave_failed_dispatch_task(dispatch):

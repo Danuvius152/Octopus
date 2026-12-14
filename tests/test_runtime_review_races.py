@@ -1241,6 +1241,7 @@ async def test_auto_archive_preserves_stop_and_new_return_during_database_write(
     entered, release = gate_sql(monkeypatch, database, lambda sql: sql.startswith("UPDATE sessions SET archived"))
     archive = asyncio.create_task(manager.auto_archive_scheduled_session(session.id))
     await asyncio.wait_for(entered.wait(), 5)
+    reserved = manager.dispatch_snapshot(session.id)
     await manager.interrupt(session.id)
     submission = asyncio.create_task(manager.start_message(
         session.id, "late background result", source="bg", delivery_id="bg:late",
@@ -1258,6 +1259,8 @@ async def test_auto_archive_preserves_stop_and_new_return_during_database_write(
         await asyncio.gather(archive, submission, return_exceptions=True)
     assert manager.get_session(session.id) is session
     snapshot = manager.dispatch_snapshot(session.id)
+    assert reserved["input_action"] == "retiring"
+    assert snapshot["revision"] > reserved["revision"] and snapshot["input_action"] == "paused"
     assert snapshot["paused"] is True
     assert [item["summary"] for item in snapshot["items"]] == ["late background result"]
     assert session.id in {row["id"] for row in await database.load_sessions()}

@@ -80,8 +80,19 @@ def text_data(value: Any) -> str:
     return value
 
 
+def _write_receipt_json(response: httpx.Response) -> Any:
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    try:
+        # json.loads(bytes) accepts UTF-8 encodings of isolated surrogates.
+        return json.loads(response.content.decode("utf-8-sig"), parse_constant=reject_constant)
+    except RecursionError as error:
+        raise ValueError("write receipt exceeds JSON nesting limit") from error
+
+
 def decode_response(
-    response: httpx.Response, project: Callable[[Any], Any], *, provider: str,
+    response: httpx.Response, project: Callable[[Any], Any], *, provider: str, write: bool,
 ) -> tuple[Any, RequestFailure | None]:
     """Accept JSON and the resource projection together, with finite failures.
 
@@ -89,7 +100,10 @@ def decode_response(
     Unexpected decoder exceptions propagate to the resource finalizer.
     """
     try:
-        data = response.json() if response.content else {}
+        if not response.content:
+            data = {}
+        else:
+            data = _write_receipt_json(response) if write else response.json()
     except ValueError:
         return {}, RequestFailure(f"Invalid {provider} JSON response", "json_decode")
     try:

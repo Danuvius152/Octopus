@@ -42,10 +42,20 @@ async def test_admitted_anchor_survives_chained_copy_and_database_reopen(tmp_pat
         users = [row for row in await db.load_messages(parent.id) if row["role"] == "user"]
         assert users[0]["git_ignored_baseline"] == '{"version":1,"paths":["first.private"]}'
         expected = users[0]["git_ignored_baseline"]
+        async with db.transaction(write=True) as tx:
+            await tx.execute(
+                "UPDATE messages SET tool_input=json_set(tool_input,'$.acp_history_observation',"
+                "json_object('state','ordinary historical data')) WHERE session_id=? AND seq=?",
+                (parent.id, users[0]["seq"]),
+            )
         branch = await manager.fork_session(parent.id, users[2]["seq"])
         assert (await db.load_messages(branch.id))[0]["git_ignored_baseline"] == expected
         again = await manager.fork_session(branch.id, users[1]["seq"])
         assert (await db.load_messages(again.id))[0]["git_ignored_baseline"] == expected
+        for sid in (branch.id, again.id):
+            fields = (await db.load_messages(sid))[0]["tool_input"]
+            assert fields["copied_input"]["source_session_id"] == parent.id
+            assert fields["acp_history_observation"] == {"state": "ordinary historical data"}
     finally:
         await manager.close_session_owners()
         await db.close()

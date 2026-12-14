@@ -21,8 +21,8 @@ from .bounded_yaml import compose as compose_metadata
 from .bounded_yaml import load as load_metadata
 from .line_coordinates import LineCoordinates
 
-VERSION = "okf-parser-v12"
-_FRONT = re.compile(r"\A\ufeff?---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.S)
+VERSION = "okf-parser-v13"
+_FRONT = re.compile(r"\A\ufeff?---\r?\n(.*?)^---(?:\r?\n|\Z)", re.S | re.M)
 _BLOCK_ID = re.compile(r"\^([A-Za-z0-9-]+)[ \t]*(?=\r\n|\r|\n|$)")
 _WIKILINK = re.compile(r"\[\[([^\]\n]+)\]\]")
 _markdown = MarkdownIt("commonmark")
@@ -119,6 +119,7 @@ class DocumentFormat:
     html_comments: list[str] = field(default_factory=list)
     block_spans: dict[str, tuple[int, int] | None] = field(default_factory=dict)
     error: str | None = None
+    error_location: tuple[int, int] | None = None
     footnotes: list[str] = field(default_factory=list)
     # Owned by this parse of the current text, never cached or persisted.
     # Rendering can mutate tokens (notably image.alt); projections must not
@@ -172,6 +173,16 @@ def metadata_end(text: str) -> int:
     """Return the exact frontmatter/BOM prefix without parsing the prose."""
     match = _FRONT.match(text)
     return match.end() if match else int(text.startswith("\ufeff"))
+
+
+def editable_frontmatter(text: str) -> re.Match[str] | None:
+    """Readers keep ambiguous input as prose. Writers cannot infer its end."""
+    from .store import WikiError
+
+    match = _FRONT.match(text)
+    if not match and re.match(r"\A\ufeff?---(?:\r?\n|\Z)", text):
+        raise WikiError("Unclosed frontmatter at line 1", 422)
+    return match
 
 
 def markdown_line_offsets(text: str, start: int = 0) -> list[int]:
@@ -338,18 +349,37 @@ def _explicit_locations(result: DocumentFormat, text: str) -> None:
     result.html_comments = html.comments
 
 
+def _yaml_content(source: str) -> str:
+    # The newline before the delimiter has never belonged to a final YAML
+    # block scalar. Keep it in the source for splicing, outside the loader.
+    return source.removesuffix("\n").removesuffix("\r")
+
+
 def parse(text: str) -> DocumentFormat:
-    match = _FRONT.match(text)
+    return _parse(text, _FRONT.match(text))
+
+
+def legacy_empty_header(text: str) -> DocumentFormat | None:
+    """Only for checking retained v12 observations, never current metadata."""
+    # v12 required a newline after the first content line. An immediate
+    # closing delimiter became YAML if a second delimiter followed it.
+    match = re.match(r"\A\ufeff?---\r?\n(---\r?\n.*?)^---(?:\r?\n|\Z)", text, re.S | re.M)
+    return _parse(text, match) if match else None
+
+
+def _parse(text: str, match: re.Match[str] | None) -> DocumentFormat:
     result = DocumentFormat(body_start=match.end() if match else int(text.startswith("\ufeff")))
     if match:
         try:
-            fields = load_metadata(match[1])
+            fields = load_metadata(_yaml_content(match[1]))
             if isinstance(fields, dict) and all(isinstance(key, str) for key in fields):
                 result.fields = fields
             elif fields is not None:
                 result.error = "Frontmatter must be a mapping; original retained"
         except yaml.YAMLError as exc:
             result.error = f"Invalid or excessive YAML; original retained ({type(exc).__name__})"
+            if mark := getattr(exc, "problem_mark", None):
+                result.error_location = (mark.line + 2, mark.column + 1)
     body = text[result.body_start:]
     offsets = result.line_offsets = markdown_line_offsets(body, result.body_start)
     boundaries = [(result.body_start, "body", "")]
@@ -420,53 +450,106 @@ def parse(text: str) -> DocumentFormat:
 
 
 def _yaml_patch(source, updates, newline):
-    """Patch selected mapping entries, keeping other YAML spelling/comments."""
+    """Plan edits in original coordinates. Never re-emit an existing mapping."""
     from .store import WikiError
 
+    def reject(mark, message):
+        # YAML starts on the second line of the document.
+        raise WikiError(f"Frontmatter line {mark.line + 2}, column {mark.column + 1}: {message}", 422)
+
+    def dump(fields):
+        return yaml.safe_dump(fields, allow_unicode=True, sort_keys=False).replace("\n", newline)
+
     try:
-        node = compose_metadata(source)
+        node = compose_metadata(_yaml_content(source))
     except yaml.YAMLError as exc:
-        raise WikiError("Invalid YAML requires review before metadata editing", 422) from exc
+        if mark := getattr(exc, "problem_mark", None):
+            reject(mark, "Invalid YAML requires review")
+        raise WikiError("Frontmatter at line 1 exceeds YAML limits or requires review", 422) from exc
     if node is None:
-        return yaml.safe_dump(updates, allow_unicode=True, sort_keys=False).replace("\n", newline)
-    if not isinstance(node, yaml.MappingNode):
-        raise WikiError("Frontmatter must be a mapping", 422)
-    names = [key.value for key, _ in node.value]
-    if len(names) != len(set(names)):
-        raise WikiError("Duplicate metadata keys require review", 422)
-    if node.flow_style:
-        values = load_metadata(source)
-        for name, value in updates.items():
-            values[name] = (values.get(name, {}) | value) if isinstance(value, dict) and isinstance(values.get(name), dict) else value
-        return yaml.safe_dump(values, allow_unicode=True, sort_keys=False).replace("\n", newline)
-    edits, remaining = [], dict(updates)
-    for index, (key_node, value_node) in enumerate(node.value):
-        name = key_node.value
-        if name not in remaining:
-            continue
-        value = remaining.pop(name)
-        start = source.rfind("\n", 0, key_node.start_mark.index) + 1
-        end = source.rfind("\n", 0, node.value[index + 1][0].start_mark.index) + 1 if index + 1 < len(node.value) else len(source)
-        # YAML aliases can point at an earlier node; changing that alias must
-        # never cut or mutate its original anchor definition.
-        if isinstance(value, dict) and isinstance(value_node, yaml.MappingNode) and not value_node.flow_style and value_node.start_mark.index >= key_node.end_mark.index:
-            inner_start = source.rfind("\n", 0, value_node.start_mark.index) + 1
-            nested = source[inner_start:end]
-            indent = value_node.start_mark.column
-            unindented = "\n".join(line[indent:] if line.strip() else line for line in nested.split("\n"))
-            replacement = _yaml_patch(unindented, value, newline)
-            replacement = "".join(" " * indent + line if line.strip() else line for line in replacement.splitlines(keepends=True))
-            edits.append((inner_start, end, replacement))
-        else:
-            old_value = load_metadata(source).get(name)
-            if isinstance(value, dict) and isinstance(old_value, dict):
-                value = old_value | value
-            replacement = yaml.safe_dump({name: value}, allow_unicode=True, sort_keys=False).replace("\n", newline)
+        return source + dump(updates)
+
+    def list_span(key, value):
+        # Collection marks include trailing comments, and aliases point at
+        # other nodes. Scan only after bounded composition has succeeded.
+        start, limit = value.start_mark.index, value.end_mark.index
+        if not value.flow_style:
+            colon = key.end_mark.index
+            if not re.fullmatch(r"[ \t]*:\s*", source[colon:start]):
+                reject(key.start_mark, "Cannot isolate the list")
+            start = source.index(":", colon, start) + 1
+        end = start
+        for token in yaml.scan(_yaml_content(source), Loader=yaml.SafeLoader):
+            left, right = token.start_mark.index, token.end_mark.index
+            if left >= limit:
+                break
+            if left < start or left == right:
+                continue
+            if ("#" in source[end:left] or isinstance(token, (yaml.AnchorToken, yaml.AliasToken, yaml.TagToken))
+                    or isinstance(token, yaml.ScalarToken) and token.style in ("|", ">")):
+                reject(key.start_mark, "List contains comments or complex YAML")
+            end = right
+        return start, end
+
+    edits = []
+
+    def plan(mapping, fields):
+        if not isinstance(mapping, yaml.MappingNode) or source[mapping.start_mark.index] in "&!":
+            reject(mapping.start_mark, "Expected a plain mapping")
+        remaining = dict(fields)
+        names = set()
+        previous = mapping.start_mark.index
+        for key, value in mapping.value:
+            if (not isinstance(key, yaml.ScalarNode) or key.tag != "tag:yaml.org,2002:str"
+                    or key.start_mark.index < previous or key.value in names):
+                reject(key.start_mark, "Ambiguous or duplicate metadata key")
+            names.add(key.value)
+            previous = max(key.end_mark.index, value.end_mark.index)
+            if key.value not in remaining:
+                continue
+            updated = remaining.pop(key.value)
+            start, end = value.start_mark.index, value.end_mark.index
+            if start < key.end_mark.index or source[start:start + 1] in ("&", "!"):
+                reject(key.start_mark, "Cannot edit an anchor, alias or tagged value")
+            if isinstance(updated, dict):
+                if not isinstance(value, yaml.MappingNode):
+                    reject(key.start_mark, "Cannot merge fields into a non-mapping value")
+                plan(value, updated)
+                continue
+            if isinstance(value, yaml.ScalarNode):
+                if value.style in ("|", ">"):
+                    reject(key.start_mark, "Block scalar requires review")
+            else:
+                if not isinstance(value, yaml.SequenceNode) or not isinstance(updated, list):
+                    reject(key.start_mark, "Cannot replace a structured value")
+                start, end = list_span(key, value)
+            if mapping.flow_style or isinstance(updated, list):
+                replacement = json.dumps(updated, ensure_ascii=False)
+            else:
+                replacement = yaml.safe_dump(updated, allow_unicode=True, width=2**20).removesuffix("\n...\n").removesuffix("\n")
+                if "\n" in replacement:
+                    replacement = json.dumps(updated, ensure_ascii=False)
+            if start == end or source[start - 1] == ":":
+                replacement = " " + replacement
             edits.append((start, end, replacement))
-    for start, end, replacement in reversed(edits):
+
+        if remaining:
+            if mapping.flow_style:
+                pos = mapping.end_mark.index - 1
+                if source[:pos].rstrip().endswith(","):
+                    reject(mapping.start_mark, "Trailing flow separator requires review")
+                addition = (", " if mapping.value else "") + json.dumps(remaining, ensure_ascii=False)[1:-1]
+            else:
+                # Insert before the first key so a final block scalar keeps
+                # its original chomping semantics even when adding fields.
+                pos = source.rfind("\n", 0, mapping.start_mark.index) + 1
+                indent = " " * mapping.start_mark.column
+                addition = "".join(indent + line for line in dump(remaining).splitlines(keepends=True))
+            edits.append((pos, pos, addition))
+
+    plan(node, updates)
+    for start, end, replacement in sorted(edits, reverse=True):
         source = source[:start] + replacement + source[end:]
-    if remaining:
-        source = source.rstrip("\r\n") + newline + yaml.safe_dump(remaining, allow_unicode=True, sort_keys=False).replace("\n", newline)
     return source
 
 
@@ -499,21 +582,30 @@ def patch(text, *, fields=None, tags=None, aliases=None, sources=None, uid=None,
     for name, value in (("tags", tags), ("aliases", aliases), ("sources", sources)):
         if value is not None:
             updates[name] = value
-    if uid is not None and not parsed.fields.get("uid"):
+    if uid is not None and "uid" not in parsed.fields:
         updates["uid"] = uid
     if actor is not None:
         updates["generated"] = {"by": actor, "at": datetime.now(UTC).isoformat()}
     if not updates:
         return text
-    newline = "\r\n" if "\r\n" in text else "\n"
-    match = _FRONT.match(text)
+    if parsed.error_location:
+        line, column = parsed.error_location
+        raise WikiError(f"Invalid frontmatter at line {line}, column {column}", 422)
+    match = editable_frontmatter(text)
+    newline = "\r\n" if "\r\n" in (text[:match.start(1)] if match else text) else "\n"
     if match:
-        source = text[match.start(1):match.end(1)] + newline
-        patched = _yaml_patch(source, updates, newline)
-        result = text[:match.start(1)] + patched.rstrip("\r\n") + text[match.end(1):]
+        patched = _yaml_patch(match[1], updates, newline)
+        result = text[:match.start(1)] + patched + text[match.end(1):]
     else:
         bom = "\ufeff" if text.startswith("\ufeff") else ""
         result = bom + "---" + newline + _yaml_patch("", updates, newline) + "---" + newline + text[len(bom):]
-    if parse(result).error:
-        raise WikiError("Metadata patch could not preserve valid YAML", 422)
+    expected = parsed.fields.copy()
+    for name, value in updates.items():
+        if isinstance(value, dict) and isinstance(expected.get(name), dict):
+            value = expected[name] | value
+        expected[name] = value
+    actual = parse(result)
+    if (parsed.error or actual.error or actual.fields != expected
+            or result[actual.body_start:] != text[parsed.body_start:]):
+        raise WikiError("Cannot safely preserve frontmatter starting at line 1", 422)
     return result

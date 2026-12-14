@@ -1522,6 +1522,7 @@ async def test_fire_materializes_scheduled_session_and_auto_archives(
         name="daily",
         prompt="do it",
         interval_seconds=60,
+        recurrence_label="Every Sunday",
         created_at="2026-01-01T00:00:00+00:00",
     )
 
@@ -1534,6 +1535,7 @@ async def test_fire_materializes_scheduled_session_and_auto_archives(
     original = [row for row in await db.load_messages(fired_sid) if row["role"] == "user"]
     assert len(original) == 1
     assert original[0]["content"].startswith("[scheduled:daily — Every 1m]")
+    assert "Configured destination: a separate session" in original[0]["content"]
     assert runs[0].prompt.endswith(original[0]["content"])
     rows = await db.load_sessions(include_archived=True)
     fired = next(r for r in rows if r["id"] == fired_sid)
@@ -2027,7 +2029,7 @@ async def test_definition_storage_rejects_invalid_interval_before_committing(set
     assert db.health.cause is None
 
 
-@pytest.mark.parametrize("invalid", ["knowledge", "run_at", "interval"])
+@pytest.mark.parametrize("invalid", ["knowledge", "run_at", "interval", "cron"])
 @pytest.mark.parametrize("change", ["none", "edit", "delete"])
 async def test_initial_invalid_definition_does_not_disable_its_replacement(setup, monkeypatch, invalid, change):
     _manager, db, runner = setup
@@ -2036,8 +2038,10 @@ async def test_initial_invalid_definition_does_not_disable_its_replacement(setup
                         interval_seconds=3600, created_at="2026-01-01T00:00:00Z")
     valid = await db.get_schedule_definition("invalid")
     column, value = {"knowledge": ("knowledge_context", None), "run_at": ("run_at", "bad-time"),
-                     "interval": ("interval_seconds", 2**40)}[invalid]
+                     "interval": ("interval_seconds", 2**40), "cron": ("cron", "0 9 * * 1,")}[invalid]
     async with db.transaction(write=True) as tx:
+        if invalid == "cron":
+            await tx.execute("UPDATE schedules SET interval_seconds=NULL WHERE id='invalid'")
         await tx.execute(f"UPDATE schedules SET {column}=? WHERE id=?", (value, "invalid"))
     original = await db.get_schedule_definition("invalid")
     update = db.update_schedule
@@ -2056,7 +2060,8 @@ async def test_initial_invalid_definition_does_not_disable_its_replacement(setup
         await asyncio.wait_for(observed.wait(), 3)
         if change != "none":
             newer = asyncio.create_task(runner.delete("invalid") if change == "delete" else runner.update(original, {
-                "knowledge_context": valid["knowledge_context"], "run_at": None, "interval_seconds": 3600, "prompt": "Current task",
+                "knowledge_context": valid["knowledge_context"], "run_at": None, "cron": None,
+                "interval_seconds": 3600, "prompt": "Current task",
             }))
             async with asyncio.timeout(3):
                 while True:
@@ -2076,7 +2081,7 @@ async def test_initial_invalid_definition_does_not_disable_its_replacement(setup
             assert current["invalid_reason"] is None and runner.next_run_at("invalid") is not None
         else:
             assert not current["enabled"] and runner.next_run_at("invalid") is None
-            if invalid == "interval":
+            if invalid in {"interval", "cron"}:
                 assert current["invalid_reason"].startswith("invalid_recurrence")
             else:
                 assert current["invalid_reason"] == ("invalid_run_at" if invalid == "run_at" else "knowledge_contract_missing")

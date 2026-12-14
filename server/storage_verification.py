@@ -131,6 +131,9 @@ def verify_main(db: sqlite3.Connection) -> int:
     return version
 
 
+_INVALID_VERSIONED_RECORD = "Primary database contains an invalid versioned runtime record"
+
+
 def _verify_runtime_records(db: sqlite3.Connection) -> None:
     from .runtime_record_reads import (
         FACT_COLUMNS,
@@ -165,7 +168,7 @@ def _verify_runtime_records(db: sqlite3.Connection) -> None:
                     validate_native_response_terminal(runtime_fact_row(row), backend)
             history.check(history.facts.values())
     except (ValueError, TypeError):
-        raise RuntimeError("Primary database contains an invalid versioned runtime record") from None
+        raise RuntimeError(_INVALID_VERSIONED_RECORD) from None
 
 
 def verify_acp_history_installations(db: sqlite3.Connection) -> None:
@@ -231,13 +234,14 @@ def _verify_acp_group_terminals(db: sqlite3.Connection) -> None:
 
     try:
         rows = db.execute(f"""
-            SELECT m.session_id,{FACT_COLUMNS} FROM messages m
-            JOIN sessions s ON s.id=m.session_id
-            WHERE m.type='result' AND s.backend='antigravity-cli'
-              AND (CASE WHEN json_valid(m.content) THEN
+            SELECT m.session_id,{FACT_COLUMNS},
+              (CASE WHEN json_valid(m.content) THEN
                 (json_type(m.content,'$.final_answer.version') IS NOT NULL
                 AND json_extract(m.content,'$.final_answer.source.kind')='acp'
-                AND json_type(m.content,'$.final_answer.source.connection_generation')='text')
+                AND (json_type(m.content,'$.final_answer.source.connection_generation')='text'
+                    OR CASE WHEN json_valid(m.tool_input) THEN
+                        json_type(m.tool_input,'$.acp_input_group.steer_writes')='object'
+                        OR EXISTS (SELECT 1 FROM json_each(m.tool_input,'$.acp_resume_exit.steer_writes')) END))
                 OR (json_extract(m.content,'$.status')='failed'
                     AND COALESCE(json_extract(m.content,'$.operation'),'message')='message'
                     AND json_extract(m.content,'$.final_answer') IS NULL
@@ -253,18 +257,34 @@ def _verify_acp_group_terminals(db: sqlite3.Connection) -> None:
                   OR (json_type(m.tool_input,'$.acp_answer_group.version')='integer'
                       AND json_extract(m.tool_input,'$.acp_answer_group.version')=1
                       AND json_type(m.tool_input,'$.acp_answer_group.owner_session_id') IS NOT NULL)
-              END)
+              END) AS declared_group
+            FROM messages m JOIN sessions s ON s.id=m.session_id
+            WHERE m.type='result' AND s.backend='antigravity-cli'
+              AND (declared_group OR CASE WHEN json_valid(m.content) THEN
+                  json_type(m.content,'$.final_answer.version') IS NOT NULL
+                  AND json_extract(m.content,'$.final_answer.source.kind')='acp'
+                  AND json_type(m.content,'$.final_answer.source.input_group_id')='text' END)
             ORDER BY m.session_id,m.seq
         """)
         for session_id, retained in groupby(rows, key=lambda row: row[0]):
-            terminals = [inspect_runtime_terminal(runtime_fact_row(row[1:]), "antigravity-cli") for row in retained]
+            terminals = []
+            for row in retained:
+                # A lone reference is also checked for surviving group evidence.
+                # Until that evidence exists, a malformed reference is a record error.
+                try:
+                    terminal = inspect_runtime_terminal(runtime_fact_row(row[1:-1]), "antigravity-cli")
+                    if terminal.invalid_reference or not terminal.needs_acp_input_check:
+                        raise ValueError("Invalid group terminal")
+                except (KeyError, ValueError, TypeError, RecursionError):
+                    if row[-1]:
+                        raise
+                    raise RuntimeError(_INVALID_VERSIONED_RECORD) from None
+                terminals.append(terminal)
             evidence = AcpGroupEvidence(
                 db.execute(*acp_group_message_evidence_query(session_id, terminals[-1].fact.seq)),
                 db.execute(ACP_GROUP_SUBMISSIONS_SQL, (session_id,)),
             )
             for terminal in terminals:
-                if terminal.invalid_reference or (terminal.acp_answer_group is None and not acp_group_failure(terminal)):
-                    raise ValueError("Invalid group terminal")
                 if (issue := acp_group_input_issue(terminal, session_id, evidence)) is not None:
                     if issue == "opening" and acp_group_failure(terminal):
                         raise RuntimeError("Primary database contains an invalid ACP group opening for a failed result")
@@ -322,9 +342,13 @@ def _verify_acp_forms(db: sqlite3.Connection) -> None:
 def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
     from .runtime_record_reads import (
         ACP_EXIT_JOIN_INPUTS,
+        ACP_GROUP_SUBMISSIONS_SQL,
         FACT_COLUMNS,
+        AcpGroupEvidence,
+        AcpGroupScope,
         RuntimeRecordError,
         acp_exit_steer_groups,
+        acp_group_message_evidence_query,
         claims_acp_input_group,
         claims_acp_resume_exit,
         decode_copied_result_input,
@@ -332,23 +356,25 @@ def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
         read_acp_input_group,
         runtime_fact_row,
         validate_acp_exit_group,
-        validate_acp_input_group,
+        validate_acp_input_group_members,
         validate_acp_input_group_opening,
         validate_acp_resume_exit_terminal,
     )
 
     try:
+        indexed_session = None
         rows = db.execute(f"""
             WITH acp_steers AS MATERIALIZED ({acp_exit_steer_groups()})
-            SELECT m.session_id,s.backend,opening.native_inputs,steers.inputs,{FACT_COLUMNS}
+            SELECT m.session_id,s.backend,opening.execution_owner,opening.native_inputs,steers.inputs,{FACT_COLUMNS}
             FROM messages m JOIN sessions s ON s.id=m.session_id
             {ACP_EXIT_JOIN_INPUTS}
             WHERE CASE WHEN json_valid(m.tool_input) THEN
                 (json_type(m.tool_input,'$.acp_resume_exit') IS NOT NULL
                     OR json_type(m.tool_input,'$.acp_input_group') IS NOT NULL)
                 AND (m.terminal_request_id IS NOT NULL OR m.type='result') END
+            ORDER BY m.session_id,m.seq DESC
         """, {"bounded": 0})
-        for session_id, backend, opening, steers, *raw in rows:
+        for session_id, backend, execution_owner, opening, steers, *raw in rows:
             _, _, kind, _, _, inputs, request_id = raw
             fields = decode_terminal_input(inputs, terminal_request_id=request_id)
             if not (claims_acp_resume_exit(kind, request_id, fields)
@@ -359,7 +385,18 @@ def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
             group = read_acp_input_group(terminal, backend)
             if group is not None:
                 if group.owner_session_id == session_id:
-                    validate_acp_input_group(group, proof, terminal, opening, steers)
+                    validate_acp_input_group_opening(group, terminal, opening, execution_owner=execution_owner)
+                    validate_acp_input_group_members(group, proof, terminal, opening, steers)
+                    # Descending sequence makes the first original group's
+                    # prefix sufficient for every earlier one in this session.
+                    if indexed_session != session_id:
+                        evidence = AcpGroupEvidence(
+                            db.execute(*acp_group_message_evidence_query(session_id, terminal["seq"])),
+                            db.execute(ACP_GROUP_SUBMISSIONS_SQL, (session_id,)),
+                        )
+                        indexed_session = session_id
+                    if evidence.original_group_issue(AcpGroupScope.from_input_group(terminal, group)) is not None:
+                        raise RuntimeRecordError()
                 elif opening is not None or steers is not None:
                     raise RuntimeRecordError()
                 elif terminal["tool_input"].get("imported_acp_input_group") is not True:
@@ -372,10 +409,10 @@ def _verify_acp_resume_exits(db: sqlite3.Connection) -> None:
                     if len(candidates) != 1 or candidates[0][0] is None:
                         raise RuntimeRecordError()
                     copied = decode_copied_result_input(candidates[0][0], request_id)
-                    if (copied is None or (copied.get("source_session_id"), copied.get("execution_owner"))
-                            != (group.owner_session_id, request_id)):
+                    if copied is None or copied.get("source_session_id") != group.owner_session_id:
                         raise RuntimeRecordError()
-                    validate_acp_input_group_opening(group, terminal, json.dumps(copied.get("native_inputs")))
+                    validate_acp_input_group_opening(group, terminal, json.dumps(copied.get("native_inputs")),
+                                                     execution_owner=copied.get("execution_owner"))
                 continue
             if proof is None:
                 raise ValueError("ACP exit has no matching original input")

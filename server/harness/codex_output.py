@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..models import NativeSource, RuntimeMetadata
@@ -11,9 +11,39 @@ from .events import HarnessEvent, SubagentUpdate
 
 
 @dataclass
+class _Waits:
+    outstanding: set[tuple[str, str, str]] = field(default_factory=set)
+    outcomes: dict[str, str | None] = field(default_factory=dict)
+
+    def record(self, status: str, reason: str | None) -> None:
+        # A pre-stop interruption predates every parent stop, even when
+        # creation links its evidence after a second interruption report.
+        if status not in self.outcomes or reason == "native_interrupted":
+            self.outcomes[status] = reason
+
+    def settle(self, update: SubagentUpdate, *, retiring: bool = False) -> SubagentUpdate:
+        if (not update.native_turn_id or update.status != "running" or
+                (self.outstanding and not retiring) or len(self.outcomes) != 1):
+            return update
+        (status, reason), = self.outcomes.items()
+        return replace(update, status=status, stop_reason=reason)
+
+
+@dataclass
 class _Work:
     update: SubagentUpdate
     source: NativeSource
+    parent_turn: str | None = None
+    waits: _Waits = field(default_factory=_Waits)
+
+
+@dataclass
+class _Spawns:
+    open_calls: set[str] = field(default_factory=set)
+    # A receiver can be named at opening, settlement, or both. None means
+    # multiple overlapping calls claimed this receiver.
+    claims: dict[str, str | None] = field(default_factory=dict)
+    receipts: dict[str, tuple[NativeSource, str, bool]] = field(default_factory=dict)
 
 
 class CodexNativeOutput:
@@ -24,8 +54,18 @@ class CodexNativeOutput:
         self.names: dict[str, str] = {}
         self._work: dict[tuple[str, str], _Work] = {}
         self._pending: dict[str, _Work] = {}
-        self._current: dict[str, str] = {}
-        self._waits: dict[tuple[str, str, str], dict[str, _Work]] = {}
+        self._first: dict[str, _Work] = {}
+        self._current: dict[str, _Work] = {}
+        self._waits: dict[tuple[str, str, str], dict[str, _Work | None]] = {}
+        self._wait_targets = 0
+        self._unbound_waits: dict[tuple[str, str, str], _Waits] = {}
+        self._spawns: dict[tuple[str, str], _Spawns] = {}
+        self._spawn_entries = 0
+
+    def _check_capacity(self, additional: int = 0) -> None:
+        if (len(self._work) + len(self._pending) + len(self._waits) + self._wait_targets +
+                len(self._unbound_waits) + self._spawn_entries + additional > 4096):
+            raise ValueError("Native observation identity capacity exceeded")
 
     def source(self, thread: str, turn: str, item: str | None = None, phase: str | None = None) -> NativeSource:
         return NativeSource(thread_id=thread, turn_id=turn, item_id=item,
@@ -63,82 +103,195 @@ class CodexNativeOutput:
         return HarnessEvent(type="subagent", subagent=replace(work.update, runtime_metadata=metadata),
             runtime_metadata=metadata, identity_checked=True)
 
-    def observe(self, method: str, params: dict[str, Any], *, spawn_call_id: str | None = None) -> list[HarnessEvent]:
+    def _observe_wait(self, method: str, source: tuple[str, str, str], item: dict[str, Any],
+                      interrupt_reason: str) -> list[HarnessEvent]:
+        if method == "item/started":
+            if source in self._waits:
+                return []
+            captured: dict[str, _Work | None] = {}
+            # Reserve the call, its receiver references and any new early
+            # evidence together before changing the prior owners.
+            additional = 1
+            for child in item["receiverThreadIds"]:
+                if not child or child == self.thread_id or child in captured:
+                    continue
+                work = self._current.get(child) or self._pending.get(child)
+                additional += 1
+                if work is None and (*source[:2], child) not in self._unbound_waits:
+                    additional += 1
+                self._check_capacity(additional)
+                captured[child] = work
+            if not captured:
+                return []
+            for child, work in captured.items():
+                waits = work.waits if work else self._unbound_waits.setdefault((*source[:2], child), _Waits())
+                waits.outstanding.add(source)
+            self._waits[source] = captured
+            self._wait_targets += len(captured)
+            return []
+
+        targets = set(item["receiverThreadIds"])
+        events = []
+        captured = self._waits.pop(source, {})
+        self._wait_targets -= len(captured)
+        for child, work in captured.items():
+            state = item["agentsStates"].get(child) or {}
+            status = {"completed": "completed", "errored": "failed", "interrupted": "interrupted"}.get(state.get("status", ""))
+            key = (*source[:2], child)
+            waits = work.waits if work else self._unbound_waits[key]
+            waits.outstanding.remove(source)
+            if child in targets and status is not None:
+                waits.record(status, interrupt_reason if status == "interrupted" else None)
+            if work is None:
+                if waits.outstanding or waits.outcomes:
+                    continue
+                del self._unbound_waits[key]
+                # An empty early wait can release a later, captured wait.
+                # Only that first work's own evidence can settle it here.
+                work = self._first.get(child)
+            if work is None:
+                continue
+            # The child can start before its creator is identified. Until
+            # creation or retirement, an earlier wait might still join it.
+            if (work is self._first.get(child) and work.parent_turn is None
+                    and any(receiver == child for _, _, receiver in self._unbound_waits)):
+                continue
+            update = work.waits.settle(work.update)
+            if update is not work.update:
+                work.update = update
+                events.append(self._event(work))
+        return events
+
+    def _observe_spawn(self, method: str, parent: tuple[str, str], item: dict[str, Any], call: str) -> list[HarnessEvent]:
+        # A concurrent opener can omit its receivers until settlement. Keep
+        # the tool rows live, but decide ownership only when the group closes.
+        opening = method == "item/started"
+        thread, turn = parent
+        if opening:
+            self._check_capacity(1)
+        group = self._spawns.setdefault(parent, _Spawns())
+        if opening:
+            group.open_calls.add(call)
+            self._spawn_entries += 1
+        elif call in group.open_calls:
+            group.open_calls.remove(call)
+            self._spawn_entries -= 1
+        if item["senderThreadId"] == thread:
+            source = self.source(thread, turn, item["id"])
+            for child in item["receiverThreadIds"]:
+                if not child or child in {thread, self.thread_id}:
+                    continue
+                if child not in group.claims:
+                    self._check_capacity(1)
+                    group.claims[child] = call
+                    self._spawn_entries += 1
+                elif group.claims[child] != call:
+                    group.claims[child] = None
+                if not opening:
+                    self.parents.setdefault(child, None)
+                    group.receipts[child] = source, item.get("prompt") or "", item.get("status") in {"failed", "interrupted"}
+        if group.open_calls:
+            return []
+        del self._spawns[parent]
+        self._spawn_entries -= len(group.claims)
+        events = []
+        for child, (source, prompt, unsuccessful) in group.receipts.items():
+            owner = group.claims[child]
+            if owner is not None:
+                events.extend(self._creation(child, source, owner, prompt, unsuccessful))
+        return events
+
+    def _creation(self, child: str, source: NativeSource, call: str | None, prompt: str,
+                  unsuccessful: bool, name: str | None = None) -> list[HarnessEvent]:
+        thread = source.thread_id
+        original = self._first.get(child) or self._pending.get(child)
+        if child == thread or original and (original.update.parent_thread_id not in {None, thread}
+                or original.parent_turn not in {None, source.turn_id}
+                or call and original.update.tool_call_id not in {None, call}):
+            return []
+        self.parents[child] = thread
+        if name:
+            self.names[child] = name
+        early = self._unbound_waits.pop((thread, source.turn_id, child), None)
+        opening = original is None
+        if original is None:
+            self._check_capacity(1)
+            card = json.dumps([self.request_id, self.attempt_id, child, thread, source.turn_id, source.item_id])
+            update = SubagentUpdate(task_id=child, card_id=card, native_thread_id=child, parent_thread_id=thread,
+                name=self.names.get(child, ""), prompt=prompt, tool_call_id=call, status="unknown" if unsuccessful else "running")
+            original = self._pending[child] = _Work(update, source, source.turn_id)
+
+        # Only this creation can identify waits opened without a work.
+        # Move both receipts and open calls so they compete with later
+        # waits on this work even if another child turn starts meanwhile.
+        if early:
+            for outcome, reason in early.outcomes.items():
+                original.waits.record(outcome, reason)
+            original.waits.outstanding.update(early.outstanding)
+            for waiting in early.outstanding:
+                self._waits[waiting][child] = original
+        if opening:
+            return [self._event(original)]
+        original.parent_turn = source.turn_id
+        update = original.waits.settle(original.update)
+        status = "unknown" if unsuccessful and update.native_turn_id is None else update.status
+        update = replace(update, name=self.names.get(child, update.name),
+                         parent_thread_id=thread, tool_call_id=call or original.update.tool_call_id,
+                         prompt=prompt or original.update.prompt, status=status)
+        if update == original.update:
+            return []
+        original.update = update
+        if update.native_turn_id is not None:
+            original.source = original.source.model_copy(update={"parent_thread_id": thread})
+        return [self._event(original)]
+
+    def observe(self, method: str, params: dict[str, Any], *, spawn_call_id: str | None = None,
+                interrupt_reason: str = "native_interrupted") -> list[HarnessEvent]:
         thread = params["threadId"]
         if not isinstance(thread, str):
             raise ValueError("Native output has no thread identity")
         turn = params.get("turn") or {}
         item = params.get("item") or {}
         events: list[HarnessEvent] = []
-        observation = (thread, params.get("turnId", ""), item.get("id", ""))
-        if item.get("type") == "collabAgentToolCall" and item.get("tool") == "wait":
-            if method == "item/started":
-                self._waits[observation] = {
-                    child: work for child in item.get("receiverThreadIds") or []
-                    if (work := self._work.get((child, self._current.get(child, ""))) or self._pending.get(child)) is not None}
+        if method in {"item/started", "item/completed"} and item.get("type") == "collabAgentToolCall":
+            parent = thread, params["turnId"]
+            if item["tool"] == "wait" and item["senderThreadId"] == thread:
+                events.extend(self._observe_wait(method, (*parent, item["id"]), item, interrupt_reason))
+            if spawn_call_id:
+                events.extend(self._observe_spawn(method, parent, item, spawn_call_id))
             elif method == "item/completed":
-                captured = self._waits.pop(observation, {})
-                for observed_child, work in captured.items():
-                    state = (item.get("agentsStates") or {}).get(observed_child) or {}
-                    status = {"completed": "completed", "errored": "failed", "interrupted": "interrupted"}.get(state.get("status", ""))
-                    if status is not None and work.update.status == "running":
-                        work.update = replace(work.update, status=status)
-                        events.append(self._event(work))
-        if method == "item/completed" and item.get("type") in {"subAgentActivity", "collabAgentToolCall"}:
-            source = self.source(thread, params["turnId"], item["id"])
-            if item["type"] == "subAgentActivity":
-                receivers = [item.get("agentThreadId")]
-                starts = item.get("kind") == "started"
-            else:
-                receivers = item.get("receiverThreadIds") or []
-                starts = item.get("tool") in {"spawnAgent", "spawn_agent"}
-            for child in receivers:
-                if not isinstance(child, str) or not child or child == self.thread_id:
-                    continue
-                if starts:
-                    self.parents[child] = thread
+                for child in item["receiverThreadIds"]:
+                    if child and child != self.thread_id:
+                        self.parents.setdefault(child, None)
+        if method == "item/completed" and item.get("type") == "subAgentActivity":
+            child = item["agentThreadId"]
+            if child and child != self.thread_id:
+                name = item.get("agentPath")
+                if item["kind"] == "started":
+                    source = self.source(thread, params["turnId"], item["id"])
+                    events.extend(self._creation(child, source, None, item.get("prompt") or "", False, name))
                 else:
+                    # An interaction can be mailbox-only. Only a real child
+                    # turn starts another round.
                     self.parents.setdefault(child, None)
-                if item.get("agentPath"):
-                    self.names[child] = item["agentPath"]
-                current = self._work.get((child, self._current.get(child, "")))
-                # Wait completion and parent-side 'completed' activities have
-                # no exact child turn. They never finish a newer work round.
-                if not starts:
-                    # QueueOnly messages and TriggerTurn follow-ups share the
-                    # same interacted notification. Only an observed child
-                    # turn creates another work round; keep the interaction
-                    # itself in the original complete tool item.
-                    observed = current or self._pending.get(child)
-                    if observed is not None and item.get("agentPath"):
-                        observed.update = replace(observed.update, name=self.names.get(child, observed.update.name))
-                        events.append(self._event(observed))
-                    continue
-                if current is not None:
-                    current.update = replace(current.update, name=self.names.get(child, current.update.name),
-                                             parent_thread_id=self.parents.get(child))
-                    current.source = current.source.model_copy(update={"parent_thread_id": self.parents.get(child)})
-                    events.append(self._event(current))
-                    continue
-                if child in self._pending:
-                    continue
-                card = json.dumps([self.request_id, self.attempt_id, child, thread, source.turn_id, source.item_id])
-                status = "unknown" if item.get("status") in {"failed", "interrupted"} else "running"
-                update = SubagentUpdate(task_id=child, card_id=card, native_thread_id=child,
-                    parent_thread_id=self.parents.get(child), name=self.names.get(child, ""), prompt=item.get("prompt") or "",
-                    tool_call_id=spawn_call_id, status=status)
-                pending = self._pending[child] = _Work(update, source)
-                events.append(self._event(pending))
+                    if name:
+                        self.names[child] = name
+                        current = self._current.get(child) or self._pending.get(child)
+                        if current is not None:
+                            current.update = replace(current.update, name=name)
+                            events.append(self._event(current))
         if thread != self.thread_id and method in {"turn/started", "turn/completed"}:
             identifier = turn.get("id")
             if not isinstance(identifier, str) or not identifier:
                 raise ValueError("Native child turn has no identity")
             key = thread, identifier
             work = self._work.get(key)
+            new_turn = work is None
             if work is None:
                 work = self._pending.pop(thread, None)
                 source = self.source(thread, identifier)
                 if work is None:
+                    self._check_capacity(1)
                     work = _Work(SubagentUpdate(task_id=thread,
                         card_id=json.dumps([self.request_id, self.attempt_id, thread, identifier]),
                         native_thread_id=thread, native_turn_id=identifier, parent_thread_id=self.parents.get(thread),
@@ -146,27 +299,31 @@ class CodexNativeOutput:
                 else:
                     # A wait may already hold this pending work. Bind the same
                     # object so its eventual result reaches this original turn.
-                    work.update = replace(work.update, native_turn_id=identifier,
-                        status="running" if work.update.status in {"running", "unknown"} else work.update.status)
+                    work.update = work.waits.settle(replace(work.update, native_turn_id=identifier, status="running"))
                     work.source = source
                 self._work[key] = work
-                self._current[thread] = identifier
+                self._first.setdefault(thread, work)
+                self._current[thread] = work
             if method == "turn/completed":
-                status = {"completed": "completed", "failed": "failed", "interrupted": "interrupted"}.get(turn.get("status", ""))
-                if status is None:
+                status = turn.get("status", "")
+                if status not in {"completed", "failed", "interrupted"}:
                     raise ValueError("Unknown native child terminal status")
-                if work.update.status == status:
+                if work.update.status != status:
+                    reason = interrupt_reason if status == "interrupted" else None
+                    work.update = replace(work.update, status=status, stop_reason=reason)
+                elif not new_turn:
                     return events
-                work.update = replace(work.update, status=status)
             events.append(self._event(work))
-        if len(self._work) + len(self._pending) + len(self._waits) > 4096:
-            raise ValueError("Native observation identity capacity exceeded")
         return events
 
     def retire(self, reason: str, *, reconcile: bool = False) -> list[HarnessEvent]:
         events = []
         for work in [*self._work.values(), *self._pending.values()]:
-            if work.update.status in {"running", "unknown"}:
+            # Retirement closes unanswered calls without inventing a result.
+            update = work.waits.settle(work.update, retiring=True)
+            if update is not work.update:
+                work.update = update
+            elif work.update.status in {"running", "unknown"}:
                 if work.update.status == "running" or work.update.native_turn_id is not None:
                     work.update = replace(work.update, status="interrupted", stop_reason=reason)
                 elif not reconcile:

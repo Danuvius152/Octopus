@@ -10,6 +10,20 @@ interface Read {
 }
 export interface ScheduleFromTextInput { agent_id: string; text: string; timezone: string; session_id: string }
 
+export function scheduleDestination(schedule: Schedule, caller?: string | null): string {
+  const origin = schedule.origin_session_id;
+  if (!origin) return "Separate session per run";
+  const target = origin === caller ? "This conversation" : `Conversation ${origin}`;
+  return `${target} when live, otherwise a separate session`;
+}
+
+export function nextRunLabel(next: Date): string {
+  const time = next.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  const day = next.toDateString() === new Date().toDateString()
+    ? "" : next.toLocaleDateString([], { weekday: "short" }) + " ";
+  return `next ${day}${time} local`;
+}
+
 export function selectNextScheduleRun(schedules: readonly Schedule[]): Date | null {
   let earliest: Date | null = null;
   for (const { enabled, next_run_at } of schedules) {

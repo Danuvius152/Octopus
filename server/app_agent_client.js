@@ -16,25 +16,37 @@ export function createAgentClient({ baseUrl, fetchImpl = globalThis.fetch.bind(g
     if (validId(conversation_id) && validId(request_id)) return { conversation_id, request_id };
   }
 
-  function requestRoute(pathname) {
-    return pathname.match(/\/apps\/[^/]+\/agent\/conversations\/[^/]+\/requests\/[^/]+$/)?.[0] ?? pathname;
+  function conflictingFields(left, right) {
+    return ["conversation_id", "request_id"].some(key =>
+      validId(left[key]) && validId(right[key]) && left[key] !== right[key]);
+  }
+
+  function agentRoute(pathname) {
+    // Browser and loopback mounts can differ. Keep the application binding.
+    return pathname.match(/\/apps\/[^/]+\/agent\/$/)?.[0] ?? pathname;
+  }
+
+  function checkRecoveryUrl(url, ...sources) {
+    if (url == null) return;
+    if (typeof url !== "string") throw new Error("The recovery URL must be a string.");
+    const offered = new URL(url, base);
+    const [, mount, conversation_id, request_id] =
+      offered.pathname.match(/^(.*\/)conversations\/([^/]+)\/requests\/([^/]+)$/) ?? [];
+    const route = identityOf({ conversation_id, request_id });
+    // The URL can contradict partial evidence, but never supplies a missing ID.
+    if (offered.origin !== base.origin || offered.username || offered.password || offered.search || offered.hash ||
+        !route || agentRoute(mount) !== agentRoute(base.pathname) ||
+        sources.some(fields => conflictingFields(route, fields))) {
+      throw new Error("The recovery URL does not identify the original application request.");
+    }
   }
 
   function statusUrl(receipt) {
     if (!identityOf(receipt)) {
       throw new Error("The original request identity is unavailable. Do not repeat the operation automatically.");
     }
-    const expected = new URL(`conversations/${encodeURIComponent(receipt.conversation_id)}/requests/${encodeURIComponent(receipt.request_id)}`, base);
-    if (receipt.status_url) {
-      const offered = new URL(receipt.status_url, base);
-      // The request route binds the identity. The POST base owns the mount
-      // prefix, which can differ between a browser and the backend loopback.
-      if (offered.origin !== expected.origin || offered.username || offered.password || offered.search || offered.hash ||
-          requestRoute(offered.pathname) !== requestRoute(expected.pathname)) {
-        throw new Error("The recovery URL does not identify the original application request.");
-      }
-    }
-    return expected;
+    checkRecoveryUrl(receipt.status_url, receipt);
+    return new URL(`conversations/${encodeURIComponent(receipt.conversation_id)}/requests/${encodeURIComponent(receipt.request_id)}`, base);
   }
 
   function responseError(response, body) {
@@ -53,13 +65,24 @@ export function createAgentClient({ baseUrl, fetchImpl = globalThis.fetch.bind(g
     return body;
   }
 
+  function failureDetails(cause) {
+    // Even reading a caller-supplied reason can throw. Diagnostics must not replace the receipt.
+    try {
+      const { name, message } = cause ?? {};
+      return { name: typeof name === "string" ? name : "Error",
+        message: typeof message === "string" ? message : String(cause) };
+    } catch {
+      return { name: "Error", message: "The response observation failed." };
+    }
+  }
+
   async function recover(receipt, { signal } = {}) {
     try {
       const querySignal = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
       return { ...receipt, observation: await status(receipt, { signal: querySignal }) };
     } catch (error) {
       // The original wait receipt remains usable when this one read fails.
-      return { ...receipt, observation_error: error instanceof Error ? error.message : String(error) };
+      return { ...receipt, observation_error: failureDetails(error).message };
     }
   }
 
@@ -74,11 +97,13 @@ export function createAgentClient({ baseUrl, fetchImpl = globalThis.fetch.bind(g
     return body;
   }
 
-  function observationFailure(error, identity) {
-    // AbortSignal can reject with a caller-supplied immutable or non-Error reason.
-    const failure = error && (typeof error === "object" || typeof error === "function") && Object.isExtensible(error)
-      ? error : new Error("The response stream failed.", { cause: error });
-    return Object.assign(failure, { receipt: { ...identity, operation_terminal: false } });
+  function observationFailure(cause, identity) {
+    // Several observations can reject with the same AbortSignal.reason.
+    const { name, message } = failureDetails(cause);
+    const failure = new Error(message, { cause });
+    failure.name = name;
+    failure.receipt = { ...identity, operation_terminal: false };
+    return failure;
   }
 
   async function readChat(response, onEvent) {
@@ -87,6 +112,7 @@ export function createAgentClient({ baseUrl, fetchImpl = globalThis.fetch.bind(g
       request_id: response.headers.get("X-Octopus-Request-Id"),
     };
     let identity = identityOf(headerFields);
+    let conflict = false;
     const decoder = new TextDecoder();
     let buffer = "", data = [], firstEvent = true, reader, terminal;
     try {
@@ -107,32 +133,23 @@ export function createAgentClient({ baseUrl, fetchImpl = globalThis.fetch.bind(g
             if (!event || typeof event !== "object" || typeof event.type !== "string") {
               throw new Error("The event stream returned an invalid event.");
             }
-            if (firstEvent && event.type === "conversation") {
-              for (const key of ["conversation_id", "request_id"]) {
-                if (validId(headerFields[key]) && validId(event[key]) && headerFields[key] !== event[key]) {
-                  identity = undefined;
-                  throw Object.assign(new Error("The event stream changed its original request identity."), {
-                    code: "sse_protocol_error",
-                  });
-                }
-              }
-              const firstIdentity = identityOf(event);
-              if (!firstIdentity) throw new Error("The first frame has no valid original request identity.");
-              identity ??= firstIdentity;
-            }
+            const initial = firstEvent && event.type === "conversation";
             firstEvent = false;
-            if (identity) {
-              try {
-                if ((event.request_id != null && event.request_id !== identity.request_id) ||
-                    (event.conversation_id != null && event.conversation_id !== identity.conversation_id)) {
-                  throw new Error("The event stream changed its original request identity.");
-                }
-                if (event.status_url != null) statusUrl({ ...identity, status_url: event.status_url });
-              } catch (error) {
-                identity = undefined;
-                throw Object.assign(error, { code: "sse_protocol_error" });
-              }
+            // Each channel must supply a whole pair. Partial fields can still contradict it.
+            const firstIdentity = initial ? identityOf(event) : undefined;
+            identity ??= firstIdentity;
+            try {
+              const changed = initial || !identity
+                ? conflictingFields(headerFields, event)
+                : (event.request_id != null && event.request_id !== identity.request_id) ||
+                  (event.conversation_id != null && event.conversation_id !== identity.conversation_id);
+              if (changed) throw new Error("The event stream changed its original request identity.");
+              checkRecoveryUrl(event.status_url, identity ?? headerFields, event);
+            } catch (error) {
+              conflict = true;
+              throw error;
             }
+            if (initial && !firstIdentity) throw new Error("The first frame has no valid original request identity.");
             if (event.type === "done" || event.type === "error") {
               if (!identity) throw new Error("The event stream has no valid original request identity.");
               terminal = { ...event, ...identity };
@@ -144,11 +161,13 @@ export function createAgentClient({ baseUrl, fetchImpl = globalThis.fetch.bind(g
         if (done) throw new Error("The response ended without a terminal event. Check the original request before sending again.");
       }
     } catch (error) {
-      throw observationFailure(error, identity);
+      const failure = observationFailure(error, conflict ? undefined : identity);
+      if (conflict) failure.code = "sse_protocol_error";
+      throw failure;
     } finally {
       try { await reader?.cancel(); }
       catch (error) {
-        if (terminal) terminal.reader_error = error instanceof Error ? error.message : String(error);
+        if (terminal) terminal.reader_error = failureDetails(error).message;
       } finally { reader?.releaseLock(); }
     }
   }

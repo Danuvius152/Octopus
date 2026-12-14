@@ -1,11 +1,12 @@
-import { schedules } from "../lib/scheduleList";
+import { scheduleDestination, schedules } from "../lib/scheduleList";
 import { sessions as sessionList, type SessionObservation } from "../lib/sessionList";
 import { ArchiveDeadline, postArchive } from "../lib/sessionArchive";
 import { createResearch } from "../lib/research";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
-import { chatDraft, prefillChatDraft } from "../lib/chatDraft";
+import { chatDraft, prefillChatDraft, rememberChatOpening } from "../lib/chatDraft";
+import { openingId, type OpeningReceipt } from "../lib/textDrafts";
 import { readConversationHandoff, type ConversationHandoffDraft, type ConversationHandoffSelection,
   type ConversationHandoffSource } from "../lib/conversationHandoff";
 import {
@@ -34,7 +35,7 @@ import { ContextMeter } from "./ContextMeter";
 import { CommandNotices } from "./CommandNotices";
 import { SessionAuxiliaryNotice } from "./SessionAuxiliaryNotice";
 import { ModelPickerDialog } from "./ModelPickerDialog";
-import { isImeComposing } from "../lib/composerKeys";
+import { composerCommand, isImeComposing } from "../lib/composerKeys";
 import { useComposerHistory } from "../hooks/useComposerHistory";
 import { OctopusLogo } from "./OctopusLogo";
 import { ChatSessionHeading } from "./ChatSessionHeading";
@@ -48,7 +49,7 @@ import { useSessionFork } from "../hooks/useSessionFork";
 import { selectSession, showSession } from "../lib/selectSession";
 import { loadSessionSnapshots, observeSession } from "../lib/hydrateSession";
 import type { WikiMessageMode } from "../lib/wikiComposer";
-import { classifySubmission, newSubmissionId, readSubmission, SubmissionReceiptUnavailable,
+import { classifySubmission, newSubmissionId, readSubmission, SubmissionReceiptUnavailable, submissionUrl,
   type QuestionCommandTarget, type SubmissionReply } from "../lib/submission";
 import { MAX_ATTACHMENTS_PER_MESSAGE, useDraftAttachments, type PendingAttachment } from "../hooks/useDraftAttachments";
 
@@ -158,6 +159,30 @@ interface Props {
   onOpenSchedules: () => void;
 }
 
+function OpeningConfirmation({ receipt, check }: {
+  receipt: OpeningReceipt;
+  check: (receipt: OpeningReceipt, close: boolean) => Promise<"missing" | void>;
+}) {
+  const [phase, setPhase] = useState<"idle" | "checking" | "missing">("idle");
+  const confirm = async (close = false) => {
+    setPhase("checking");
+    const result = await check(receipt, close);
+    setPhase(result === "missing" ? "missing" : "idle");
+  };
+  return <div className="mb-2 text-sm">
+    <p>Check the first handoff submission before sending this draft again.</p>
+    <code className="break-all">{receipt.clientId}</code>
+    <Button size="sm" variant="outline" disabled={phase === "checking"}
+      onClick={() => void confirm()}>{phase === "checking" ? "Confirming…" : "Retry admission confirmation"}</Button>
+    {phase === "missing" && <div className="mt-2 space-y-1">
+      <p>No receipt was found. Closing this submission prevents a late copy from being accepted.</p>
+      {receipt.text && <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{receipt.text}</pre>}
+      {receipt.fileIds.length > 0 && <p>Original attachments: {receipt.fileIds.length}</p>}
+      <Button size="sm" variant="outline" onClick={() => void confirm(true)}>Close original submission</Button>
+    </div>}
+  </div>;
+}
+
 export function ChatView({
   sendMessage,
   interrupt,
@@ -183,12 +208,20 @@ export function ChatView({
   useEffect(() => () => textDraft.clearConsumed(), [textDraft]);
   const mounted = useRef(true);
   const archiveObserver = useRef<{ stop: () => void; revokeHandoff: () => void } | null>(null);
+  const [restoredInput, setRestoredInput] = useState<{
+    sessionId: string; clientId?: string; requiredFiles: number; retryId?: string;
+  } | null>(null);
+  const retireOtherRecovery = useCallback(() => {
+    const selected = useSessionStore.getState().activeSessionId;
+    setRestoredInput(current => current?.sessionId === selected ? current : null);
+  }, []);
   const attachmentRevision = useRef(0);
   const attachmentEdited = useCallback(() => {
     attachmentRevision.current += 1;
+    retireOtherRecovery();
     textDraft.openingAttachmentsEdited();
     archiveObserver.current?.revokeHandoff();
-  }, [textDraft]);
+  }, [retireOtherRecovery, textDraft]);
   const [preparingSuccessor, setPreparingSuccessor] = useState<SuccessorPresentation | null>(null);
   // Ordinary selection keeps the current composer mounted. A handoff adopts
   // the prepared pane's key so it keeps the exact transcript already laid out.
@@ -224,9 +257,7 @@ export function ChatView({
       archiveObserver.current?.stop();
     };
   }, []);
-  const [restoredInput, setRestoredInput] = useState<{ sessionId: string; clientId: string } | null>(null);
   const [restoredQuestion, setRestoredQuestion] = useState<{ sessionId: string; key: string } | null>(null);
-  const [requiredAttachmentCount, setRequiredAttachmentCount] = useState(0);
   const submittedDrafts = useRef(new Map<string, { sessionId: string; text: string; attachments: PendingAttachment[] }>());
   const submissionCommand = useRef<{ account: number; sessionId: string | null } | null>(null);
   const [submissionError, setCommandError] = useState<{
@@ -276,9 +307,6 @@ export function ChatView({
     target: string; account: number; draft: ConversationHandoffDraft;
   }>();
   const [reviewedHandoff, setReviewedHandoff] = useState<typeof handoffReview>();
-  const handoffSend = useRef<{ session: string; account: number } | null>(null);
-  const [confirmingOpening, setConfirmingOpening] = useState<string>();
-  const [openingWithoutReceipt, setOpeningWithoutReceipt] = useState<string>();
 
   const reviewHandoff = async () => {
     const source = activeSession?.handoff_source;
@@ -316,7 +344,11 @@ export function ChatView({
   const dragCounter = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
-  const openingReceipt = useStore(textDraft.store, (draft) => activeSessionId ? draft.openingReceipts[activeSessionId] : undefined);
+  const activeRecovery = restoredInput?.sessionId === activeSessionId && !restoredInput.retryId ? restoredInput : null;
+  // The unchanged shared draft still needs its Files after navigation.
+  // An edit in a different conversation starts an independent draft.
+  const requiredAttachmentCount = restoredInput?.retryId ? 0 : restoredInput?.requiredFiles ?? 0;
+  const openingReceipts = useStore(textDraft.store, (draft) => draft.openingReceipts);
   const mainView = useSessionStore((s) => s.mainView);
   const composerRevision = useRef(0);
   const archiveIntent = useRef<{ account: number; sessionId: string } | null>(null);
@@ -355,7 +387,14 @@ export function ChatView({
   }, [activeSessionId, accountGeneration]);
   useEffect(() => textDraft.store.subscribe((draft, before) => {
     if (draft.text !== before.text) composerRevision.current += 1;
-  }), [textDraft]);
+    if (draft.version !== before.version) retireOtherRecovery();
+    else if (draft.text !== before.text) {
+      // Identity restored an independent draft without a local edit. It
+      // cannot inherit a file-only recovery, even in the same conversation.
+      pendingFileRestore.current = null;
+      setRestoredInput(null);
+    }
+  }), [retireOtherRecovery, textDraft]);
   const researchCreations = useRef(new Set<AbortController>());
   useEffect(() => {
     const operations = researchCreations.current;
@@ -382,7 +421,7 @@ export function ChatView({
     // Files only while that composer remains unchanged and owns no new files.
     restoreAttachments(draft.attachments);
     submittedDrafts.current.delete(requestId);
-    setRequiredAttachmentCount(0);
+    setRestoredInput(current => current && current.sessionId === recovery.sessionId ? { ...current, requiredFiles: 0 } : current);
   }, [restoreAttachments, textDraft]);
   useEffect(() => {
     const discard = (sessionId?: string) => {
@@ -393,7 +432,7 @@ export function ChatView({
       setRestoredInput((draft) => draft && sessionId && draft.sessionId !== sessionId ? draft : null);
       setRestoredQuestion((draft) => draft && sessionId && draft.sessionId !== sessionId ? draft : null);
       if (!sessionId || sessionId === activeSessionId) {
-        clearAttachments(); setRequiredAttachmentCount(0); setSubmissionError(""); resetHistory();
+        clearAttachments(); setSubmissionError(""); resetHistory();
       }
     };
     const deleted = sessionList.onDeleted(discard);
@@ -413,6 +452,12 @@ export function ChatView({
   }), []);
   const activeSession = useSessionStore((s) => s.sessions.find(session => session.id === activeSessionId)
     ?? s.archivedSessions.find(session => session.id === activeSessionId));
+  const reviewedDraft = activeSession?.handoff_source && reviewedHandoff?.target === activeSessionId &&
+    reviewedHandoff.account === accountGeneration &&
+    reviewedHandoff.draft.source.session_id === activeSession.handoff_source.session_id
+    ? reviewedHandoff.draft : undefined;
+  const unverifiedHistory = reviewedDraft ? reviewedDraft.acp_history_unverified : activeSession?.acp_history_unverified;
+  const handoffPrompt = reviewedDraft?.prompt ?? activeSession?.fork_prefilled_prompt;
   const staged = preparingSuccessor?.account === accountGeneration ? preparingSuccessor : null;
   const stagedSession = useSessionStore((state) => staged ? state.sessions.find((session) => session.id === staged.sessionId) : undefined);
   const isArchived = !!activeSession?.archived;
@@ -436,12 +481,10 @@ export function ChatView({
     if (!activeSessionId || saved.session_id !== activeSessionId || textDraft.store.getState().text || pendingAttachments.length || isArchived || transcriptDamaged || !saved.input || saved.input.kind !== "message") return;
     setInput(saved.input.content);
     addFiles(files);
-    setRequiredAttachmentCount(saved.input.attachment_ids.length);
     resetHistory();
-    setRestoredInput({ sessionId: activeSessionId, clientId: saved.client_request_id });
+    setRestoredInput({ sessionId: activeSessionId, clientId: saved.client_request_id, requiredFiles: saved.input.attachment_ids.length });
     textareaRef.current?.focus();
   }, [activeSessionId, pendingAttachments, isArchived, transcriptDamaged, addFiles, setInput, resetHistory, textDraft]);
-  const dispatchState = useSessionStore((s) => activeSessionId ? s.dispatchStates[activeSessionId] : undefined);
   const { queueFork, cancelFork, reset } = useSessionFork();
 
   // Prefilled chat input on fork open (session-rewind.md §6.1). When the
@@ -453,15 +496,6 @@ export function ChatView({
     prefillChatDraft(textDraft, activeSessionId, activeSession?.fork_prefilled_prompt);
   }, [activeSessionId, activeSession?.fork_prefilled_prompt, draftOwner, textDraft]);
 
-  // Whether a message typed right now goes INTO the running turn or queues
-  // behind it. A harness capability the server reports per session
-  // (inline-steering.md §12) — the button must not promise one and do the
-  // other. Attachments always queue, so the label follows that too.
-  const canSteer =
-    !!activeSession?.can_steer && pendingAttachments.length === 0 &&
-    (dispatchState?.active_operation !== "compact" &&
-      !dispatchState?.items.some((item) => item.operation === "compact"));
-
   const restoreRejectedInput = useCallback((message: Message) => {
     if (!activeSessionId || textDraft.store.getState().text || pendingAttachments.length > 0) return;
     const recovery = message.tool_input?.rejected_input as { content?: unknown; attachment_ids?: unknown;
@@ -470,18 +504,15 @@ export function ChatView({
     const requestId = message.outcome?.request_id;
     const draft = requestId ? submittedDrafts.current.get(requestId) : undefined;
     setInput(recovery.content);
-    if (typeof recovery.client_request_id === "string") {
-      setRestoredInput({ sessionId: activeSessionId, clientId: recovery.client_request_id });
-    }
+    setRestoredInput({ sessionId: activeSessionId, requiredFiles: draft ? 0 : recovery.attachment_ids.length,
+      clientId: typeof recovery.client_request_id === "string" ? recovery.client_request_id : undefined });
     resetHistory();
     if (draft) {
       restoreAttachments(draft.attachments);
       submittedDrafts.current.delete(requestId!);
-      setRequiredAttachmentCount(0);
     } else {
       // After a reload the browser no longer has File objects. Keep the
       // complete-input requirement visible until files are selected again.
-      setRequiredAttachmentCount(recovery.attachment_ids.length);
       if (requestId && recovery.attachment_ids.length) pendingFileRestore.current = {
         account: useSessionStore.getState().accountGeneration, sessionId: activeSessionId,
         requestId, version: textDraft.store.getState().version,
@@ -552,21 +583,36 @@ export function ChatView({
     setRestoredInput(null);
     resetHistory();
     clearAttachments();
-    setRequiredAttachmentCount(0);
+  };
+
+  const settleOpening = (current: OpeningReceipt, outcome: Exclude<ReturnType<typeof classifySubmission>, "unknown">) => {
+    const { sessionId, clientId } = current;
+    const matches = current.originalDraft && current.text === textDraft.store.getState().text;
+    if (outcome === "recoverable" && matches) {
+      // Missing Files require a foreground decision. Keep the original ID
+      // checkable until this composer can take over the retry.
+      if (!mounted.current || useSessionStore.getState().activeSessionId !== sessionId) return false;
+      setRestoredInput({ sessionId, clientId, requiredFiles: current.fileIds.length });
+    } else if (mounted.current) {
+      // A definitive refusal leaves the previous input eligible for retry.
+      // Admission spends it even when the user has already edited a new draft.
+      setRestoredInput(previous => {
+        if (previous?.sessionId !== sessionId || previous.retryId !== clientId) return previous;
+        return outcome === "rejected" && matches ? { ...previous, retryId: undefined } : null;
+      });
+    }
+    return textDraft.settleOpening(current, outcome === "settled");
   };
 
   const submitTurn = (content: string, input: string) => {
     if (!activeSessionId || hasUploadInFlight) return;
     const bound = activeSession?.handoff_source;
-    const originalOpening = textDraft.store.getState().openingReceipts[activeSessionId];
-    if (originalOpening && (bound || originalOpening.text === input)) {
+    if (Object.values(textDraft.store.getState().openingReceipts).some(receipt =>
+      receipt.sessionId === activeSessionId && (bound || receipt.text === input))) {
       setSubmissionError("Check the first handoff submission before sending this draft again.");
       return;
     }
-    const handoffSource = bound && reviewedHandoff?.target === activeSessionId &&
-      reviewedHandoff.account === accountGeneration && reviewedHandoff.draft.source.session_id === bound.session_id
-      ? reviewedHandoff.draft.source : bound ?? undefined;
-    if (handoffSource && handoffSend.current?.session === activeSessionId && handoffSend.current.account === accountGeneration) return;
+    const handoffSource = reviewedDraft?.source ?? bound ?? undefined;
     let draftId: string;
     try {
       draftId = newSubmissionId();
@@ -588,7 +634,7 @@ export function ChatView({
         readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined, undefined, draftId,
         original.transmission?.recoveryOfClientId, activeSession?.backend));
       setInput(""); setRestoredQuestion(null); setRestoredInput(null); resetHistory();
-      clearAttachments(); setRequiredAttachmentCount(0); setSubmissionError("");
+      clearAttachments(); setSubmissionError("");
       void Promise.resolve(submission).then((reply) => {
         if (reply?.code === "engine_changed" && useSessionStore.getState().accountGeneration === accountGeneration) {
           void loadSessionSnapshots(activeSessionId, { fresh: true }).catch(() => {});
@@ -603,7 +649,7 @@ export function ChatView({
     const draft = {
       id: draftId, sessionId: activeSessionId, text: input,
       attachments: pendingAttachments.filter((attachment) => attachment.status === "ready"),
-      ...(restoredInput?.sessionId === activeSessionId ? { recoveryOfClientId: restoredInput.clientId } : {}),
+      recoveryOfClientId: activeRecovery?.clientId,
     };
     const argumentsForSend = [activeSessionId, content, readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined,
       undefined, draft.id, draft.recoveryOfClientId, activeSession?.backend] as const;
@@ -616,27 +662,29 @@ export function ChatView({
       attachmentRevision.current === filesVersion &&
       textDraft.store.getState().version === draftVersion &&
       textDraft.store.getState().text === originalText;
-    const opening = handoffSource ? { session: activeSessionId, account: accountGeneration } : null;
-    if (opening && handoffSource) {
-      handoffSend.current = opening;
-      textDraft.rememberOpening({ sessionId: activeSessionId, clientId: draft.id, text: input,
+    if (handoffSource) {
+      setRestoredInput(activeRecovery ? { ...activeRecovery, retryId: draft.id } : null);
+      rememberChatOpening(textDraft, { sessionId: activeSessionId, clientId: draft.id, text: input,
         fileIds: readyAttachmentIds, originalDraft: true });
     }
     const submission = handoffSource ? Promise.resolve().then<void | SubmissionReply>(() => sendMessage(...argumentsForSend, handoffSource))
       : sendMessage(...argumentsForSend);
-    if (!opening) { setInput(""); clearSubmittedComposerState(); }
+    if (!handoffSource) { setInput(""); clearSubmittedComposerState(); }
     if (submission) {
       submittedDrafts.current.set(draft.id, draft);
       void submission.then((reply) => {
         if (submittedDrafts.current.get(draft.id) !== draft) return;
         submittedDrafts.current.delete(draft.id);
         const outcome = classifySubmission(reply, "message");
-        if (opening) {
+        if (handoffSource) {
           if (outcome === "unknown") return;
-          const consumed = textDraft.settleOpening({ sessionId: draft.sessionId, clientId: draft.id }, outcome === "settled");
+          const current = textDraft.store.getState().openingReceipts[openingId({ sessionId: draft.sessionId, clientId: draft.id })];
+          if (!textDraft.current() || !current) return;
+          const consumed = settleOpening(current, outcome);
           if (consumed && mounted.current && attachmentRevision.current === filesVersion) clearSubmittedComposerState();
+          if (outcome === "recoverable" && current.originalDraft && current.text === textDraft.store.getState().text) return;
         }
-        if (opening && originalDraftStillOpen()) {
+        if (handoffSource && originalDraftStillOpen()) {
           if (outcome === "rejected") {
             setSubmissionError(reply?.message || "The handoff was not accepted. Your edits were kept.", command);
             if (reply?.code === "handoff_source_changed") {
@@ -662,59 +710,49 @@ export function ChatView({
       }).catch(() => {
         if (submittedDrafts.current.get(draft.id) !== draft) return;
         submittedDrafts.current.delete(draft.id);
-        if (opening) return;
+        if (handoffSource) return;
         setRejectedDrafts((drafts) => [...drafts, { ...draft, uncertain: { id: draft.id },
           reason: "Delivery was not confirmed. Check the original receipt before sending again." }]);
-      }).finally(() => { if (opening && handoffSend.current === opening) handoffSend.current = null; });
+      });
     }
   };
 
-  const confirmOpening = async (closeIfMissing = false) => {
-    if (!openingReceipt || confirmingOpening || handoffSend.current?.session === openingReceipt.sessionId) return;
+  const confirmOpening = async (openingReceipt: OpeningReceipt, closeIfMissing: boolean): Promise<"missing" | void> => {
     const { sessionId, clientId } = openingReceipt;
-    if (closeIfMissing && openingWithoutReceipt !== clientId) return;
+    const currentReceipt = () => textDraft.current() && textDraft.store.getState().openingReceipts[openingId(openingReceipt)];
+    if (!currentReceipt() || submittedDrafts.current.get(clientId)?.sessionId === sessionId) return;
     const filesVersion = attachmentRevision.current;
     const command = setSubmissionError("");
-    setConfirmingOpening(clientId);
-    setOpeningWithoutReceipt(undefined);
     try {
       const token = useSessionStore.getState().token;
-      const url = `${window.location.origin}/api/sessions/${encodeURIComponent(sessionId)}/submissions/${encodeURIComponent(clientId)}`;
-      const reply = await readSubmission(closeIfMissing ? `${url}/close-handoff` : url, {
+      const url = submissionUrl(sessionId, clientId, closeIfMissing ? "close-handoff" : undefined);
+      const reply = await readSubmission(url, {
         method: closeIfMissing ? "POST" : "GET", headers: { Authorization: `Bearer ${token}` },
       }, { sessionId, clientId, operation: "message" });
-      if (!textDraft.current()) return;
-      const closed = reply.code === "handoff_admission_closed" && !reply.accepted &&
-        reply.execution?.state === "withdrawn" && reply.execution.delivery_state === "none";
-      const outcome = closed ? "rejected" : classifySubmission(reply, "message");
+      const current = currentReceipt();
+      if (!current) return;
+      const closed = reply.code === "handoff_admission_closed";
+      const outcome = closed
+        ? !reply.accepted && reply.requestId && !reply.state && reply.execution?.state === "withdrawn" &&
+          reply.execution.delivery_state === "none" && !reply.execution.recoverable_input ? "rejected" : "unknown"
+        : classifySubmission(reply, "message");
       if (!reply.execution || outcome === "unknown") {
         setSubmissionError("Delivery is still unconfirmed. Check the first handoff submission again before resending.", command);
         return;
       }
       const now = useSessionStore.getState();
-      const current = textDraft.store.getState().openingReceipts[sessionId];
-      if (current?.clientId !== clientId) return;
       const originalFiles = pendingAttachments.length === readyAttachmentIds.length &&
         readyAttachmentIds.length === current.fileIds.length && readyAttachmentIds.every((id, index) => id === current.fileIds[index]);
-      const consumed = textDraft.settleOpening(openingReceipt, outcome === "settled");
-      if (mounted.current && now.accountGeneration === accountGeneration && filesVersion === attachmentRevision.current) {
-        if (consumed) {
-          if (reply.requestId && originalFiles) retainSubmittedInput(reply.requestId, { sessionId, text: current.text, attachments: pendingAttachments });
-          clearSubmittedComposerState();
-        } else if (outcome === "recoverable" && now.activeSessionId === sessionId && current.originalDraft &&
-            current.text === textDraft.store.getState().text) {
-          setRestoredInput({ sessionId, clientId });
-        }
+      const consumed = settleOpening(current, outcome);
+      if (consumed && mounted.current && now.accountGeneration === accountGeneration && filesVersion === attachmentRevision.current) {
+        if (reply.requestId && originalFiles) retainSubmittedInput(reply.requestId, { sessionId, text: current.text, attachments: pendingAttachments });
+        clearSubmittedComposerState();
       }
       if (outcome === "rejected") setSubmissionError(reply.message || "The original submission was refused. Your edits were kept.", command);
     } catch (error) {
-      if (error instanceof SubmissionReceiptUnavailable && error.status === 404 && !closeIfMissing && textDraft.current()) {
-        setOpeningWithoutReceipt(clientId);
-        return;
-      }
+      if (!currentReceipt()) return;
+      if (error instanceof SubmissionReceiptUnavailable && error.status === 404 && !closeIfMissing) return "missing";
       setSubmissionError(error instanceof Error ? error.message : "Could not check the original submission.", command);
-    } finally {
-      if (mounted.current) setConfirmingOpening(undefined);
     }
   };
 
@@ -756,7 +794,7 @@ export function ChatView({
       } catch {
         if (observer.signal.aborted || !current()) throw new Error("Compaction admission is unconfirmed. Check the original request before sending again.");
         // A lost receipt never authorizes a second native operation.
-        reply = await readSubmission(`${url}/${encodeURIComponent(id)}`, { method: "GET", headers, signal: observer.signal }, original);
+        reply = await readSubmission(submissionUrl(draft.sessionId, id), { method: "GET", headers, signal: observer.signal }, original);
       }
       if (!current()) return;
       const outcome = classifySubmission(reply, "compact");
@@ -783,7 +821,7 @@ export function ChatView({
     try {
       const token = useSessionStore.getState().token;
       const operation = draft.compactDraft ? "compact" : "message";
-      const reply = await readSubmission(`${window.location.origin}/api/sessions/${encodeURIComponent(draft.sessionId)}/submissions/${encodeURIComponent(original.id)}`, {
+      const reply = await readSubmission(submissionUrl(draft.sessionId, original.id), {
         method: "GET", headers: { Authorization: `Bearer ${token}` },
       }, { sessionId: draft.sessionId, clientId: original.id, operation });
       const outcome = classifySubmission(reply, operation);
@@ -834,7 +872,8 @@ export function ChatView({
     // releases the lock, kills the backend subprocess, and clears any
     // pending questions. Use when interrupt failed or the
     // session is stuck in "Running" forever.
-    if (trimmed.toLowerCase() === "/reset") {
+    const local = composerCommand(trimmed);
+    if (local === "/reset") {
       setInput("");
       const command = setSubmissionError("");
       const result = await reset(activeSessionId);
@@ -843,7 +882,7 @@ export function ChatView({
     }
 
     // The source remains readable until the confirmed direct successor is ready.
-    if (trimmed.toLowerCase() === "/archive") {
+    if (local === "/archive") {
       setInput("");
       const start = useSessionStore.getState();
       const intent = { account: start.accountGeneration, sessionId: activeSessionId };
@@ -1122,7 +1161,7 @@ export function ChatView({
       return;
     }
 
-    if (/^\/model(?:\s|$)/i.test(trimmed)) {
+    if (local === "/model") {
       if (!activeSession) return;
       setInput("");
       resetHistory();
@@ -1133,7 +1172,7 @@ export function ChatView({
     // /rewind — open the rewind picker (session-rewind.md §6.2). Message
     // selection + confirmation happen in the dialog. (The underlying mechanism
     // is still a "fork"/branch internally; only the command name is /rewind.)
-    if (trimmed.toLowerCase() === "/rewind") {
+    if (local === "/rewind") {
       setInput("");
       setForkDialog({ instance: ++forkDialogSequence.current, sessionId: activeSessionId,
         parentName: activeSession?.name || "Session", account: accountGeneration });
@@ -1148,8 +1187,7 @@ export function ChatView({
     // if busy. Recording the intent (never POSTing directly here) is what makes
     // a 409 race recoverable — the watcher owns retry. Optional trailing name
     // overrides the default "<parent> (fork)".
-    const lowerFork = trimmed.toLowerCase();
-    if (lowerFork === "/fork" || lowerFork.startsWith("/fork ")) {
+    if (local === "/fork") {
       setInput("");
       queueFork(activeSessionId, trimmed.slice("/fork".length).trim() || null);
       return;
@@ -1161,8 +1199,7 @@ export function ChatView({
     // agent's Claude) into a recurrence + prompt and creates the schedule.
     // The browser timezone is sent so "9am" means the user's local 9am.
     // Confirmation / errors render as a local notice bubble.
-    const lower = trimmed.toLowerCase();
-    if (lower === "/schedule" || lower.startsWith("/schedule ")) {
+    if (local === "/schedule") {
       setInput("");
       const store = useSessionStore.getState();
       const sid = activeSessionId;
@@ -1188,8 +1225,9 @@ export function ChatView({
       try {
         const created = await schedules.createFromText({ agent_id: agentId, text: args,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, session_id: sid });
+        const zone = created.timezone ? ` (${created.timezone})` : "";
         addNotice(
-          `📅 Scheduled "${created.name}" — ${created.recurrence_label}. Manage in Schedules.`
+          `📅 Scheduled "${created.name}" — ${created.recurrence_label}${zone}. ${scheduleDestination(created, sid)}. Manage in Schedules.`
         );
       } catch (error) {
         addNotice(error instanceof Error ? error.message : "Couldn't create schedule — result unknown.", true);
@@ -1200,7 +1238,7 @@ export function ChatView({
     // /research command — kick off an Octopus-native deep-research job
     // (native-deep-research.md §7). Returns immediately with a job id; the
     // progress shows in a ResearchCard and the cited report arrives as a turn.
-    if (lower === "/research" || lower.startsWith("/research ")) {
+    if (local === "/research") {
       setInput("");
       const store = useSessionStore.getState();
       const sid = activeSessionId;
@@ -1224,6 +1262,7 @@ export function ChatView({
     // Harness-agnostic: we send a memory-writing instruction as a normal
     // turn, and the session's agent (Claude or Codex) writes it using its
     // own file tools against the per-agent memory dir both harnesses share.
+    const lower = trimmed.toLowerCase();
     if (lower === "/remember" || lower.startsWith("/remember ")) {
       const note = trimmed.slice("/remember".length).trim();
       if (!note) {
@@ -1282,34 +1321,23 @@ export function ChatView({
   };
 
   const renderSavedDrafts = (sessionId: string | null, archived: boolean) => <div className="shrink-0 max-h-72 overflow-auto px-6">
-          {activeSession?.acp_history_unverified && activeSession.acp_history_unverified.length > 0 &&
-            <p role="status" className="mb-2 text-sm text-muted-foreground">
-              Antigravity history installation is unverified for {activeSession.acp_history_unverified.length}{" "}
-              {activeSession.acp_history_unverified.length === 1 ? "input" : "inputs"}.
-            </p>}
+          {unverifiedHistory && unverifiedHistory.length > 0 &&
+            <div role="status" className="mb-2 text-sm text-muted-foreground">
+              <p>Antigravity history installation is unverified for {unverifiedHistory.length}{" "}
+                {unverifiedHistory.length === 1 ? "input" : "inputs"}.</p>
+              <code className="break-all">{unverifiedHistory.join(", ")}</code>
+            </div>}
           {saveError && <p role="alert" className="mb-2 text-sm text-destructive">{saveError}</p>}
           {submissionError && submissionError.command === submissionCommand.current &&
             submissionError.command.account === accountGeneration && submissionError.command.sessionId === sessionId &&
             <p role="alert" className="mb-2 text-sm text-destructive">{submissionError.message}</p>}
-          {openingReceipt?.sessionId === sessionId && <div className="mb-2 text-sm">
-            <p>Check the first handoff submission before sending this draft again.</p>
-            <Button size="sm" variant="outline" disabled={confirmingOpening === openingReceipt.clientId}
-              onClick={() => void confirmOpening()}>{confirmingOpening === openingReceipt.clientId
-                ? "Confirming…" : "Retry admission confirmation"}</Button>
-            {openingWithoutReceipt === openingReceipt.clientId && <div className="mt-2 space-y-1">
-              <p>No receipt was found. Closing this submission prevents a late copy from being accepted.</p>
-              {openingReceipt.text && <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{openingReceipt.text}</pre>}
-              {openingReceipt.fileIds.length > 0 && <p>Original attachments: {openingReceipt.fileIds.length}</p>}
-              <Button size="sm" variant="outline" onClick={() => void confirmOpening(true)}>Close original submission</Button>
-            </div>}
-          </div>}
+          {Object.values(openingReceipts).map(receipt => receipt.sessionId === sessionId &&
+            <OpeningConfirmation key={accountGeneration + openingId(receipt)} receipt={receipt} check={confirmOpening} />)}
           {!archived && activeSession?.handoff_source && <div className="mb-2 text-sm">
             <Button type="button" size="sm" variant="outline" onClick={() => void reviewHandoff()}>Review handoff source</Button>
-            {activeSession.fork_prefilled_prompt && <Button type="button" size="sm" variant="ghost" onClick={() => {
-              const draft = activeSession.fork_prefilled_prompt;
-              if (!draft) return;
+            {handoffPrompt && <Button type="button" size="sm" variant="ghost" onClick={() => {
               const text = textDraft.store.getState().text;
-              if (!text.includes(draft)) setInput(text ? `${text}\n\n${draft}` : draft);
+              if (!text.includes(handoffPrompt)) setInput(text ? `${text}\n\n${handoffPrompt}` : handoffPrompt);
               textareaRef.current?.focus();
             }}>Insert saved handoff draft</Button>}
             {handoffReview?.target === sessionId && handoffReview.account === accountGeneration &&
@@ -1367,9 +1395,8 @@ export function ChatView({
                   if (draft.readOnly || draft.uncertain || !sessionId || archived || textDraft.store.getState().text || pendingAttachments.length > 0) return;
                   setInput(draft.text);
                   setRestoredInput(draft.recoveryOfClientId && draft.sessionId === sessionId
-                    ? { sessionId: sessionId, clientId: draft.recoveryOfClientId } : null);
+                    ? { sessionId, clientId: draft.recoveryOfClientId, requiredFiles: 0 } : null);
                   restoreAttachments(draft.attachments);
-                  setRequiredAttachmentCount(0);
                   resetHistory();
                   setRejectedDrafts((drafts) => drafts.filter((item) => item.id !== draft.id));
                   textareaRef.current?.focus();
@@ -1467,7 +1494,7 @@ export function ChatView({
               canAttach: pendingAttachments.length < MAX_ATTACHMENTS_PER_MESSAGE,
               uploadPending: hasUploadInFlight, hasAttachments: readyAttachmentIds.length > 0 } : undefined}
               contextMeter={contextMeter}
-              running={session?.status === "running"} canSteer={preparation ? !!session?.can_steer : canSteer}>
+              running={session?.status === "running"}>
             {editing && <>
               <input
                 ref={fileInputRef}
@@ -1491,7 +1518,7 @@ export function ChatView({
               {pendingAttachments.length < requiredAttachmentCount && <div role="alert" className="px-3 pt-2 text-sm text-destructive">
                 Re-attach {requiredAttachmentCount} {requiredAttachmentCount === 1 ? "file" : "files"} to send the complete message.
                 <button type="button" className="ml-2 underline" onClick={() => {
-                  setInput(""); clearAttachments(); setRequiredAttachmentCount(0); setRestoredInput(null);
+                  setInput(""); clearAttachments(); setRestoredInput(null);
                 }}>Discard draft</button>
               </div>}
               {pendingAttachments.length > 0 && (

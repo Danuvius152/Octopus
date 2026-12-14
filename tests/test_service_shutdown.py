@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -91,6 +92,186 @@ async def service(tmp_path, monkeypatch):
         await manager.db.close()
 
 
+async def test_lifespan_samples_held_process_count_before_and_after_reaping(service, tmp_path, monkeypatch):
+    from server.monitor import query
+    from server.sessions import processes
+
+    synthetic_cli(monkeypatch, [], (
+        "import json,sys\n"
+        "print(json.dumps({'type':'thread.started','thread_id':'held-thread'}),flush=True)\n"
+        "print(json.dumps({'type':'turn.completed','usage':{}}),flush=True)\n"
+        "for line in sys.stdin: pass\n"
+    ))
+    monkeypatch.setattr(main.metrics_sampler, "SAMPLE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(main.metrics_sampler, "collect", lambda: [])
+    sampled = asyncio.Event()
+    async with main.app.router.lifespan_context(main.app):
+        store = monitor_pkg.monitor
+        sample = store.sample
+
+        def record(reading):
+            sample(reading)
+            if reading.metric == "held_process_count":
+                sampled.set()
+
+        async def latest():
+            sampled.clear()
+            await asyncio.wait_for(sampled.wait(), 2)
+            await store.drain()
+            rows = await query.resources(store.conn)
+            return next(row["latest"] for row in rows if row["metric"] == "held_process_count")
+
+        monkeypatch.setattr(store, "sample", record)
+        await create_account(service.db, extra_roots=[tmp_path])
+        agent = await service.db.get_system_agent()
+        session = await service.create_session(agent["id"], "held", str(tmp_path), backend="codex")
+        receipt = await service.start_message(session.id, "finish and hold")
+        assert (await asyncio.wait_for(receipt.wait(), 5)).outcome.status == "success"
+        assert await latest() == 1
+        monkeypatch.setattr(processes, "_HELD_PROCESS_IDLE_SECONDS", 0)
+        assert await service.reap_held_processes() == 1
+        assert await latest() == 0
+
+
+async def test_stopping_suppresses_pending_gauges_during_service_drain(service, monkeypatch):
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    readings = []
+    starts = []
+    drain = service.drain_turns
+
+    def collect():
+        starts.append(main.app.state.service_health.state)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return [monitor_pkg.Sample("server_pss_mb", 42)]
+
+    async def drain_with_collection():
+        assert main.app.state.service_health.state == "stopping"
+        release.set()
+        await asyncio.wait({sampler}, timeout=1)
+        await drain()
+
+    monkeypatch.setattr(main.metrics_sampler, "SAMPLE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(main.metrics_sampler, "collect", collect)
+    monkeypatch.setattr(main.metrics_sampler, "sample", readings.append)
+    try:
+        with monkeypatch.context() as patch:
+            async with main.app.router.lifespan_context(main.app):
+                await asyncio.wait_for(entered.wait(), 2)
+                sampler = main.app.state.metrics_sampler
+                patch.setattr(service, "drain_turns", drain_with_collection)
+    finally:
+        release.set()
+    assert not readings
+    assert starts == ["ready"]
+
+
+async def test_shutdown_seals_queued_collection_before_pending_cancellation_runs(service, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    queued, release = asyncio.Event(), threading.Event()
+    starts = []
+
+    def enqueue(executor, fn, *args):
+        if asyncio.current_task() is not sampler:
+            return submit(executor, fn, *args)
+        future = submit(pool, fn, *args)
+        queued.set()
+        return future
+
+    def begin_shutdown():
+        begin()
+        # Run the queued worker before the event loop can deliver CancelledError.
+        release.set()
+        pool.submit(lambda: None).result(timeout=2)
+
+    def collect():
+        starts.append(health.state)
+        return []
+
+    monkeypatch.setattr(main.metrics_sampler, "SAMPLE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(main.metrics_sampler, "collect", collect)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        async with main.app.router.lifespan_context(main.app):
+            sampler = main.app.state.metrics_sampler
+            health = main.app.state.service_health
+            begin = health.begin_shutdown
+            pool.submit(release.wait, 5)
+            monkeypatch.setattr(loop, "run_in_executor", enqueue)
+            monkeypatch.setattr(health, "begin_shutdown", begin_shutdown)
+            await asyncio.wait_for(queued.wait(), 2)
+            sampler.cancel()
+    assert sampler.cancelled() and sampler.cancelling() == 1
+    assert starts == []
+
+
+async def test_quiesce_retry_and_lifespan_join_the_same_collection_before_store_close(service, tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    from httpx import ASGITransport, AsyncClient
+
+    from server import ws_delivery
+
+    app = main.app
+    path = "/api/installation/quiesce"
+    app.add_middleware(main.InstallationAdmission)
+    app.add_api_route(path, main.quiesce_installation, methods=["POST"])
+    app.dependency_overrides[main.deps.current_user] = lambda: {"is_admin": True}
+    loop = asyncio.get_running_loop()
+    entered, release, finished = asyncio.Event(), threading.Event(), threading.Event()
+    close_states = []
+
+    def collect():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(8)
+        finished.set()
+        return [monitor_pkg.Sample("server_pss_mb", 14)]
+
+    async def close_connections():
+        await shutdown_connections()
+        # Lifespan has requested shutdown too. The original join must still be waiting.
+        await asyncio.wait({sampler}, timeout=0.02)
+        assert sampler.cancelling() == 1 and not sampler.done()
+        assert store.conn is not None and monitor_pkg.monitor is store
+        release.set()
+
+    async def close():
+        close_states.append((sampler.cancelled(), finished.is_set()))
+        await stop()
+
+    monkeypatch.setattr(main.metrics_sampler, "SAMPLE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(main.metrics_sampler, "collect", collect)
+    try:
+        with monkeypatch.context() as patch:
+            async with app.router.lifespan_context(app):
+                await asyncio.wait_for(entered.wait(), 2)
+                sampler = app.state.metrics_sampler
+                store = monitor_pkg.monitor
+                stop, shutdown_connections = store.stop, ws_delivery.shutdown_connections
+                patch.setattr(store, "stop", close)
+                patch.setattr(ws_delivery, "shutdown_connections", close_connections)
+                patch.setattr(app.state.installation_owner, "profile", object())
+                request = {"request_id": str(uuid4())}
+                await create_account(service.db, extra_roots=[tmp_path])
+                agent = await service.db.get_system_agent()
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    async with service.agent_operation(agent["id"]):
+                        assert (await client.post(path, json=request)).status_code == 409
+                        assert not sampler.cancelling() and not app.state.sampling_stop.is_set()
+                    for _ in range(2):
+                        response = await client.post(path, json=request)
+                        assert response.json() == {"status": "stopping", **request}
+                        assert sampler.cancelling() == 1 and app.state.sampling_stop.is_set()
+    finally:
+        release.set()
+    assert close_states == [(True, True)]
+    assert store._conn is None and monitor_pkg.monitor is None
+
+
 async def test_scheduler_startup_failure_cleans_all_acquired_resources(service, monkeypatch):
     initialize = main.ScheduleRunner.initialize
     captured = []
@@ -113,6 +294,7 @@ async def test_scheduler_startup_failure_cleans_all_acquired_resources(service, 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_partial_startup_failure_or_cancel_releases_started_owners(service, monkeypatch, stage, cancel):
     from server.monitor.store import MetricsStore
+    store = None
     error = asyncio.CancelledError(f"injected {stage}") if cancel else RuntimeError(f"injected {stage}")
     worker_task = None
     if stage == "mcp":
@@ -120,6 +302,8 @@ async def test_partial_startup_failure_or_cancel_releases_started_owners(service
 
         @asynccontextmanager
         async def broken(application):
+            nonlocal store
+            store = monitor_pkg.monitor
             async with original(application):
                 raise error
                 yield  # Keep the injected context manager's generator shape.
@@ -135,8 +319,9 @@ async def test_partial_startup_failure_or_cancel_releases_started_owners(service
         original = getattr(owner, method)
 
         async def broken(*args, **kwargs):
-            nonlocal worker_task
+            nonlocal worker_task, store
             await original(*args, **kwargs)
+            store = args[0] if stage == "metrics" else monitor_pkg.monitor
             if stage == "wiki_worker":
                 worker_task = asyncio.create_task(asyncio.Event().wait(), name="partial-account-worker")
                 wiki_jobs.worker.tasks["partially-started-account"] = worker_task
@@ -147,6 +332,9 @@ async def test_partial_startup_failure_or_cancel_releases_started_owners(service
         async with main.app.router.lifespan_context(main.app):
             pytest.fail("injected startup must not serve")
     assert f"injected {stage}" in repr(failed.value)
+    if stage != "background":
+        assert store is not None and store._conn is None
+    assert monitor_pkg.monitor is None
     assert service.db._conn is None
     assert service._admission_closed
     assert registry._task is None

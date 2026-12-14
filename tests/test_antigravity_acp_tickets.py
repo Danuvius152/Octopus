@@ -34,6 +34,7 @@ from server.mcp_identity import (
     scope_is_live,
 )
 from server.portability import export_account, import_account
+from server.process_groups import group_exists
 from server.routers import delegations
 from server.runtime_record_reads import RuntimeRecordError
 from server.service_installation import configure_service
@@ -56,7 +57,6 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
-from tests.agy_acp_support import concurrent_acp_profile as concurrent_acp_profile
 
 
 async def _ticket_receipts(work, tools, count):
@@ -69,17 +69,24 @@ async def _ticket_receipts(work, tools, count):
 
 
 async def _queue_ticket_supplement(socket, work, sid, prompt):
+    # Only the opening needs to queue the supplement. Let the receiving
+    # execution negotiate its own capabilities normally.
+    conflict = work / "conflicting-mode"
+    conflict.touch()
     await _send(socket, sid, "batch", "fixture ticket supplement batch")
     await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+    conflict.unlink()
     await _send(socket, sid, "supplement", prompt)
-    await _events(socket, lambda frame: frame["type"] == "queued")
+    await _events(socket, lambda frame: frame["type"] == "queued" and frame.get("content") == prompt)
     (work / "release-steering").touch()
     await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
 
 
-@pytest.mark.parametrize("new_instruction", [False, True])
-async def test_antigravity_handoff_registers_before_ack_and_human_control_withdraws_it(acp_installation, new_instruction):
+@pytest.mark.parametrize("control", ["stop", "queued", "steered"])
+async def test_antigravity_handoff_registers_before_ack_and_human_control_withdraws_it(acp_installation, control):
     boot, db, work, agent_id = acp_installation
+    if control == "queued":
+        (work / "conflicting-mode").touch()
     async with boot() as (client, address), connect(address) as socket:
         sid = await _conversation(client, work, agent_id)
         await _send(socket, sid, "ticket", "fixture ticket handoff before ACK")
@@ -94,9 +101,16 @@ async def test_antigravity_handoff_registers_before_ack_and_human_control_withdr
             original = await db.get_client_submission(sid, "ticket")
             assert original is not None and original["delivery_state"] == "unknown"
             assert not any(frame["type"] == "result" and frame.get("terminal") for frame in prefix)
-            if new_instruction:
-                await _send(socket, sid, "new-instruction", "Reconsider this ticket before handing it off")
-                await _events(socket, lambda frame: frame["type"] == "queued" and frame.get("request_id") != intent["request_id"])
+            if control != "stop":
+                instruction = "Reconsider this ticket before handing it off"
+                await _send(socket, sid, "new-instruction", instruction)
+                if control == "queued":
+                    frames = await _events(socket, lambda frame: frame["type"] == "queued" and frame.get("content") == instruction)
+                else:
+                    frames = await _events(socket, lambda frame: frame["type"] == "submission"
+                                           and frame.get("client_request_id") == "new-instruction")
+                    assert frames[-1]["disposition"] == "steered"
+                assert frames[-1]["request_id"] != intent["request_id"]
                 withdrawn = await db.get_client_submission(sid, "handoff:fixture-next-ticket")
                 assert withdrawn["execution_state"] == "withdrawn"
         finally:
@@ -129,9 +143,11 @@ async def test_antigravity_receiving_handoff_is_started_before_native_ack(acp_in
             await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
 
 
-@pytest.mark.parametrize("budget", ["available", "exhausted"])
+@pytest.mark.parametrize("budget", ["available", "configured", "exhausted", "eof", "partial", "invalid-json", "invalid-utf8",
+                                    "invalid-envelope", "unsupported-request", "close-partial", "children", "requests",
+                                    "reply-timeout", "reply-error"])
 async def test_receiving_ticket_keeps_its_native_result_when_group_observation_is_optional(
-    acp_installation, concurrent_acp_profile, monkeypatch, budget,
+    acp_installation, monkeypatch, budget,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -139,6 +155,42 @@ async def test_receiving_ticket_keeps_its_native_result_when_group_observation_i
     (work / "ticket-receiving-steer").touch()
     if budget == "exhausted":
         monkeypatch.setattr(antigravity_history, "HISTORY_LOAD_FRAMES", 3)
+    if budget == "eof":
+        (work / "history-load-eof").touch()
+    if budget == "configured":
+        await db.update_agent(agent_id, model="fixture-next", reasoning_effort="high")
+    failed_reply = budget in {"reply-timeout", "reply-error"}
+    if budget == "children" or failed_reply:
+        monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    if budget == "children":
+        monkeypatch.setattr("server.harness._agy_acp_children._CHILD_CONTROL_LIMIT", 2)
+        (work / "history-load-children").touch()
+    if failed_reply:
+        (work / "load-child-history").touch()
+        write = HarnessRun._write_control_frame
+        attempted = []
+
+        async def blocked_drain():
+            await asyncio.Future()
+
+        async def fail_history_reply(run, data, **kwargs):
+            if (frame := json.loads(data)).get("id") == 146:
+                attempted.append(frame["result"])
+                if budget == "reply-error":
+                    raise BrokenPipeError("history reply")
+                with monkeypatch.context() as patch:
+                    patch.setattr(run._process.stdin, "drain", blocked_drain)
+                    return await write(run, data, **kwargs)
+            await write(run, data, **kwargs)
+
+        monkeypatch.setattr(HarnessRun, "_write_control_frame", fail_history_reply)
+    damaged = {
+        "partial": b'{"jsonrpc":', "invalid-json": b'{"jsonrpc":\n', "invalid-utf8": b'\xff\n',
+        "invalid-envelope": b'{"jsonrpc":"2.0"}\n',
+        "unsupported-request": b'{"jsonrpc":"2.0","id":43,"method":"fixture/unsupported"}\n',
+    }
+    if budget in damaged:
+        (work / "history-load-damaged").write_bytes(damaged[budget])
     async with boot(managers.append) as (client, address), connect(address) as socket:
         sid = await _conversation(client, work, agent_id)
         await _send(socket, sid, "ticket", "fixture ticket handoff before ACK")
@@ -146,8 +198,22 @@ async def test_receiving_ticket_keeps_its_native_result_when_group_observation_i
         _, started, repeated = await _ticket_receipts(work, {"handoff"}, 3)
         assert started == repeated and started["state"] == "started"
         await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+        if budget == "close-partial":
+            (work / "history-close-partial").touch()
+        if budget == "requests":
+            monkeypatch.setattr("server.harness.run._NATIVE_REQUEST_COUNT", 0)
+            (work / "history-load-damaged").write_bytes(b'{"jsonrpc":"2.0","id":43,"method":"session/request_permission"}\n')
         await _steer(managers[0], sid, "correction", "Keep the receiving result")
-        events = await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+        # A failed control reply must wake validation before the 8 s history deadline.
+        async with asyncio.timeout(5 if failed_reply else None):
+            events = await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
+        if failed_reply:
+            assert attempted == [{"outcome": {"outcome": "cancelled"}}]
+            rows = await db.load_messages(sid, include_terminal_identity=True)
+            fact, = [fact for row in rows if row["type"] == "result"
+                     for fact in (row.get("tool_input") or {}).get("native_response_evidence", {}).get("current", [])
+                     if fact["rpc_id"] == 146]
+            assert fact["delivery"] == ("may_have_written" if budget == "reply-timeout" else "not_written")
         assert events[-1]["content"]["status"] == "success"
         assert events[-1]["request_id"] == started["request_id"]
         original = await db.get_client_submission(sid, "handoff:fixture-next-ticket")
@@ -155,15 +221,40 @@ async def test_receiving_ticket_keeps_its_native_result_when_group_observation_i
         assert original["delivery_state"] == "confirmed"
         correction = await db.get_client_submission(sid, "correction")
         assert correction["delivery_state"] == "unknown"
-        expected = "unknown" if budget == "exhausted" else "confirmed"
+        expected = "confirmed" if budget in {"available", "configured"} else "unknown"
         assert correction["payload"]["acp_history_installation"]["state"] == expected
         assert (await db.read_session_result(sid, started["request_id"])).reply_text() == (
             "Waiting for the receiving ACP responseGroup reply"
         )
-    assert [frame["load_mcp_servers"] for frame in _wire(work) if "load_mcp_servers" in frame] == [[]]
+        if budget in {"available", "exhausted"}:
+            url = f"/api/sessions/{sid}/submissions"
+            notices = (await client.get(url)).json()["items"]
+            assert any(item["client_request_id"] == "correction" for item in notices) == (budget == "exhausted")
+            if budget == "available":
+                async with db.transaction(write=True) as tx:
+                    await tx.execute("UPDATE client_submissions SET payload=json_set(payload,"
+                                     "'$.acp_history_installation.attempt_id','other') "
+                                     "WHERE session_id=? AND client_id='correction'", (sid,))
+                assert (await client.get(f"{url}/correction")).json()["state"] == "unknown"
+    if budget == "close-partial":
+        close, = [frame for frame in _wire(work) if frame.get("method") == "session/close"
+                  and frame["session"] == started["native_id"]]
+        assert not group_exists(close["pid"])
+        assert not any(frame.get("method") == "session/load" for frame in _wire(work))
+        return
+    load, = [frame for frame in _wire(work) if "load_mcp_servers" in frame]
+    assert load["load_mcp_servers"] == [] and not group_exists(load["pid"])
+    if budget == "configured":
+        frames = [frame for frame in _wire(work) if frame["pid"] == load["pid"]]
+        assert [frame["method"] for frame in frames if frame.get("method")][:8] == [
+            "initialize", "session/new", "session/set_config_option", "session/set_config_option",
+            "session/prompt", "session/prompt", "session/close", "session/load",
+        ]
+        assert all((frame["model"], frame["effort"]) == ("fixture-next", "high") for frame in frames if "prompt" in frame)
 
 
-async def test_duplicate_stop_between_two_original_acp_roots(acp_installation, concurrent_acp_profile, monkeypatch):
+@pytest.mark.parametrize("boundary", ["stop", "deadline"])
+async def test_duplicate_stop_between_two_original_acp_roots(acp_installation, monkeypatch, boundary):
     boot, db, work, agent_id = acp_installation
     managers = []
     for option in ("ticket-handoff-success", "ticket-handoff-finish-opening", "save-group-install"):
@@ -193,12 +284,14 @@ async def test_duplicate_stop_between_two_original_acp_roots(acp_installation, c
         (work / "native-root-id").write_text(receiving_root)
         (work / "group-install-case").write_text("plain")
         observed_roots = []
+        deadlines = []
         previous_count = len(_wire(work))
         retired, resume = asyncio.Event(), asyncio.Event()
         verify = agy_history.verify_acp_history
 
         async def after_probe(manager, owner, source, root, after_seq, **kwargs):
             observed_roots.append(root)
+            deadlines.append(kwargs["deadline"])
             result = await verify(manager, owner, source, root, after_seq, **kwargs)
             if root == receiving_root:
                 assert chat._run.backend is None
@@ -207,26 +300,41 @@ async def test_duplicate_stop_between_two_original_acp_roots(acp_installation, c
             return result
 
         monkeypatch.setattr(agy_history, "verify_acp_history", after_probe)
-        duplicate = asyncio.create_task(client.post(f"/api/sessions/{sid}/duplicate", json={}))
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        # Let the server exhaust its eight seconds and retire the probe before HTTP gives up.
+        duplicate = asyncio.create_task(client.post(f"/api/sessions/{sid}/duplicate", json={}, timeout=12.0))
         try:
             await asyncio.wait_for(retired.wait(), 8)
-            await managers[0].interrupt(sid)
+            if boundary == "stop":
+                await managers[0].interrupt(sid)
+            else:
+                # Leave the second process only the unused part of the original budget.
+                (work / "native-root-id").write_text(NATIVE_SESSION)
+                (work / "hold-load-response").touch()
+                await asyncio.sleep(max(0, deadlines[0] - loop.time() - 4))
         finally:
             resume.set()
-            response = await duplicate
+            response = await asyncio.wait_for(duplicate, 7)
 
         assert response.status_code == 201, response.text
-        assert observed_roots == [receiving_root]
+        expected_roots = [receiving_root]
+        if boundary == "deadline":
+            expected_roots.append(NATIVE_SESSION)
+            assert deadlines[0] == deadlines[1]
+            assert 8 <= deadlines[0] - started_at < 9
+            assert deadlines[0] <= loop.time() < deadlines[0] + 2
+        assert observed_roots == expected_roots
         assert response.json()["acp_history_unverified"] == [old.request_id]
         assert (await db.get_submission_for_request(sid, new.request_id))["payload"]["acp_history_installation"]["state"] == "confirmed"
-        assert [(frame["method"], frame["session"]) for frame in _wire(work)[previous_count:]
-                if frame.get("method") in {"session/close", "session/load"}] == [
-            ("session/close", receiving_root), ("session/load", receiving_root),
-        ]
+        controls = [frame for frame in _wire(work)[previous_count:] if frame.get("method") in {"session/close", "session/load"}]
+        assert [(frame["method"], frame["session"]) for frame in controls] == [
+            (method, root) for root in expected_roots for method in ("session/close", "session/load")]
+        assert not any(group_exists(frame["pid"]) for frame in controls)
 
 
 async def test_ticket_history_probe_retirement_failure_blocks_receiving_prompt(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -795,7 +903,7 @@ async def test_antigravity_ticket_settlement_commit_survives_restart_without_rep
 
 
 @pytest.fixture
-def managed_acp_profile(concurrent_acp_profile, monkeypatch):
+def managed_acp_profile(monkeypatch):
     harness = get_harness(BACKEND)
     assert not harness.profile.managed_return_session_scope
     monkeypatch.setattr(harness, "profile", replace(harness.profile, managed_return_session_scope=True))
@@ -890,7 +998,7 @@ async def test_acp_background_disconnect_keeps_its_original_delivery(
 
 @pytest.mark.parametrize("eligible", [False, True], ids=["human-only", "managed-and-human"])
 async def test_acp_managed_background_and_human_use_their_qualified_order(
-    acp_installation, concurrent_acp_profile, monkeypatch, eligible,
+    acp_installation, monkeypatch, eligible,
 ):
     harness = get_harness(BACKEND)
     monkeypatch.setattr(harness, "profile", replace(harness.profile, managed_return_session_scope=eligible))
@@ -1017,7 +1125,7 @@ async def test_acp_managed_background_keeps_proved_unwritten_return(
 
 @pytest.mark.parametrize(("parent_backend", "eligible"), [(BACKEND, True), (BACKEND, False), ("codex", True)])
 async def test_acp_vera_returns_only_her_root_answer_and_keeps_native_details(
-    acp_installation, concurrent_acp_profile, monkeypatch, parent_backend, eligible,
+    acp_installation, monkeypatch, parent_backend, eligible,
 ):
     from server.harness import codex_app_server
     from tests.native_app_server import PEER, inject, terminal, wire_frames
@@ -1114,7 +1222,7 @@ async def test_acp_vera_returns_only_her_root_answer_and_keeps_native_details(
 
 @pytest.mark.parametrize(("at_cas", "before_reservation"), [(False, False), (True, False), (True, True)])
 async def test_antigravity_vera_waits_for_claimed_unsent_steer(
-    acp_installation, concurrent_acp_profile, monkeypatch, at_cas, before_reservation,
+    acp_installation, monkeypatch, at_cas, before_reservation,
 ):
     boot, db, work, agent_id = acp_installation
     blocked, release, before_cas, continue_cas = (asyncio.Event() for _ in range(4))
@@ -1178,7 +1286,7 @@ async def test_antigravity_vera_waits_for_claimed_unsent_steer(
 
 @pytest.mark.parametrize(("deferred", "supplement"), [(False, True), (True, True), (True, False)])
 async def test_antigravity_same_text_limit_keeps_exact_instruction(
-    acp_installation, concurrent_acp_profile, deferred, supplement,
+    acp_installation, deferred, supplement,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -1241,7 +1349,7 @@ async def test_antigravity_same_text_limit_keeps_exact_instruction(
 
 
 async def test_antigravity_pending_same_text_limit_binds_only_selected_input(
-    acp_installation, concurrent_acp_profile,
+    acp_installation,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -1267,7 +1375,7 @@ async def test_antigravity_pending_same_text_limit_binds_only_selected_input(
 
 
 @pytest.mark.parametrize(("proof", "hidden"), [("accepted", False), ("accepted", True), ("rejected", False)])
-async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp_installation, concurrent_acp_profile, proof, hidden):
+async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp_installation, proof, hidden):
     boot, db, work, agent_id = acp_installation
     (work / "ticket-handoff-success").touch()
     (work / "ticket-handoff-finish-opening").touch()
@@ -1305,6 +1413,11 @@ async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp
             })
             assert original.status_code == 200, original.text
             assert original.json()["acp_history_unverified"] == expected
+            for params in ({}, {"request_id": opening["request_id"], "attempt_id": opening["attempt_id"]}):
+                latest = await client.get(f"/api/sessions/{sid}/handoff-draft", params=params)
+                assert latest.status_code == 200, latest.text
+                assert latest.json()["source"]["request_id"] == opening["request_id"]
+                assert latest.json()["acp_history_unverified"] == expected
             assert [frame["load_mcp_servers"] for frame in _wire(work) if "load_mcp_servers" in frame] == [[]]
             if hidden:
                 assert chat.claude_session_id != NATIVE_SESSION
@@ -1326,8 +1439,13 @@ async def test_antigravity_handoff_revalidates_exact_steer_before_activation(acp
             assert not any("load_mcp_servers" in frame for frame in _wire(work))
 
 
-async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation):
+async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation, monkeypatch):
+    from server import monitor
+
+    samples = []
+    monkeypatch.setattr(monitor, "record", samples.append)
     boot, db, work, agent_id = acp_installation
+    (work / "conflicting-mode").touch()
     managers = []
     async with boot(managers.append) as (client, address):
         sid = await _conversation(client, work, agent_id)
@@ -1335,19 +1453,26 @@ async def test_antigravity_steering_gate_uses_ordinary_dispatch(acp_installation
         assert session.json()["can_steer"] is False
         async with connect(address) as socket:
             await _send(socket, sid, "main", "fixture steering reservation")
-            await _events(socket, lambda event: event["type"] == "assistant_delta")
+            preview = (await _events(socket, lambda event: event["type"] == "status"
+                                     and event.get("input_action") == "configuration_changed"))[-1]
+            assert not preview["can_steer"]
             followup = await managers[0].start_message(sid, "Ordinary followup", client_request_id="followup", steerable=True)
             assert followup.disposition == "accepted"
+            queued = (await _events(socket, lambda event: event["type"] == "status" and event.get("input_action") == "queued"))[-1]
+            assert not queued["can_steer"] and queued["revision"] == managers[0].dispatch_snapshot(sid)["revision"]
+            assert queued["revision"] > preview["revision"]
             assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["fixture steering reservation"]
             (work / "release-steering").touch()
             assert (await _complete(followup)).outcome.status == "success"
         row = await db.get_client_submission(sid, "followup")
         assert row["execution_owner"] == followup.request_id and row["native_inputs"][0]["kind"] == "start"
+        assert [event.detail["steering_qualification"] for event in samples
+                if event.kind == "antigravity_attempt"] == ["configuration_changed", "configuration_changed"]
 
 
-@pytest.mark.parametrize("answer", ["overlapping", "group", "text", "empty"])
+@pytest.mark.parametrize("answer", ["overlapping", "group", "wrong-tail", "text", "empty"])
 async def test_acp_delegated_reply_uses_only_the_committed_group_answer(
-    acp_installation, concurrent_acp_profile, answer,
+    acp_installation, answer, monkeypatch,
 ):
     from server.wiki.registry import registry
 
@@ -1355,7 +1480,7 @@ async def test_acp_delegated_reply_uses_only_the_committed_group_answer(
     vault = work / "vault"
     vault.mkdir()
     (work / "ticket-vera-overlap").touch()
-    if answer == "group":
+    if answer in {"group", "wrong-tail"}:
         (work / "ticket-vera-group-answer").touch()
     if answer in {"text", "empty"}:
         (work / "ticket-vera-rejected-steer").touch()
@@ -1377,7 +1502,19 @@ async def test_acp_delegated_reply_uses_only_the_committed_group_answer(
             while not child._steer_open or not (work / "ticket-vera-steer-ready").exists():
                 await asyncio.sleep(.01)
         await _steer(managers[0], child_id, "review-steer", "Check the wording")
-        if answer == "group":
+        if answer == "wrong-tail":
+            read_result = db.read_session_result
+
+            async def read_contested(session_id, input_request_id):
+                if session_id == child_id:
+                    async with db.transaction(write=True) as tx:
+                        await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,"
+                                         "'$.acp_resume_exit.steer_tail.rpc_id','wrong-tail') "
+                                         "WHERE session_id=? AND terminal_request_id=?", (child_id, input_request_id))
+                return await read_result(session_id, input_request_id)
+
+            monkeypatch.setattr(db, "read_session_result", read_contested)
+        if answer in {"group", "wrong-tail"}:
             await _steer(managers[0], child_id, "review-tail", "Check the conclusion")
         async with asyncio.timeout(10):
             while True:
@@ -1388,8 +1525,9 @@ async def test_acp_delegated_reply_uses_only_the_committed_group_answer(
                 await asyncio.sleep(.01)
         assert review["state"] == "completed" and review["terminal_disposition"] == "accepted", review
         reply, = returned
-        if answer == "overlapping":
+        if answer in {"overlapping", "wrong-tail"}:
             assert reply.startswith("[agent-error:") and "reply_unavailable" in reply
+            assert "Final answer." not in reply
             assert "Independent review complete" not in reply and "Session-only review output" not in reply
         else:
             assert reply.startswith("[agent-reply:") and "reply_unavailable" not in reply
@@ -1489,9 +1627,9 @@ async def test_acp_application_build_and_reply_survive_service_restart(acp_insta
     assert [row for row in _wire(directory) if row.get("method") == "session/prompt"] == prompts
 
 
-@pytest.mark.parametrize("opening", ["success", "confirmed-failure", "text-failure", "unrecorded-opening"])
+@pytest.mark.parametrize("opening", ["success", "confirmed-failure", "text-failure", "unrecorded-opening", "refusal-proof"])
 async def test_acp_app_reads_the_same_group_reply_live_and_after_restart(
-    acp_installation, concurrent_acp_profile, monkeypatch, opening,
+    acp_installation, monkeypatch, opening,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -1499,6 +1637,8 @@ async def test_acp_app_reads_the_same_group_reply_live_and_after_restart(
     persist = db.record_native_input
 
     async def reject_response(session_id, request_id, evidence, **kwargs):
+        if opening == "refusal-proof" and evidence.kind == "steer" and evidence.state == "rejected":
+            raise ValueError("Fixture could not commit the rejected steer")
         missing = (evidence.kind == "start" if opening == "unrecorded-opening"
                    else evidence.kind == "steer" and evidence.write_order == 1)
         if missing and evidence.stop_reason == "end_turn":
@@ -1520,6 +1660,7 @@ async def test_acp_app_reads_the_same_group_reply_live_and_after_restart(
             monkeypatch.setattr(db, "record_native_input", reject_response)
         prompt = {
             "success": "fixture steering group-answer-after-tool",
+            "refusal-proof": "fixture steering tail-rejected",
             "confirmed-failure": "fixture steering marked group-answer-proof-failed",
             "text-failure": "fixture steering group-answer-proof-failed",
             "unrecorded-opening": "fixture steering group-answer-unrecorded-opening",
@@ -1541,10 +1682,21 @@ async def test_acp_app_reads_the_same_group_reply_live_and_after_restart(
                             assert member["delivery_state"] == "confirmed"
                             break
                         await asyncio.sleep(.01)
-            await _steer(managers[0], sid, "app-tail", "Second correction")
+            if opening != "refusal-proof":
+                await _steer(managers[0], sid, "app-tail", "Second correction")
             await stream.aread()
         events = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
         saved = await db.read_session_result(sid, request_id)
+        if opening == "refusal-proof":
+            assert not events[-1].get("reply"), events[-1]
+            assert not saved.reply_text(), saved
+            assert saved.outcome is not None, (events[-1], saved)
+            terminal = next(row for row in await db.load_messages(sid) if row["type"] == "result")
+            assert terminal["content"]["recording_issues"]["native_input_recording_failed"] >= 1
+            assert terminal["content"]["final_answer"] is None
+            status = await client.get(f"{prefix}/conversations/{sid}/requests/{request_id}", headers=headers)
+            assert not status.json().get("reply")
+            return
         if opening == "unrecorded-opening":
             assert saved.missing == "input_unconfirmed"
             assert (await db.read_session_result(sid, correction.request_id)).missing == "input_unconfirmed"
@@ -1869,6 +2021,23 @@ async def test_acp_app_reads_the_same_group_reply_live_and_after_restart(
         assert [row for row in history.json()["messages"] if row["role"] == "assistant"] == [
             {"role": "assistant", "seq": saved.message_seqs[0], "text": "Final answer."},
         ]
+        for path, condition in (
+            ("$.native_steer_group.input_group_id", "role='user' AND json_type(tool_input,'$.native_steer_group')='object'"),
+            ("$.acp_resume_exit.steer_tail.rpc_id", "type='result'"),
+        ):
+            async with db.transaction(write=True) as tx:
+                seq, fields = await tx.fetch_one(
+                    f"SELECT seq,tool_input FROM messages WHERE session_id=? AND {condition} ORDER BY seq LIMIT 1", (sid,),
+                )
+                await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,?,'wrong') WHERE session_id=? AND seq=?",
+                                 (path, sid, seq))
+            history = await client.get(f"{prefix}/conversations/{sid}", headers=headers)
+            assert history.status_code == 200 and history.json()["messages"], history.text
+            assert all(row["role"] != "assistant" for row in history.json()["messages"])
+            status = await client.get(f"{prefix}/conversations/{sid}/requests/{request_id}", headers=headers)
+            assert status.status_code == 409 and "answer_reference_invalid" in status.text
+            async with db.transaction(write=True) as tx:
+                await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?", (fields, sid, seq))
         async with db.transaction(write=True) as tx:
             await tx.execute(
                 "UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].rpc_id','wrong-opening') "

@@ -19,6 +19,7 @@ is an error rather than an AttributeError at runtime.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ..application_resources import ApplicationDataRecord
@@ -34,6 +35,7 @@ from .notifiers import NotifiersMixin
 from .research import ResearchMixin
 from .schedules import SchedulesMixin
 from .sessions import SessionsMixin
+from .transaction import Transaction
 from .users import UsersMixin, active_token_user
 from .wiki_jobs import WikiJobsMixin
 
@@ -84,15 +86,23 @@ class Database(
         Without a bearer digest, the caller must separately verify the runtime lease.
         """
         async with self.transaction(write=False) as tx:
-            if token_hash is None:
-                user = await self._get_user(tx, user_id)
-            else:
-                bearer = await self._get_token_user(tx, token_hash)
-                user = active_token_user(bearer)
-            if user is None or user["id"] != user_id or user["disabled_at"]:
-                return None
-            await self._require_active_credential(tx, user_id, credential_id, backend, use=credential_use)
-        return user if token_hash is None else active_token_user(bearer)
+            grant = await self.viewer_run_grant_in(tx, user_id, token_hash)
+            if grant() is not None:
+                await self._require_active_credential(tx, user_id, credential_id, backend, use=credential_use)
+        return grant()
+
+    async def viewer_run_grant_in(
+        self, tx: Transaction, user_id: str, token_hash: str | None,
+    ) -> Callable[[], dict[str, Any] | None]:
+        """Keep the transaction's account snapshot, checking expiry at use."""
+        bearer = await self._get_token_user(tx, token_hash) if token_hash is not None else None
+        owner = await self._get_user(tx, user_id) if token_hash is None else None
+
+        def current() -> dict[str, Any] | None:
+            user = owner if token_hash is None else active_token_user(bearer)
+            return user if user and user["id"] == user_id and not user["disabled_at"] else None
+
+        return current
 
 
 __all__ = ["Database", "DatabaseBase"]

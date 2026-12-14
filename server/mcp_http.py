@@ -36,8 +36,8 @@ from .db.base import DatabaseBusy
 from .mcp_identity import (
     current_scope,
     mcp_input_gate,
-    note_tool_entry,
     observe_call_effect,
+    prepare_tool_entry,
     reset_current_scope,
     scope_is_live,
     scope_rejection_reason,
@@ -74,6 +74,15 @@ _input_handlers_installed: weakref.WeakSet[Any] = weakref.WeakSet()
 
 def mount_path(name: str) -> str:
     return f"{MOUNT_PREFIX}/{name}"
+
+
+def connector_namespace(kind: str) -> str:
+    """User-defined connector kinds share the generic mount."""
+    return kind if kind in _CONNECTOR_MODULES else "custom"
+
+
+def builtin_mount(name: str) -> bool:
+    return name in _BUILTIN_MODULES
 
 
 def _load(module_path: str, *, fresh: bool = False) -> Any:
@@ -155,7 +164,7 @@ async def mounted_tool_names(url: str) -> tuple[str, ...]:
     return ()
 
 
-def _install_input_tool_handlers(server: Any, namespace: str) -> None:
+def _install_input_tool_handlers(server: Any, namespace: str, limiter: CapacityLimiter) -> None:
     from mcp.types import CallToolRequest, CallToolResult, ServerResult, TextContent
 
     from .harness.tool_identity import decode_receipt
@@ -165,18 +174,35 @@ def _install_input_tool_handlers(server: Any, namespace: str) -> None:
     handlers = server._mcp_server.request_handlers
     original_call = handlers[CallToolRequest]
 
-    def observe_entry(fn: Any) -> Any:
+    path = f"{mount_path(namespace)}/mcp"
+
+    def observe_entry(fn: Any, name: str, is_async: bool) -> Any:
+        if is_async:
+            @functools.wraps(fn)
+            async def invoke_async(**kwargs: Any) -> Any:
+                enter = await prepare_tool_entry(namespace, path, name)
+                if not enter():
+                    raise RuntimeError("Tool permission changed without yielding the event loop")
+                return await fn(**kwargs)
+
+            return invoke_async
+
         @functools.wraps(fn)
         def invoke(**kwargs: Any) -> Any:
-            # FastMCP calls this function after argument validation. Its
-            # registered is_async flag still controls awaiting the result.
-            note_tool_entry()
-            return fn(**kwargs)
+            # Capacity has now been granted. Only the permission decision
+            # returns to the loop that owns the lease and SQLite writer.
+            while True:
+                enter = anyio.from_thread.run(prepare_tool_entry, namespace, path, name)
+                if enter():
+                    return fn(**kwargs)
 
         return invoke
 
     for tool in server._tool_manager.list_tools():
-        tool.fn = observe_entry(tool.fn)
+        tool.fn = observe_entry(tool.fn, tool.name, tool.is_async)
+    # The synchronous entry check must run inside the admitted worker,
+    # including when mount_all receives a directly constructed server.
+    _offload_sync_tools(server, limiter)
 
     @server._mcp_server.list_tools()
     async def list_tools():
@@ -209,7 +235,7 @@ def _install_input_tool_handlers(server: Any, namespace: str) -> None:
         try:
             if admission is None or scope is None:
                 return tool_error("This Octopus tool call does not belong to an active permitted input.")
-            input_auth = await admission.permits(scope, clean.pop(admission.binding.field, None))
+            input_auth = await admission.permits(scope, clean.pop(admission.binding.field, None), namespace, path, name)
             if input_auth is None:
                 return tool_error("This Octopus tool call does not belong to an active permitted input.")
         except DatabaseBusy as error:
@@ -219,7 +245,7 @@ def _install_input_tool_handlers(server: Any, namespace: str) -> None:
         logger.info("mcp/%s: input authorization account=%s session=%s run=%s request=%s attempt=%s input=%s purpose=%s tool=%r",
                     namespace, scope.user_id, scope.session_id, scope.run_lease_id, input_auth.owner_request_id,
                     input_auth.attempt_id, input_auth.input_id, input_auth.purpose, name)
-        with observe_call_effect() as effect:
+        with observe_call_effect(input_auth) as effect:
             result = await original_call(forwarded)
         rejected_before_entry = (
             effect.outcome is None and not effect.entered_tool
@@ -258,8 +284,8 @@ def build_servers(*, fresh: bool = False) -> dict[str, Any]:
         for name, path in {**_BUILTIN_MODULES, **_CONNECTOR_MODULES}.items()
     }
     limiter = CapacityLimiter(40)
-    for server in servers.values():
-        _offload_sync_tools(server, limiter)
+    for name, server in servers.items():
+        _install_input_tool_handlers(server, name, limiter)
     return servers
 
 
@@ -404,8 +430,9 @@ async def lifespan(
 def mount_all(app: FastAPI, servers: dict[str, Any] | None = None) -> list[str]:
     """Mount every namespace. Returns the paths, for logging and for tests."""
     mounted: list[str] = []
+    limiter = CapacityLimiter(40)
     for name, server in (servers or build_servers()).items():
-        _install_input_tool_handlers(server, name)
+        _install_input_tool_handlers(server, name, limiter)
         transport_app = server.streamable_http_app()
         app.mount(mount_path(name), _ScopeMiddleware(transport_app, name, server.session_manager, app))
         mounted.append(mount_path(name))

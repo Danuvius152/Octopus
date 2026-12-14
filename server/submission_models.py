@@ -313,6 +313,7 @@ def read_acp_history_installation(
 @dataclass(frozen=True)
 class AcpHistoryMember:
     owner: str
+    attempt_id: str
     installation: AcpHistoryInstallation | None
     retained: bool
     response_observed: bool

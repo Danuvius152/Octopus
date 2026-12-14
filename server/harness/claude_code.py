@@ -15,7 +15,6 @@ working-dir absolutization) happens upstream in `assembly.py`, so
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -34,6 +33,7 @@ from ..context_models import (
     ContextReading,
     ContextSource,
 )
+from ..diagnostics import header_secrets
 from ..runtime_records import ClaudeRecordSource
 from ..session_operations import CompactResult, NativeCompactCommand
 from .driver import InputDispatch, InputTarget, SteerNotAccepted, StreamJsonDriver
@@ -220,6 +220,9 @@ Pass exactly one recurrence: `cron="0 9 * * 1-5"` (5-field crontab, the right ch
 Related: `mcp__schedule__list()` (ids, next fire times — call it before changing anything), `mcp__schedule__update(schedule_id, enabled=False | cron=… | prompt=…)` (pausing is usually what "stop doing X for now" means), `mcp__schedule__delete(schedule_id)`."""
 
 
+_AUTH_TOKENS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
 def _apply_env_credential(argv: list[str], env: dict[str, str], credential: HarnessCredential | None) -> PrivateSettings | None:
     """Select one auth source for this invocation, including settings.env.
 
@@ -232,7 +235,7 @@ def _apply_env_credential(argv: list[str], env: dict[str, str], credential: Harn
         return None
     selected = {"api_key": "ANTHROPIC_API_KEY", "oauth": "CLAUDE_CODE_OAUTH_TOKEN"}[credential.auth_type]
     auth = {name: credential.secret if name == selected else "" for name in (
-        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+        *_AUTH_TOKENS,
         "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "ANTHROPIC_CUSTOM_HEADERS",
     )}
     env.update(auth)
@@ -303,7 +306,9 @@ class ClaudeDriver(StreamJsonDriver):
         self._source_observations: dict[ClaudeSourceKey, ObservationBinding | None] = {}
         self._assistant_frames: dict[tuple[str, str], None] = {}
         self._preview_frames: dict[tuple[str, str], None] = {}
-        self._root_results: dict[tuple[str | None, str], None] = {}
+        # One connection can learn its history after earlier anonymous results.
+        # Their UUIDs remain consumed for the same bounded replay window.
+        self._root_results: dict[str, None] = {}
         self._has_bound_root_results = False
         self._answer_group = 0
         self._answer_message_id: str | None = None
@@ -331,6 +336,11 @@ class ClaudeDriver(StreamJsonDriver):
         self._compact_host: DriverHost | None = None
         self._slash_commands: set[str] | None = None
         self._compact_binding_rejected = False
+
+    def diagnostic_secrets(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
+        values = [env[name] for name in _AUTH_TOKENS if env.get(name)]
+        values.extend(header_secrets(env.get("ANTHROPIC_CUSTOM_HEADERS", "")))
+        return (*context.mcp_diagnostic_secrets(), *values)
 
     def begin_turn(self) -> None:
         super().begin_turn()
@@ -475,7 +485,7 @@ class ClaudeDriver(StreamJsonDriver):
                     event.error_code = "native_compact_failed"
 
     async def send_input(self, io: DriverHost, text: str, *, input_id: str | None = None,
-                         on_write: Callable[[], None] | None = None) -> str:
+                         steering: bool = False) -> str:
         # Claude deduplicates command UUIDs. Every frame, including a held
         # process's next opening input, needs a fresh identity.
         scope = io.capture_business_input()
@@ -483,8 +493,6 @@ class ClaudeDriver(StreamJsonDriver):
         observation = self._observation or io.capture_observation(scope)
 
         def written() -> None:
-            if on_write is not None:
-                on_write()
             if self._observation is None:
                 self._observation = observation
                 self._opening_id = input_id
@@ -498,23 +506,19 @@ class ClaudeDriver(StreamJsonDriver):
             "type": "user", "uuid": input_id, "parent_tool_use_id": None,
             "message": {"role": "user", "content": text},
         }) + "\n"
-        await io.write_business_input(scope, line.encode(), on_write=written)
+        if steering:
+            def verify() -> None:
+                if not self.steering_open or io.admission_closed_at is not None:
+                    raise SteerNotAccepted("The original Claude input is closed")
+
+            await io.write_steering_input(scope, line.encode(), verify=verify, on_write=written)
+        else:
+            await io.write_business_input(scope, line.encode(), on_write=written)
         return input_id
 
     async def steer(self, io: DriverHost, text: str, *, input_id: str | None,
                     target: InputTarget | None) -> InputDispatch:
-        write_started = False
-
-        def mark_written() -> None:
-            nonlocal write_started
-            write_started = True
-
-        try:
-            written = await self.send_input(io, text, input_id=input_id, on_write=mark_written)
-        except (asyncio.CancelledError, Exception) as error:
-            if not write_started:
-                raise SteerNotAccepted("Claude input ended before the stdin write") from error
-            raise
+        written = await self.send_input(io, text, input_id=input_id, steering=True)
         return InputDispatch(written, None, "accepted")  # Successful local write and drain.
 
     @staticmethod
@@ -810,7 +814,7 @@ class ClaudeDriver(StreamJsonDriver):
             self._slash_commands = set(commands)
         return None
 
-    def _remember_root_result(self, key: tuple[str | None, str] | None) -> None:
+    def _remember_root_result(self, key: str | None) -> None:
         if key is not None:
             self._root_results[key] = None
             if len(self._root_results) > _MAX_TRACKED_SOURCES:
@@ -898,6 +902,12 @@ class ClaudeDriver(StreamJsonDriver):
         if self._compact_binding_rejected:
             return ParseOutput(activity=False)
         kind = obj.get("type")
+        sid = obj.get("session_id")
+        # Even unlabelled legacy frames must respect the connection's history.
+        # Compaction reports contradictory history as an unconfirmed effect.
+        if self._compact_command is None and sid is not None and sid != "":
+            if not isinstance(sid, str) or self._session_id is not None and sid != self._session_id:
+                return ParseOutput(activity=False)
         supplied = self._supplied_inputs(obj)
         if kind == "system" and obj.get("subtype") == "init":
             if (rejected := self._init_session(obj, supplied)) is not None:
@@ -906,10 +916,10 @@ class ClaudeDriver(StreamJsonDriver):
         result_key = None
         background_result = False
         if kind == "result":
-            sid, origin = obj.get("session_id"), obj.get("origin")
+            origin = obj.get("origin")
             background_result = isinstance(origin, dict) and origin.get("kind") == "task-notification"
             if not background_result and not obj.get("parent_tool_use_id") and isinstance(frame_id, str) and frame_id:
-                result_key = (sid if isinstance(sid, str) and sid else self._session_id, frame_id)
+                result_key = frame_id
                 if result_key in self._root_results:
                     return ParseOutput(activity=False)
         keys = self._source_keys(obj)
@@ -949,7 +959,7 @@ class ClaudeDriver(StreamJsonDriver):
                 return self._as_observation(out, binding)
             return ParseOutput(activity=False)
         awaiting_input = self._opening_id is None and bool(self._input_observations)
-        if awaiting_input and result_key is not None and result_key[0] == self._session_id and self._session_id is not None:
+        if awaiting_input:
             self._remember_root_result(result_key)
         if kind == "result" and awaiting_input and self._observation is not None:
             return self._as_observation(super().receive(obj), self._observation)
@@ -996,6 +1006,10 @@ class ClaudeDriver(StreamJsonDriver):
             else:
                 self._has_bound_root_results |= bound_result
                 self._answer_result(obj, out, bound=bound_result)
+                # A legacy process may first identify itself at the terminal.
+                # Constrain reuse without certifying an unlabelled answer.
+                if self._session_id is None and isinstance(sid, str) and sid:
+                    self._session_id = sid
             out.events[:0] = self._complete_sample(obj) + self._finish_context()
             self._opening_id = None
             self._sample = None

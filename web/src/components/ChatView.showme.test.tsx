@@ -49,9 +49,9 @@ async function mount(strict = false, interrupt = vi.fn()) {
   await act(async () => { view = render(strict ? <StrictMode>{chat}</StrictMode> : chat); });
   return view;
 }
-async function command(text: string) {
+async function command(text: string, buttonName = "Open viewer") {
   fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send message" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: buttonName })); });
 }
 
 it("closing a file with Escape returns focus without interrupting a running chat", async () => {
@@ -63,7 +63,7 @@ it("closing a file with Escape returns focus without interrupting a running chat
   const input = screen.getByRole("textbox");
   input.focus();
   fireEvent.change(input, { target: { value: "/showme report.md" } });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Queue message|Send to running turn/ })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open viewer" })); });
   await act(async () => reads[0].resolve(Response.json(confirmedFile("report.md"))));
   const close = await screen.findByRole("button", { name: "Close" });
   await screen.findByRole("heading", { name: "Opened document" });
@@ -445,7 +445,7 @@ it.each([
 
 it("routes the old /model syntax to settings without sending a write", async () => {
   await mount();
-  await command("/model next-model");
+  await command("/model next-model", "Open model settings");
   expect(screen.getByRole("dialog", { name: "Conversation settings" })).toBeVisible();
   expect(reads).toHaveLength(0);
   expect(useSessionStore.getState().sessions[0].model).toBe(a.model);

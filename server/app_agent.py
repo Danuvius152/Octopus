@@ -339,7 +339,8 @@ class AppAgentManager:
         session = self._require_conversation(app_id, conversation_id)
         db = self._require_db()
         try:
-            rows = await db.load_messages(conversation_id, include_terminal_identity=True)
+            unavailable: set[str] = set()
+            rows = await db.load_messages(conversation_id, include_terminal_identity=True, unavailable_replies=unavailable)
         except RuntimeRecordError as error:
             if str(error) in {"input_unconfirmed", "answer_reference_invalid"}:
                 raise AppAgentError(f"The recorded reply is unavailable: {error}", status_code=409) from error
@@ -360,7 +361,7 @@ class AppAgentManager:
                     associated[request_id].append(row)
         selected: set[int] = set()
         versioned_answers: dict[int, str] = {}
-        for request_id in native_requests:
+        for request_id in native_requests - unavailable:
             saved = committed_result(request_id, request_id, associated[request_id], backend=session.backend)
             answer = saved.outcome.final_answer if saved.outcome is not None else None
             if saved.missing not in {None, "terminal_missing", "answer_reference_missing"}:

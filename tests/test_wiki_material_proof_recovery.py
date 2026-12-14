@@ -10,7 +10,7 @@ from server.wiki import material_proof, materials, origins, registry
 from server.wiki.curation import WikiCuration
 from server.wiki.history import WikiHistory
 from server.wiki.retention import collect
-from server.wiki.store import WikiError, revision
+from server.wiki.store import WikiError, WikiStore, revision
 from server.wiki.tasks import tasks
 from tests import test_wiki_material_proof as map_tests
 from tests import wiki_job_runtime as job_tests
@@ -18,6 +18,94 @@ from tests.wiki_jobs import assigned_worker
 from tests.wiki_jobs import jobs as jobs
 
 history = map_tests.history
+
+
+def test_retention_distinguishes_absent_claims_from_expired_or_unknown_claims(history):
+    store, raw = history.store, b"# Human note\n"
+    change = history.write("note.md", raw, None, "human", "Original")
+    doc = store.read("note.md")["id"]
+    with history.locked():
+        assert materials.find(store, raw)["id"] == doc
+    collect(history, now=datetime.now(UTC) + timedelta(days=40))
+    with history.locked():
+        assert materials.find(store, raw)["id"] == doc
+    with store.connect() as db:
+        assert db.execute("SELECT after_available FROM change_retention WHERE change_id=?",
+                          (change["change_id"],)).fetchone()[0] == 0
+        # Old retention lost the distinction. Do not infer a fresh original.
+        db.execute("UPDATE change_material_origins SET after_state=NULL WHERE change_id=?", (change["change_id"],))
+    with history.locked():
+        assert materials.find(store, raw) is None
+
+
+def test_rebuilding_material_cache_cannot_strip_managed_regions_to_hide_a_bad_prefix(history):
+    store, path = history.store, "Library/managed.md"
+    raw = b"---\n---\n# Original\n\nBody.\n"
+    created = history.write(path, raw, None, "human", "Input")
+    WikiCuration(store).organize(path, created["revision"], "Summary.", [], [], [],
+                                "editor", "Manage summary")
+    doc = store.read(path)["id"]
+    rendered = store.path(path).read_bytes()
+    with history.locked():
+        assert materials.find(store, raw)["id"] == doc
+    with store.connect() as db:
+        state = origins.get(db, doc)
+        assert state["proof"]["source_prefix_size"] == 8
+        state["proof"]["source_prefix_size"] = 0
+        origins.put(db, doc, state)
+        db.execute("DROP TABLE raw_materials")
+    store.close()
+    restarted = WikiStore(store.root, store.state, store.vault_id, health=store.health)
+    try:
+        with WikiHistory(restarted).locked():
+            assert materials.find(restarted, raw) is None
+        with restarted.connect() as db:
+            assert origins.get(db, doc) == state
+        assert restarted.path(path).read_bytes() == rendered
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize(("raw", "legacy_prefix"), [
+    (b"---\n---\n# Original\n", 0),
+    (b"---\n---\ntitle: prose\n---\n# Original\n", len(b"---\n---\ntitle: prose\n---\n")),
+])
+def test_old_empty_header_claim_cannot_reuse_even_identical_live_bytes(jobs, raw, legacy_prefix):
+    store, path = jobs.store, "Library/current.md"
+    history = WikiHistory(store)
+    history.write(path, raw, None, "human", "Original")
+    document = store.read(path)
+    doc = document["id"]
+    state = material_proof.seeded(doc, raw, {"kind": "maintenance_revision"})
+    state["proof"]["source_prefix_size"] = legacy_prefix
+    with history.locked():
+        change = history.write_locked(path, raw, document["revision"], "human", "Legacy claim", origin_state=state)
+    with store.connect() as db:
+        db.execute("UPDATE raw_materials SET original_hash=? WHERE doc_id=?", (revision(raw), doc))
+    result = jobs.maintain("new-request", raw.decode(), "New material", [], "Library/new.md", [], "human")
+    assert result["status"] == "queued" and not result["items"]
+    store.rebuild_search()
+    with history.locked():
+        assert materials.find(store, raw) is None
+    with store.connect() as db:
+        assert origins.get(db, doc) == origins.change_state(db, change["change_id"], "after") == state
+        assert db.execute("SELECT original_hash FROM raw_materials WHERE doc_id=?", (doc,)).fetchone()[0] != revision(raw)
+    assert store.path(path).read_bytes() == raw
+    edited = history.write(path, b"# Edited", document["revision"], "human", "Edit")
+    history.restore(edited["change_id"], edited["revision"], "before", "human")
+    with history.locked():
+        assert materials.find(store, raw) is None
+    with store.connect() as db:
+        assert origins.get(db, doc) == state
+        origins.put(db, doc, None)
+    with history.locked():
+        assert materials.find(store, raw) is None
+    WikiCuration(store).organize(path, document["revision"], None, None, None, None,
+                                "editor", "Add title", frontmatter_patch={"title": "New"})
+    with store.connect() as db:
+        following = origins.get(db, doc)
+        assert following["status"] == "invalid" and following["proof"] == state["proof"]
+        assert origins.change_state(db, change["change_id"], "after") == state
 
 
 @contextmanager
@@ -60,10 +148,17 @@ def test_missing_current_claim_cannot_recertify_an_intermediate_on_another_job(
     with jobs.store.connect() as db:
         origins.put(db, document["id"], None)  # Isolated current-row loss; keep history.
     if expired:
+        with jobs.store.connect() as db:
+            query = """SELECT o.* FROM change_material_origins o JOIN change_retention r ON r.change_id=o.change_id
+                       WHERE r.document_id=? ORDER BY o.change_id"""
+            retained = db.execute(query, (document["id"],)).fetchall()
         collect(WikiHistory(jobs.store), now=datetime.now(UTC) + timedelta(days=40))
         with jobs.store.connect() as db:
-            rows = db.execute("SELECT o.* FROM change_material_origins o JOIN change_retention r ON r.change_id=o.change_id WHERE r.document_id=?", (document["id"],)).fetchall()
-            assert rows and all(row["before_state"] is None and row["after_state"] is None for row in rows)
+            rows = db.execute(query, (document["id"],)).fetchall()
+            assert rows and any(row["after_state"] is None for row in rows)
+            for old, row in zip(retained, rows, strict=True):
+                for side in ("before_state", "after_state"):
+                    assert row[side] == ("null" if old[side] == "null" else None)
     if restart:
         registry.close()
         jobs = job_tests.WikiJobs(jobs.user_id)

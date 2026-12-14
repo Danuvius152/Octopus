@@ -1,17 +1,21 @@
 """Backend catalog and account-scoped discovery of model controls."""
 
+import asyncio
+from collections.abc import Coroutine
 from dataclasses import replace
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, ValidationError
 
+from ..aio import drain_cancelled
 from ..auth import verify_token
 from ..backend_metadata import CredentialStyle
 from ..credential_bindings import CredentialBindingError
 from ..deps import ScopeUser, SessionMgr
 from ..harness.events import HarnessOneshotError
 from ..harness.model_settings import (
+    ModelAdmission,
     ModelSettings,
     model_settings_for,
 )
@@ -51,19 +55,42 @@ class ConversationModelPreview(BaseModel):
     settings: SessionUpdate
 
 
+async def _observe_catalog(request: Request, read: Coroutine[Any, Any, ModelSettings]) -> ModelSettings:
+    """A disconnected HTTP client withdraws just its own discovery waiter."""
+    async def disconnected() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    observer = asyncio.create_task(read)
+    closed = asyncio.create_task(disconnected())
+    try:
+        await asyncio.wait((observer, closed), return_when=asyncio.FIRST_COMPLETED)
+        if observer.done():
+            return observer.result()
+        closed.result()
+        raise HTTPException(499, "Model lookup cancelled.")
+    finally:
+        if not observer.done():
+            await drain_cancelled(observer, "model lookup")
+        await drain_cancelled(closed, "model lookup disconnect")
+
+
 @router.get("/{backend}/models", response_model=ModelSettings)
 async def model_settings(
-    session_manager: SessionMgr, backend: BackendKind,
+    request: Request, response: Response, session_manager: SessionMgr, backend: BackendKind,
     credential_id: str | None = None, user_id: ScopeUser = None,
     saved_model: Annotated[list[str] | None, Query(max_length=2)] = None,
     session_id: Annotated[str | None, Query(min_length=1)] = None,
     cwd: Annotated[str | None, Query(max_length=4096, pattern=r"^[^\x00]*$")] = None,
     model: Annotated[str | None, Query(max_length=512)] = None, refresh: bool = False,
     preview: Annotated[str | None, Query(max_length=4096)] = None,
+    candidates_only: bool = False,
     bearer: str = Depends(verify_token),
 ):
     try:
         assert session_manager.db is not None
+        if candidates_only and (backend != BackendKind.antigravity_cli or refresh):
+            raise HTTPException(400, "Cached candidates require Antigravity without refresh.")
         scoped = session_id is not None or cwd is not None
         if scoped and user_id is None:
             raise HTTPException(403, "Model discovery requires an account")
@@ -89,14 +116,31 @@ async def model_settings(
                 requested = ConversationModelPreview.model_validate_json(preview)
             except ValidationError as error:
                 raise HTTPException(422, "Invalid configuration preview.") from error
-            catalog = await session_manager.preview_model_settings(
+            read = session_manager.preview_model_settings(
                 session, backend.value, requested.mode, requested.settings, bearer=bearer, refresh=refresh,
+                candidates_only=candidates_only,
             )
         else:
-            catalog = await model_settings_for(
+            admission = None
+            if session is not None and backend == BackendKind.antigravity_cli:
+                def check_session() -> None:
+                    session_manager.require_independent_session_admission(session)
+                    if session.working_dir != directory:
+                        raise HTTPException(409, "The conversation's working directory changed.")
+
+                admission = ModelAdmission(("Session", id(session)), check_session)
+            read = model_settings_for(
                 session_manager.db, backend.value, credential_id, user_id, working_dir=directory,
-                model=model, refresh=refresh, account_bearer=bearer,
+                model=model, refresh=refresh, account_bearer=bearer, require_live=admission,
+                candidates_only=candidates_only,
             )
+        catalog = await _observe_catalog(request, read) if backend == BackendKind.antigravity_cli else await read
+        response.headers["Cache-Control"] = "no-store"
+        if catalog.directory_revision is not None:
+            response.headers["X-Model-Revision"] = catalog.directory_revision
+        if catalog.remaining_ms is not None and catalog.observed_at is not None:
+            response.headers["X-Model-Valid-Ms"] = str(catalog.remaining_ms())
+            response.headers["X-Model-Observed"] = str(catalog.observed_at)
         return replace(catalog, saved_model_options=catalog.options_for_saved_models(saved_model or []))
     except SessionConfigurationError as error:
         detail = {"code": error.code, "message": str(error)} if error.code else str(error)
@@ -104,6 +148,8 @@ async def model_settings(
     except CredentialBindingError as error:
         raise HTTPException(404 if str(error) == "Credential not found" else 400, str(error)) from error
     except WorkspaceError as error:
-        raise HTTPException(403, str(error)) from error
+        raise HTTPException(403, "Check your working directory and account access before retrying.") from error
     except HarnessOneshotError as error:
+        if error.code == "model_scope_changed":
+            raise HTTPException(503, {"code": error.code, "message": str(error)}) from error
         raise HTTPException(403 if error.code == "unauthorized" else 503, str(error)) from error

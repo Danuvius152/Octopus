@@ -5,7 +5,6 @@ import json
 import sys
 import time
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -23,9 +22,7 @@ from server.config import settings
 from server.database import Database
 from server.delegations import DelegationManager
 from server.deps import get_session_manager, set_user_manager
-from server.harness import get_harness
 from server.harness import run as run_module
-from server.harness.antigravity_acp import AntigravityDriver
 from server.mcp_identity import (
     mcp_input_gate,
     mint,
@@ -44,7 +41,6 @@ from server.routers import (
     sessions,
     ws,
 )
-from server.runtime_records import AcpSteerContract
 from server.sessions import SessionManager, owner_runtime
 from server.submission_models import AcpNativeInputEvidence
 from server.users import UserManager
@@ -57,6 +53,7 @@ BACKEND = "antigravity-cli"
 
 
 NATIVE_SESSION = "00000000-0000-4000-8000-000000000001"
+REPLAY_SESSION = "00000000-0000-4000-8000-000000000003"
 
 
 @pytest.fixture
@@ -218,25 +215,9 @@ async def _rewind_at_latest_user(client, db, parent):
         "rewind_to_msg_seq": user["seq"], "revert_files": False,
     })
     assert fork.status_code == 201, fork.text
+    # A fresh session/new must not reuse the archived parent's native history.
+    (Path(fork.json()["working_dir"]) / "native-root-id").write_text(REPLAY_SESSION)
     return fork.json()["id"]
-
-
-@pytest.fixture
-def concurrent_acp_profile(monkeypatch, acp_peer):
-    harness = get_harness(BACKEND)
-    assert not harness.profile.can_steer
-    path = (acp_peer.parent / "agy").resolve()
-    stat = path.stat()
-    revision = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-    def qualify(executable, capabilities, _client, _context, _model, _effort):
-        if executable.path == str(path) and executable.revision == revision and capabilities.http_mcp:
-            return AcpSteerContract(protocol="acp-v1", recipe="controlled-peer-v1")
-        return None
-
-    monkeypatch.setattr(harness, "profile", replace(
-        harness.profile, can_steer=True, new_driver=lambda profile: AntigravityDriver(profile, steer_recipe=qualify),
-    ))
 
 
 async def _steer(manager, session, key, prompt):

@@ -200,6 +200,13 @@ class ForkRevertRecord(BaseModel):
     error: str | None = None
 
 
+InputAction = Literal[
+    "send", "steer", "paused", "queued", "compact", "wiki", "preparing", "retiring",
+    "no_target", "unsupported", "resume", "restricted", "configuration_changed",
+    "steer_pending_limit", "steer_retention_limit",
+]
+
+
 class SessionInfo(BaseModel):
     id: str
     name: str
@@ -235,12 +242,9 @@ class SessionInfo(BaseModel):
     # latter — an app that talks to an agent all day must not bury the
     # user's own sessions. (app-agent-access.md §3/§7)
     app_id: str | None = None
-    # Whether a message typed while this session is running can be handed to
-    # the turn in flight instead of queueing behind it (inline-steering.md §8).
-    # A backend capability, like `can_fork` below: only a harness that takes
-    # input on stdin can be steered. The composer reads it to say what the
-    # send button will actually do — claiming "Queue message" when the message
-    # will steer is worse than not saying anything.
+    # Idle summaries retain the profile capability. For an active request
+    # the Owner's dispatch decision determines both fields.
+    input_action: InputAction | None = None
     can_steer: bool = False
     can_observe_context: bool = False
     can_compact: bool = False
@@ -765,6 +769,7 @@ class IdleWarning(BaseModel):
 
 class DispatchState(BaseModel):
     generation: str
+    input_action: InputAction = "send"
     revision: int = 0
     paused: bool = False
     active_request_id: str | None = None
@@ -791,6 +796,8 @@ class SubagentRun(BaseModel):
     runtime_metadata: RuntimeMetadata | None = None
     status: NativeWorkStatus = "running"
     stop_reason: str | None = None
+    # Sequence of the saved App Server status supporting this snapshot.
+    status_seq: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     name: str = ""
     description: str = ""
     prompt: str = ""
@@ -932,9 +939,8 @@ class CancelScheduleFireRequest(BaseModel):
 
 class ScheduleInfo(BaseModel):
     invalid_reason: str | None = None
-    # Recurrence is exactly one of `interval_seconds` (fire every N seconds) or
-    # `cron` + `timezone` (5-field crontab in that tz). `recurrence_label` is
-    # the human-readable description the UI shows.
+    # The API derives recurrence_label from interval_seconds, cron or run_at.
+    # Timezone defines the cron clock and the display zone of one-time runs.
     id: str
     agent_id: str | None = None
     wiki_mode: Literal["auto", "read", "maintain"] | None = None

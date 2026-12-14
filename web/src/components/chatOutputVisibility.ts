@@ -274,17 +274,21 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
     const awaiting = new Set<number>();
     for (const message of rows) {
       const seq = message.seq;
-      if (seq === undefined || seq < oldest || known.has(seq) && !pending.awaitingToolOutput.has(seq)) continue;
+      if (seq === undefined || seq < oldest) continue;
+      const queuedTool = message.type === "tool_result" && pending.saved.has(seq) && usesSavedAcpOutput(message);
+      if (known.has(seq) && !pending.awaitingToolOutput.has(seq) && !queuedTool) continue;
       if (message.type === "tool_result") {
         if (isNativeChild(message.runtime_metadata)) continue;
         const patchBacked = usesSavedAcpOutput(message);
+        if (patchBacked && !known.has(seq) && seq <= (before.lastAppliedSeq[sid] ?? -1)) continue;
         const result = patchBacked ? (projection ??= chatProjectionIndex(
           chatProjection(rows, cards, state.dispatchStates[sid]?.active_request_id),
         )).toolResults.get(seq)?.result ?? message : message;
-        const { preview, unavailable, errored, savedPath } = toolResultPresentation(result);
-        if ((!unavailable && toolPreviewHasText(preview)) || errored || savedPath?.trim()) {
+        const { preview, unavailable, errored, savedPath, exit } = toolResultPresentation(result);
+        if ((!unavailable && toolPreviewHasText(preview)) || errored || exit !== undefined || savedPath?.trim()) {
           pending.saved.set(seq, { message: result, previous: "" });
         } else if (patchBacked) {
+          pending.saved.delete(seq);
           // This settlement arrived during the pause. Its first readable
           // output may arrive at the same sequence through saved context.
           awaiting.add(seq);
@@ -494,9 +498,9 @@ function toolPreviewOutside(body: HTMLElement, port?: ReturnType<typeof scrollpo
 }
 
 function collapsedToolResultHasBody(message: Message, row: HTMLElement) {
-  const { preview, errored, savedPath, label } = toolResultPresentation(message);
-  if (errored || savedPath?.trim()) return true;
-  if (!row.clientWidth || !toolPreviewHasText(preview)) return false;
+  const { preview, errored, savedPath, label, unavailable, exit } = toolResultPresentation(message);
+  if (errored || exit !== undefined || savedPath?.trim()) return true;
+  if (unavailable || !row.clientWidth || !toolPreviewHasText(preview)) return false;
 
   const doc = row.ownerDocument;
   const card = doc.createElement("div");
@@ -559,11 +563,35 @@ export function savedOutputOutside(row: HTMLElement, change: SavedOutputChange, 
   if (change.message.type === "tool_result") {
     const card = row.querySelector<HTMLElement>(".msg-tool-result");
     if (!card) return false;
-    const preview = card.querySelector<HTMLElement>(".tool-preview");
-    if (preview && toolPreviewOutside(preview, port)) return true;
+    const { preview, unavailable, parts, changes, errored, exit, savedPath } = toolResultPresentation(change.message);
+    if (!unavailable && toolPreviewHasText(preview)) {
+      const collapsed = card.querySelector<HTMLElement>(".tool-preview");
+      if (collapsed && toolPreviewOutside(collapsed, port)) return true;
+      const text = card.querySelector<HTMLElement>("pre.tool-detail");
+      if (text) {
+        const clip = text.getBoundingClientRect();
+        for (const part of parts()) {
+          if (!part.field) continue;
+          const field = text.querySelector<HTMLElement>(`[data-tool-field="${part.field}"]`);
+          if (field?.textContent === part.text &&
+              readableSpansOutside(field, [{ start: 0, end: part.text.length }], port, clip)) return true;
+        }
+      }
+      const files = changes.length && card.querySelector<HTMLElement>("div.tool-detail");
+      if (files) {
+        const clip = files.getBoundingClientRect();
+        for (const part of files.querySelectorAll<HTMLElement>("h4, pre")) {
+          if (readableSpansOutside(part, [{ start: 0, end: part.textContent?.length ?? 0 }], port, clip)) return true;
+        }
+      }
+    }
     const clip = card.getBoundingClientRect();
-    return Array.from(card.querySelectorAll<HTMLElement>("[data-tool-result-error], [data-tool-result-path]")).some((body) =>
-      readableSpansOutside(body, [{ start: 0, end: body.textContent?.length ?? 0 }], port, clip));
+    const outside = (selector: string) => {
+      const body = card.querySelector<HTMLElement>(selector);
+      return !!body && readableSpansOutside(body, [{ start: 0, end: body.textContent?.length ?? 0 }], port, clip);
+    };
+    return errored && outside("[data-tool-result-error]") || exit !== undefined && outside("[data-tool-result-exit]") ||
+      !!savedPath && outside("[data-tool-result-path]");
   }
   const body = row.querySelector<HTMLElement>(".msg-content");
   if (!body) return false;

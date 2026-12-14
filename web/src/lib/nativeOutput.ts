@@ -1,6 +1,7 @@
 import type { RuntimeMetadata } from "../api";
 import type { Message, StreamingItem, SubagentRun } from "../stores/sessionStore";
 import { projectAcpCompactions } from "./acpCompaction";
+import type { MessageInput } from "./turnOutcome";
 import { readRuntimeMetadata, sameAttempt } from "./toolIdentity";
 import { isVersionedToolOpening, projectVersionedToolRows, versionedToolOrigin } from "./versionedTool";
 
@@ -54,20 +55,24 @@ function observedCardKey(run: CardIdentity): string | undefined {
     source.thread_id !== thread && run.task_id === thread;
   if (!bound && !pending) return;
   const linked = identity.tool_call_id && identity.tool_call_id === run.tool_call_id;
-  if (linked || legacySpawnCard(run, identity)) {
+  if (linked || verifiedAppServerCard(run, identity)) {
     return JSON.stringify(["native-card", identity.request_id, identity.attempt_id,
       source.root_thread_id, source.root_turn_id, thread, run.card_id]);
   }
   if (bound) return nativeWorkKey(identity, thread, run.native_turn_id);
 }
 
-/** Older App Server records encoded the original opener coordinates in the card ID. */
-function legacySpawnCard(run: CardIdentity, identity: RuntimeMetadata): boolean {
+/** The card may originate from a child turn or from a parent item, before a call ID is known. */
+function verifiedAppServerCard(run: CardIdentity, identity: RuntimeMetadata): boolean {
   const source = identity.native;
-  if (!run.card_id?.startsWith("[") || !source || !run.parent_thread_id) return false;
+  if (!run.card_id?.startsWith("[") || !source) return false;
   try {
     const card: unknown = JSON.parse(run.card_id);
-    if (!Array.isArray(card) || card.length !== 6) return false;
+    if (!Array.isArray(card)) return false;
+    if (card.length === 4) return card[0] === identity.request_id && card[1] === identity.attempt_id &&
+      card[2] === run.native_thread_id && card[2] === source.thread_id &&
+      card[3] === run.native_turn_id && card[3] === source.turn_id;
+    if (card.length !== 6 || !run.parent_thread_id) return false;
     const [request, attempt, child, parent, turn, item] = card;
     return request === identity.request_id && attempt === identity.attempt_id && child === run.native_thread_id &&
       parent === run.parent_thread_id && typeof turn === "string" && !!turn && typeof item === "string" && !!item &&
@@ -286,7 +291,8 @@ function observedCard(message: Message): SubagentRun | undefined {
 
 function cardAnchor(card: SubagentRun, anchor?: Message): Message {
   const { runtime_metadata, ...details } = card;
-  return { ...anchor, role: "system", type: "native_subagent", content: undefined,
+  // A synthetic card borrows the row's position. Its body belongs to saved helper details.
+  return { seq: anchor?.seq, created_at: anchor?.created_at, role: "system", type: "native_subagent",
     runtime_metadata: runtime_metadata || anchor?.runtime_metadata, tool_input: details };
 }
 
@@ -314,7 +320,7 @@ export function helperParent(row: Message): string | undefined {
 }
 
 /** Associate visible parent evidence while keeping native work in its own row. */
-function attachHelperCards(rows: Message[], snapshots: SubagentRun[]): Message[] {
+function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observations: Map<string, Message>): Message[] {
   if (!snapshots.length && !rows.some((row) => row.type === "native_subagent")) return rows;
   const calls = new Map<string, Message>();
   for (const row of rows) {
@@ -327,7 +333,7 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[]): Message[]
   }
   if (!calls.size) return rows;
   const attached = new Map<Message, Map<string, Message>>();
-  const represented = new Set<string>();
+  const represented = new Map<string, Message>();
   const hidden = new Set<Message>();
   const nativeParents = new Map<Message, Message>();
   const snapshotRows: Message[] = [];
@@ -354,8 +360,9 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[]): Message[]
     if (row.type !== "native_subagent") continue;
     const key = nativeCardKey(row);
     if (!key) continue;
-    represented.add(key);
-    const tool = visibleParent(row);
+    represented.set(key, row);
+    const latest = observations.get(key);
+    const tool = visibleParent(latest?.runtime_metadata?.native && nativeCardId(latest) === nativeCardId(row) ? latest : row);
     if (!tool) continue;
     if (row.runtime_metadata?.native) {
       nativeParents.set(row, tool);
@@ -369,12 +376,18 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[]): Message[]
     if (work) continue;
     const parent = run.tool_call_id && parentHelperKey(run.runtime_metadata, run.tool_call_id);
     const key = subagentCacheKey(run);
-    if (!parent || !key || represented.has(key)) continue;
+    if (!parent || !key) continue;
+    const row = represented.get(key);
     const card = cardAnchor(run);
     if (run.runtime_metadata?.native) {
       const tool = visibleParent(card);
-      if (tool) snapshotRows.push({ ...card, helper_parent: tool });
-    } else {
+      if (!tool) continue;
+      if (!row) snapshotRows.push({ ...card, helper_parent: tool });
+      else if (!nativeParents.has(row) && nativeCardId(row) === run.card_id &&
+          (!row.helper_work || row.helper_work === nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id))) {
+        nativeParents.set(row, tool);
+      }
+    } else if (!row) {
       const tool = calls.get(parent);
       if (tool) attach(tool, card, key);
     }
@@ -389,15 +402,44 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[]): Message[]
   }).concat(snapshotRows);
 }
 
-export function acpSessionPatch(message: Message): Record<string, unknown> | undefined {
+export function acpSessionPatch(message: Pick<Message, "tool_input">): Record<string, unknown> | undefined {
   const value = message.tool_input?.acp_session_message;
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-/** Apply original ACP message patches without moving the first displayed row. */
+/** Match the original observation, not the merged participants or first visible row. */
+export function acpMessagePartKey(row: MessageInput): string | undefined {
+  const metadata = readRuntimeMetadata(row.runtime_metadata);
+  const record = metadata?.record;
+  const source = record?.source;
+  const work = record?.work;
+  const patch = acpSessionPatch(row);
+  if (row.role !== "system" || row.type !== "text" || !metadata || record?.version !== 1 ||
+      source?.kind !== "acp" || !source.session_id || !source.root_session_id ||
+      !patch || typeof patch.message_id !== "string" || !patch.message_id ||
+      (patch.mode !== "append" && patch.mode !== "patch")) return;
+  return JSON.stringify([row.seq, metadata.request_id, metadata.attempt_id, source.root_session_id, source.session_id,
+    source.parent_session_id, source.input_group_id, source.connection_generation, source.child_work_segment,
+    work?.card_id, work?.parent_card_id, work?.trigger_tool_call_id, work?.kind,
+    patch.message_id, patch.mode, patch.replace_content]);
+}
+
+/** The first row anchors the view. Only the current replacement and its appends supply bodies. */
+export function foldAcpMessage(anchor: Message, parts: Message[]): Message {
+  const blocks = parts.flatMap((part) => {
+    const value = acpSessionPatch(part)?.blocks;
+    return Array.isArray(value) ? value : [];
+  });
+  const patch = { ...acpSessionPatch(anchor) };
+  if (blocks.length || "blocks" in patch) patch.blocks = blocks;
+  return { ...anchor, acpMessageParts: parts, content: parts.map((part) => part.content).join(""),
+    body_state: parts.some((part) => part.body_state === "preview") ? "preview" : "inline", detail_ref: undefined,
+    tool_input: { ...anchor.tool_input, acp_session_message: patch } };
+}
+
 export function projectAcpSessionMessages(messages: Message[]): Message[] {
   const rows: Message[] = [];
-  const indices = new Map<string, number>();
+  const groups = new Map<string, { index: number; parts: Message[] }>();
   for (const message of messages) {
     const metadata = message.runtime_metadata;
     const source = metadata?.record?.source;
@@ -409,38 +451,32 @@ export function projectAcpSessionMessages(messages: Message[]): Message[] {
     }
     const key = JSON.stringify([metadata.request_id, metadata.attempt_id, source.root_session_id, source.session_id,
       source.input_group_id, metadata.record?.work?.card_id, patch.message_id]);
-    const index = indices.get(key);
-    if (index === undefined) {
-      indices.set(key, rows.length);
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, { index: rows.length, parts: [message] });
       rows.push(message);
       continue;
     }
-    const current = rows[index];
-    const previous = acpSessionPatch(current);
-    const content = typeof message.content === "string" ? message.content : "";
-    const combined = { ...previous, ...patch };
-    if (patch.replace_content === true) {
-      combined.blocks = Array.isArray(patch.blocks) ? patch.blocks : [];
-    } else if (patch.mode === "append" && Array.isArray(patch.blocks)) {
-      combined.blocks = [...(Array.isArray(previous?.blocks) ? previous.blocks : []), ...patch.blocks];
-    }
-    rows[index] = { ...current, content: patch.replace_content === true ? content
-      : patch.mode === "append" ? `${current.content ?? ""}${content}` : current.content,
-    tool_input: { ...current.tool_input, acp_session_message: combined } };
+    if (patch.replace_content === true) group.parts = [message];
+    else if (patch.mode === "append") group.parts.push(message);
+    const current = rows[group.index];
+    rows[group.index] = { ...current, tool_input: { ...current.tool_input,
+      acp_session_message: { ...acpSessionPatch(current), ...patch } } };
   }
+  for (const { index, parts } of groups.values()) rows[index] = foldAcpMessage(rows[index], parts);
   return projectAcpCompactions(rows);
 }
 
 /** Display filtering never changes the transcript or its global sequence. */
 export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[] = [], activeRequest?: string | null): Message[] {
   const cards = new Set<string>();
-  const known = new Set<string>();
+  const known = new Map<string, Message>();
   const cardWork = new Map<string, string>();
   for (const row of messages) {
     if (row.type !== "native_subagent") continue;
     const key = nativeCardKey(row);
     if (!key) continue;
-    known.add(key);
+    known.set(key, row);
     const subject = cardIdentity(row);
     const work = nativeWorkKey(subject.runtime_metadata, subject.native_thread_id, subject.native_turn_id);
     if (work) cardWork.set(key, work);
@@ -496,7 +532,7 @@ export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[]
       visible.push(cardAnchor(run));
     }
   }
-  return attachHelperCards(visible, snapshots);
+  return attachHelperCards(visible, snapshots, known);
 }
 
 function boundHelperRows(rows: Message[]) {
@@ -529,6 +565,34 @@ export function retainNativeHelperMounts(rows: Message[], previous: Message[]): 
   });
 }
 
+/** An ordered, bound child terminal can supersede an earlier wait observation. */
+export function boundChildTerminal(run: Partial<SubagentRun>): boolean {
+  return Boolean(run.runtime_metadata?.native && nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id)
+    && run.status && ["completed", "failed", "interrupted"].includes(run.status));
+}
+
+/** Advance an open detail only with a later status row for that exact App Server work. */
+export function nativeTerminalAfter(messages: Message[], child: SubagentRun, afterSeq: number, cached?: SubagentRun) {
+  const work = nativeWorkKey(child.runtime_metadata, child.native_thread_id, child.native_turn_id);
+  if (!work || !child.runtime_metadata?.native) return;
+  let latest = child.status_seq ?? afterSeq;
+  let terminal: Partial<SubagentRun> | undefined;
+  if (cached && cached.card_id === child.card_id && cached.status_seq != null && cached.status_seq > latest &&
+      nativeWorkKey(cached.runtime_metadata, cached.native_thread_id, cached.native_turn_id) === work && boundChildTerminal(cached)) {
+    latest = cached.status_seq;
+    terminal = cached;
+  }
+  const rows = nativeHistory(messages).work.get(work) ?? [];
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    if (row.type !== "native_subagent" || row.seq === undefined || row.seq <= latest ||
+        child.card_id && nativeCardId(row) !== child.card_id) continue;
+    const patch = { ...row.tool_input, runtime_metadata: row.runtime_metadata } as Partial<SubagentRun>;
+    if (boundChildTerminal(patch)) return patch;
+  }
+  return terminal;
+}
+
 /** Rebuild a card from collected rows; no separate persistent body or ledger. */
 export function nativeCardState(messages: Message[], cardId: string, cached?: SubagentRun,
   owner?: string, boundWork?: string): SubagentRun | undefined {
@@ -554,16 +618,34 @@ export function nativeCardState(messages: Message[], cardId: string, cached?: Su
       card.status = runtime.observation.status;
       card.stop_reason = runtime.observation.stop_reason ?? null;
       card = { ...card, ...runtime.observation.presentation };
+    } else if (boundChildTerminal({ ...patch, runtime_metadata: rowIdentity })) {
+      card.stop_reason = patch.stop_reason ?? null;
+      card.status_seq = message.seq;
     } else if (confirmed) {
       card.status = confirmed;
+    } else if (rowIdentity?.native) {
+      card.status_seq = message.seq;
     }
   }
   if (cached && cacheKey === key && (cached.card_id === cardId ||
       key !== undefined && nativeWorkKey(cached.runtime_metadata, cached.native_thread_id, cached.native_turn_id) === key)) {
-    const confirmed = card && ["completed", "failed", "cancelled", "interrupted"].includes(card.status) ? card.status : undefined;
-    card = { ...card, ...cached };
-    if (confirmed && cached.status !== "completed" && !cached.runtime_metadata?.record?.observation) card.status = confirmed;
-    identity = readRuntimeMetadata(cached.runtime_metadata) || identity;
+    const confirmed = card && ["completed", "failed", "cancelled", "interrupted"].includes(card.status);
+    const older = card?.status_seq != null && cached.status_seq != null && card.status_seq > cached.status_seq;
+    if (card && cached.runtime_metadata?.native &&
+        (older || (confirmed && (!boundChildTerminal(cached) || cached.status_seq == null)))) {
+      // Keep the saved identity, status, reason and sequence together. A
+      // snapshot can refresh presentation independently of terminal proof.
+      const [display, fallback] = older ? [card, cached] : [cached, card];
+      card = { ...cached, ...card, name: display.name || fallback.name,
+        description: display.description || fallback.description, steps: cached.steps?.length ? cached.steps : card.steps,
+        prompt: card.prompt || cached.prompt, summary: card.summary || cached.summary };
+    } else {
+      const status = card?.status;
+      card = { ...card, ...cached };
+      if (status && confirmed && !cached.runtime_metadata?.native && cached.status !== "completed" &&
+          !cached.runtime_metadata?.record?.observation) card.status = status;
+      identity = readRuntimeMetadata(cached.runtime_metadata) || identity;
+    }
   }
   if (!card && owner) {
     const row = history.work.get(owner)?.find((message) => message.runtime_metadata?.record?.work?.card_id === cardId);

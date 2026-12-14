@@ -6,7 +6,7 @@ Two-tier parse, both harness-agnostic so there's a single source of truth:
      "30m check email"). No AI, no network, instant. Covers explicit forms.
   2. AI path — a one-shot model call (`harness.run_oneshot`) that turns free
      text like "summarize my gmail unreads every morning 9am" into a structured
-     recurrence (cron or interval) + task prompt + human label. Runs on the
+     recurrence (cron, interval or one-time) and a task prompt. Runs on the
      agent's own harness (claude-code or codex) with its resolved credential —
      no hardcoded binary.
 
@@ -78,16 +78,29 @@ def format_interval(seconds: int) -> str:
     return f"{seconds}s"
 
 
+def stored_run_at(run_at: str) -> datetime:
+    """Legacy timestamps without an offset represent UTC in the runner."""
+    when = datetime.fromisoformat(run_at)
+    return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
+
+
+def _once_label(run_at: str, zone: str) -> str:
+    local = stored_run_at(run_at).astimezone(ZoneInfo(zone))
+    return "Once on " + local.isoformat().replace("T", " at ")
+
+
 def recurrence_label_for(row: dict) -> str:
-    """Display label for a schedule row, falling back when not stored (legacy
-    interval rows predate the column)."""
-    label = (row.get("recurrence_label") or "").strip()
-    if label:
-        return label
-    if row.get("run_at"):
-        return f"Once at {row['run_at']}"
-    if row.get("cron"):
-        return f"Cron: {row['cron']}"
+    """Derive display text from the definition, including quarantined rows."""
+    if (raw := row.get("run_at")) is not None:
+        try:
+            return _once_label(raw, row.get("timezone") or "UTC")
+        except (ValueError, OverflowError, ZoneInfoNotFoundError):
+            return f"Once at {raw}"
+    if cron := row.get("cron"):
+        try:
+            return describe_cron(cron) or f"Cron {cron}"
+        except ValueError:
+            return f"Cron {cron}"
     interval = row.get("interval_seconds")
     if interval:
         return f"Every {format_interval(int(interval))}"
@@ -164,8 +177,8 @@ _APS_DOW = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 _DOW_ALIASES = {name: i for i, name in enumerate(_APS_DOW)}
 
 
-def _crontab_dow_field(field: str) -> str:
-    """A crontab day-of-week field as APScheduler day *names*.
+def _weekday_numbers(field: str) -> list[int]:
+    """Expand crontab weekdays once for both scheduling and display.
 
     This exists because `CronTrigger.from_crontab` is not a crontab parser in
     the part that matters: its `day_of_week` counts 0 = **Monday**, while
@@ -174,15 +187,11 @@ def _crontab_dow_field(field: str) -> str:
     Monday. Naming the days removes the ambiguity entirely; APScheduler reads
     `mon-fri` the way everyone means it.
 
-    Every form is reduced to the set of days it matches and re-emitted as
-    names, so ranges, lists, steps, `7` for Sunday and three-letter names all
+    Every form is reduced to the set of days it matches, so
+    ranges, lists, steps, `7` for Sunday and three-letter names all
     land in one place. Raises ValueError on anything it cannot read, which the
     callers surface as "not a valid crontab expression".
     """
-    field = field.strip()
-    if field in ("*", "?"):
-        return "*"
-
     def one(token: str) -> int:
         token = token.strip().lower()
         if token in _DOW_ALIASES:
@@ -200,7 +209,9 @@ def _crontab_dow_field(field: str) -> str:
             step = int(raw_step)
             if step < 1:
                 raise ValueError("day-of-week step must be positive")
-        if part.strip() in ("*", ""):
+        if not part.strip():
+            raise ValueError("empty day-of-week list item or step base")
+        if part.strip() == "*":
             span = list(range(7))
         elif "-" in part.strip().lstrip("-"):
             lo_raw, _, hi_raw = part.partition("-")
@@ -219,7 +230,13 @@ def _crontab_dow_field(field: str) -> str:
         days.update(day % 7 for i, day in enumerate(span) if i % step == 0)
     if not days:
         raise ValueError("day-of-week matched no days")
-    return ",".join(_APS_DOW[d] for d in sorted(days))
+    return sorted(days)
+
+
+def _crontab_dow_field(field: str) -> str:
+    if field in ("*", "?"):
+        return "*"
+    return ",".join(_APS_DOW[d] for d in _weekday_numbers(field))
 
 
 def cron_trigger(expr: str, tz: str | None = None) -> BaseTrigger:
@@ -247,28 +264,6 @@ def cron_trigger(expr: str, tz: str | None = None) -> BaseTrigger:
     ])
 
 
-def _dow_list(field: str) -> list[int] | None:
-    """The day-of-week field as sorted unique 0-6 ints, or None if it uses a
-    form we don't put into words (steps, names, anything unexpected)."""
-    days: set[int] = set()
-    for part in field.split(","):
-        part = part.strip()
-        if "-" in part:
-            lo, _, hi = part.partition("-")
-            if not (lo.isdigit() and hi.isdigit()):
-                return None
-            span = range(int(lo), int(hi) + 1)
-        elif part.isdigit():
-            span = range(int(part), int(part) + 1)
-        else:
-            return None
-        for d in span:
-            if not 0 <= d <= 7:
-                return None
-            days.add(0 if d == 7 else d)
-    return sorted(days) or None
-
-
 def describe_cron(cron: str) -> str | None:
     """A crontab expression in words, for the common shapes — or None when it
     is one we'd only paraphrase badly.
@@ -286,9 +281,13 @@ def describe_cron(cron: str) -> str | None:
 
     if dom == "*" and dow == "*":
         if hour == "*" and minute.startswith("*/") and minute[2:].isdigit():
-            return f"Every {int(minute[2:])} minutes"
+            step = int(minute[2:])
+            return f"Every {step} minutes" if step and 60 % step == 0 else None
         if minute.isdigit() and hour.startswith("*/") and hour[2:].isdigit():
-            every = f"Every {int(hour[2:])} hours"
+            step = int(hour[2:])
+            if not step or 24 % step:
+                return None
+            every = f"Every {step} hours"
             return every if int(minute) == 0 else f"{every} at :{int(minute):02d}"
 
     if not (minute.isdigit() and hour.isdigit()):
@@ -298,8 +297,11 @@ def describe_cron(cron: str) -> str | None:
         return f"Monthly on day {int(dom)} at {at}" if dom.isdigit() else None
     if dow == "*":
         return f"Every day at {at}"
-    days = _dow_list(dow)
-    if days is None:
+    if not re.fullmatch(r"[0-9,-]+", dow):
+        return None
+    try:
+        days = _weekday_numbers(dow)
+    except ValueError:
         return None
     if days == [1, 2, 3, 4, 5]:
         return f"Weekdays at {at}"
@@ -380,18 +382,26 @@ def build_explicit_schedule(
             interval_seconds=None,
             cron=expr,
             timezone=zone,
-            recurrence_label=describe_cron(expr) or f"Cron {expr}",
+            recurrence_label=recurrence_label_for({"cron": expr}),
         )
 
-    when = validate_run_at(str(run_at), tz=zone, now=now, require_future=require_future)
+    # Delivery and request IDs include the exact stored spelling, even for
+    # equivalent timestamps. Only new input uses the schedule's local zone.
+    raw = str(run_at)
+    if require_future:
+        raw = validate_run_at(raw, tz=zone, now=now).isoformat()
+    try:
+        once_label = _once_label(raw, zone)
+    except (ValueError, OverflowError) as exc:
+        raise ScheduleParseError("Invalid one-time schedule timestamp.") from exc
     return ParsedSchedule(
         name=label,
         prompt=prompt,
         interval_seconds=None,
         cron=None,
         timezone=zone,
-        recurrence_label=f"Once on {when:%Y-%m-%d} at {when:%H:%M}",
-        run_at=when.isoformat(),
+        recurrence_label=once_label,
+        run_at=raw,
     )
 
 
@@ -415,12 +425,11 @@ def interval_trigger(seconds: object, *, now: datetime, tz: str) -> IntervalTrig
 
 def validate_run_at(
     run_at: str, *, tz: str | None, now: datetime | None = None,
-    require_future: bool = True,
 ) -> datetime:
     """Normalize a once candidate; new definitions need server time + 5s.
 
     Candidate parsing and the final definition write use this same rule.
-    Reading an existing value explicitly opts out of the future requirement.
+    Existing values use stored_run_at instead.
     """
     zone = resolve_timezone(tz)
     try:
@@ -432,15 +441,14 @@ def validate_run_at(
         )
     if when.tzinfo is None:
         when = when.replace(tzinfo=ZoneInfo(zone))
-    if require_future:
-        reference = now or datetime.now(UTC)
-        if reference.tzinfo is None:
-            reference = reference.replace(tzinfo=ZoneInfo(zone))
-        if when <= reference + timedelta(seconds=5):
-            raise ScheduleParseError(
-                f"`run_at` is in the past or too close ({when.isoformat()}); "
-                "a one-time schedule has to be more than 5 seconds in the future."
-            )
+    reference = now or datetime.now(UTC)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=ZoneInfo(zone))
+    if when <= reference + timedelta(seconds=5):
+        raise ScheduleParseError(
+            f"`run_at` is in the past or too close ({when.isoformat()}); "
+            "a one-time schedule has to be more than 5 seconds in the future."
+        )
     return when
 
 
@@ -510,9 +518,7 @@ def build_parse_prompt(text: str, now_iso: str, tz: str) -> str:
         "interpreted in the LOCAL timezone above; day-of-week 0=Sunday..6="
         "Saturday.\n"
         '    {"kind":"interval","interval_seconds":<int>} — for "every N '
-        'minutes/hours" with no specific clock time. Minimum 60.\n'
-        '- "recurrence_label": a short human description, e.g. "Every day at '
-        '9:00 AM" or "Once on Monday at 2:00 PM".\n\n'
+        'minutes/hours" with no specific clock time. Minimum 60.\n\n'
         f"Request: {text}"
     )
 
@@ -557,7 +563,6 @@ def validate_parsed(obj: dict, *, default_tz: str, original_text: str) -> Parsed
     if not prompt:
         raise ScheduleParseError("Couldn't work out the task to run. Try rephrasing.")
     name = str(obj.get("name") or "").strip() or derive_name(prompt or original_text)
-    label = str(obj.get("recurrence_label") or "").strip()
 
     rec = obj.get("recurrence")
     if not isinstance(rec, dict):
@@ -570,18 +575,11 @@ def validate_parsed(obj: dict, *, default_tz: str, original_text: str) -> Parsed
 
     # The model supplies a candidate, not an already-valid definition. Pass
     # all recurrence fields so an extra conflicting field is rejected too.
-    parsed = build_explicit_schedule(
+    return build_explicit_schedule(
         prompt=prompt, name=name, cron=rec.get("cron"),
         interval_seconds=rec.get("interval_seconds"), run_at=rec.get("run_at_iso"),
         tz=default_tz,
     )
-    if label:
-        parsed.recurrence_label = label
-    elif kind == "once":
-        parsed.recurrence_label = f"Once at {str(rec['run_at_iso']).strip()}"
-    elif kind == "cron":
-        parsed.recurrence_label = f"Cron {parsed.cron}"
-    return parsed
 
 
 # Map a harness one-shot failure code to a user-facing schedule message.

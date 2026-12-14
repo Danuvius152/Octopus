@@ -63,6 +63,30 @@ afterEach(() => {
 });
 
 describe("Schedule summaries", () => {
+  it("identifies a paused timing error and keeps the entire expression visible", async () => {
+    const bad = schedule({ enabled: false, invalid_reason: "invalid_recurrence: empty weekday",
+      cron: "0 9 * * 1,,3", recurrence_label: "Cron 0 9 * * 1,,3" });
+    vi.mocked(fetch).mockImplementation(async () => Response.json([bad]));
+    mount([bad]);
+    expect(screen.getByRole("alert").textContent).toContain("invalid timing");
+    expect(screen.getAllByText(/0 9 \* \* 1,,3/)).toHaveLength(1);
+  });
+
+  it("refreshes the configured conversation after archive without guessing the successor", async () => {
+    let anchored = schedule({ origin_session_id: "original", next_run_at: "2030-01-01T18:00:00Z" });
+    const separate = schedule({ id: "separate" });
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      Response.json(String(url).endsWith("/api/schedules") ? [anchored, separate] : []));
+    mount([]);
+    expect(await screen.findByText(/Conversation original when live/)).toBeTruthy();
+    expect(screen.getByText("Separate session per run")).toBeTruthy();
+    expect(screen.getByText(/local time/)).toBeTruthy();
+    anchored = { ...anchored, origin_session_id: "actual" };
+    act(() => handleWsMessage({ type: "session_archived", old_session_id: "original", new_session_id: "proposed" }));
+    expect(await screen.findByText(/Conversation actual when live/)).toBeTruthy();
+    expect(screen.queryByText(/Conversation proposed/)).toBeNull();
+  });
+
   const ineligible = [
     schedule({ id: "disabled", enabled: false, next_run_at: "2026-03-10T04:00:00Z" }),
     schedule({ id: "missing" }),
@@ -94,7 +118,7 @@ describe("Schedule summaries", () => {
     const label = next
       ? ` · next ${next.toLocaleDateString([], { weekday: "short" })} ${next.toLocaleTimeString([], {
         hour: "2-digit", minute: "2-digit", hour12: false,
-      })}`
+      })} local`
       : "";
     expect(heading.textContent).toBe(`${count} schedules${label}`);
     expect(sidebar.textContent).toBe(`Schedules${count}${label}`);

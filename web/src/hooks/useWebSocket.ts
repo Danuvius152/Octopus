@@ -80,6 +80,11 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
     if (source && snapshot) applications.observeSocketGeneration(source, snapshot.generation);
   };
   if (type === "session_archived" || type === "session_unarchived") {
+    // A successor can rebind schedules even if a later restore has already
+    // superseded this session snapshot. Only the schedule list knows the result.
+    if (data.type === "session_archived" && (data.new_session_id || data.archive_result?.new_session_id)) {
+      schedules.changed(source);
+    }
     const id = data.type === "session_archived" ? data.old_session_id : sessionId;
     const snapshot = data.dispatch_state;
     if (snapshot) {
@@ -200,6 +205,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         card_id: (data.card_id) ?? null,
         native_thread_id: (data.native_thread_id) ?? null,
         native_turn_id: (data.native_turn_id) ?? null,
+        ...(data.runtime_metadata?.native && seq !== null && { status_seq: seq }),
         parent_thread_id: (data.parent_thread_id) ?? null,
         runtime_metadata: (data.runtime_metadata ?? undefined),
         tool_call_id: (data.tool_call_id) ?? null,
@@ -314,12 +320,18 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       break;
     }
 
-    case "status":
+    case "status": {
+      const state = getState();
+      const dispatch = state.dispatchStates[sessionId];
+      if (data.generation && (state.retiredDispatchGenerations.includes(data.generation) ||
+          (dispatch?.generation === data.generation && data.revision !== undefined && data.revision < dispatch.revision))) break;
       sessionList.patch(sessionId, {
         status: data.status,
+        ...(data.input_action === undefined ? {} : { input_action: data.input_action }),
         ...(data.can_steer === undefined ? {} : { can_steer: data.can_steer }),
       });
       break;
+    }
 
     case "recovery":
       addMessage(sessionId, { role: "system", type: "recovery", content: data.content ?? data.message });

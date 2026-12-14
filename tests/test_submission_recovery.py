@@ -321,6 +321,7 @@ async def test_recovery_listing_is_paginated_private_and_dismissible(tmp_path, m
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
 
+    from server.db.transaction import TransactionCursor
     from server.deps import get_session_manager
     from server.routers.sessions import router
 
@@ -349,6 +350,26 @@ async def test_recovery_listing_is_paginated_private_and_dismissible(tmp_path, m
             assert (await client.get(base, params={"limit": 101})).status_code == 422
             assert (await client.delete(f"{base}/input-0/recovery")).status_code == 204
             assert len((await client.get(base)).json()["items"]) == 2
+            async with db.transaction(write=True) as tx:
+                await tx.execute(
+                    "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<512) "
+                    "INSERT INTO client_submissions(session_id,client_id,request_id,payload_sha256,payload,execution_state) "
+                    "SELECT session_id,'item-'||n,'req-'||n,payload_sha256,payload,'withdrawn' "
+                    "FROM client_submissions,ids WHERE session_id=? AND client_id='input-1'", (session.id,),
+                )
+            fetched = []
+            fetchall = TransactionCursor.fetchall
+
+            async def observe_reads(cursor):
+                rows = await fetchall(cursor)
+                if cursor.description and cursor.description[0][0] == "rowid":
+                    fetched.append(len(rows))
+                return rows
+
+            monkeypatch.setattr(TransactionCursor, "fetchall", observe_reads)
+            page = (await client.get(base, params={"limit": 1})).json()
+            assert len(page["items"]) == 1 and page["next_cursor"]
+            assert sum(fetched) <= 2
             _, foreign_bearer = await create_account(db, username="another-owner")
             client.headers["Authorization"] = f"Bearer {foreign_bearer}"
             assert (await client.get(base)).status_code == 404
@@ -417,6 +438,99 @@ async def test_real_dispatch_withdraws_second_input_without_erasing_first_histor
     history = await db.load_messages(session.id)
     assert any(row["role"] == "user" and row["content"] == "held first input" for row in history)
     assert not any(row["role"] == "user" and row["content"] == "Second input must survive" for row in history)
+
+
+async def test_submission_operations_keep_the_exact_http_and_socket_ids(runtime, short_process_shutdown):
+    from server.attachments import save_upload
+
+    manager, db, session, _, starts, _ = runtime
+    other = await manager.create_session(session.agent_id, "Other", session.working_dir, backend="codex")
+    await manager.start_message(session.id, "held first input")
+    await asyncio.wait_for(starts.get(), 5)
+    base = f"/api/sessions/{session.id}/submission"
+    collection = f"/api/sessions/{session.id}/submissions"
+    _, foreign = await create_account(db, username="other-owner")
+    originals = {}
+    async with session_client(manager, session) as http, session_socket(manager, session) as send:
+        for index, identity in enumerate(("a/b", "a%2Fb", "中文 +%?#&=/attachments/f", "a/recovery",
+                                          "/close-handoff", "/", "😀" * 128, "�", "recovery", "close-handoff", "attachments",
+                                          "ab\nc", "ab\nc/", "a", "a?/b", "a#/b")):
+            file = save_upload(session.id, "original.txt", identity.encode(), user_id=session.user_id)
+            body = {"client_request_id": identity, "content": identity, "expected_backend": "codex",
+                    "attachment_ids": [file.id]}
+            if index % 2:
+                reply = await send({"session_id": session.id, **body})
+            else:
+                reply = (await http.post(collection, json=body)).json()
+            assert reply["accepted"] and reply["client_request_id"] == identity
+            originals[identity] = reply["request_id"], file.id
+        await manager.drain_turns()
+
+        for identity in ("recovery", "close-handoff", "attachments"):
+            assert (await http.get(f"{collection}/{identity}")).json()["request_id"] == originals[identity][0]
+        assert (await http.get(collection + "/a%252Fb")).json()["request_id"] == originals["a%2Fb"][0]
+        # Neither stripping nor appending a slash may redirect to a shorter ID.
+        legacy = collection + "/ab%0Ac"
+        short_request, short_file = originals["ab\nc"]
+        assert (await http.get(legacy)).json()["request_id"] == short_request
+        ambiguous = [
+            ("GET", legacy + "%2F"),
+            ("POST", legacy + "%2Fclose-handoff%2F"),
+            ("GET", legacy + f"%2Fattachments%2F{short_file}%2F"),
+            ("DELETE", legacy + "%2Frecovery%2F"),
+            ("GET", collection + "/a%3F%2Fb"),
+            ("GET", collection + "/a%23%2Fb"),
+        ]
+        responses = [await http.request(method, path, follow_redirects=True) for method, path in ambiguous]
+        assert [response.status_code for response in responses] == [404] * len(ambiguous)
+        assert all(not response.history for response in responses)
+        remaining = set(originals)
+        for identity, (request_id, attachment_id) in originals.items():
+            query = {"client_id": identity}
+            attachment = f"{base}/attachments/{attachment_id}"
+            if identity == "a/b":
+                operations = [("GET", base), ("POST", base + "/close-handoff"),
+                              ("GET", attachment), ("DELETE", base + "/recovery")]
+                for method, path in operations:
+                    denied = await http.request(method, path, params=query, headers={"Authorization": f"Bearer {foreign}"})
+                    assert denied.status_code == 404
+                    wrong = await http.request(method, path.replace(session.id, other.id), params=query)
+                    assert wrong.status_code == (409 if path == attachment else 404)
+                assert (await http.get(attachment, params={"client_id": "a%2Fb"})).status_code == 409
+            status = await http.get(base, params=query)
+            assert status.status_code == 200, status.text
+            receipt = status.json()
+            assert receipt["request_id"] == request_id and receipt["client_request_id"] == identity
+            assert receipt["execution"]["recoverable_input"]
+            assert (await http.post(base + "/close-handoff", params=query)).json() == receipt
+            assert (await http.get(attachment, params=query)).content == identity.encode()
+            assert (await http.delete(base + "/recovery", params=query)).status_code == 204
+            remaining.remove(identity)
+            page = (await http.get(collection)).json()
+            assert {item["client_request_id"] for item in page["items"]} == remaining
+
+
+async def test_ambiguous_submission_urls_cannot_select_another_receipt(runtime):
+    from server.attachments import save_upload
+
+    manager, _, session, _, _, _ = runtime
+    file = save_upload(session.id, "saved.txt", b"private", user_id=session.user_id)
+    await _submit_paused(manager, session.id, "Replacement", "�", attachment_ids=[file.id])
+    await manager.drain_turns()
+    base = f"/api/sessions/{session.id}/submission"
+    async with session_client(manager, session) as http:
+        legacy = base + "s/%EF%BF%BD"
+        assert (await http.get(legacy)).json()["client_request_id"] == "�"
+        assert (await http.get(f"{legacy}%2Fattachments%2f{file.id}")).status_code == 422
+        for suffix in ("%2F", "%2F%2F", f"%2Fattachments%2F{file.id}%2F"):
+            assert (await http.get(legacy + suffix, follow_redirects=True)).status_code == 404
+        assert (await http.delete(legacy + "%2Frecovery%2F", follow_redirects=True)).status_code == 404
+        for method, suffix in (("GET", ""), ("POST", "/close-handoff"), ("DELETE", "/recovery"),
+                               ("GET", f"/attachments/{file.id}")):
+            assert (await http.request(method, f"{base}s/%FF{suffix}")).status_code == 422
+            for query in ("client_id=%FF", "client_id=x&client_id=%EF%BF%BD", "client_id=", "client_id=" + "x" * 129):
+                assert (await http.request(method, f"{base}{suffix}?{query}")).status_code == 422
+        assert (await http.delete(legacy + "/recovery")).status_code == 204
 
 
 async def test_browser_result_status_uses_committed_terminal(runtime):
@@ -739,7 +853,7 @@ async def test_uncertain_steer_write_is_owned_saved_and_never_requeued(runtime, 
         prepare_resume=None, activity_observer=None,
     ))
     attempted = []
-    write = HarnessRun.write_business_input
+    write = HarnessRun.write_steering_input
     initial = None
 
     async def lose_frame_ack(backend, scope, data, **kwargs):
@@ -761,7 +875,7 @@ async def test_uncertain_steer_write_is_owned_saved_and_never_requeued(runtime, 
             if event.get("type") == "dispatch_state":
                 changed.set()
 
-    monkeypatch.setattr(HarnessRun, "write_business_input", lose_frame_ack)
+    monkeypatch.setattr(HarnessRun, "write_steering_input", lose_frame_ack)
     manager.on_broadcast("uncertain-steer-observer", observe)
     try:
         initial = await manager.start_message(session.id, "Original task")

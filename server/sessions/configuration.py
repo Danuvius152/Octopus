@@ -14,6 +14,7 @@ from ..credential_bindings import validate_credential_binding
 from ..database import Database
 from ..db.base import ConfigurationGuard, DatabaseBusy
 from ..db.credentials import CredentialOwnerUnavailable
+from ..db.tool_grants import ToolGrant
 from ..harness import all_backends, get_harness, has_backend, model_settings
 from ..harness.events import HarnessOneshotError
 from ..models import SessionDefaultsSource, SessionInfo
@@ -109,16 +110,14 @@ class ConfigurationMixin(SessionManagerBase):
             return owner.runtime.configuration_boundary(lock)
         return lock
 
-    def agent_configuration_committed(self, previous: dict[str, Any], updated: dict[str, Any]) -> None:
-        """Revoke changed inherited settings while Agent commits still serialize with native writes."""
+    def agent_configuration_committed(self, updated: dict[str, Any]) -> None:
+        """Revoke changed launch settings while Agent commits still serialize with native writes."""
         for session in self.sessions.values():
-            if (session.agent_id != updated["id"] or session.user_id != updated["user_id"]
-                    or session.defaults_source != "agent"):
+            if session.agent_id != updated["id"] or session.user_id != updated["user_id"]:
                 continue
             owner = self._session_owners.get(id(session))
-            if (owner is not None and model_settings.settings_with_sources(session, previous)
-                    != model_settings.settings_with_sources(session, updated)):
-                owner.runtime.invalidate_steering()
+            if owner is not None:
+                owner.runtime.check_agent_configuration(updated)
 
     def require_independent_session_admission(self, session: Session) -> None:
         """Recheck that an independent request can still start on its original session."""
@@ -134,7 +133,9 @@ class ConfigurationMixin(SessionManagerBase):
         if owner is not None:
             owner.require_available()
 
-    async def capture_request_configuration(self, context: Session) -> tuple[Session, dict[str, Any] | None]:
+    async def capture_request_configuration(
+        self, context: Session, *, tools: ToolGrant | None = None,
+    ) -> tuple[Session, dict[str, Any] | None]:
         """Read a consistent configuration without blocking the execution writer."""
         defaults = self.get_session(context.id, context.user_id)
         if defaults is None:
@@ -145,7 +146,8 @@ class ConfigurationMixin(SessionManagerBase):
         if owner is not None:
             owner.require_available()
         async with self.configuration_lock:
-            agent = await self._load_agent(defaults)
+            agent = (await self._load_agent(defaults) if tools is None
+                     else await self.input_database().capture_run_agent(tools))
             if self.get_session(context.id, context.user_id) is not defaults:
                 raise SessionConfigurationError("Session not found", 404)
             if defaults._admission_closed:

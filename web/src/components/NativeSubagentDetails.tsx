@@ -6,10 +6,11 @@ import { MessageDetails, SAVED_DETAIL_TIMEOUT_MS, SavedMessageRecord } from "./M
 import { AcpCompactionSummary } from "./AcpCompactionSummary";
 import { displayToolInput } from "../lib/messagePresentation";
 import { ToolInputDetails } from "./ToolInputDetails";
-import { acpSessionPatch, nativeWorkKey, projectAcpSessionMessages } from "../lib/nativeOutput";
+import { acpSessionPatch, nativeTerminalAfter, nativeWorkKey, projectAcpSessionMessages, subagentCacheKey } from "../lib/nativeOutput";
 import { normalizeMessage } from "../lib/turnOutcome";
 import { consistentVersionedTools, mergeSavedToolRows, projectVersionedToolRows, validVersionedTool, versionedToolOrigin, withFullToolRecord } from "../lib/versionedTool";
-import { toolResultPresentation, usesSavedAcpOutput } from "./toolResultPresentation";
+import { acpToolKind, foldedSuccess, pendingToolName, toolResultPresentation, usesSavedAcpOutput } from "./toolResultPresentation";
+import { ToolResultBlock } from "./ToolResultBlock";
 import { SavedToolUpdates } from "./SavedToolUpdates";
 import { sameAttempt } from "../lib/toolIdentity";
 
@@ -40,6 +41,8 @@ function detailReader(sessionId: string, anchorSeq: number | undefined, owner: s
   return { sessionId, anchorSeq, owner, requireNativeReference, refresh, retired: false,
     account: state.accountGeneration, connected: state.connected,
     service: state.dispatchGeneration, window: state.messageWindows[sessionId],
+    latestNativeSeq: requireNativeReference ? (state.messages[sessionId] ?? []).reduce(
+      (latest, row) => Math.max(latest, row.seq ?? -1), state.lastAppliedSeq[sessionId] ?? -1) : -1,
     lastSavedSeq: state.lastAppliedSeq[sessionId] ?? -1 };
 }
 
@@ -85,7 +88,9 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
   const page = visible?.page ?? null;
   const savedCard = page?.child.runtime_metadata;
   const workKey = nativeWorkKey(savedCard);
-  const liveCard = useSessionStore((state) => workKey ? state.subagents[sessionId]?.[workKey]?.runtime_metadata : undefined);
+  const cacheKey = page && savedCard?.native ? subagentCacheKey(page.child) : workKey;
+  const cached = useSessionStore((state) => cacheKey ? state.subagents[sessionId]?.[cacheKey] : undefined);
+  const liveCard = cached?.runtime_metadata;
   const savedObservation = savedCard?.record?.observation;
   const liveObservation = workKey !== undefined && nativeWorkKey(liveCard) === workKey
     ? liveCard?.record?.observation : undefined;
@@ -95,8 +100,10 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
     ? liveObservation : savedObservation ?? liveObservation;
   const truncated = savedObservation?.truncated === true || liveObservation?.truncated === true;
   const partialHistory = observation?.observation_status === "closed" && observation.coverage === "partial";
-  const status = observation?.status ?? page?.child.status;
-  const stopReason = observation ? observation.stop_reason : page?.child.stop_reason;
+  const terminal = page && live && requireNativeReference
+    ? nativeTerminalAfter(live, page.child, identity.latestNativeSeq, cached) : undefined;
+  const status = observation?.status ?? terminal?.status ?? page?.child.status;
+  const stopReason = observation ? observation.stop_reason : terminal ? terminal.stop_reason : page?.child.stop_reason;
   const rows = useMemo(() => {
     if (!page) return [];
     const saved = detailRows(page.messages).map(normalizeMessage);
@@ -295,7 +302,7 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
             return <SavedMessageRecord message={body} label="Full saved helper record" />;
           }
           const shown = body === projected ? projected : withFullToolRecord(projected, normalizeMessage(body));
-          const result = shown.tool_output_message;
+          const result = shown.tool_output_message ?? (shown.type === "tool_result" && usesSavedAcpOutput(shown) ? shown : undefined);
           return <>
             <p className="font-mono text-[10px] text-gray-600">{shown.type}{shown.tool_name ? ` · ${shown.tool_name}` : ""}{shown.is_error ? " · failed" : ""}</p>
             {shown.type === "tool_use" ? <ToolInputDetails message={shown} /> : shown.tool_input &&
@@ -303,8 +310,22 @@ export function NativeSubagentDetails({ sessionId, anchorSeq: preferredAnchor, c
             {shown.tool_content !== undefined && !shown.tool_output_capture && !(result && usesSavedAcpOutput(result)) &&
               <pre className="whitespace-pre-wrap break-words">{JSON.stringify(shown.tool_content, null, 2)}</pre>}
             {result ? <MessageDetails sessionId={sessionId} message={result} toolRecord={result}>
-              {(full) => <pre className="whitespace-pre-wrap break-words">{toolResultPresentation(full === result ? result :
-                withFullToolRecord(shown, normalizeMessage(full)).tool_output_message ?? result).detail()}</pre>}
+              {(full) => {
+                const call = full === result ? shown : withFullToolRecord(shown, normalizeMessage(full));
+                const output = call.tool_output_message ?? call;
+                if (foldedSuccess(output)) return <details>
+                  <summary>Completed</summary>{toolResultPresentation(output).detail()}
+                </details>;
+                if (usesSavedAcpOutput(output) && (acpToolKind(output) || pendingToolName(output) ||
+                    call.type === "tool_result" || call.tool_context_reference)) {
+                  return <ToolResultBlock sessionId={sessionId} call={call} message={output} />;
+                }
+                const presentation = toolResultPresentation(output);
+                return <>
+                  {presentation.outcome && <p className="text-destructive">{presentation.outcome}</p>}
+                  <pre className="whitespace-pre-wrap break-words">{presentation.detail()}</pre>
+                </>;
+              }}
             </MessageDetails> : shown.tool_output_capture ?
               <pre className="whitespace-pre-wrap break-words">{toolResultPresentation(shown).detail()}</pre> :
               "tool_raw_output" in shown && shown.tool_raw_output !== null ?

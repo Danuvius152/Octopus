@@ -156,8 +156,10 @@ class TurnsMixin(SessionManagerBase):
             *session._pending_queue,
             *(item for item in session._steer_queue if item.request_id in inline_returns),
         ), key=lambda item: item.order)
+        owner = self._session_owners.get(id(session))
         snapshot = {
             "generation": self._dispatch_generation,
+            "input_action": owner.runtime.input_action() if owner else "paused" if session._dispatch_paused else "send",
             "revision": session._dispatch_revision,
             "paused": session._dispatch_paused,
             "active_request_id": (
@@ -181,6 +183,7 @@ class TurnsMixin(SessionManagerBase):
         snapshot = self._project_dispatch(session) if observation is None else self._session_dispatch_snapshot(session)
         if observation == "owner_failed":
             snapshot["paused"] = True
+            snapshot["input_action"] = "paused"
         session._dispatch_revision += 1
         snapshot["revision"] = session._dispatch_revision
         if (warning := session._run.idle_warning) is not None:
@@ -1117,9 +1120,10 @@ class TurnsMixin(SessionManagerBase):
             await self._remember_resume_id(session, event.session_id)
             return frames
 
-        # Sub-agent observations update the live snapshot and WebSocket view.
-        # Observations with a card_id also get a saved native_subagent row.
-        if event.type == "subagent" and event.subagent is not None:
+        # Publish App Server state to the cache with its committed row sequence.
+        native_card = (event.subagent if event.type == "subagent" and event.subagent and event.subagent.card_id
+                       and (event.runtime_metadata or {}).get("native") else None)
+        if event.type == "subagent" and event.subagent is not None and native_card is None:
             self._record_subagent(session, event.subagent)
 
         if event.type == "tool_use":
@@ -1174,6 +1178,8 @@ class TurnsMixin(SessionManagerBase):
                     "interaction_policy": pending_question.interaction_policy, "wait_mode": pending_question.wait_mode,
                 }
             msg_seq = await self._persist_message(session, msg_content)
+            if native_card is not None:
+                self._record_subagent(session, replace(native_card, status_seq=msg_seq))
             if (msg_seq is not None and event.answer_group is not None
                     and msg_content.runtime_metadata and msg_content.runtime_metadata.record):
                 attempt.answer_rows[msg_seq] = event.answer_group, msg_content.runtime_metadata

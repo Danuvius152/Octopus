@@ -201,6 +201,42 @@ def test_vote_uses_expected_shape_schema_and_priority_without_guessing(text, exp
     assert parse_vote(text, None, EvidenceBounds()).status == expected
 
 
+@pytest.mark.parametrize("text", [
+    '{"refuted": true, "refuted": false, "verified": true}',
+    '{"refuted": false, "refuted": true, "verified": true}',
+    '{"refuted": false, "refuted": false}',
+    'Verdict: {"refuted": false, "verified": true, "verified": true}',
+    '{"refuted": false, "note": "same", "note": "same"}',
+    '{"refuted": false, "conditions": "", "conditions": ""}',
+    '{"refuted": false, "sources": [], "sources": []}',
+    r'{"refuted": false, "verified": false, "verifi\u0065d": true}',
+])
+def test_duplicate_vote_fields_invalidate_the_entire_candidate(text):
+    vote = parse_vote(text, None, EvidenceBounds())
+    assert vote.status == "failed" and vote.note == "Invalid verification output"
+
+
+def test_duplicate_fence_cannot_promote_children_or_compete_with_independent_votes():
+    rejected = ('```json\n{"refuted": true, "child": {"refuted": true}, '
+                '"note": "first", "note": "' + "x" * 300 + '"}\n```')
+    accepted = '{"refuted": false, "verified": true, "note": "Independent"}'
+    bounds = EvidenceBounds()
+    assert parse_vote(rejected, None, bounds).status == "failed"
+    vote = parse_vote(f"{rejected} Actual: {accepted}", None, bounds)
+    assert vote.status == "support" and vote.note == "Independent" and not bounds.omitted
+    assert parse_vote(f"{rejected} {accepted} {accepted}", None, bounds).status == "failed"
+
+
+def test_only_top_level_consumed_vote_fields_require_unique_names():
+    text = ('{"refuted": false, "extra": 1, "extra": {"refuted": true, "refuted": false}, '
+            '"verified": true, "sources": [{"note": 1, "note": 2}, "https://source.test"]}')
+    vote = parse_vote(text, None, EvidenceBounds())
+    assert vote.status == "support" and vote.sources == ["https://source.test"]
+    parsed = parse_search('[{"claim":"first","claim":"last","note":1,"note":2}]',
+                          angle="original", max_findings=1)
+    assert parsed is not None and parsed[0][0].claim == "last"
+
+
 def test_scanner_respects_quoted_delimiters_and_escaped_quotes_and_backslashes():
     note = 'Literal ] } [ {, escaped "quote", backslash \\ and Unicode 验证'
     verdict = json.dumps({"refuted": True, "note": note,

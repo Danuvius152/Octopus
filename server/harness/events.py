@@ -154,6 +154,7 @@ class SubagentUpdate:
     # answer to "what is it doing?", which a single current description can't
     # give for a run that makes eighty tool calls.
     steps: list[str] = field(default_factory=list)
+    status_seq: int | None = None  # Session snapshot only, assigned after persistence.
 
     def merged_with(self, older: SubagentUpdate | None) -> SubagentUpdate:
         """This observation, carrying forward anything it doesn't restate.
@@ -173,6 +174,12 @@ class SubagentUpdate:
         record = (self.runtime_metadata or {}).get("record") or {}
         observation = record.get("observation")
         presentation = (observation or {}).get("presentation") or {}
+        reason = self.stop_reason or older.stop_reason
+        if observation is not None:
+            reason = observation.get("stop_reason")
+        elif self.native_turn_id and (self.runtime_metadata or {}).get("native"):
+            # An App Server child terminal can correct a wait interruption.
+            reason = self.stop_reason
         return SubagentUpdate(
             task_id=self.task_id or older.task_id,
             tool_use_id=self.tool_use_id or older.tool_use_id,
@@ -183,7 +190,8 @@ class SubagentUpdate:
             parent_thread_id=self.parent_thread_id or older.parent_thread_id,
             runtime_metadata=self.runtime_metadata or older.runtime_metadata,
             status=self.status or older.status,
-            stop_reason=observation.get("stop_reason") if observation is not None else self.stop_reason or older.stop_reason,
+            status_seq=self.status_seq,
+            stop_reason=reason,
             name=presentation.get("name", self.name or older.name),
             description=presentation.get("description", self.description or older.description),
             prompt=self.prompt or older.prompt,

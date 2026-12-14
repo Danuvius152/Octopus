@@ -130,7 +130,8 @@ def copy_product_database(root, label):
 
 async def call_batch_tool(manager, chat, name, arguments, *, token=None, error=None):
     token = mint(**asdict(live_scope(chat))) if token is None else token
-    api = await start_callback_api(overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=chat.user_id))
     try:
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http, streamable_http_client(
             f"http://127.0.0.1:{api.port}/mcp/ask_agent/mcp", http_client=http,
@@ -1683,7 +1684,8 @@ async def test_claude_receipt_proves_new_native_history_received_the_exact_first
 
     monkeypatch.setattr(backend, "record_installed_input", observe_first_check)
     token = mint(**asdict(live_scope(chat)))
-    api = await start_callback_api(overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=chat.user_id))
     try:
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http, streamable_http_client(
             f"http://127.0.0.1:{api.port}/mcp/ask_agent/mcp", http_client=http,
@@ -1707,6 +1709,13 @@ async def test_claude_receipt_proves_new_native_history_received_the_exact_first
     # An untagged result can carry a contradictory provider ID. It cannot
     # supersede the ID matched to the opening input in the saved history.
     claude_inject(tmp_path, {"type": "result", "session_id": SID, "subtype": "success", "is_error": False})
+    claude_inject(tmp_path, {"type": "assistant", "session_id": "fresh-claude-B",
+        "user_message_uuid": second["input"]["uuid"], "message": {"id": "still-b", "model": "deepseek-flash",
+        "content": [{"type": "text", "text": "B still receives output"}]}})
+    await until(lambda: any(e.get("content") == "B still receives output" for e in events))
+    assert chat._steer_open and chat.claude_session_id == "fresh-claude-B"
+    claude_inject(tmp_path, {"type": "result", "session_id": "fresh-claude-B", "subtype": "success",
+                             "is_error": False, "user_message_uuid": second["input"]["uuid"]})
     await wait_dispatch_idle(manager, chat.id)
     assert second["pid"] != first["pid"] and "--resume" not in second["argv"]
     prompt = second["input"]["message"]["content"]

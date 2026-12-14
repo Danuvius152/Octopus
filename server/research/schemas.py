@@ -41,10 +41,17 @@ def _outer_json(text: str) -> Iterator[tuple[int, int]]:
                 yield start, index + 1
 
 
+@dataclass
+class _ObjectPairs:
+    """Keep JSON objects distinct from arrays without collapsing duplicate names."""
+
+    pairs: list[tuple[str, Any]]
+
+
 def _extract_json[T](
     text: str,
     *,
-    expected: type[list[Any]] | type[dict[str, Any]],
+    expected: type[list[Any]] | type[_ObjectPairs],
     parse: Callable[[Any], T | None],
 ) -> T | None:
     """Select one schema-valid value, preferring naked JSON, then full fences.
@@ -52,9 +59,12 @@ def _extract_json[T](
     Schema parsing must be pure: discarded or ambiguous candidates cannot
     change evidence bounds. None alone denotes an unusable candidate.
     """
+    def load(candidate: str) -> Any:
+        return json.loads(candidate, object_pairs_hook=_ObjectPairs if expected is _ObjectPairs else None)
+
     def decode(candidate: str) -> T | None:
         try:
-            value = json.loads(candidate)
+            value = load(candidate)
         except (ValueError, RecursionError):
             # Decoder syntax, integer-size and nesting refusals make this
             # candidate unusable; schema parsing remains outside this boundary.
@@ -62,7 +72,7 @@ def _extract_json[T](
         return parse(value) if isinstance(value, expected) else None
 
     try:
-        whole = json.loads(text.strip())
+        whole = load(text.strip())
     except (ValueError, RecursionError):
         pass
     else:
@@ -207,14 +217,19 @@ def verify_prompt(claim: str, url: str, question: str) -> str:
 
 
 def parse_vote(text: str, error: str | None, bounds: EvidenceBounds) -> VoteEvidence:
-    def verdict_from(val: dict[str, Any]) -> dict[str, Any] | None:
+    def verdict_from(obj: _ObjectPairs) -> dict[str, Any] | None:
+        val: dict[str, Any] = {}
+        for key, value in obj.pairs:
+            if key in val and key in {"refuted", "verified", "note", "conditions", "sources"}:
+                return None
+            val[key] = value
         refuted = val.get("refuted")
         if isinstance(refuted, str):
             refuted = {"true": True, "yes": True, "1": True,
                        "false": False, "no": False, "0": False}.get(refuted.strip().lower())
         return {**val, "refuted": refuted} if isinstance(refuted, bool) else None
 
-    val = None if error else _extract_json(text, expected=dict, parse=verdict_from)
+    val = None if error else _extract_json(text, expected=_ObjectPairs, parse=verdict_from)
     if val is None:
         return VoteEvidence(status="failed", note=bounds.text(error or "Invalid verification output", 256))
     refuted = val["refuted"]

@@ -15,7 +15,7 @@ import sqlite3
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -44,6 +44,7 @@ from ..db.schedules import (
     ScheduleFire,
 )
 from ..db.sessions import TicketHandoffActivationClosed
+from ..db.tool_grants import ToolGrant
 from ..db.transaction import Transaction
 from ..diagnostics import diagnostic_text, exception_diagnostic, safe_diagnostic
 from ..execution_inputs import (
@@ -71,7 +72,6 @@ from ..harness import (
     HarnessEvent,
     HarnessRun,
     get_harness,
-    has_backend,
 )
 from ..harness.driver import InputDispatch, InputTarget, SteerNotAccepted
 from ..harness.events import (
@@ -91,6 +91,7 @@ from ..large_prompts import spill_if_large
 from ..models import (
     AttachmentMetadata,
     IdleWarning,
+    InputAction,
     MessageContent,
     MessageRole,
     RuntimeMetadata,
@@ -144,7 +145,7 @@ from .client_submissions import (
 )
 from .commands import CorrelatedControl, _process_owned_command, current_interrupt
 from .events import prepare_stream_observation, unbound_answer_text
-from .observation import AttemptResource
+from .observation import AttemptResource, RequestObservation
 from .owner_questions import (
     BeginQuestionAttempt,
     CloseSessionQuestions,
@@ -322,6 +323,7 @@ class OwnForkProcess:
 class OwnHistoryProbe:
     backend: HarnessRun
     request_id: str | None
+    authorize_claim: Callable[[Callable[[], None]], Awaitable[bool]]
     claimed: bool = False
     revoked: bool = False
 
@@ -396,6 +398,7 @@ class _PreparedInput:
     git_head: str | None
     git_clean: bool | None
     git_ignored_baseline: str | None
+    anchor: QueuedGitAnchor | None = None
 
 
 @dataclass(frozen=True)
@@ -433,7 +436,7 @@ class _PreparedRun:
     configured: Session
     agent: dict[str, Any] | None
     credential: HarnessCredential | None
-    connectors: list[tuple[Any, Any]]
+    tools: ToolGrant
     backend: HarnessRun
     prompt: str
     context_binding: ContextBinding
@@ -521,6 +524,8 @@ class Execution:
     turn: _Turn | None = None
     attempt: _Attempt | None = None
     prepared: _PreparedRun | None = None
+    # A commit can race the interval between Agent capture and preparation returning.
+    agent_during_prepare: dict[str, Any] | None = field(default=None, repr=False)
     deferred_return_input: _PreparedInput | None = None
     preparation_diagnostic: PreparationDiagnostic | None = None
     reader: RuntimeReader | None = None
@@ -608,12 +613,14 @@ class EndedOwnerInputs:
     inline: tuple[QueuedPrompt, ...]
     preparing: QueuedPrompt | None
     waiting_steers: tuple[PendingInput, ...]
+    carrier: RequestObservation | None
 
 
 def capture_configuration(session: Session) -> Session:
     """Capture configuration without retaining live maps, locks or run state."""
     return Session(
         id=session.id, name=session.name, working_dir=session.working_dir,
+        configuration_version=session.configuration_version,
         claude_session_id=session.claude_session_id, credential_id=session.credential_id,
         agent_id=session.agent_id, origin=session.origin, backend=session.backend,
         model=session.model, reasoning_effort=session.reasoning_effort,
@@ -637,7 +644,7 @@ class OwnerRuntime:
         self.steer: _Steer | None = None
         self.dispatch_notice: dict[str, Any] | None = None
         self.status_notice: dict[str, Any] | None = None
-        self._published_session_steering: bool | None = None
+        self._published_input_action: InputAction | None = None
         self.context_notice: dict[str, Any] | None = None
         self._idle_action: asyncio.Task[Any] | None = None
         self._auto_archive_operation: asyncio.Task[bool] | None = None
@@ -673,7 +680,7 @@ class OwnerRuntime:
         backend = (session._run.backend if execution is None else
                    execution.attempt.backend if execution.attempt is not None else None)
         if session._forking:
-            session._fork_history_cancelled = True
+            session._fork_history_source = None
         if self._history_probe is not None:
             self._history_probe.revoked = True
             observer = self._history_probe.backend
@@ -701,6 +708,19 @@ class OwnerRuntime:
         """Keep revocation attached to the original attempt through retirement recording."""
         if self.current is not None and self.current.attempt is not None:
             self.current.attempt.backend.invalidate_steering()
+
+    def check_agent_configuration(self, updated: dict[str, Any]) -> None:
+        execution = self.current
+        if execution is None or execution.request.operation != "message":
+            return
+        prepared = execution.prepared
+        if prepared is None:
+            if execution.phase == "prepare":
+                execution.agent_during_prepare = updated
+            return
+        if prepared.tools.can_steer and not self._steer_configuration_matches(self.owner.session, updated):
+            prepared.tools.close_steering()
+            self.invalidate_steering()
 
     def context_changed(self) -> None:
         session = self.owner.session
@@ -964,10 +984,13 @@ class OwnerRuntime:
             if (not (ticket or fork) or self._history_probe is not None or session._run.backend is not None
                     or session._run.retirements or session._dispatch_paused or session._admission_closed):
                 return False
-            command.claimed = True
-            self._history_probe = command
-            session._run.backend = command.backend
-            return True
+
+            def claim() -> None:
+                command.claimed = True
+                self._history_probe = command
+                session._run.backend = command.backend
+
+            return await command.authorize_claim(claim)
         if isinstance(command, ReleaseHistoryProbe):
             if self._history_probe is command.observation:
                 command.observation.revoked = True
@@ -989,10 +1012,11 @@ class OwnerRuntime:
                 if delegation_manager.has_active_delegation_for_parent(session.id):
                     raise ForkError("Parent session has an active delegation", reason="fork_blocked_parent_turn_active", status_code=409)
                 session._forking = True
-                session._fork_history_cancelled = False
-                return capture_configuration(session)
+                session._fork_history_source = capture_configuration(session)
+                return session._fork_history_source
             else:
                 session._forking = False
+                session._fork_history_source = None
             return True
         if isinstance(command, ReleaseArchive):
             if session._archive_reservation is command.reservation:
@@ -1011,6 +1035,9 @@ class OwnerRuntime:
             command.operation.add_done_callback(lambda _done: self.owner.wake())
             backend = session._run.backend
             retirement = self.retire(backend, "auto_archive") if backend is not None else None
+            # Capture the revision after announcing the reservation. Finishing
+            # our own process retirement must not invalidate this decision.
+            self.changed()
             return FinishAutoArchive(reservation, session._dispatch_revision, retirement)
         if isinstance(command, FinishAutoArchive):
             if (session._archive_reservation is not command.reservation
@@ -1484,28 +1511,17 @@ class OwnerRuntime:
             and isinstance(request, QueuedPrompt)
             and self._return_context_fits(session._run.knowledge_context, request.knowledge_context)
         )
-        human_steer = (
-            human_message and isinstance(request, QueuedPrompt) and not supersedes_handoff and current is not None
-            and request.wiki_mode in {None, "auto"} and session._run.wiki_mode in {None, "auto"}
-            and (not session._dispatch_paused or current.request.priority)
-            and not any(item.operation == "compact" or (
-                (item.source == "human" or managed_target is not None
-                 and is_managed_terminal_return(item.source, item.delivery_id))
-                and (not session._dispatch_paused or item.priority)
-            ) for item in session._pending_queue)
-        )
-        steering = (
-            command.steerable and isinstance(request, QueuedPrompt) and (human_steer or managed_steer)
-            and current is not None and current.request.operation == "message"
-            and session._steer_open and not request.attachment_ids and backend is not None
-            and await self._steer_configuration_matches(session, agent) and backend.steering_open
-        )
-        reason_code = None
-        if steering and backend is not None and self._pending_steer_count(backend) >= _MAX_PENDING_STEERS:
-            steering = False
-            target = backend.active_input_target
-            if target is not None and target.guarantee == "session_scoped":
-                reason_code = "steer_pending_limit"
+        eligible = command.steerable and isinstance(request, QueuedPrompt) and not request.attachment_ids
+        action: InputAction = "queued"
+        if (eligible and human_message and not supersedes_handoff and isinstance(request, QueuedPrompt)
+                and request.wiki_mode in {None, "auto"}):
+            action = self.input_action(agent)
+        elif (eligible and managed_steer and current is not None and current.request.operation == "message"
+              and session._steer_open and backend is not None and backend.steering_open
+              and self._steer_configuration_matches(session, agent)):
+            action = self._steer_limit(backend) or "steer"
+        steering = action == "steer"
+        reason_code = action if action in {"steer_pending_limit", "steer_retention_limit"} else None
         if human_message and not steering and not supersedes_handoff and not session._dispatch_paused:
             request.ticket_batch_candidate_for = session._ticket_batch_request_id
             if (request.ticket_batch_candidate_for is None and self.current is not None
@@ -1560,7 +1576,7 @@ class OwnerRuntime:
 
         async def check_handoff(tx: Transaction) -> None:
             nonlocal updated_handoff
-            raw = await check_opening_handoff(tx, manager, session, handoff_source, human_opening=human_message)
+            raw, _ = await check_opening_handoff(tx, manager, session, handoff_source, human_opening=human_message)
             metadata = json.loads(raw)
             metadata.pop("prefilled_prompt", None)  # From admission, the edited text belongs to its saved input.
             metadata["handoff_source"] = handoff_data
@@ -1672,7 +1688,8 @@ class OwnerRuntime:
         return PendingInput(request.request_id, request.source, request.summary, request.work_id,
                             request.priority, request.order, operation=request.operation,
                             batch_return=request.batch_return, ticket_batch_candidate_for=request.ticket_batch_candidate_for,
-                            reason_code=reason_code, delivery_id=request.delivery_id)
+                            reason_code=reason_code, delivery_id=request.delivery_id,
+                            git_anchor=request.git_anchor if isinstance(request, QueuedPrompt) else None)
 
     def _queued_event(
         self, request: SessionRequest | PendingInput, snapshot: dict[str, Any], *, reason_code: str | None = None,
@@ -1684,16 +1701,21 @@ class OwnerRuntime:
             **({"reason_code": reason_code} if reason_code is not None else {}),
         }
 
-    async def _steer_configuration_matches(self, session: Session, agent: dict[str, Any] | None) -> bool:
+    def _steer_configuration_matches(self, session: Session, agent: dict[str, Any] | None) -> bool:
         execution = self.current
         if execution is None or execution.prepared is None:
             return False
         prepared = execution.prepared
-        if session.backend != prepared.configured.backend:
+        if session.backend != prepared.configured.backend or not prepared.tools.can_steer:
             return False
-        connectors = await self.owner.manager._load_connectors(agent)
-        config = self.owner.manager._run_config(session, agent, connectors)
-        return prepared.backend.matches_configuration(config, session.working_dir, prepared.credential)
+        if settings_with_sources(session, agent) != settings_with_sources(prepared.configured, prepared.agent):
+            return False
+        try:
+            config = self.owner.manager._run_config(session, agent, prepared.tools.connectors)
+            return prepared.backend.matches_configuration(config, session.working_dir, prepared.credential)
+        except (OSError, ValueError):
+            # The committed Agent can target a different runtime, or its directory may have moved.
+            return False
 
     def _existing_input(self, row: dict[str, Any], digest: str, pointers: HandoffPointers | None) -> SubmissionReceipt:
         """A duplicate observes the original input; it never queues it again."""
@@ -1832,6 +1854,9 @@ class OwnerRuntime:
                     settlement.outcome.message = attempt.backend.format_diagnostic(
                         (" ".join([summary, *notes]), diagnostic))
                     settlement.event["message"] = settlement.outcome.message
+                input_group = attempt.backend.recorded_acp_input_group(
+                    session.id, recording_complete=not settlement.protocol_issues,
+                )
                 answer_scope = result
                 if result is None and settlement.outcome.status == "failed":
                     answer_scope = attempt.retired_answer_scope
@@ -1841,7 +1866,9 @@ class OwnerRuntime:
                     answer = None
                     group_end = answer_scope.answer_group
                     group_start = answer_scope.group_answer_start if isinstance(answer_scope, AcpPromptResult) else None
-                    group_complete = group_start is None or (
+                    # Falling back to the opening still requires the rejected
+                    # writes to have been recorded before promoting any text.
+                    group_complete = (group_start is None and input_group is None) or (
                         settlement.outcome.status == "success" and not settlement.protocol_issues
                     )
                     if group_end is not None and group_complete and "native_final_missing" not in settlement.protocol_issues:
@@ -1879,9 +1906,6 @@ class OwnerRuntime:
                         AcpGroupOpening(version=1, owner_session_id=session.id).model_dump()}
                 stored.content = settlement.outcome.model_dump()
                 settlement.event["content"] = stored.content
-                input_group = attempt.backend.recorded_acp_input_group(
-                    session.id, recording_complete=not settlement.protocol_issues,
-                )
                 if input_group is not None:
                     stored.tool_input = {**(stored.tool_input or {}), "acp_input_group": input_group.model_dump(exclude_none=True)}
                 if ((resume_exit := attempt.backend.retired_resume_evidence()) is not None
@@ -1955,7 +1979,7 @@ class OwnerRuntime:
         # Original commit acknowledgement precedes projection and publication.
         settlement.recording_state = "committed"
         if commit.conversation_opening_confirmed:
-            session.fork_metadata = None
+            session.fork_metadata = fork_helpers.consumed_fork_metadata(session.fork_metadata)
         self.owner.manager._tag_persisted(settlement.event, settlement.seq, stored)
         if commit.restored_history is not None:
             self._restore_handoff_history(execution, commit.restored_history)
@@ -2059,10 +2083,6 @@ class OwnerRuntime:
         if self.steer is not None:
             if self.steer.write is not None:
                 self.steer.write.cancel()
-        if session._steer_queue:
-            session._pending_queue.extend(session._steer_queue)
-            session._pending_queue.sort(key=lambda request: request.order)
-            session._steer_queue.clear()
         if execution is not None and not was_interrupted:
             execution.interrupted = True
             self._set_idle_warning(None)
@@ -2083,6 +2103,7 @@ class OwnerRuntime:
         if batch_request_id is not None:
             await self.owner.manager.input_database().stop_ticket_batch(session.id, batch_request_id)
             session._ticket_batch_request_id = None
+        await self._requeue_waiting_steers()
         if execution is None:
             if session._run.backend is not None:
                 self.retire(session._run.backend, "service_shutdown" if cause == "shutdown" else "user_stop")
@@ -2266,7 +2287,8 @@ class OwnerRuntime:
         preparing = steer.request if steer is not None and steer.write is None else None
         waiting = tuple(item for item in session._steer_queue
                         if preparing is None or item.request_id != preparing.request_id)
-        ended = EndedOwnerInputs(tuple(session._request_completions), execution, inline, preparing, waiting)
+        carrier = session._request_observations.get(execution.request.request_id) if execution is not None else None
+        ended = EndedOwnerInputs(tuple(session._request_completions), execution, inline, preparing, waiting, carrier)
         inline_ids = {request.request_id for request in inline}
         inputs: dict[str, PendingInput | SessionRequest] = {
             request.request_id: request for request in (*session._pending_queue, *session._steer_queue)
@@ -2327,7 +2349,7 @@ class OwnerRuntime:
         if request.request_id in ended.request_ids:
             completion = self.completion(request, settlement=execution.settlement, owner_ended=True,
                 notification_state=self.notification_state(execution), execution=execution)
-            self._finish_ended_receipt(completion, execution, ended.request_ids)
+            self._finish_ended_receipt(completion, execution, ended)
 
     @staticmethod
     def _steer_proved_unsent(steer: _Steer, error: BaseException | None) -> bool:
@@ -2375,7 +2397,7 @@ class OwnerRuntime:
                 completion = self.completion(request, settlement=inline_settlement, reason=reason,
                     actual_request_id=carrier, owner_ended=True, execution=execution,
                     notification_state=self.notification_state(execution))
-                state = await self._persist_completion(
+                state, completion = await self._persist_completion(
                     completion, carrier, reason=completion.reason or "session_owner_ended",
                     unsent_steer=unsent, transaction=tx,
                 )
@@ -2384,7 +2406,7 @@ class OwnerRuntime:
             if (local or completion.state == "completed") and state != self._submission_completion_state(completion):
                 continue
             if request.request_id in ended.request_ids and request.request_id in session._request_completions:
-                self._finish_ended_receipt(completion, execution, ended.request_ids)
+                self._finish_ended_receipt(completion, execution, ended)
         return True
 
     async def recover_ended_steer_requeue(self, ended: EndedOwnerInputs) -> set[str]:
@@ -2414,7 +2436,7 @@ class OwnerRuntime:
                 completion = RequestCompletion(item.request_id, item.request_id, "unavailable",
                     reason="Session owner failed; retained input requires review",
                     notification_state="unavailable", operation=item.operation)
-                self._finish_ended_receipt(completion, None, ended.request_ids)
+                self._finish_ended_receipt(completion, None, ended)
         session._steer_queue[:] = [item for item in session._steer_queue if item.request_id not in reasons]
         session._pending_queue.sort(key=lambda item: item.order)
         self._steer_requeue = ()
@@ -2461,7 +2483,7 @@ class OwnerRuntime:
             for item in unwritten:
                 if item.request_id in withdrawn and item.request_id in session._request_completions:
                     completion = self.completion(item, reason=withdrawn[item.request_id], notification_state="unavailable")
-                    self._finish_ended_receipt(completion, execution if item is preparing else None, ended.request_ids)
+                    self._finish_ended_receipt(completion, execution if item is preparing else None, ended)
         # The final revision also refreshes the browser's saved-input list.
         return bool(withdrawn) or [(item["request_id"], item.get("reason_code")) for item in previously_visible] != [
             (item.request_id, item.reason_code) for item in queued
@@ -2483,23 +2505,35 @@ class OwnerRuntime:
                 request.request_id, carrying.request.request_id if carrying is not None else request.request_id, "unavailable",
                 reason="Session owner failed; retained input requires review", notification_state="unavailable",
                 operation=request.operation,
-            ), carrying, ended.request_ids)
+            ), carrying, ended)
 
     def _finish_ended_receipt(
-        self, completion: RequestCompletion, execution: Execution | None, ended_inputs: tuple[str, ...],
+        self, completion: RequestCompletion, execution: Execution | None, ended: EndedOwnerInputs,
     ) -> None:
+        # A storage timeout changes the receipt, not which attempt could have
+        # received the frame. Requeued inputs have no carrying execution.
+        steer = self.steer
+        if (execution is not None and ended.carrier is not None and steer is not None
+                and steer.request.request_id == completion.input_request_id and steer.write is not None
+                and not self._writer_returned_unsent(steer)):
+            self.owner.session._request_observations[completion.input_request_id].follow(ended.carrier)
         self._finish_observation(completion.input_request_id, execution)
-        self.owner.manager._finish_receipt(self.owner.session, replace(completion, ended_owner_inputs=ended_inputs))
+        self.owner.manager._finish_receipt(self.owner.session, replace(completion, ended_owner_inputs=ended.request_ids))
+
+    def _writer_returned_unsent(self, steer: _Steer) -> bool:
+        write = steer.write
+        if write is None or not write.done():
+            return False
+        error = None if write.cancelled() else write.exception()
+        return self._steer_proved_unsent(steer, error) or (
+            not write.cancelled() and error is None and write.result() is None)
 
     async def _local_steer_delivery(
         self, request: QueuedPrompt, execution: Execution, *, transaction: Transaction | None = None,
     ) -> Literal["not_sent", "confirmed", "unknown"]:
         steer = self.steer
-        if steer is not None and steer.request is request and (write := steer.write) is not None:
-            assert write.done()
-            error = None if write.cancelled() else write.exception()
-            if self._steer_proved_unsent(steer, error) or (not write.cancelled() and error is None and write.result() is None):
-                return "not_sent"
+        if steer is not None and steer.request is request and self._writer_returned_unsent(steer):
+            return "not_sent"
         row = await self.owner.manager.input_database().get_submission_for_request(
             self.owner.session.id, request.request_id, **({"transaction": transaction} if transaction is not None else {}),
         )
@@ -2510,16 +2544,18 @@ class OwnerRuntime:
     async def _persist_completion(
         self, completion: RequestCompletion, owner: str, *, reason: str, unsent_steer: bool,
         transaction: Transaction | None = None,
-    ) -> str | None:
+    ) -> tuple[str | None, RequestCompletion]:
         database = self.owner.manager.input_database()
         session_id, request_id = self.owner.session.id, completion.input_request_id
         options = {"transaction": transaction} if transaction is not None else {}
         if unsent_steer:
-            return await database.withdraw_unsent_steer(session_id, request_id, owner, **options)
-        return await database.complete_client_submission(
+            committed = await database.withdraw_unsent_steer(session_id, request_id, owner, reason=reason, **options)
+            return "withdrawn", replace(completion, reason=committed)
+        state = await database.complete_client_submission(
             session_id, request_id, owner=owner, state=self._submission_completion_state(completion), reason=reason,
             **options,
         )
+        return state, completion
 
     def _finish_observation(self, request_id: str, execution: Execution | None, *, unavailable: bool = False) -> None:
         observation = self.owner.session._request_observations.pop(request_id, None)
@@ -2569,8 +2605,9 @@ class OwnerRuntime:
                 # The preparation claim can already belong to the carrier even
                 # though this input was cancelled before any native write.
                 storage_owner = steer.execution.request.request_id
-            state = await self._persist_completion(completion, storage_owner, reason=reason or completion.state,
-                                                   unsent_steer=unsent_steer)
+            state, completion = await self._persist_completion(
+                completion, storage_owner, reason=reason or completion.state, unsent_steer=unsent_steer,
+            )
             if state == "withdrawn" and request.source == "schedule":
                 self._confirm_schedule_withdrawal(request.request_id)
             if (execution is not None and state in {"done", "withdrawn"}
@@ -2675,18 +2712,24 @@ class OwnerRuntime:
 
     def _flush(self) -> bool:
         session = self.owner.session
-        if has_backend(session.backend) and get_harness(session.backend).profile.session_scoped_steering:
-            from .presentation import has_live_steering_target
-
-            can_steer = has_live_steering_target(session)
-            if self.status_notice is not None or self._published_session_steering != can_steer:
-                if self.status_notice is None:
-                    self.notify_status(session.status)
+        action = self.input_action()
+        snapshot = session._dispatch_projection
+        if snapshot is not None and snapshot["input_action"] != action:
+            observation_only = self.dispatch_notice is None
+            self.changed()
+            if observation_only:
+                assert self.dispatch_notice is not None
+                self.dispatch_notice["_dispatch_observation"] = True
+            snapshot = session._dispatch_projection
+        if snapshot is not None and (self.status_notice is not None or self._published_input_action != action):
+            if self.status_notice is None:
+                self.notify_status(session.status)
                 assert self.status_notice is not None
-                self.status_notice["can_steer"] = can_steer
-                self._published_session_steering = can_steer
-        else:
-            self._published_session_steering = None
+                self.status_notice["_dispatch_observation"] = True
+            assert self.status_notice is not None
+            self.status_notice.update(input_action=action, can_steer=action == "steer",
+                                      generation=snapshot["generation"], revision=snapshot["revision"])
+            self._published_input_action = action
         if not self._offer_publications():
             return False
         for request in self.owner.session._pending_queue:
@@ -2934,6 +2977,9 @@ class OwnerRuntime:
                 return
             if execution.phase == "prepare":
                 execution.prepared = result
+                if execution.agent_during_prepare is not None:
+                    self.check_agent_configuration(execution.agent_during_prepare)
+                    execution.agent_during_prepare = None
                 await self._prepare_attempt(execution, result)
             else:
                 prepared = execution.prepared
@@ -3010,7 +3056,8 @@ class OwnerRuntime:
             execution.human_message_claimed = True
             self.owner.wake()
         working_dir = configured.working_dir
-        if get_harness(configured.backend).profile.binds_working_directory and configured.user_id is not None:
+        if (configured.user_id is not None and (get_harness(configured.backend).profile.binds_working_directory
+                or isinstance(request, QueuedPrompt) and request.git_anchor is not None)):
             roots = await self._request_directory_roots(configured)
             try:
                 with open_session_working_directory(working_dir, paths_for(configured.user_id).workspace, roots) as fd:
@@ -3215,8 +3262,12 @@ class OwnerRuntime:
             message.tool_input["request_context"]["batch_return"] = True
         if is_managed_terminal_return(request.source, request.delivery_id):
             message.tool_input["request_context"]["delivery_id"] = request.delivery_id
-        seq = await manager._persist_message(session, message, git_head=prepared.git_head,
-            git_status_clean=prepared.git_clean, git_ignored_baseline=prepared.git_ignored_baseline)
+        seq: int | None
+        if request.git_anchor is not None and request.git_anchor.recorded is not None:
+            seq, message.created_at = request.git_anchor.recorded
+        else:
+            seq = await manager._persist_message(session, message, git_head=prepared.git_head,
+                git_status_clean=prepared.git_clean, git_ignored_baseline=prepared.git_ignored_baseline)
         if request.source == "handoff":
             session.claude_session_id = None
             session.context_state = None
@@ -3254,7 +3305,14 @@ class OwnerRuntime:
                 replay = await recheck_replay_scope(database, [MessageContent(**row) for row in copied],
                                                     user_id=configured.user_id)
                 prompt = fork_helpers.wrap_for_fork_replay(prompt, replay)
-        configured, agent = await manager.capture_request_configuration(configured)
+        from ..harness.assembly import available_builtins
+
+        database = manager.input_database()
+        generation = manager._dispatch_generation
+        tools = ToolGrant(database, configured.agent_id, configured.user_id,
+                          available_builtins(profile), self.owner.wake,
+                          lambda: manager.db is database and manager._dispatch_generation == generation)
+        configured, agent = await manager.capture_request_configuration(configured, tools=tools)
         harness = get_harness(configured.backend)
         try:
             credential = await manager._resolve_credential(configured, agent, harness)
@@ -3275,12 +3333,11 @@ class OwnerRuntime:
                 raise ValueError(error.describe(
                     configured.backend, inherited=not bool(getattr(configured, error.field)),
                 )) from error
-        connectors = await manager._load_connectors(agent)
         if configured.user_id is None:
             raise ValueError("The session has no file owner")
-        backend = manager._make_run(configured, agent, connectors)
+        backend = manager._make_run(configured, agent, tools.connectors)
         prompt = await self._prepare_backend_input(configured, backend, prompt, compact=compact)
-        return _PreparedRun(configured, agent, credential, connectors, backend, prompt,
+        return _PreparedRun(configured, agent, credential, tools, backend, prompt,
                             context_binding(context_target(configured, agent), configured.context_state))
 
     async def _observe_previous_ticket_history(self, source: Session, execution: Execution) -> None:
@@ -3295,7 +3352,7 @@ class OwnerRuntime:
         deadline = execution.settlement.overall_deadline
 
         def require_current() -> None:
-            if (self.current is not execution or execution.interrupted or self.owner.stop_waiting
+            if (self.current is not execution or execution.phase != "prepare" or execution.interrupted or self.owner.stop_waiting
                     or execution.settlement.outcome is not None or deadline is not None and time.monotonic() >= deadline
                     or manager._admission_closed or session._admission_closed or manager.session_deleting(session.id)
                     or session.claude_session_id is not None or session.backend != source.backend
@@ -3311,7 +3368,7 @@ class OwnerRuntime:
             await db.record_handoff_history_observation(source.id, request_id, root, unverified, require_current=require_current)
 
     async def _prepare_retry(self, captured: Session, prepared: _PreparedRun, prompt: str) -> _PreparedRun:
-        backend = self.owner.manager._make_run(captured, prepared.agent, prepared.connectors)
+        backend = self.owner.manager._make_run(captured, prepared.agent, prepared.tools.connectors)
         backend.continue_configuration(prepared.backend)
         prompt = await self._prepare_backend_input(captured, backend, prompt)
         return replace(prepared, configured=captured, backend=backend, prompt=prompt)
@@ -3407,6 +3464,7 @@ class OwnerRuntime:
         # Any previous retirement was joined before preparing this attempt.
         execution.retirement = None
         execution.attempt = attempt
+        backend.bind_tools(prepared.tools)
         backend.bind_turn_deadline(execution.settlement.overall_deadline)
         database = self.owner.manager.input_database()
         input_changed, wake = execution.input_changed, self.owner.wake
@@ -3436,19 +3494,22 @@ class OwnerRuntime:
         credential_id = effective_settings(configured, prepared.agent)["credential_id"]
         binds_execution = backend.profile.capture_execution_binding is not None
 
-        async def guarded_write(write: Callable[[], None], *, private_launch: bool = False) -> None:
+        async def guarded_write(write: Callable[[], None], *, private_launch: bool = False, steering: bool = False) -> None:
+            from ..mcp_identity import work_is_open
+
             # Only the opening consumes a handoff. Execution authority covers every prompt.
-            check_handoff = handoff_source is not None and not execution.conversation_handoff_written and not private_launch
-            if not check_handoff and not binds_execution:
-                write()
-                return
+            check_handoff = (handoff_source is not None and not execution.conversation_handoff_written
+                             and not private_launch and not steering)
+            steer = self.steer if steering else None
+            if steering and (steer is None or steer.write is not asyncio.current_task()):
+                raise SteerNotAccepted("The original steer no longer owns the writer")
             failure = None
             try:
                 async with database.transaction(write=True) as tx:
                     try:
                         await database.require_run_authority_in(tx, session.user_id, credential_id, backend_name,
                             use=attempt.credential.use if attempt.credential else None)
-                        if binds_execution:
+                        if binds_execution or steering:
                             await require_application_writable(tx, session.id)
                         roots = []
                         if session.user_id is not None:
@@ -3464,16 +3525,38 @@ class OwnerRuntime:
                         raise HarnessPreparationError.pre_send(
                             message, "configuration_changed",
                         ) from error
+                    reviewed_directory = None
                     if check_handoff:
-                        await check_opening_handoff(tx, self.owner.manager, session, handoff_source,
-                                                    human_opening=True, executing_request=request_id)
+                        _, reviewed_directory = await check_opening_handoff(
+                            tx, self.owner.manager, session, handoff_source, human_opening=True, executing_request=request_id,
+                        )
+                    if steer is not None:
+                        tools = prepared.tools
+                        if (not tools.can_steer or tools.db is not database
+                                or await tools.read(tx) != tools.original):
+                            raise SteerNotAccepted("The original tool selection changed")
+                        if not await tx.fetch_one(
+                            "SELECT 1 FROM client_submissions i JOIN sessions s ON s.id=i.session_id "
+                            "WHERE s.id=? AND s.user_id IS ? AND s.agent_id IS ? AND s.backend=? "
+                            "AND i.request_id=? AND i.execution_owner=? AND i.execution_generation=? "
+                            "AND i.execution_state='running' AND i.delivery_state='unknown'",
+                            (session.id, session.user_id, session.agent_id, backend_name,
+                             steer.request.request_id, request_id, generation),
+                        ):
+                            raise SteerNotAccepted("The original steer no longer owns its send intent")
                     try:
                         directory = execution.directory
-                        if directory is not None or check_handoff:
+                        if directory is not None or check_handoff or steering:
                             working_dir = directory.resolve(session, roots) if directory is not None else confine(
                                 session.working_dir, user_id=session.user_id, extra_roots=roots,
                             )
-                            backend.require_working_directory(working_dir)
+                            physical = backend.require_working_directory(working_dir)
+                            if reviewed_directory is not None and not os.path.samestat(physical, reviewed_directory):
+                                raise ConversationHandoffAuthorityChanged()
+                            if steer is not None:
+                                anchor = steer.prepared.result()[1].anchor
+                                if anchor is None or (physical.st_dev, physical.st_ino) != anchor.directory:
+                                    raise HarnessPreparationError("The original input directory changed")
                     except (HarnessPreparationError, WorkspaceError) as error:
                         if check_handoff:
                             raise ConversationHandoffAuthorityChanged() from error
@@ -3484,6 +3567,16 @@ class OwnerRuntime:
                     # Honor it before the write, even if the Run is still live.
                     if tx.cancelled is not None:
                         raise tx.cancelled
+                    if steer is not None and (
+                        self.current is not execution or self.steer is not steer or steer.execution is not execution
+                        or execution.attempt is not attempt or steer.backend is not backend
+                        or session._run.backend is not backend or self.owner.manager.db is not database
+                        or execution.interrupted or self.owner.stop_waiting or not session._steer_open
+                        or not work_is_open(steer.request.work_id) or not backend.tools_current
+                        or (steer.request.source == "human" and self._has_predecessor(backend, order=steer.request.order))
+                        or steer.write is None or steer.write.cancelling()
+                    ):
+                        raise SteerNotAccepted("The original steer admission closed")
                     try:
                         write()
                     except Exception as error:
@@ -3492,6 +3585,12 @@ class OwnerRuntime:
                     finally:
                         if check_handoff:
                             execution.conversation_handoff_written = backend.input_may_have_run
+            except asyncio.CancelledError as cancelled:
+                # SQLite can finish under cancellation after stdin.write failed.
+                # Preserve the transport cause for the Run's redacted diagnostic.
+                if failure is not None:
+                    raise cancelled from failure
+                raise
             except ValueError as error:
                 code = getattr(error, "code", None)
                 if code not in HANDOFF_REFUSALS:
@@ -3501,6 +3600,7 @@ class OwnerRuntime:
                 raise failure
 
         backend.bind_business_write(guarded_write if handoff_source is not None or binds_execution else None)
+        backend.bind_steering_write(partial(guarded_write, steering=True))
         if binds_execution:
             backend.bind_private_launch(partial(guarded_write, private_launch=True))
         generation = self.owner.manager._dispatch_generation
@@ -3508,16 +3608,59 @@ class OwnerRuntime:
             backend.profile.handoff_opening == "installed_history"
             and (execution.request.source == "handoff" or handoff_source is not None))
 
+        observes_history = backend.requires_live_history_commit and (record_history_effect or execution.request.source == "handoff")
+
+        def live_history_guard(root: str | None, *, launching: bool = False) -> ConfigurationGuard:
+            from .agy_history import history_guard
+
+            async def require_owner(tx: Transaction) -> None:
+                await database.require_run_authority_in(tx, session.user_id, credential_id, backend_name,
+                    use=attempt.credential.use if attempt.credential else None)
+                if not await tx.fetch_one(
+                    "SELECT 1 FROM client_submissions i JOIN sessions s ON s.id=i.session_id "
+                    "WHERE s.id=? AND s.claude_session_id IS ? AND i.request_id=? AND i.execution_owner=i.request_id "
+                    "AND i.execution_generation=? AND i.execution_state='running'",
+                    (session.id, root, request_id, generation),
+                ):
+                    raise ValueError("History verification lost its original execution")
+
+            def require_directory(roots: list[str]) -> None:
+                directory = execution.directory
+                if directory is None:
+                    raise ValueError("History verification lost its original directory")
+                path = directory.resolve(configured, roots)
+                if not launching:
+                    backend.require_working_directory(path)
+
+            def require_current() -> None:
+                if (self.current is not execution or execution.attempt is not attempt or execution.interrupted
+                        or self.owner.failed or self.owner.stop_waiting or session._run.backend is not backend
+                        or execution.settlement.outcome is not None):
+                    raise ValueError("History verification lost its original attempt")
+                if not launching:
+                    backend.require_live_input_history_commit()
+
+            return history_guard(self.owner.manager, configured, root, deadline=backend.history_deadline, require_current=require_current,
+                                 require_directory=require_directory, require_owner=require_owner)
+
+        if observes_history:
+            async def write_history(root: str | None, write: Callable[[], None]) -> None:
+                from .agy_history import write_history_control
+
+                await write_history_control(self.owner.manager, live_history_guard(root), write)
+
+            backend.bind_history_write(write_history)
+
         async def record_history(native_id: str | None, may_have_run: bool) -> None:
             if return_input is not None and native_id is None and may_have_run:
                 await self.owner.call_runtime(return_input)
             if not record_history_effect:
                 return
-            authorize_installation = backend.installed_history_authorizer
-            if native_id is not None and authorize_installation is not None:
+            if native_id is not None and backend.requires_live_history_commit:
+                opening, members = backend.installed_acp_history
                 await database.record_input_history(session.id, request_id, history_attempt_id,
                     generation, backend_name, native_id, may_have_run,
-                    require_live=authorize_installation, members=backend.installed_acp_members)
+                    require_live=live_history_guard(native_id), members=members, replay_opening=opening)
             else:
                 await database.record_input_history(session.id, request_id, history_attempt_id,
                     generation, backend_name, native_id, may_have_run)
@@ -3529,15 +3672,12 @@ class OwnerRuntime:
             else None)
         if backend.profile.handoff_opening == "submitted_input" and execution.request.source == "handoff":
             async def record_handoff_group(root: str, members: dict[str, AcpHistoryInstallation]) -> None:
-                authorize_installation = backend.installed_history_authorizer
-                assert authorize_installation is not None
                 await database.record_live_handoff_input_group(session.id, request_id, history_attempt_id, root,
-                                                               generation, members, require_live=authorize_installation)
+                                                               generation, members, require_live=live_history_guard(root))
 
             backend.bind_handoff_input_group(record_handoff_group)
         backend.bind_questions(self.owner.wake)
-        if backend.profile.session_scoped_steering:
-            backend.bind_steering_wake(self.owner.wake)
+        backend.bind_steering_wake(self.owner.wake)
         backend.bind_completion_owner()
         observation = session._request_observations.get(execution.request.request_id)
         if observation is not None:
@@ -3568,7 +3708,13 @@ class OwnerRuntime:
         if (directory := execution.directory) is not None:
             async def authorize_directory() -> str:
                 try:
-                    return directory.resolve(session, await self._request_directory_roots(configured, credential_id))
+                    path = directory.resolve(session, await self._request_directory_roots(configured, credential_id))
+                    if observes_history and backend.process_group_id is None:
+                        launch = live_history_guard(native_history, launching=True)
+                        async with database.configuration_write(launch):
+                            pass
+                        launch.check()
+                    return path
                 except HarnessPreparationError as error:
                     if not binds_execution:
                         raise
@@ -3959,10 +4105,7 @@ class OwnerRuntime:
                 execution.deadline.cancel()
                 execution.deadline = None
             session._steer_open = False
-            if session._steer_queue:
-                session._pending_queue.extend(session._steer_queue)
-                session._pending_queue.sort(key=lambda request: request.order)
-                session._steer_queue.clear()
+            await self._requeue_waiting_steers()
             if manager._turn_ended_cleanly(attempt) and session._run.backend is attempt.backend:
                 session._run.held_since = time.monotonic()
             elif execution.retirement is None:
@@ -4269,6 +4412,7 @@ class OwnerRuntime:
     async def _finish(self, execution: Execution) -> None:
         session, manager = self.owner.session, self.owner.manager
         assert self._confirm_retired(execution), "Execution resources must retire before completion"
+        await self._requeue_waiting_steers()
         if execution.deadline is not None:
             execution.deadline.cancel()
         self._retire_request_context(execution)
@@ -4348,6 +4492,7 @@ class OwnerRuntime:
                 "last_activity_scope": clock.last_progress_scope,
                 "last_activity_age_ms": (ended - clock.last_progress) * 1000 if clock.last_progress is not None else None,
                 "observations_intact": attempt.backend.protocol_stream_intact, "resource_state": resource_state,
+                "steering_qualification": attempt.backend.steering_qualification,
                 "owner_failed": owner_failed,
                 "end_reason": end_reason or attempt.backend.native_end_reason,
                 "cancel_requested": clock.cancel_requested,
@@ -4369,6 +4514,8 @@ class OwnerRuntime:
         self._set_idle_warning(None)
         if (directory := execution.directory) is not None:
             execution.directory = None
+            if execution.attempt is not None:
+                execution.attempt.backend.unbind_working_directory(directory.fd)
             os.close(directory.fd)
         if execution.attempt is not None and execution.activity_token is not None:
             execution.attempt.backend.unbind_activity(execution.activity_token)
@@ -4376,6 +4523,31 @@ class OwnerRuntime:
         session = self.owner.session
         tasks.close(session._run.wiki_task_id)
         session._run.wiki_task_id = session._run.wiki_mode = session._run.knowledge_context = None
+
+    def _preserve_steered(self, execution: Execution | None, *, writer_created: bool = False) -> bool:
+        # Local reservations without a writer keep the original build owner
+        # until independent claim, including when preparation ended before claim.
+        attempt = execution.attempt if execution is not None else None
+        local = attempt is not None and attempt.backend.profile.native_input_transport is None
+        return self.owner.session._ticket_batch_request_id is not None or (local and not writer_created)
+
+    async def _requeue_waiting_steers(self) -> None:
+        session = self.owner.session
+        # Preparation can already own a running claim. Its original task
+        # releases that claim and the following reservations together.
+        if not session._steer_queue or self.steer is not None and self.steer.write is None:
+            return
+        self._steer_requeue = tuple(session._steer_queue)
+        await self.owner.manager.input_database().requeue_waiting_steers(
+            session.id, tuple(item.request_id for item in self._steer_requeue),
+            preserve_steered=self._preserve_steered(self.current),
+        )
+        session._pending_queue.extend(session._steer_queue)
+        session._pending_queue.sort(key=lambda item: item.order)
+        session._steer_queue.clear()
+        self._steer_requeue = ()
+        session._steer_open = False
+        self.changed()
 
     async def _steering(self, execution: Execution) -> None:
         session, manager, attempt = self.owner.session, self.owner.manager, execution.attempt
@@ -4387,17 +4559,8 @@ class OwnerRuntime:
             backend = attempt.backend
             session_scoped = backend.profile.session_scoped_steering
             target = backend.active_input_target if session_scoped else None
-            if session_scoped and target is None and not backend.can_steer:
-                self._steer_requeue = tuple(session._steer_queue)
-                await manager.input_database().requeue_waiting_steers(
-                    session.id, tuple(item.request_id for item in self._steer_requeue),
-                )
-                session._pending_queue.extend(session._steer_queue)
-                session._pending_queue.sort(key=lambda item: item.order)
-                session._steer_queue.clear()
-                session._steer_open = False
-                self._steer_requeue = ()
-                self.changed()
+            if not backend.tools_current or session_scoped and target is None and not backend.can_steer:
+                await self._requeue_waiting_steers()
                 return
             if not execution.start_ended:
                 return
@@ -4431,7 +4594,10 @@ class OwnerRuntime:
             retained = still_queued or any(
                 request.request_id == steer.request.request_id for request in session._pending_queue
             )
+            # A local writer must still record a claimed message and classify
+            # account withdrawal. It checks steering again before any frame.
             if (root_ended or not session._steer_open or self.current is not steer.execution
+                    or (steer.target is not None and not steer.backend.tools_current)
                     or session._run.backend is not steer.backend
                     or not still_queued
                     or (managed and session._run.knowledge_context is not steer.previous)
@@ -4439,14 +4605,7 @@ class OwnerRuntime:
                 if not steer.prepared.cancelled():
                     steer.prepared.exception()
                 if retained:
-                    if session_scoped or managed:
-                        await self._return_steer_to_queue(steer)
-                    else:
-                        # The preparation may already have claimed storage for
-                        # its carrier. Return that claim before releasing it.
-                        await manager.input_database().requeue_unaccepted_input(
-                            session.id, steer.request.request_id, preparation_owner=steer.execution.request.request_id,
-                        )
+                    await self._return_steer_to_queue(steer)
                 self.steer = None
                 self.owner.wake()
                 return
@@ -4486,9 +4645,6 @@ class OwnerRuntime:
                 request.started = True
                 session._steer_queue[:] = [item for item in session._steer_queue if item.request_id != request.request_id]
                 session._inline_requests.setdefault(execution.request.request_id, []).append(request)
-                if steer.target is None:
-                    session._request_observations[request.request_id].follow(
-                        session._request_observations[execution.request.request_id])
                 write_args = (steer.backend, request.prompt, session.id, session.user_id,
                               request.request_id, execution.request.request_id, steer.target)
 
@@ -4508,7 +4664,7 @@ class OwnerRuntime:
                 if isinstance(error, Exception):
                     logger.error("Steer preparation failed session=%s error=%s\n%s", session.id,
                                  type(error).__name__, attempt.backend.format_exception(error))
-                if (session_scoped or managed) and retained:
+                if retained:
                     await self._return_steer_to_queue(steer)
                 self.steer = None
                 session._steer_open = False
@@ -4540,7 +4696,18 @@ class OwnerRuntime:
             delivery = await self._local_steer_delivery(request, execution) if steer.target is None else "unknown"
             delivered = delivery == "confirmed"
             if delivery == "not_sent":
-                await self.complete(request, reason="steer_not_sent", actual_request_id=execution.request.request_id,
+                from ..mcp_identity import work_is_open
+                # A normal result closes the inline target, but it does not
+                # withdraw a separate input whose writer never reached stdin.
+                completed = (attempt.result is not None and not attempt.result.is_error
+                             and attempt.timeout is None and execution.retirement is None)
+                if (self._steer_proved_unsent(steer, error) and work_is_open(request.work_id)
+                        and (session._steer_open or stopping or completed)
+                        and await self._return_steer_to_queue(steer)):
+                    return
+                unavailable = execution.prepared is not None and execution.prepared.tools.current is None
+                await self.complete(request, reason="account_unavailable" if unavailable else "steer_not_sent",
+                                    actual_request_id=execution.request.request_id,
                                     execution=execution, unsent_steer=True)
             else:
                 uncertain = not delivered
@@ -4560,6 +4727,7 @@ class OwnerRuntime:
             steer.seq = await manager._persist_message(session, steer.message,
                 git_head=prepared.git_head, git_status_clean=prepared.git_clean,
                 git_ignored_baseline=prepared.git_ignored_baseline)
+        if delivered or uncertain:
             session._request_observations[request.request_id].follow(
                 session._request_observations[execution.request.request_id])
         if uncertain:
@@ -4604,30 +4772,31 @@ class OwnerRuntime:
     async def _return_steer_to_queue(self, steer: _Steer, *, reason_code: str | None = None) -> bool:
         session = self.owner.session
         request, execution = steer.request, steer.execution
-        session_scoped = steer.backend.profile.session_scoped_steering
-        convert_waiting = reason_code is not None or session_scoped and not steer.backend.can_steer
-        overflow = [item for item in session._steer_queue if item.request_id != request.request_id] if convert_waiting else []
+        if execution.prepared is None or not execution.prepared.tools.writer_current:
+            return False
+        overflow = [item for item in session._steer_queue if item.request_id != request.request_id]
         queued = next((item for item in (*session._pending_queue, *session._steer_queue)
                        if item.request_id == request.request_id), None)
         if queued is None:
             queued = self._pending_input(request)
             queued.priority = request.priority and not execution.interrupted
-        if (session_scoped and (directory := execution.directory) is not None and steer.prepared.done()
-                and not steer.prepared.cancelled() and steer.prepared.exception() is None):
+        if steer.prepared.done() and not steer.prepared.cancelled() and steer.prepared.exception() is None:
             _, prepared = steer.prepared.result()
-            queued.git_anchor = QueuedGitAnchor(directory.identity, directory.worktree.repository,
-                                                prepared.git_head, prepared.git_clean, prepared.git_ignored_baseline)
+            queued.git_anchor = prepared.anchor
+            if steer.seq is not None:
+                assert steer.message is not None and steer.message.created_at and queued.git_anchor is not None
+                queued.git_anchor = replace(queued.git_anchor, recorded=(steer.seq, steer.message.created_at))
         inputs = (queued, *overflow)
         self._steer_requeue = inputs
         if not await self.owner.manager.input_database().requeue_unaccepted_input(
             session.id, request.request_id, reason_code=reason_code,
+            carrier=(execution.request.request_id, self.owner.manager._dispatch_generation), local_seq=steer.seq,
             waiting_steers=tuple(item.request_id for item in overflow),
+            preserve_steered=self._preserve_steered(execution, writer_created=steer.write is not None),
         ):
             self._steer_requeue = ()
             return False
         request.started = False
-        if request.source == "human":
-            session._ticket_batch_request_id = None
         if execution.interrupted:
             request.priority = False
         inline = session._inline_requests.get(execution.request.request_id)
@@ -4656,11 +4825,65 @@ class OwnerRuntime:
                 item.queued_event = self._queued_event(item, snapshot, reason_code=reason_code)
         return True
 
-    def _pending_steer_count(self, backend: HarnessRun) -> int:
-        active = backend.pending_steer_inputs
-        steer = self.steer
-        writing = steer is not None and steer.write is not None and steer.request.request_id not in active
-        return len(self.owner.session._steer_queue) + len(active) + int(writing)
+    def _has_predecessor(self, backend: HarnessRun, *, order: int | None = None) -> bool:
+        session = self.owner.session
+        if not session._pending_queue:
+            return False
+        managed = self._managed_return_target(backend, backend.active_input_target) is not None
+        return any(
+            (order is None or item.order < order) and (
+                item.operation == "compact" or (
+                    (not session._dispatch_paused or item.priority) and (
+                        item.source == "human" or managed and is_managed_terminal_return(item.source, item.delivery_id)
+                    )
+                )
+            ) for item in session._pending_queue
+        )
+
+    def input_action(self, agent: dict[str, Any] | None = None) -> InputAction:
+        """Decide for a new plain human message. Admission supplies fresh agent settings."""
+        session, current = self.owner.session, self.current
+        if self.owner.failed:
+            return "paused"
+        if current is None:
+            if session._archive_reservation is not None and self._auto_archive_operation is not None:
+                return "paused" if session._dispatch_paused else "retiring"
+            if session._run.retirements:
+                return "retiring"
+            if self.owner.manager._eligible_request(session) is not None:
+                return "queued"
+            return "paused" if session._dispatch_paused else "send"
+        if current.interrupted or self.owner.stop_waiting or current.phase in {"retire", "terminal"}:
+            return "paused" if session._dispatch_paused else "retiring"
+        if current.request.operation == "compact":
+            return "compact"
+        if session._dispatch_paused and not current.request.priority:
+            return "paused"
+        if current.attempt is None or current.phase != "stream":
+            return "preparing"
+        backend = current.attempt.backend
+        if self._has_predecessor(backend):
+            return "queued"
+        if session._run.wiki_mode not in {None, "auto"}:
+            return "wiki"
+        if block := backend.steering_block:
+            return block
+        if not session._steer_open or not backend.steering_open:
+            return backend.steering_block or "no_target"
+        if agent is not None and not self._steer_configuration_matches(session, agent):
+            return "configuration_changed"
+        return self._steer_limit(backend) or "steer"
+
+    def _steer_limit(self, backend: HarnessRun) -> Literal["steer_pending_limit", "steer_retention_limit"] | None:
+        reservations = {item.request_id for item in self.owner.session._steer_queue}
+        if self.steer is not None:
+            reservations.add(self.steer.request.request_id)
+        reservations.update(backend.pending_steer_inputs)
+        if len(reservations) >= _MAX_PENDING_STEERS:
+            return "steer_pending_limit"
+        if backend.steer_retention_full(reservations):
+            return "steer_retention_limit"
+        return None
 
     def _restore_steer_context(self, steer: _Steer) -> None:
         from ..wiki.tasks import tasks
@@ -4695,8 +4918,15 @@ class OwnerRuntime:
                 raise SteerNotAccepted("The original managed return scope cannot be carried by this input")
             assert previous is not None
             merged = previous
+        directory = execution.directory
+        if directory is not None:
+            identity, repository = directory.identity, directory.worktree.repository
+        else:
+            worktree = worktree_for(configured.working_dir)
+            identity, repository = worktree.ancestors[0], worktree.repository
         head, clean, ignored = await self._capture_input_git_anchor(configured, execution)
-        return merged, _PreparedInput((), (), head, clean, ignored)
+        anchor = QueuedGitAnchor(identity, repository, head, clean, ignored)
+        return merged, _PreparedInput((), (), head, clean, ignored, anchor)
 
     @staticmethod
     def _managed_return_target(backend: HarnessRun, target: InputTarget | None) -> InputTarget | None:

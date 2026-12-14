@@ -49,6 +49,12 @@ or verification votes. If every search fails but synthesis produces a gap
 report, execution may complete: the report and card prominently show insufficient
 evidence, and the card opens the failed angles and reasons by default.
 
+A verification candidate is invalid if its top level repeats any consumed
+field (`refuted`, `verified`, `note`, `conditions` or `sources`), even with
+identical values. The same check applies to whole, fenced and embedded
+objects. Nested objects cannot replace a rejected enclosing vote. Independent
+candidates retain their priority and ambiguity rules.
+
 Each checked claim retains support, refutation, unverified and failed votes,
 their reasons, conditions and the source URLs actually supplied by the checks.
 Missing check sources remain missing; the original claim URL is never borrowed

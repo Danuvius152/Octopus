@@ -650,6 +650,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sessions/{session_id}/submission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Submission Status */
+        get: operations["get_submission_status_api_sessions__session_id__submission_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions/{session_id}/submissions/{client_id}": {
         parameters: {
             query?: never;
@@ -661,6 +678,23 @@ export interface paths {
         get: operations["get_submission_status_api_sessions__session_id__submissions__client_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sessions/{session_id}/submission/close-handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close Handoff Submission */
+        post: operations["close_handoff_submission_api_sessions__session_id__submission_close_handoff_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -684,6 +718,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sessions/{session_id}/submission/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Dismiss Recoverable Input */
+        delete: operations["dismiss_recoverable_input_api_sessions__session_id__submission_recovery_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions/{session_id}/submissions/{client_id}/recovery": {
         parameters: {
             query?: never;
@@ -696,6 +747,23 @@ export interface paths {
         post?: never;
         /** Dismiss Recoverable Input */
         delete: operations["dismiss_recoverable_input_api_sessions__session_id__submissions__client_id__recovery_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sessions/{session_id}/submission/attachments/{attachment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Recover Submission Attachment */
+        get: operations["recover_submission_attachment_api_sessions__session_id__submission_attachments__attachment_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4444,6 +4512,8 @@ export interface components {
             delegation_request?: string | null;
             /** App Id */
             app_id?: string | null;
+            /** Input Action */
+            input_action?: ("send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit") | null;
             /**
              * Can Steer
              * @default false
@@ -4556,6 +4626,8 @@ export interface components {
             status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
             /** Stop Reason */
             stop_reason?: string | null;
+            /** Status Seq */
+            status_seq?: number | null;
             /**
              * Name
              * @default
@@ -5609,6 +5681,12 @@ export interface components {
         DispatchState: {
             /** Generation */
             generation: string;
+            /**
+             * Input Action
+             * @default send
+             * @enum {string}
+             */
+            input_action: "send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit";
             /**
              * Revision
              * @default 0
@@ -7848,6 +7926,8 @@ export interface components {
             delegation_request?: string | null;
             /** App Id */
             app_id?: string | null;
+            /** Input Action */
+            input_action?: ("send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit") | null;
             /**
              * Can Steer
              * @default false
@@ -7989,6 +8069,8 @@ export interface components {
             delegation_request?: string | null;
             /** App Id */
             app_id?: string | null;
+            /** Input Action */
+            input_action?: ("send" | "steer" | "paused" | "queued" | "compact" | "wiki" | "preparing" | "retiring" | "no_target" | "unsupported" | "resume" | "restricted" | "configuration_changed" | "steer_pending_limit" | "steer_retention_limit") | null;
             /**
              * Can Steer
              * @default false
@@ -8283,6 +8365,8 @@ export interface components {
             status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
             /** Stop Reason */
             stop_reason?: string | null;
+            /** Status Seq */
+            status_seq?: number | null;
             /**
              * Name
              * @default
@@ -10435,6 +10519,40 @@ export interface operations {
             };
         };
     };
+    get_submission_status_api_sessions__session_id__submission_get: {
+        parameters: {
+            query: {
+                client_id: string;
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientSubmissionStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_submission_status_api_sessions__session_id__submissions__client_id__get: {
         parameters: {
             query?: {
@@ -10444,6 +10562,40 @@ export interface operations {
             path: {
                 session_id: string;
                 client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientSubmissionStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    close_handoff_submission_api_sessions__session_id__submission_close_handoff_post: {
+        parameters: {
+            query: {
+                client_id: string;
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
             };
             cookie?: never;
         };
@@ -10503,6 +10655,38 @@ export interface operations {
             };
         };
     };
+    dismiss_recoverable_input_api_sessions__session_id__submission_recovery_delete: {
+        parameters: {
+            query: {
+                client_id: string;
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     dismiss_recoverable_input_api_sessions__session_id__submissions__client_id__recovery_delete: {
         parameters: {
             query?: {
@@ -10535,6 +10719,41 @@ export interface operations {
             };
         };
     };
+    recover_submission_attachment_api_sessions__session_id__submission_attachments__attachment_id__get: {
+        parameters: {
+            query: {
+                client_id: string;
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                attachment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     recover_submission_attachment_api_sessions__session_id__submissions__client_id__attachments__attachment_id__get: {
         parameters: {
             query?: {
@@ -10543,8 +10762,8 @@ export interface operations {
             header?: never;
             path: {
                 session_id: string;
-                client_id: string;
                 attachment_id: string;
+                client_id: string;
             };
             cookie?: never;
         };
@@ -15640,6 +15859,7 @@ export interface operations {
                 model?: string | null;
                 refresh?: boolean;
                 preview?: string | null;
+                candidates_only?: boolean;
                 token?: string | null;
             };
             header?: never;

@@ -17,6 +17,7 @@ import contextlib
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 
 from ..config import settings
@@ -167,33 +168,48 @@ def collect_db(db_path: str) -> list[Sample]:
     return out
 
 
-def _collect_all(db_path: str) -> list[Sample]:
-    return [*collect(), *collect_db(db_path)]
+def _collect_all(db_path: str, stopping: threading.Event) -> list[Sample] | None:
+    # Submission can precede shutdown while the first free thread comes later.
+    if stopping.is_set():
+        return None
+    try:
+        return [*collect(), *collect_db(db_path)]
+    except Exception:
+        # The worker may outlive both the sampler and its event loop.
+        logger.warning("metrics sampler collection failed", exc_info=True)
+        return None
 
 
-async def run(db_path: str, held_process_count=None) -> None:
+async def run(db_path: str, held_process_count=None, *, stopping: threading.Event | None = None) -> None:
     """Sample forever in a bounded, non-overlapping worker thread. Cancelled on shutdown."""
-    in_flight: asyncio.Task[list[Sample]] | None = None
+    loop = asyncio.get_running_loop()
+    if stopping is None:
+        stopping = threading.Event()
+    in_flight: asyncio.Future[list[Sample] | None] | None = None
     try:
         while True:
             try:
                 await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
-                if in_flight is None or in_flight.done():
-                    in_flight = asyncio.create_task(asyncio.to_thread(_collect_all, db_path))
-                samples = await asyncio.wait_for(asyncio.shield(in_flight), timeout=SAMPLE_TIMEOUT_SECONDS)
+                if in_flight is None:
+                    in_flight = loop.run_in_executor(None, _collect_all, db_path, stopping)
+                done, _ = await asyncio.wait({in_flight}, timeout=SAMPLE_TIMEOUT_SECONDS)
+                if not done:
+                    logger.warning("metrics sampler iteration timed out after %.1fs", SAMPLE_TIMEOUT_SECONDS)
+                    continue
+                samples = in_flight.result()
                 in_flight = None
+                if samples is None:
+                    continue
                 for s in samples:
                     sample(s)
                 if held_process_count is not None:
                     sample(Sample("held_process_count", float(held_process_count())))
-            except asyncio.CancelledError:
-                raise
-            except TimeoutError:
-                logger.warning("metrics sampler iteration timed out after %.1fs", SAMPLE_TIMEOUT_SECONDS)
             except Exception:
                 in_flight = None
                 logger.warning("metrics sampler iteration failed", exc_info=True)
     finally:
+        stopping.set()
         if in_flight is not None and not in_flight.done():
-            with contextlib.suppress(TimeoutError, Exception):
-                await asyncio.wait_for(asyncio.shield(in_flight), timeout=min(SAMPLE_TIMEOUT_SECONDS, 5.0))
+            _, pending = await asyncio.wait({in_flight}, timeout=min(SAMPLE_TIMEOUT_SECONDS, 5.0))
+            if pending:
+                logger.warning("metrics sampler collection still running at shutdown")

@@ -1580,7 +1580,7 @@ async def test_schedule_from_text_ai_cron(client, monkeypatch):
     assert data["cron"] == "0 9 * * *"
     assert data["timezone"] == "America/Los_Angeles"
     assert data["interval_seconds"] is None
-    assert data["recurrence_label"] == "Every day at 9:00 AM"
+    assert data["recurrence_label"] == "Every day at 09:00"
     assert data["prompt"] == "summarize my unread email"
     # The session the command was issued from is remembered so each fire
     # appends the summary into that same conversation.

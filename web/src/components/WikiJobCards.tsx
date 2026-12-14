@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { IconBook, IconCheck, IconAlertTriangle } from "@tabler/icons-react";
 import type { WikiJobCard } from "../api";
 import { useSessionStore } from "../stores/sessionStore";
-import { controlWikiJob, isWikiJobComplete, reconcileWikiJobs, refreshWikiJobs, retireWikiJobs, wikiControlGuard, wikiReadGuard } from "../lib/wikiJobs";
+import { isWikiJobComplete, reconcileWikiJobs, refreshWikiJobs, retireWikiJobs,
+  useWikiGeneration, useWikiJobControl, useWikiReadObservation, wikiJobsAwaitingConfirmation, wikiReadGuard } from "../lib/wikiJobs";
 import { WikiJobDetails } from "./WikiJobDetails";
 
 const LABELS: Record<string, string> = {
@@ -11,34 +12,15 @@ const LABELS: Record<string, string> = {
   failed: "Failed", cancelled: "Cancelled",
 };
 
-function Card({ card, sessionId }: { card: WikiJobCard; sessionId: string }) {
-  const mainView = useSessionStore((state) => state.mainView);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [receipt, setReceipt] = useState("");
+function Card({ card, sessionId, generation }: { card: WikiJobCard; sessionId: string; generation: string | null }) {
+  const { busy, error, receipt, submit, awaitingCard } = useWikiJobControl(sessionId, card);
   const [details, setDetails] = useState(false);
-  const [detailsUnavailable, setUnavailable] = useState(false);
+  const [missing, setMissing] = useState<{ card: WikiJobCard; generation: string | null } | null>(null);
+  const setUnavailable = useCallback(() => setMissing({ card, generation }), [card, generation]);
   const currentUnavailable = card.current_state === "unavailable";
-  const unavailable = currentUnavailable || detailsUnavailable;
-  useEffect(() => { setUnavailable(false); }, [card.state_version, card.current_state]);
-  useEffect(() => { setBusy(false); }, [mainView]);
+  const unavailable = currentUnavailable || (missing?.card === card && missing.generation === generation);
   const unsettled = ["pending", "attention", "unconfirmed"].includes(card.settlement_phase);
   const cancel = ["queued", "running", "interrupted"].includes(card.status);
-  const act = async (action: "cancel" | "retry") => {
-    const current = wikiControlGuard();
-    setBusy(true);
-    setError("");
-    setReceipt("");
-    try {
-      const result = await controlWikiJob(sessionId, card, action);
-      if (result.state === "accepted" && current()) {
-        setReceipt(result.message);
-        await result.refresh;
-      }
-    }
-    catch (failure) { if (current()) setError(failure instanceof Error ? failure.message : "Wiki maintenance is unavailable."); }
-    finally { if (current()) setBusy(false); }
-  };
   return <article data-wiki-job={card.job_id} data-status={currentUnavailable ? "unavailable" : card.status}
     className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm">
     <div className="flex items-start gap-2">
@@ -71,27 +53,26 @@ function Card({ card, sessionId }: { card: WikiJobCard; sessionId: string }) {
       {card.outcome_refs_truncated && <p>This card shows a limited output summary.</p>}
     </details>}
     <div className="mt-2 flex gap-3 text-xs">
-      {cancel && !unavailable && <button type="button" disabled={busy} onClick={() => void act("cancel")} className="text-destructive disabled:opacity-50">Cancel maintenance</button>}
+      {cancel && !unavailable && <button type="button" disabled={busy || awaitingCard || !generation} onClick={() => void submit("cancel")} className="text-destructive disabled:opacity-50">Cancel maintenance</button>}
       {!details && !unavailable && <button type="button" onClick={() => setDetails(true)} className="text-primary">Task details</button>}
     </div>
     {unavailable && <p role="status" className="mt-1 text-xs">{currentUnavailable
       ? "Current task state is unavailable. The saved summary remains here."
       : "Task details are unavailable. The saved summary remains here."}</p>}
-    {details && !unavailable && <WikiJobDetails card={card} sessionId={sessionId} close={() => setDetails(false)} setUnavailable={setUnavailable} />}
+    {details && !unavailable && <WikiJobDetails key={generation} card={card} sessionId={sessionId} close={() => setDetails(false)} setUnavailable={setUnavailable} />}
     {receipt && <p role="status" className="mt-1 text-xs">{receipt}</p>}
     {error && <p role="alert" className="mt-1 text-xs text-destructive">{error}</p>}
   </article>;
 }
 
 export function WikiJobCards({ sessionId }: { sessionId: string }) {
-  const token = useSessionStore((state) => state.token);
   const account = useSessionStore((state) => state.accountGeneration);
-  const activeSession = useSessionStore((state) => state.activeSessionId);
   const mainView = useSessionStore((state) => state.mainView);
-  const generation = useSessionStore((state) => state.dispatchGeneration);
-  const connected = useSessionStore((state) => state.connected);
+  const generation = useWikiGeneration(sessionId);
+  const observation = useWikiReadObservation();
   const cards = useSessionStore((state) => state.wikiJobs[sessionId]);
   const refreshError = useSessionStore((state) => state.wikiJobReadErrors[sessionId]);
+  const awaitingConfirmation = useSessionStore((state) => wikiJobsAwaitingConfirmation(state, sessionId));
   const view = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
   const [offset, setOffset] = useState(0);
@@ -105,12 +86,12 @@ export function WikiJobCards({ sessionId }: { sessionId: string }) {
     view.current = controller;
     setLoading(false); setOffset(0); setMore(false); setError("");
     if (mainView !== "chat") return () => { controller.abort(); };
-    const observation = reconcileWikiJobs(sessionId);
-    void observation.then((count) => {
+    const request = reconcileWikiJobs(sessionId);
+    void request.then((count) => {
       if (active) { setOffset(count); setMore(count === 30); setError(""); }
     }).catch(() => {});
-    return () => { active = false; controller.abort(); retireWikiJobs(sessionId, observation); };
-  }, [sessionId, token, account, activeSession, mainView, generation, connected, refresh]);
+    return () => { active = false; controller.abort(); retireWikiJobs(sessionId, request); };
+  }, [sessionId, mainView, observation, refresh]);
   const loadMore = async () => {
     const current = wikiReadGuard();
     const signal = view.current?.signal;
@@ -124,18 +105,22 @@ export function WikiJobCards({ sessionId }: { sessionId: string }) {
   };
   if (!cards?.length && !error && !refreshError) return null;
   const completed = cards?.filter(isWikiJobComplete) ?? [];
+  const renderCard = (card: WikiJobCard) => <Card key={`${sessionId}/${account}/${card.vault_id}/${card.job_id}`}
+    card={card} sessionId={sessionId} generation={generation} />;
   return <section aria-label="Wiki maintenance tasks" className="max-h-64 overflow-y-auto space-y-2 pb-2">
-    {cards?.filter((card) => !isWikiJobComplete(card)).map((card) => <Card key={`${sessionId}/${generation}/${card.vault_id}/${card.job_id}`} card={card} sessionId={sessionId} />)}
+    {!generation && <p role="status" className="text-xs">Waiting for session details to enable maintenance controls. Reopen the chat if loading fails.</p>}
+    {cards?.filter((card) => !isWikiJobComplete(card)).map(renderCard)}
     {completed.length > 0 && <>
       <button type="button" aria-expanded={showCompleted} onClick={() => setShowCompleted(!showCompleted)} className="text-xs text-muted-foreground">
         Completed maintenance ({completed.length} loaded)
       </button>
-      {showCompleted && completed.map((card) => <Card key={`${sessionId}/${generation}/${card.vault_id}/${card.job_id}`} card={card} sessionId={sessionId} />)}
+      {showCompleted && completed.map(renderCard)}
     </>}
     {more && <button type="button" disabled={loading} onClick={() => void loadMore()} className="text-xs text-primary">More maintenance tasks</button>}
-    {refreshError && <p role="status" className="text-xs text-destructive">State refresh failed: {refreshError}{" "}
+    {refreshError && <p role="status" className="text-xs text-destructive">State refresh failed: {refreshError}</p>}
+    {(refreshError || awaitingConfirmation) &&
       <button type="button" onClick={() => setRefresh((value) => value + 1)} className="text-primary">Refresh task state</button>
-    </p>}
+    }
     {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
   </section>;
 }

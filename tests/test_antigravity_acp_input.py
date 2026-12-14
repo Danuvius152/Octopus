@@ -3,11 +3,16 @@
 import asyncio
 import json
 import logging
+import mmap
+import os
 import sqlite3
+import struct
 import subprocess
+import threading
 import time
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
+from pathlib import Path
 
 import httpx
 import pytest
@@ -15,6 +20,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from websockets.asyncio.client import connect
 
+from scripts.pytest_capabilities import require
 from server import fork_helpers, mcp_http
 from server.config import settings
 from server.database import Database
@@ -24,6 +30,7 @@ from server.db.transaction import Transaction
 from server.deps import get_session_manager
 from server.harness import (
     antigravity_acp,
+    antigravity_execution,
     get_harness,
 )
 from server.harness import run as run_module
@@ -65,15 +72,15 @@ from tests.agy_acp_support import (
 from tests.agy_acp_support import acp_deadline_clock as acp_deadline_clock
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
-from tests.agy_acp_support import concurrent_acp_profile as concurrent_acp_profile
 
 
 @pytest.mark.parametrize(("configuration", "pause"), [
     ("changed", "prepare"), ("aba", "prepare"), ("echo", "prepare"),
     ("changed", "send-marker"), ("aba", "send-marker"), ("echo", "send-marker"),
+    ("plugin", "send-marker"), ("removed-choice", "send-marker"), ("extension", "send-marker"),
 ])
 async def test_acp_steer_admission_projects_native_configuration_updates(
-    acp_installation, concurrent_acp_profile, monkeypatch, configuration, pause,
+    acp_installation, monkeypatch, configuration, pause,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -81,8 +88,14 @@ async def test_acp_steer_admission_projects_native_configuration_updates(
     capture = fork_helpers.capture_git_anchor
     record_input = db.record_native_input
     replace_config = AntigravityDriver._replace_config
+    unchanged = configuration in {"echo", "extension"}
     frame = "Correction after native configuration update"
     (work / "expect-steering-config").touch()
+    plugin = work / ".agents/plugins/probe/plugin.json"
+    if configuration == "plugin":
+        require("mount")
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text('{"name":"probe"}')
 
     def commit_anchor(label):
         subprocess.run(["git", "-C", str(work), "-c", "user.name=Fixture", "-c",
@@ -128,21 +141,26 @@ async def test_acp_steer_admission_projects_native_configuration_updates(
         waiting = None
         try:
             await asyncio.wait_for(preparing.wait(), 3)
-            if configuration != "echo":
+            if not unchanged:
                 waiting = await _steer(managers[0], sid, "waiting", "Second correction in original order")
-            (work / "release-steering-config").write_text(configuration)
-            if configuration == "echo":
+            if configuration == "plugin":
+                plugin.write_text('{"name":"other"}')
+                plugin.write_text('{"name":"probe"}')
+                (work / "release-steering-config").write_text("echo")
+            else:
+                (work / "release-steering-config").write_text(configuration)
+            if unchanged:
                 await asyncio.wait_for(config_seen.wait(), 3)
             else:
                 await _events(socket, lambda event: event["type"] == "status" and event.get("can_steer") is False)
-            assert (await client.get(path)).json()["can_steer"] is (configuration == "echo")
-            assert held.active_input_target == (target if configuration == "echo" else None)
+            assert (await client.get(path)).json()["can_steer"] is unchanged
+            assert held.active_input_target == (target if unchanged else None)
             new_head = commit_anchor("after steering admission")
         finally:
             allow_write.set()
         opening_frames = [wire for wire in _wire(work) if "prompt" in wire]
         opening_pid = opening_frames[0]["pid"]
-        if configuration == "echo":
+        if unchanged:
             async with asyncio.timeout(3):
                 while not any(wire.get("prompt") == frame for wire in _wire(work)):
                     await asyncio.sleep(.01)
@@ -160,32 +178,65 @@ async def test_acp_steer_admission_projects_native_configuration_updates(
                 "fixture steering reservation", frame, "Second correction in original order",
             ]
         written, = [wire for wire in _wire(work) if wire.get("prompt") == frame]
-        assert (written["pid"] == opening_pid) is (configuration == "echo")
+        assert (written["pid"] == opening_pid) is unchanged
         saved = await db.get_client_submission(sid, "correction")
         assert saved["request_id"] == receipt.request_id
-        assert saved["native_inputs"][-1]["kind"] == ("steer" if configuration == "echo" else "start")
+        assert saved["native_inputs"][-1]["kind"] == ("steer" if unchanged else "start")
         messages = {row["content"]: row for row in await db.load_messages(sid) if row["role"] == "user"}
         assert messages[frame]["git_head"] == original_head
         if waiting is not None:
             assert messages["Second correction in original order"]["git_head"] == new_head
 
 
-@pytest.mark.parametrize("deleting", [True, False])
-async def test_acp_steer_rechecks_application_after_send_intent(
-    acp_installation, concurrent_acp_profile, monkeypatch, deleting,
+@pytest.mark.parametrize("change", ["deleting", "unbind", "restore", "write-first", "tool-first", "login", "overflow"])
+async def test_acp_steer_rechecks_authority_after_send_intent(
+    acp_installation, monkeypatch, change,
 ):
     boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=["bg"])
     owner = (await db.get_agent(agent_id))["user_id"]
     managers = []
     (work / "expect-steering-config").touch()
     record = db.record_native_input
     intent_recorded = asyncio.Event()
+    if change in {"login", "overflow"}:
+        require("mount")
+        login = Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token"
+        login.parent.mkdir(parents=True)
+        login.write_text("synthetic")
+        bind = HarnessRun.bind_steering_write
+
+        def bind_after_change(run, guard):
+            async def guarded(write):
+                def inside_transaction():
+                    assert intent_recorded.is_set()
+                    if change == "overflow":
+                        read = os.read
+                        watch = run._acp_config_observation.fd
+                        with monkeypatch.context() as patch:
+                            patch.setattr(os, "read", lambda fd, n: struct.pack("iIII", -1, 0x4000, 0, 0)
+                                          if fd == watch else read(fd, n))
+                            write()
+                        return
+                    login.write_text("changed")
+                    login.write_text("synthetic")
+                    write()  # No event-loop callback can drain the change first.
+
+                await guard(inside_transaction)
+
+            bind(run, guarded)
+
+        monkeypatch.setattr(HarnessRun, "bind_steering_write", bind_after_change)
 
     async def after_intent(session_id, request_id, evidence, **kwargs):
         await record(session_id, request_id, evidence, **kwargs)
         if evidence.kind == "steer" and evidence.is_send_marker:
-            if deleting:
+            if change == "deleting":
                 await db.set_application_deletion("builder", {"phase": "retiring", "keep_files": True})
+            elif change in {"unbind", "restore"}:
+                await db.update_agent(agent_id, mcp_servers=[])
+                if change == "restore":
+                    await db.update_agent(agent_id, mcp_servers=["bg"])
             intent_recorded.set()
 
     async with boot(managers.append) as (client, address), connect(address) as socket:
@@ -197,6 +248,29 @@ async def test_acp_steer_rechecks_application_after_send_intent(
         manager = managers[0]
         run = manager.get_session(sid)._run.backend
         monkeypatch.setattr(db, "record_native_input", after_intent)
+        written_first = change in {"write-first", "tool-first"}
+        release_authorization = asyncio.Event()
+        tool_entries = []
+        if written_first:
+            from server.mcp_servers import bg
+
+            base = bg._api_base
+
+            def enter_list():
+                tool_entries.append("list")
+                return base()
+
+            monkeypatch.setattr(bg, "_api_base", enter_list)
+        if change == "write-first":
+            gate = mcp_input_gate(verify(mint(sid, user_id=owner, run_lease_id=run.run_lease_id)))
+            assert gate is not None
+            authorize = gate.authorize
+
+            async def wait_for_revocation():
+                await release_authorization.wait()
+                await authorize()
+
+            monkeypatch.setattr(gate, "authorize", wait_for_revocation)
         try:
             receipt = await _steer(manager, sid, "correction", "Update the build")
             await asyncio.wait_for(intent_recorded.wait(), 3)
@@ -209,7 +283,7 @@ async def test_acp_steer_rechecks_application_after_send_intent(
                     await asyncio.sleep(.01)
             assert saved["request_id"] == receipt.request_id
             prompts = [frame["prompt"] for frame in frames]
-            if deleting:
+            if not written_first:
                 assert prompts == ["fixture steering reservation"]
                 proof, = saved["native_inputs"]
                 assert proof["kind"] == "steer" and proof["state"] == "rejected"
@@ -219,14 +293,44 @@ async def test_acp_steer_rechecks_application_after_send_intent(
             else:
                 assert prompts == ["fixture steering reservation", "Update the build"]
                 assert frames[0]["pid"] == frames[1]["pid"]
+                if change == "tool-first":
+                    async with asyncio.timeout(4):
+                        while not any(f.get("mcp") == "accepted echo control" for f in _wire(work)):
+                            await asyncio.sleep(.01)
+                await db.update_agent(agent_id, mcp_servers=[])
         finally:
+            release_authorization.set()
             (work / "release-steering").touch()
-        if not deleting:
-            assert (await _complete(receipt)).outcome.status == "success"
+        if change != "deleting":
+            completion = await _complete(receipt)
+            final = await db.get_client_submission(sid, "correction")
+            assert completion.input_request_id == final["request_id"] == receipt.request_id
+            assert final["native_inputs"][-1]["kind"] == ("steer" if written_first else "start")
+            written, = [item for item in _wire(work) if item.get("prompt") == "Update the build"]
+            assert (written["pid"] == frames[0]["pid"]) == written_first
+            if written_first:
+                # The peer reads the frame before requesting bg.list. Only
+                # authorized input observation corroborates its end_turn.
+                proof, = final["native_inputs"]
+                accepted, = [f["accepted"] for f in _wire(work) if f.get("mcp") == "accepted echo control"]
+                observed = change == "tool-first"
+                assert accepted is observed and run.mcp_input_observed(receipt.request_id) is observed
+                assert tool_entries == (["list"] if observed else [])
+                assert (proof["write_order"], proof["stop_reason"]) == (1, "end_turn")
+                assert proof["state"] == ("accepted" if observed else "unknown")
+                root = await db.get_client_submission(sid, "main")
+                assert completion.request_id == final["execution_owner"] == root["request_id"]
+            if change == "write-first":
+                assert (completion.state, completion.reason, completion.outcome) == (
+                    "unavailable", "steer_delivery_unknown", None,
+                )
+                assert (final["execution_state"], final["delivery_state"]) == ("unknown", "unknown")
+            else:
+                assert completion.outcome.status == "success"
 
 
 async def test_acp_qualification_lost_during_target_capture_requeues_original_inputs(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -288,7 +392,7 @@ async def test_acp_qualification_lost_during_target_capture_requeues_original_in
 
 
 async def test_acp_takeover_keeps_waiting_steers_after_qualification_requeue_commits(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     (work / "expect-steering-config").touch()
@@ -353,7 +457,143 @@ async def test_acp_takeover_keeps_waiting_steers_after_qualification_requeue_com
         assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["fixture steering reservation"]
 
 
-async def test_acp_resumed_connection_rejects_the_previous_input_target_and_token(acp_installation, concurrent_acp_profile):
+async def test_acp_git_discovery_changes_while_opening_session(acp_installation):
+    require("mount")
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=["bg"])
+    marker = work.parent / ".git"
+    marker.mkdir()
+    (work.parent / "GEMINI.md").write_text("Parent instructions")
+    (work / "hold-new-session").touch()
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        manager, = managers
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "opening", "fixture steering reservation")
+        async with asyncio.timeout(5):
+            while not any(f.get("waiting_for_new_session") for f in _wire(work)):
+                await asyncio.sleep(.01)
+        (marker / "objects").mkdir()
+        (marker / "refs").mkdir()
+        (marker / "HEAD").write_text("ref: refs/heads/main\n")
+        (marker / "HEAD").unlink()
+        (marker / "refs").rmdir()
+        (marker / "objects").rmdir()
+        (work / "release-new-session").touch()
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        assert not detail["can_steer"] and detail["input_action"] == "configuration_changed"
+        receipt = await manager.start_message(sid, "Next instruction", client_request_id="next")
+        (work / "release-steering").touch()
+        assert (await _complete(receipt)).outcome.status == "success"
+        opening, fresh = [f for f in _wire(work) if "prompt" in f]
+        assert fresh["pid"] != opening["pid"] and fresh["prompt"] == "Next instruction"
+
+
+
+async def test_acp_slow_plugin_scan_allows_other_stop_and_budget_fallback(
+    acp_installation, monkeypatch,
+):
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    plugins = work / ".agents/plugins"
+    loop = asyncio.get_running_loop()
+    scanning = loop.create_future()
+    release = threading.Event()
+    scandir = os.scandir
+
+    def slow_scan(path):
+        if path == plugins:
+            worker = threading.current_thread() is not threading.main_thread()
+            loop.call_soon_threadsafe(scanning.set_result, worker)
+            if worker:
+                assert release.wait(6)
+        return scandir(path)
+
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        manager, = managers
+        first = await _conversation(client, work, agent_id)
+        await _send(socket, first, "original", "fixture steering reservation")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        plugins.mkdir(parents=True)
+        for name in ("one", "two"):
+            (plugins / name).write_text("{}")
+        monkeypatch.setattr(antigravity_execution, "_MAX_CONFIG_MEMBERS", 1)
+        monkeypatch.setattr(os, "scandir", slow_scan)
+        second = await _conversation(client, work, agent_id)
+        try:
+            receipt = await manager.start_message(second, "fixture steering reservation", client_request_id="next")
+            assert await asyncio.wait_for(scanning, 3)
+            assert await asyncio.wait_for(manager.interrupt(first), 3)
+            await manager.await_session_execution(first, timeout=3)
+        finally:
+            release.set()
+        async with asyncio.timeout(5):
+            while len([f for f in _wire(work) if "prompt" in f]) < 2:
+                await asyncio.sleep(.01)
+        assert not (await client.get(f"/api/sessions/{second}")).json()["can_steer"]
+        (work / "release-steering").touch()
+        assert (await _complete(receipt)).outcome.status == "success"
+
+
+
+@pytest.mark.parametrize("before_launch", [True, False])
+async def test_acp_stable_configuration_is_isolated_through_the_write(
+    acp_installation, before_launch,
+):
+    require("mount")
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    source = work / "manifest"
+    (work / "expect-steering-config").touch()
+    source.write_bytes(b"{}")
+    plugin = work / ".agents/plugins/stable/plugin.json"
+    plugin.parent.mkdir(parents=True)
+    plugin.symlink_to(source)
+    native = Path.home() / ".gemini/antigravity-cli"
+    history = native / "conversations"
+    history.mkdir(parents=True)
+    (native / "settings.json").write_text('{"nonempty":true}')
+
+    def writable():
+        with source.open("r+b") as stream:
+            return mmap.mmap(stream.fileno(), 0)
+
+    mapping = writable() if before_launch else None
+    try:
+        async with boot(managers.append) as (client, address), connect(address) as socket:
+            sid = await _conversation(client, work, agent_id)
+            await _send(socket, sid, "opening", "fixture steering reservation")
+            await _events(socket, lambda event: event["type"] == "assistant_delta")
+            pid = next(frame["pid"] for frame in _wire(work) if "prompt" in frame)
+            view = Path(f"/proc/{pid}/root") / source.relative_to("/")
+            if mapping is None:
+                mapping = writable()
+            mapping[:] = b"[]"
+            assert view.read_bytes() == b"{}" and source.read_bytes() == b"[]"
+            assert os.statvfs(view).f_flag & os.ST_RDONLY
+            (native / "runtime.log").write_text("unrelated")
+            (history / "new").touch()
+            receipt = await _steer(managers[0], sid, "amend", "Still on this root")
+            async with asyncio.timeout(4):
+                while not any(f.get("mcp") == "accepted echo control" for f in _wire(work)):
+                    await asyncio.sleep(.01)
+            assert any(f.get("prompt") == "Still on this root" and f["pid"] == pid for f in _wire(work))
+            mapping[:] = b"{}"
+            mapping.close()
+            await _events(socket, lambda event: event["type"] == "status" and event.get("can_steer") is False)
+            (work / "release-steering").touch()
+            assert (await _complete(receipt)).outcome.status == "success"
+            groups = [row["tool_input"]["acp_input_group"] for row in await db.load_messages(sid)
+                      if "acp_input_group" in (row.get("tool_input") or {})]
+            assert [group["coverage"] for group in groups] == ["invalidated"]
+    finally:
+        if mapping is not None:
+            mapping.close()
+        (work / "release-steering").touch()
+
+
+async def test_acp_resumed_connection_rejects_the_previous_input_target_and_token(acp_installation):
     boot, db, work, agent_id = acp_installation
     managers = []
     async with boot(managers.append) as (client, address), connect(address) as socket:
@@ -367,6 +607,12 @@ async def test_acp_resumed_connection_rejects_the_previous_input_target_and_toke
         assert target is not None
         gate = mcp_input_gate(verify(mint(sid, user_id=chat.user_id, run_lease_id=first.run_lease_id)))
         assert gate is not None
+        hooks = work / ".agents/hooks.json"
+        hooks.parent.mkdir(exist_ok=True)
+        hooks.write_text("{}")
+        hooks.unlink()
+        await _events(socket, lambda event: event["type"] == "status" and event.get("can_steer") is False)
+        assert first.active_input_target is None
         release.touch()
         assert (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1][
             "content"]["status"] == "success"
@@ -383,6 +629,9 @@ async def test_acp_resumed_connection_rejects_the_previous_input_target_and_toke
                 stale = await call("list", **{gate.binding.field: gate.binding.challenge})
                 assert stale.isError and "does not belong to an active permitted input" in str(stale.content)
                 assert not (await call("list")).isError
+            hooks.write_text("{}")
+            hooks.unlink()
+            assert second.active_input_target is None
         finally:
             release.touch()
         assert (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1][
@@ -397,7 +646,7 @@ async def test_acp_resumed_connection_rejects_the_previous_input_target_and_toke
     ("", "success"), (" replacement", "success"), (" marked", "success"),
 ])
 async def test_distinct_pending_acp_inputs_keep_output_and_proof_after_main_response(
-    acp_installation, concurrent_acp_profile, caplog, scenario, status,
+    acp_installation, caplog, scenario, status,
 ):
     caplog.set_level(logging.DEBUG, logger="server.harness.run")
     boot, db, work, agent_id = acp_installation
@@ -456,7 +705,7 @@ async def test_distinct_pending_acp_inputs_keep_output_and_proof_after_main_resp
 
 
 async def test_acp_accepts_later_steer_after_opening_reply_and_uses_write_order(
-    acp_installation, concurrent_acp_profile,
+    acp_installation,
 ):
     boot, _, work, agent_id = acp_installation
     managers = []
@@ -480,17 +729,25 @@ async def test_acp_accepts_later_steer_after_opening_reply_and_uses_write_order(
 
 @pytest.mark.parametrize("limit", [None, "retention", "pending"], ids=["target-ends", "retention-full", "pending-full"])
 async def test_acp_later_steer_stays_unsent_if_its_target_ends_or_retention_is_full(
-    acp_installation, concurrent_acp_profile, monkeypatch, limit,
+    acp_installation, monkeypatch, limit,
 ):
     boot, db, work, agent_id = acp_installation
     (work / "hold-tail-response").touch()
     managers = []
     marking, release, responded = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reserved, assign, committed, write = (asyncio.Event() for _ in range(4))
     record, receive = db.record_native_input, AntigravityDriver.receive_frame
     tail_rpc = None
 
     async def hold_later_marker(session_id, request_id, evidence, **kwargs):
         await record(session_id, request_id, evidence, **kwargs)
+        if limit and evidence.kind == "steer":
+            if evidence.write_order is None and not reserved.is_set():
+                reserved.set()
+                await assign.wait()
+            if evidence.is_send_marker and not committed.is_set():
+                committed.set()
+                await write.wait()
         if evidence.write_order == 2 and evidence.state == "unknown":
             marking.set()
             await release.wait()
@@ -504,6 +761,7 @@ async def test_acp_later_steer_stays_unsent_if_its_target_ends_or_retention_is_f
     monkeypatch.setattr(AntigravityDriver, "receive_frame", observe_tail)
     monkeypatch.setattr(db, "record_native_input", hold_later_marker)
     if limit == "retention":
+        assert antigravity_acp.MAX_ACP_STEER_WRITE_ORDER == 255  # plus the opening prompt
         monkeypatch.setattr(antigravity_acp, "MAX_ACP_STEER_WRITE_ORDER", 1)
     elif limit == "pending":
         from server.sessions import owner_runtime
@@ -514,12 +772,33 @@ async def test_acp_later_steer_stays_unsent_if_its_target_ends_or_retention_is_f
         await _events(socket, lambda event: event["type"] == "assistant_delta")
         manager = managers[0]
         await _steer(manager, sid, "first", "Written first")
+        action = f"steer_{limit}_limit" if limit else "steer"
+        if limit:
+            try:
+                await asyncio.wait_for(reserved.wait(), 5)
+                assert (await client.get(f"/api/sessions/{sid}")).json()["input_action"] == action
+                assign.set()
+                await asyncio.wait_for(committed.wait(), 5)
+                detail = (await client.get(f"/api/sessions/{sid}")).json()
+                assert detail["input_action"] == detail["dispatch_state"]["input_action"] == action
+                later = await manager.start_message(sid, "Later input", client_request_id="later", steerable=True)
+                assert later.disposition == "accepted"
+                queued = (await _events(socket, lambda event: event["type"] == "queued"
+                                        and event["request_id"] == later.request_id))[-1]
+                assert [f["prompt"] for f in _wire(work) if "prompt" in f] == ["fixture steering tail-continues"]
+            finally:
+                assign.set()
+                write.set()
         await _events(socket, lambda event: (
             event["type"] == "tool_use" and event["tool_use_id"].endswith(":opening-returned")
         ))
         tail_rpc = (await db.get_client_submission(sid, "first"))["native_inputs"][0]["rpc_id"]
-        later = await manager.start_message(sid, "Later input", client_request_id="later", steerable=True)
-        assert later.disposition == ("accepted" if limit == "pending" else "steered")
+        if not limit:
+            detail = (await client.get(f"/api/sessions/{sid}")).json()
+            assert detail["input_action"] == detail["dispatch_state"]["input_action"] == action
+            later = await manager.start_message(sid, "Later input", client_request_id="later", steerable=True)
+        assert detail["can_steer"] == (limit is None)
+        assert later.disposition == ("accepted" if limit else "steered")
         try:
             if limit:
                 async with asyncio.timeout(5):
@@ -532,9 +811,9 @@ async def test_acp_later_steer_stays_unsent_if_its_target_ends_or_retention_is_f
                 assert (projected["request_id"], projected["disposition"], projected["execution"]["reason_code"]) == (
                     later.request_id, "accepted", reason,
                 )
-                queued = (await _events(socket, lambda event: event["type"] == "queued"
-                                        and event["request_id"] == later.request_id))[-1]
                 assert queued["reason_code"] == reason
+                assert queued["dispatch_state"]["input_action"] == "queued"
+                assert queued["dispatch_state"]["revision"] > detail["dispatch_state"]["revision"]
                 item, = queued["dispatch_state"]["items"]
                 assert (item["request_id"], item["reason_code"]) == (later.request_id, reason)
             else:
@@ -555,14 +834,22 @@ async def test_acp_later_steer_stays_unsent_if_its_target_ends_or_retention_is_f
             "fixture steering tail-continues", "Written first", "Later input",
         ]
         assert sent[0]["pid"] == sent[1]["pid"] != sent[2]["pid"]
+        if limit == "retention":
+            await _send(socket, sid, "next", "fixture steering tail-continues")
+            await _events(socket, lambda event: event["type"] == "status" and event.get("input_action") == "steer")
+            next_steer = await _steer(manager, sid, "fresh", "New attempt")
+            await _complete(next_steer)
+            saved = await db.get_client_submission(sid, "fresh")
+            assert saved["native_inputs"][0]["write_order"] == 1
+            fresh = [f for f in _wire(work) if f.get("prompt") == "New attempt"]
+            assert len(fresh) == 1 and fresh[0]["pid"] != sent[0]["pid"]
 
 
 async def test_acp_retention_requeues_all_waiting_steers_with_their_original_reason(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     (work / "hold-tail-response").touch()
-    monkeypatch.setattr(antigravity_acp, "MAX_ACP_STEER_WRITE_ORDER", 1)
     entered, release = asyncio.Event(), asyncio.Event()
     steer = AntigravityDriver.steer
 
@@ -587,6 +874,8 @@ async def test_acp_retention_requeues_all_waiting_steers_with_their_original_rea
         try:
             await asyncio.wait_for(entered.wait(), 5)
             second = await _steer(manager, sid, "overflow-2", "Second overflow")
+            # Force a refusal after both reservations passed admission.
+            monkeypatch.setattr(antigravity_acp, "MAX_ACP_STEER_WRITE_ORDER", 1)
             release.set()
             first_notice = (await _events(socket, lambda event: event["type"] == "queued"
                                            and event["request_id"] == first.request_id))[-1]
@@ -617,12 +906,11 @@ async def test_acp_retention_requeues_all_waiting_steers_with_their_original_rea
 
 @pytest.mark.parametrize("cut", ["before-transaction", "during-commit", "commit-busy", "rollback-busy"])
 async def test_acp_retention_requeue_takeover_uses_the_committed_submissions(
-    acp_installation, concurrent_acp_profile, monkeypatch, cut,
+    acp_installation, monkeypatch, cut,
 ):
     boot, db, work, agent_id = acp_installation
     committed = cut in {"during-commit", "commit-busy"}
     (work / "hold-tail-response").touch()
-    monkeypatch.setattr(antigravity_acp, "MAX_ACP_STEER_WRITE_ORDER", 1)
     attempting, release_steer = asyncio.Event(), asyncio.Event()
     cancelling, release_commit = asyncio.Event(), asyncio.Event()
     steer, requeue, commit = AntigravityDriver.steer, db.requeue_unaccepted_input, db.conn.commit
@@ -647,7 +935,7 @@ async def test_acp_retention_requeue_takeover_uses_the_committed_submissions(
 
     async def hold_requeue_update(transaction, sql, parameters=()):
         if (asyncio.current_task() is requeue_owner
-                and sql.startswith("UPDATE client_submissions SET reason_code=?,receipt=json_set")):
+                and sql.startswith("UPDATE client_submissions SET reason_code=?,receipt=")):
             assert db.conn.in_transaction
             cancelling.set()
             await release_commit.wait()
@@ -703,6 +991,7 @@ async def test_acp_retention_requeue_takeover_uses_the_committed_submissions(
             await asyncio.wait_for(attempting.wait(), 5)
             second = await _steer(manager, sid, "overflow-2", "Second overflow")
             ordinary = await manager.start_message(sid, "Ordinary queued input", client_request_id="ordinary")
+            monkeypatch.setattr(antigravity_acp, "MAX_ACP_STEER_WRITE_ORDER", 1)
             release_steer.set()
             await asyncio.wait_for(cancelling.wait(), 5)
             owner = manager._session_owners[id(manager.get_session(sid))]
@@ -771,7 +1060,7 @@ async def test_acp_retention_requeue_takeover_uses_the_committed_submissions(
 
 @pytest.mark.parametrize("committed", [True, False])
 async def test_acp_failed_owner_recovers_steer_admission_during_cancellation(
-    acp_installation, concurrent_acp_profile, monkeypatch, committed,
+    acp_installation, monkeypatch, committed,
 ):
     boot, db, work, agent_id = acp_installation
     (work / "hold-tail-response").touch()
@@ -840,7 +1129,7 @@ async def test_acp_failed_owner_recovers_steer_admission_during_cancellation(
     ("shutdown", "shutdown", "preparing", "rollback-busy"),
 ])
 async def test_acp_failed_owner_recovers_unwritten_steer_cancellation(
-    acp_installation, concurrent_acp_profile, monkeypatch, cause, state, target, cut,
+    acp_installation, monkeypatch, cause, state, target, cut,
 ):
     boot, db, work, agent_id = acp_installation
     preparing, release_preparation = asyncio.Event(), asyncio.Event()
@@ -1044,7 +1333,7 @@ async def test_acp_http_admission_uses_only_the_assembled_routes(acp_installatio
 
 
 async def test_acp_steer_input_uses_its_own_http_token_before_ack(
-    acp_installation, concurrent_acp_profile, caplog, monkeypatch,
+    acp_installation, caplog, monkeypatch,
 ):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
     caplog.set_level(logging.INFO, logger="server.harness.run")
@@ -1133,7 +1422,7 @@ async def test_acp_steer_input_uses_its_own_http_token_before_ack(
 
 
 async def test_acp_http_input_authority_depends_on_whether_child_transport_is_isolated(
-    acp_installation, concurrent_acp_profile, monkeypatch, caplog,
+    acp_installation, monkeypatch, caplog,
 ):
     boot, db, work, agent_id = acp_installation
     other_account, _ = await create_account(db, username="other-mcp-owner")
@@ -1187,7 +1476,7 @@ async def test_acp_http_input_authority_depends_on_whether_child_transport_is_is
 
 
 async def test_acp_stop_revokes_both_http_inputs_while_steer_drain_is_blocked(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     (work / "hold-input-tools").touch()
@@ -1266,7 +1555,7 @@ async def test_acp_stop_revokes_both_http_inputs_while_steer_drain_is_blocked(
 
 @pytest.mark.parametrize("scenario", ["lost", "disconnect", "eof"])
 async def test_acp_steer_without_response_keeps_its_original_order_and_never_replays(
-    acp_installation, concurrent_acp_profile, monkeypatch, scenario,
+    acp_installation, monkeypatch, scenario,
 ):
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 1)
     boot, db, work, agent_id = acp_installation
@@ -1296,6 +1585,207 @@ async def test_acp_steer_without_response_keeps_its_original_order_and_never_rep
         assert [message["content"] for message in await db.load_messages(sid) if message["role"] == "user"] == expected
 
 
+async def test_acp_covered_text_group_only_suppresses_delivery_notices(acp_installation, monkeypatch):
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=[])
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", "fixture steering group-answer-text")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        base = f"/api/sessions/{sid}"
+        await _send(socket, sid, "middle", "First correction")
+        await _events(socket, lambda event: event.get("content") == "First correction")
+        pending, = (await client.get(f"{base}/submissions")).json()["items"]
+        assert pending["client_request_id"] == "middle" and pending["execution"]["state"] == "running"
+        revision = (await client.get(f"{base}?view=browser")).json()["dispatch_state"]["revision"]
+        await _steer(managers[0], sid, "tail", "Second correction")
+        events = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert events[-1]["content"]["status"] == "success"
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+        settled = (await _events(socket, lambda event: event["type"] == "dispatch_state"
+                                 and event["dispatch_state"]["active_request_id"] is None))[-1]
+        assert settled["dispatch_state"]["revision"] > revision
+        for key in ("main", "middle", "tail"):
+            row = await db.get_client_submission(sid, key)
+            assert (row["delivery_state"], row["execution_state"], row["reason_code"]) == (
+                "unknown", "unknown", "input_acceptance_unknown",
+            )
+        assert (await client.get(f"{base}/submissions")).json() == {"items": [], "next_cursor": None}
+        for key in ("main", "middle", "tail"):
+            status = (await client.get(f"{base}/submissions/{key}")).json()
+            assert status["state"] == status["execution"]["state"] == "unknown"
+            assert status["execution"]["delivery_state"] == "unknown"
+            assert not status["execution"]["recoverable_input"]
+            assert status["execution"]["native_inputs"][0]["state"] == "unknown"
+            assert (status["outcome"] is not None) == (key == "main")
+            assert not status["message"] and not status["code"]
+            closed = (await client.post(f"{base}/submission/close-handoff", params={"client_id": key})).json()
+            assert closed == status
+        prompt = "fixture steering group-answer-text"
+        repeat = (await client.post(f"{base}/submissions", json={
+            "client_request_id": "main", "content": prompt, "expected_backend": "antigravity-cli",
+        })).json()
+        await _send(socket, sid, "main", prompt)
+        duplicate = (await _events(socket, lambda event: event["type"] == "submission"
+                                   and event.get("client_request_id") == "main"))[-1]
+        for receipt in (repeat, duplicate):
+            assert receipt["state"] == receipt["execution"]["state"] == "unknown", receipt
+            assert not receipt.get("message") and not receipt.get("code")
+        assert "delivery unknown" not in (await client.get(f"{base}/handoff-draft")).json()["prompt"]
+
+        # A slow optional proof must leave time to read unrelated notices.
+        from server.db import sessions
+
+        expired_during_audit = False
+
+        async def slow_audit(tx, session_id, expired, **kwargs):
+            nonlocal expired_during_audit
+            async with asyncio.timeout(1):
+                while not expired():
+                    await asyncio.sleep(.002)
+            expired_during_audit = True
+            return set()
+
+        async with db.transaction(write=True) as tx:
+            await tx.execute("INSERT INTO client_submissions(session_id,client_id,payload_sha256,request_id,delivery_state) "
+                             "VALUES(?,'other','other','independent-request','unknown')", (sid,))
+        with monkeypatch.context() as patch:
+            patch.setattr(sessions, "read_quiet_deliveries", slow_audit)
+            draft = (await client.get(f"{base}/handoff-draft")).json()["prompt"]
+            assert expired_during_audit and "independent-request" in draft
+            assert draft.count("delivery unknown") == 4
+        async with db.transaction(write=True) as tx:
+            await tx.execute("DELETE FROM client_submissions WHERE session_id=? AND client_id='other'", (sid,))
+
+    async with boot() as (client, _):
+        url = f"{base}/submissions"
+        assert (await client.get(url)).json()["items"] == []
+        saved = next(row for row in await db.load_messages(sid) if row["type"] == "result")
+        fields, outcome = saved["tool_input"], saved["content"]
+        body = outcome["final_answer"]["message_seqs"][0]
+        async with db.transaction(write=True) as tx:
+            original_body, = await tx.fetch_one("SELECT content FROM messages WHERE session_id=? AND seq=?", (sid, body))
+            await tx.execute("UPDATE messages SET content=? WHERE session_id=? AND seq=?",
+                             (json.dumps("x" * (1024 * 1024)), sid, body))
+        assert len((await client.get(url)).json()["items"]) == 3
+        assert "delivery unknown" in (await client.get(f"{base}/handoff-draft")).json()["prompt"]
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE messages SET content=? WHERE session_id=? AND seq=?", (original_body, sid, body))
+        for column, path, value in (
+            ("tool_input", "$.acp_input_group.coverage", "invalidated"),
+            ("tool_input", "$.acp_resume_exit.observations_complete", False),
+            ("tool_input", "$.acp_resume_exit.effects_settled", False),
+            ("tool_input", "$.acp_resume_exit.steer_tail.rpc_id", "another-rpc"),
+            ("tool_input", "$.acp_resume_exit", None),
+            ("content", "$.status", "failed"),
+            ("content", "$.recording_integrity", "incomplete"),
+            ("content", "$.final_answer.message_seqs", [0]),
+        ):
+            async with db.transaction(write=True) as tx:
+                await tx.execute(f"UPDATE messages SET {column}=json_set({column},?,json(?)) "
+                                 "WHERE session_id=? AND type='result'", (path, json.dumps(value), sid))
+            items = (await client.get(url)).json()["items"]
+            assert [item["client_request_id"] for item in items] == ["tail", "middle", "main"], path
+            async with db.transaction(write=True) as tx:
+                await tx.execute("UPDATE messages SET tool_input=?,content=? WHERE session_id=? AND type='result'",
+                                 (json.dumps(fields), json.dumps(outcome), sid))
+
+        original = await db.get_client_submission(sid, "middle")
+        assert not original["dismissed"] and original["execution_state"] == "unknown"
+        for reason, error in ((None, None), (None, -32603), ("cancelled", None)):
+            async with db.transaction(write=True) as tx:
+                await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,"
+                                 "'$[0].stop_reason',?,'$[0].response_error_code',?) "
+                                 "WHERE session_id=? AND client_id='middle'", (reason, error, sid))
+            assert len((await client.get(url)).json()["items"]) == 3
+            assert (await client.get(f"{url}/middle")).json()["state"] == "unknown"
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE client_submissions SET native_inputs=? WHERE session_id=? AND client_id='middle'",
+                             (json.dumps(original["native_inputs"]), sid))
+
+        # The same request has an unresolved attempt elsewhere. Its current
+        # group's quiet steer must not fill this page or hide the older risk.
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE client_submissions SET native_inputs=json_insert(native_inputs,'$[#]',"
+                             "json_set(json_extract(native_inputs,'$[0]'),'$.attempt_id','earlier',"
+                             "'$.thread_id','another-root','$.stop_reason',NULL)) "
+                             "WHERE session_id=? AND client_id='main'", (sid,))
+        for key in ("old", "hidden", "replaced", "replacement"):
+            await db.admit_client_submission(sid, key, key, key, payload={"content": key, "attachment_ids": []},
+                                             receipt={"accepted": True}, recovery_of="replaced" if key == "replacement" else None)
+            await db.complete_client_submission(sid, key, owner=key, state="done" if key == "replacement" else "withdrawn")
+        assert await db.dismiss_client_submission(sid, "hidden")
+        first = (await client.get(url, params={"limit": 1})).json()
+        assert [row["client_request_id"] for row in first["items"]] == ["old"]
+        assert first["next_cursor"] is not None
+        second = (await client.get(url, params={"limit": 1, "before": first["next_cursor"]})).json()
+        assert [row["client_request_id"] for row in second["items"]] == ["main"]
+        assert second["next_cursor"] is None
+        assert (await client.get(f"{url}/main")).json()["state"] == "unknown"
+        prompt = (await client.get(f"{base}/handoff-draft")).json()["prompt"]
+        assert "attempt `earlier`" in prompt and prompt.count("delivery unknown") == 1
+
+
+async def test_acp_answer_and_resume_require_the_same_tail(acp_installation):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", "fixture steering group-answer-after-tool")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        middle = await _steer(managers[0], sid, "middle", "First correction")
+        tail = await _steer(managers[0], sid, "tail", "Second correction")
+        events = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        request = events[-1]["request_id"]
+        assert (await db.read_session_result(sid, request)).reply_text() == "Final answer."
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+        saved = next(row for row in await db.load_messages(sid) if row["type"] == "result")["tool_input"]
+        earlier = saved["acp_resume_exit"]["steer_tail"] | {
+            "input_id": middle.request_id, "write_order": 1,
+            "rpc_id": (await db.get_client_submission(sid, "middle"))["native_inputs"][0]["rpc_id"],
+        }
+        assert saved["acp_answer_group"]["tail_input_id"] == tail.request_id
+        async with db.transaction(write=True) as tx:
+            await tx.execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4200) "
+                "INSERT INTO client_submissions(session_id,client_id,payload_sha256,request_id,execution_state) "
+                "SELECT ?,'unused-'||n,'unused','unused-'||n,'withdrawn' FROM ids", (sid,),
+            )
+        clean = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
+        assert not clean.read_budget_exceeded and clean.risk is None
+        async with db.transaction(write=True) as tx:
+            link = await tx.fetch_one("SELECT seq,tool_input FROM messages WHERE session_id=? AND role='user' "
+                                      "AND json_extract(tool_input,'$.request_context.request_id')=?", (sid, middle.request_id))
+            await tx.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.native_steer_group') "
+                             "WHERE session_id=? AND seq=?", (sid, link[0]))
+        assert (await db.read_session_result(sid, request)).missing == "answer_reference_invalid"
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?", (link[1], sid, link[0]))
+        for path, value in (("$.acp_resume_exit.steer_tail", earlier),
+                            ("$.acp_resume_exit.steer_tail.rpc_id", "unrelated"),
+                            ("$.acp_input_group.rpc_id", "another-opening"),
+                            ("$.acp_answer_group.tail_input_id", middle.request_id)):
+            async with db.transaction(write=True) as tx:
+                await tx.execute("UPDATE messages SET tool_input=json_set(?,?,json(?)) "
+                                 "WHERE session_id=? AND terminal_request_id=?",
+                                 (json.dumps(saved), path, json.dumps(value), sid, request))
+            result = await db.read_session_result(sid, request)
+            assert result.outcome.status == "success" and result.missing == "answer_reference_invalid", path
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+            if path != "$.acp_input_group.rpc_id":
+                for suffix in ("?view=browser", "/messages?view=browser&before_seq=10000"):
+                    response = await client.get(f"/api/sessions/{sid}{suffix}")
+                    assert response.status_code == 200, (path, response.text[:200])
+                    rows = response.json()["messages"]
+                    assert any(row["role"] == "user" for row in rows)
+                    assert any(row["type"] == "tool_use" for row in rows)
+                    outcome = next(row["content"] for row in rows if row["type"] == "result")
+                    assert outcome["status"] == "success" and outcome["recording_integrity"] == "incomplete"
+                    assert not outcome.get("final_answer")
+
+
 @pytest.mark.parametrize(("scenario", "answer", "acp_installation"), [
     ("after-tool", "Final answer.", "portable"),
     ("across-opening", "Before opening response. Final answer.", None),
@@ -1306,12 +1796,13 @@ async def test_acp_steer_without_response_keeps_its_original_order_and_never_rep
     ("eof-middle", None, None),
     ("eof-tail", None, None),
     ("eof-cancelled", None, None),
+    ("eof-after-cancel", None, None),
     ("middle-error", None, None),
     ("observed-refusal", None, None),
     ("proof-failed", None, None),
 ], indirect=["acp_installation"])
 async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
-    acp_installation, concurrent_acp_profile, monkeypatch, scenario, answer,
+    acp_installation, monkeypatch, scenario, answer,
 ):
     boot, db, work, agent_id = acp_installation
     if scenario == "proof-failed":
@@ -1332,14 +1823,17 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
         events = await _events(socket, lambda event: event["type"] == "assistant_delta")
         first = await _steer(managers[0], sid, "first", "First correction")
         tail = await _steer(managers[0], sid, "tail", "Second correction")
+        later = ["Third correction"] if scenario == "eof-after-cancel" else []
+        if later:
+            await _steer(managers[0], sid, "later", later[0])
         events += await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
         result = events[-1]
         request_id = result["request_id"]
         assert [row["prompt"] for row in _wire(work) if "prompt" in row] == [
-            opening, "First correction", "Second correction",
+            opening, "First correction", "Second correction", *later,
         ]
-        assert [event["content"] for event in events if event["type"] == "user_message"][-2:] == [
-            "First correction", "Second correction",
+        assert [event["content"] for event in events if event["type"] == "user_message"][-2-len(later):] == [
+            "First correction", "Second correction", *later,
         ]
         assert (await db.get_submission_for_request(sid, first.request_id))["native_inputs"][0]["write_order"] == 1
         last = await db.get_submission_for_request(sid, tail.request_id)
@@ -1368,8 +1862,13 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
                 assert result["content"]["recording_integrity"] == "incomplete"
                 issue = "native_input_recording_failed" if scenario == "proof-failed" else "native_input_group_incomplete"
                 assert result["content"]["recording_issues"][issue] >= 1
-            if scenario == "eof-cancelled":
-                assert result["content"]["status"] == "interrupted"
+            if scenario in {"eof-cancelled", "eof-after-cancel"}:
+                assert result["content"]["status"] == ("failed" if later else "interrupted")
+                assert last["native_inputs"][0]["stop_reason"] == "cancelled"
+                assert (await db.get_client_submission(sid, "first"))["native_inputs"][0]["stop_reason"] is None
+                if later:
+                    assert (await db.get_client_submission(sid, "later"))["delivery_state"] == "unknown"
+                assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
             if scenario == "proof-failed":
                 saved = await db.read_session_result(sid, request_id)
                 assert saved.outcome is not None and saved.outcome.status == "failed"
@@ -1531,7 +2030,22 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
                     "UPDATE messages SET tool_input=json_set(tool_input,'$.native_steer_group.input_group_id','wrong-opening') "
                     "WHERE session_id=? AND seq=?", (affected, correction[0]),
                 )
-            assert (await db.read_session_result(affected, request_id)).missing == "input_unconfirmed"
+            result = await db.read_session_result(affected, request_id)
+            if affected in (sid, copied):
+                async with boot() as (client, _):
+                    response = await client.get(f"/api/sessions/{affected}?view=browser")
+                    assert response.status_code == 200, response.text[:200]
+                    rows = response.json()["messages"]
+                    assert any(row["content"] == "First correction" for row in rows)
+                    assert any(row["type"] == "tool_use" for row in rows)
+                    outcome = next(row["content"] for row in rows if row["type"] == "result")
+                    assert outcome["status"] == "success" and not outcome.get("final_answer")
+                assert result.missing == "answer_reference_invalid" and result.outcome.status == "success"
+                if affected == sid:
+                    assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+            else:
+                # Imported history has no independent original opening receipt.
+                assert result.missing == "input_unconfirmed" and result.outcome is None
             with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
                 with pytest.raises(RuntimeError, match="invalid ACP group answer opening"):
                     verify_main(stored)
@@ -1826,11 +2340,12 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
 
 @pytest.mark.parametrize(("scenario", "status", "state", "error_code", "answer"), [
     ("tail-error", "failed", "unknown", -32603, None),
+    ("tail-invalid-before-error", "failed", "unknown", -32601, None),
     ("tail-rejected", "success", "rejected", -32601, "Original saved answer"),
     ("tail-rejected-empty", "success", "rejected", -32601, ""),
 ])
 async def test_acp_tail_error_only_falls_back_when_the_method_was_rejected(
-    acp_installation, concurrent_acp_profile, scenario, status, state, error_code, answer,
+    acp_installation, scenario, status, state, error_code, answer,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -1866,13 +2381,227 @@ async def test_acp_tail_error_only_falls_back_when_the_method_was_rejected(
         ]
 
 
+@pytest.mark.parametrize("mode", [
+    "registered-unknown", "registered-observed", "registered-duplicate", "registered-late-tool", "registered-saturated",
+])
+async def test_acp_steer_response_still_correlates_after_registration(
+    acp_installation, mode,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    duplicate = mode == "registered-duplicate"
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", f"fixture steering marked {mode}")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        correction = await _steer(managers[0], sid, "correction", "Original correction")
+        try:
+            async with asyncio.timeout(5):
+                while (not (inputs := (await db.get_client_submission(sid, "correction"))["native_inputs"])
+                       or inputs[0]["stop_reason"] is None):
+                    await asyncio.sleep(.01)
+            proof, = inputs
+            assert proof["state"] == ("accepted" if mode == "registered-observed" else "unknown")
+            assert (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
+            (work / "release-second-response").touch()
+            await _events(socket, lambda event: event["type"] == "assistant_delta" and "After second" in str(event))
+            assert (await client.get(f"/api/sessions/{sid}")).json()["can_steer"] is duplicate
+        finally:
+            (work / "release-second-response").touch()
+            (work / "release-root-response").touch()
+        terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        assert terminal["content"]["status"] == ("success" if duplicate else "failed")
+        stored, = (await db.get_submission_for_request(sid, correction.request_id))["native_inputs"]
+        assert stored == proof
+        if not duplicate:
+            saved = next(row["content"] for row in await db.load_messages(sid) if row["type"] == "result")
+            if mode == "registered-saturated":
+                assert len(saved["recording_locations"]) == 8
+                assert saved["recording_issues"].get("conflicting_steer_method_not_found") == 1
+            else:
+                assert any(item.get("response_error_code") == -32601 and item.get("write_order") == proof["write_order"]
+                           for item in saved["recording_locations"])
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        if mode == "registered-late-tool":
+            assert any(frame.get("mcp") == "after conflict" and frame["accepted"] for frame in _wire(work))
+        assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
+            f"fixture steering marked {mode}", "Original correction",
+        ]
+
+
+@pytest.mark.parametrize("mode", [
+    "term", "kill", "handled", "eof-before-term", "abnormal", "confirmed", "residual", "inherited-stdout",
+])
+async def test_acp_interrupted_exit_cannot_complete_a_dispatch_refusal(
+    acp_installation, short_process_shutdown, monkeypatch, mode,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    (work / "force-peer-exit").write_text(mode)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", "fixture steering tail-rejected")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        run = managers[0].get_session(sid)._run.backend
+        terminate = run_module._terminate_process_group
+        signals = []
+
+        def observe_signal(proc, sig):
+            signals.append((run.connection is None, proc.returncode))
+            return terminate(proc, sig)
+
+        monkeypatch.setattr(run_module, "_terminate_process_group", observe_signal)
+        correction = await _steer(managers[0], sid, "correction", "Original correction")
+        terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]["content"]
+        assert any(frame.get("held_close") == mode for frame in _wire(work))
+        phases = {entry["phase"] for entry in run.retirement_phases}
+        assert ("term_exit" in phases) == (mode != "abnormal")
+        if mode in {"residual", "inherited-stdout"}:
+            # Both leaders exited normally. Only the redirected worker
+            # allowed the original protocol reader to finish before TERM.
+            assert signals[0] == (mode == "residual", 0)
+            assert run.connection is None and run.process_exit_code == 0
+        else:
+            assert ("kill_exit" in phases) == (mode == "kill")
+        if mode == "eof-before-term":
+            assert signals == [(True, None)] and run.process_exit_code == 0
+        assert run.retirement_state == "proven" and run.collection_error is None
+        confirmed = mode in {"confirmed", "residual"}
+        saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()
+        assert saved["request_id"] == correction.request_id
+        assert saved["execution"]["recoverable_input"] is confirmed
+        proof, = saved["execution"]["native_inputs"]
+        assert (proof["state"], proof["response_error_code"]) == ("rejected" if confirmed else "unknown", -32601)
+        opening, = (await db.get_client_submission(sid, "main"))["native_inputs"]
+        assert (opening["state"], opening["stop_reason"]) == ("accepted" if confirmed else "unknown", "end_turn")
+        assert terminal["status"] == ("success" if confirmed else "failed")
+        assert (terminal["final_answer"] is not None) == confirmed
+        if not confirmed:
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        assert sum(frame.get("prompt") == "Original correction" for frame in _wire(work)) == 1
+
+
+@pytest.mark.parametrize("mode", ["registered-refused", "registered-close", "registered-unclean"])
+async def test_acp_conflict_after_dispatch_refusal_blocks_recovery_and_opening_answer(
+    acp_installation, mode,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", f"fixture steering {mode}")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        correction = await _steer(managers[0], sid, "correction", "Original correction")
+        try:
+            async with asyncio.timeout(5):
+                while (not (inputs := (await db.get_client_submission(sid, "correction"))["native_inputs"])
+                       or inputs[0]["response_error_code"] is None):
+                    await asyncio.sleep(.01)
+            assert inputs[0]["response_error_code"] == -32601
+            assert not (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
+        finally:
+            (work / "release-second-response").touch()
+        terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()
+        assert saved["request_id"] == correction.request_id
+        assert saved["execution"]["state"] == "unknown" and not saved["execution"]["recoverable_input"]
+        proof, = (await db.get_submission_for_request(sid, correction.request_id))["native_inputs"]
+        assert (proof["state"], proof["response_error_code"]) == ("unknown", -32601)
+        opening, = (await db.get_client_submission(sid, "main"))["native_inputs"]
+        assert (opening["state"], opening["stop_reason"]) == ("unknown", "end_turn")
+        assert terminal["content"]["status"] == "failed" and terminal["content"]["final_answer"] is None
+        stored = next(row["content"] for row in await db.load_messages(sid) if row["type"] == "result")
+        issue = "unconfirmed_steer_refusal" if mode == "registered-unclean" else "conflicting_steer_response"
+        assert stored["recording_issues"][issue] == 1
+        assert stored.get("final_answer") is None
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
+            f"fixture steering {mode}", "Original correction",
+        ]
+
+
+@pytest.mark.parametrize(("mode", "revoked"), [
+    ("tail-conflict", False), ("tail-conflict-first", False), ("tail-duplicate", False), ("tail-duplicate", True),
+])
+async def test_acp_dispatch_refusal_requires_consistent_responses(
+    acp_installation, monkeypatch, mode, revoked,
+):
+    boot, db, work, agent_id = acp_installation
+    owner = (await db.get_agent(agent_id))["user_id"]
+    await db.save_connector_installation(
+        installation_id="fixture-github", user_id=owner, kind="github", auth_type="oauth", label="Fixture",
+        secret_encrypted="fixture", external_account_id="1", created_at="2026-01-01", scopes=["read"],
+    )
+    await db.set_owned_agent_connector(agent_id, "fixture-github", True, owner)
+    if not revoked:
+        await db.update_connector_installation("fixture-github", needs_reconnect=True)
+    managers, challenges = [], []
+    entered, release = asyncio.Event(), asyncio.Event()
+    activate = HarnessRun.activate_mcp_steer
+
+    def capture(run, scope, input_id, challenge):
+        activate(run, scope, input_id, challenge)
+        challenges.append(challenge)
+
+    async def hold_authorization():
+        entered.set()
+        await release.wait()
+        await authorize()
+
+    monkeypatch.setattr(HarnessRun, "activate_mcp_steer", capture)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", f"fixture steering {mode}")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        correction = await _steer(managers[0], sid, "correction", "Original correction")
+        async with asyncio.timeout(5):
+            while not challenges:
+                await asyncio.sleep(.01)
+        chat = managers[0].get_session(sid)
+        gate = mcp_input_gate(verify(mint(sid, user_id=chat.user_id, run_lease_id=chat._run.backend.run_lease_id)))
+        assert gate is not None
+        authorize = gate.authorize
+        monkeypatch.setattr(gate, "authorize", hold_authorization)
+        token = mint(sid, "fixture-github", owner, run_lease_id=chat._run.backend.run_lease_id, transport_only=True)
+        async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http, streamable_http_client(
+            str(client.base_url.join("/mcp/github/mcp")), http_client=http,
+        ) as (read, write, _), ClientSession(read, write) as tools:
+            await tools.initialize()
+            pending = asyncio.create_task(tools.call_tool("list_repos", {gate.binding.field: challenges[0]}))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                (work / "release-steer-response").touch()
+                # Hold A open to distinguish a revoked token from a sealed run.
+                await _events(socket, lambda event: event["type"] == "assistant_delta" and "After both" in str(event))
+                assert gate.recognizes_challenge(challenges[0])
+                if revoked:
+                    await db.update_connector_installation("fixture-github", needs_reconnect=True)
+            finally:
+                (work / "release-root-response").touch()
+                release.set()
+            assert (await pending).isError and not gate.input_seen(correction.request_id)
+        terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        rejected = mode == "tail-duplicate" and not revoked
+        proof, = (await db.get_submission_for_request(sid, correction.request_id))["native_inputs"]
+        assert (proof["state"], proof["response_error_code"]) == ("rejected" if rejected else "unknown", -32601)
+        assert terminal["content"]["status"] == ("success" if rejected else "failed")
+        saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()["execution"]
+        assert saved["state"] == ("withdrawn" if rejected else "unknown")
+        assert ((await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None) == rejected
+
+
 @pytest.mark.parametrize(("response", "timing"), [
     (response, timing)
     for response in ("success", "method-error", "denied")
     for timing in ("authorize-first", "pending-at-rpc")
-] + [("success", "after-rpc"), ("refusal", "after-rpc")])
+] + [("success", "after-rpc"), ("refusal", "after-rpc"),
+     ("method-error", "overlapping"), ("method-error", "next-authorization"), ("denied", "next-authorization"),
+     ("ordinary-error", "next-authorization"), ("timeout", "next-authorization"), ("timeout", "overlapping"),
+     ("conflict", "overlapping"),
+     ("revoked", "authorize-first"), ("revoked-rejected", "authorize-first"),
+     ("revoked-rejected", "pending-at-rpc"), ("timeout", "pending-at-rpc")])
 async def test_acp_steer_response_and_http_authorization_settle_the_same_registered_input(
-    acp_installation, concurrent_acp_profile, monkeypatch, caplog, response, timing,
+    acp_installation, monkeypatch, caplog, response, timing,
 ):
     boot, db, work, agent_id = acp_installation
     entered, release, received, written = (asyncio.Event() for _ in range(4))
@@ -1898,7 +2627,12 @@ async def test_acp_steer_response_and_http_authorization_settle_the_same_registe
         "success": "tail-authorization",
         "refusal": "tail-authorization-refusal",
         "method-error": "tail-authorization-rejected",
+        "ordinary-error": "tail-authorization-error",
+        "conflict": "tail-authorization-conflict",
         "denied": "tail-authorization-rejected",
+        "revoked": "tail-authorization",
+        "revoked-rejected": "tail-authorization-rejected",
+        "timeout": "tail-authorization-rejected",
     }[response]
     async with boot(managers.append) as (client, address), connect(address) as socket:
         sid = await _conversation(client, work, agent_id)
@@ -1914,15 +2648,34 @@ async def test_acp_steer_response_and_http_authorization_settle_the_same_registe
         gate = mcp_input_gate(verify(token))
         assert gate is not None
         authorize = gate.authorize
+        two_calls = timing in {"overlapping", "next-authorization"}
+        second_entered, allow_second = asyncio.Event(), asyncio.Event()
 
         async def wait_to_authorize():
-            entered.set()
-            await release.wait()
+            if two_calls and entered.is_set():
+                second_entered.set()
+                await allow_second.wait()
+            else:
+                entered.set()
+                await release.wait()
+                if response in {"timeout", "conflict"}:
+                    raise DatabaseBusy("Authorization deadline")
+                if two_calls:
+                    raise PermissionError
             if response == "denied":
                 raise PermissionError
             await authorize()
 
         monkeypatch.setattr(gate, "authorize", wait_to_authorize)
+        from server.mcp_servers import ask_agent
+        tool_entries = []
+        base = ask_agent._api_base
+
+        def enter_list():
+            tool_entries.append("list")
+            return base()
+
+        monkeypatch.setattr(ask_agent, "_api_base", enter_list)
         async with _ticket_tools(client, chat) as call:
             invalid = await call(f"unknown-{challenge}", octopus_input_token=challenge)
             assert invalid.isError and challenge not in invalid.model_dump_json()
@@ -1936,28 +2689,95 @@ async def test_acp_steer_response_and_http_authorization_settle_the_same_registe
                 assert (proof["state"], proof["stop_reason"]) == (
                     "unknown", "refusal" if response == "refusal" else "end_turn",
                 )
+            revoked = response in {"revoked", "revoked-rejected"}
+            if revoked and timing == "authorize-first":
+                await db.update_agent(agent_id, mcp_servers=[])
             authorized = asyncio.create_task(call("list", octopus_input_token=challenge))
             try:
                 await asyncio.wait_for(entered.wait(), 5)
-                if timing == "pending-at-rpc":
+                if timing in {"pending-at-rpc", "next-authorization", "overlapping"}:
                     (work / "release-steer-response").touch()
                     await asyncio.wait_for(received.wait(), 5)
-                    row = await db.get_client_submission(sid, "correction")
-                    assert row["native_inputs"][0]["stop_reason"] is None
-                    assert row["native_inputs"][0]["response_error_code"] is None
-                    if response in {"method-error", "denied"}:
+                    if scenario == "tail-authorization-rejected":
+                        async with asyncio.timeout(5):
+                            while (row := await db.get_client_submission(sid, "correction"))["native_inputs"][0]["response_error_code"] is None:
+                                await asyncio.sleep(.01)
+                        proof, = row["native_inputs"]
+                        assert (proof["state"], proof["response_error_code"]) == ("unknown", -32601)
+                        assert gate.recognizes_challenge(challenge)
                         await _events(socket, lambda event: event["type"] == "status" and event.get("can_steer") is False)
                         followup = await manager.start_message(
                             sid, "Queue after the native dispatcher closes steering",
                             client_request_id="next-after-dispatcher", steerable=True,
                         )
                         assert followup.disposition == "accepted"
+                        if response == "denied" and timing == "pending-at-rpc":
+                            later = await manager.start_message(
+                                sid, "Follow the queued input", client_request_id="after-queue", steerable=True,
+                            )
+                            assert later.disposition == "accepted"
+                            queued = (await _events(socket, lambda event: event["type"] == "queued"
+                                                    and event["request_id"] == later.request_id))[-1]
+                            detail = (await client.get(f"/api/sessions/{sid}?view=browser")).json()
+                            assert detail["can_steer"] is False
+                            for state in (queued["dispatch_state"], detail["dispatch_state"]):
+                                assert state["input_action"] == "queued"
+                                assert [item["request_id"] for item in state["items"]] == [
+                                    followup.request_id, later.request_id,
+                                ]
+                            assert await manager.cancel_request(sid, later.request_id)
                         assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
                             f"fixture steering marked {scenario}", "Original correction",
                         ]
                         assert await manager.cancel_request(sid, followup.request_id)
+                    else:
+                        proof, = (await db.get_client_submission(sid, "correction"))["native_inputs"]
+                        assert proof["stop_reason"] is proof["response_error_code"] is None
+                    if revoked:
+                        await db.update_agent(agent_id, mcp_servers=[])
+                if two_calls:
+                    # Start the second call on either side of the first denial,
+                    # before the response waiter can acquire the output lock.
+                    async with chat._run.backend._driver_output_lock:
+                        if timing == "next-authorization":
+                            release.set()
+                            assert (await authorized).isError
+                        second = asyncio.create_task(call("list", octopus_input_token=challenge))
+                        await asyncio.wait_for(second_entered.wait(), 5)
+                        if timing == "overlapping" and response != "conflict":
+                            release.set()
+                            assert (await authorized).isError
+                    if response == "conflict":
+                        # Both checks are pending when the contradiction arrives.
+                        received.clear()
+                        (work / "release-second-response").touch()
+                        await asyncio.wait_for(received.wait(), 5)
+                        release.set()
+                        assert (await authorized).isError
+                    authorized = second
+                    await db.update_agent(agent_id, mcp_servers=["ask_agent"])
+                    assert gate.recognizes_challenge(challenge)
+                    if response == "ordinary-error":
+                        # The next tool authorization cannot change a generic RPC failure.
+                        async with asyncio.timeout(3):
+                            while (proof := (await db.get_client_submission(sid, "correction"))["native_inputs"][0])["response_error_code"] is None:
+                                await asyncio.sleep(.01)
+                        assert (proof["state"], proof["response_error_code"]) == ("unknown", -32603)
+                    if response in {"timeout", "conflict"}:
+                        # The first check already lost the evidence needed for
+                        # exclusion. The second cannot hold the group open.
+                        (work / "release-root-response").touch()
+                        async with asyncio.timeout(3):
+                            while not gate.sealed:
+                                await asyncio.sleep(.01)
+                        assert not authorized.done()
+                    allow_second.set()
                 release.set()
-                assert (await authorized).isError == (response == "denied")
+                blocked = response in {"denied", "timeout", "conflict"} or revoked
+                assert (await authorized).isError == blocked
+                assert tool_entries == ([] if blocked else ["list"])
+                if revoked:
+                    assert not gate.input_seen(correction.request_id)
                 (work / "release-steer-response").touch()
                 await asyncio.wait_for(received.wait(), 5)
                 if timing == "after-rpc":
@@ -1966,15 +2786,22 @@ async def test_acp_steer_response_and_http_authorization_settle_the_same_registe
                             await asyncio.sleep(.01)
                 if response == "denied":
                     async with asyncio.timeout(5):
-                        while (await db.get_client_submission(sid, "correction"))["native_inputs"][0]["state"] != "rejected":
+                        while gate.recognizes_challenge(challenge):
                             await asyncio.sleep(.01)
+                        while (row := await db.get_client_submission(sid, "correction"))["native_inputs"][0]["response_error_code"] is None:
+                            await asyncio.sleep(.01)
+                    proof, = row["native_inputs"]
+                    assert (proof["state"], proof["response_error_code"]) == ("unknown", -32601)
                     monkeypatch.setattr(gate, "authorize", authorize)
+                    assert not gate.recognizes_challenge(challenge)
                     assert (await call("list", octopus_input_token=challenge)).isError
             finally:
+                allow_second.set()
                 release.set()
                 (work / "release-root-response").touch()
         frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
-        assert frames[-1]["content"]["status"] == ("failed" if response in {"method-error", "refusal"} else "success")
+        successful = response in {"success", "denied", "revoked"}
+        assert frames[-1]["content"]["status"] == ("success" if successful else "failed")
         if response == "refusal":
             assert frames[-1]["content"]["native_stop_reason"] == "refusal"
         proof, = (await db.get_submission_for_request(sid, correction.request_id))["native_inputs"]
@@ -1982,16 +2809,32 @@ async def test_acp_steer_response_and_http_authorization_settle_the_same_registe
             "success": ("accepted", "end_turn", None),
             "refusal": ("accepted", "refusal", None),
             "method-error": ("unknown", None, -32601),
+            "ordinary-error": ("unknown", None, -32603),
             "denied": ("rejected", None, -32601),
+            "revoked": ("unknown", "end_turn", None),
+            "revoked-rejected": ("unknown", None, -32601),
+            "timeout": ("unknown", None, -32601),
+            "conflict": ("unknown", None, -32601),
         }[response]
         assert challenge not in caplog.text
         assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
-        assert (assessment.risk is None) == (response in {"success", "denied"}), assessment
+        # A covered end_turn group can resume without confirming delivery of
+        # its individual unobserved input.
+        assert (assessment.risk is None) == successful, assessment
+        if scenario == "tail-authorization-rejected":
+            saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()
+            assert saved["request_id"] == correction.request_id
+            assert saved["execution"]["state"] == ("withdrawn" if response == "denied" else "unknown")
+            if response == "denied":
+                assert saved["execution"]["recoverable_input"]
+            assert [item["prompt"] for item in _wire(work) if "prompt" in item] == [
+                f"fixture steering marked {scenario}", "Original correction",
+            ]
 
 
 @pytest.mark.parametrize("reason", ["refusal", "max_tokens", "stop"])
 async def test_acp_excluded_steer_preserves_opening_response_without_product_success(
-    acp_installation, concurrent_acp_profile, reason,
+    acp_installation, reason,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2018,7 +2861,72 @@ async def test_acp_excluded_steer_preserves_opening_response_without_product_suc
         assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
 
 
-async def test_acp_resume_rejects_exit_missing_its_rejected_steer_write(acp_installation, concurrent_acp_profile):
+@pytest.mark.parametrize("variant", [
+    "legacy", "lost-declarations", "lost-link", "receipt-only", "conflicting-native-owner", "conflicting-execution-owner",
+])
+async def test_acp_opening_answer_requires_its_original_steer_evidence(
+    acp_installation, variant,
+):
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", "fixture steering tail-rejected")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        steer = await _steer(managers[0], sid, "correction", "Original correction")
+        request = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]["request_id"]
+        async with db.transaction(write=True) as tx:
+            if variant != "lost-link":
+                await tx.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_input_group') "
+                                 "WHERE session_id=? AND terminal_request_id=?", (sid, request))
+            if variant in {"lost-declarations", "receipt-only", "conflicting-native-owner", "conflicting-execution-owner"}:
+                await tx.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_resume_exit') "
+                                 "WHERE session_id=? AND terminal_request_id=?", (sid, request))
+                await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].state','unknown') "
+                                 "WHERE session_id=? AND request_id=?", (sid, steer.request_id))
+                if variant == "conflicting-native-owner":
+                    await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,"
+                                     "'$[0].owner_request_id','other') WHERE session_id=? AND request_id=?",
+                                     (sid, steer.request_id))
+                elif variant == "conflicting-execution-owner":
+                    await tx.execute("UPDATE client_submissions SET execution_owner='other' "
+                                     "WHERE session_id=? AND request_id=?", (sid, steer.request_id))
+            if variant != "lost-declarations":
+                await tx.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.native_steer_group') "
+                                 "WHERE session_id=? AND role='user'", (sid,))
+                if variant == "legacy":
+                    # The exit-only writer also predates history installations.
+                    await tx.execute("UPDATE client_submissions SET payload=json_remove(payload,'$.acp_history_installation'),"
+                                     "native_inputs=json_remove(native_inputs,'$[0].steer_contract') "
+                                     "WHERE session_id=?", (sid,))
+        saved = await db.read_session_result(sid, request)
+        if variant == "legacy":
+            assert saved.reply_text() == "Original saved answer"
+            exported = await client.get(f"/api/sessions/{sid}/message-export")
+            imported = await client.post("/api/sessions/import", json={
+                "agent_id": agent_id, "working_dir": str(work), "backend": BACKEND, "typed_transcript": True,
+                "messages": exported.json()["messages"],
+            })
+            assert imported.status_code == 201, imported.text
+            sid = imported.json()["id"]
+            assert await db.get_submission_for_request(sid, request) is None
+            assert (await db.read_session_result(sid, request)).reply_text() == "Original saved answer"
+        else:
+            assert saved.outcome.status == "success" and saved.missing == "answer_reference_invalid"
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        page = (await client.get(f"/api/sessions/{sid}?view=browser")).json()["messages"]
+        assert any(row["content"] == "Original saved answer" for row in page)
+        outcome = next(row["content"] for row in page if row["type"] == "result")
+        assert outcome["status"] == "success" and bool(outcome.get("final_answer")) == (variant == "legacy")
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+            if variant == "legacy":
+                assert verify_main(source) == CURRENT_VERSION
+            else:
+                with pytest.raises(RuntimeError):
+                    verify_main(source)
+
+
+async def test_acp_resume_rejects_exit_missing_its_rejected_steer_write(acp_installation):
     boot, db, work, agent_id = acp_installation
     managers = []
     async with boot(managers.append) as (client, address), connect(address) as socket:
@@ -2034,19 +2942,148 @@ async def test_acp_resume_rejects_exit_missing_its_rejected_steer_write(acp_inst
         evidence, = (await db.get_submission_for_request(sid, steer.request_id))["native_inputs"]
         assert (evidence["state"], evidence["response_error_code"]) == ("rejected", -32601)
         assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+        assert (await db.read_session_result(sid, terminal["request_id"])).reply_text()
+        fields = saved["tool_input"]
+        exported = await client.get(f"/api/sessions/{sid}/message-export")
+        copied = await client.post(f"/api/sessions/{sid}/duplicate", json={})
+        imported = await client.post("/api/sessions/import", json={
+            "agent_id": agent_id, "working_dir": str(work), "backend": BACKEND, "typed_transcript": True,
+            "messages": exported.json()["messages"],
+        })
+        for fork in (copied, imported):
+            assert fork.status_code == 201, fork.text
+            result = await db.read_session_result(fork.json()["id"], terminal["request_id"])
+            assert result.reply_text() == "Original saved answer", result
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+            assert verify_main(source) == CURRENT_VERSION
         async with db.transaction(write=True) as tx:
+            linked = await tx.fetch_one("SELECT seq,tool_input FROM messages WHERE session_id=? AND role='user' "
+                                        "AND json_extract(tool_input,'$.request_context.request_id')=?",
+                                        (sid, steer.request_id))
+            assert linked
+            await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,'$.native_steer_group.input_group_id',"
+                             "'another-opening') WHERE session_id=? AND seq=?", (sid, linked[0]))
+        contested = await db.read_session_result(sid, terminal["request_id"])
+        assert contested.outcome.status == "success" and contested.missing == "answer_reference_invalid"
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        with closing(sqlite3.connect(work.parent / "product.sqlite")) as source:
+            with pytest.raises(RuntimeError, match="invalid ACP group answer opening or member"):
+                verify_main(source)
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND seq=?", (linked[1], sid, linked[0]))
+        for mutation in ("json_remove(?,'$.acp_input_group')", "json_remove(?,'$.acp_resume_exit.steer_writes')",
+                         "json_set(?,'$.acp_resume_exit.stop_reason','cancelled')"):
+            async with db.transaction(write=True) as tx:
+                await tx.execute(f"UPDATE messages SET tool_input={mutation} WHERE session_id=? AND terminal_request_id=?",
+                                 (json.dumps(fields), sid, terminal["request_id"]))
+            bad = await db.read_session_result(sid, terminal["request_id"])
+            assert bad.outcome.status == "success" and bad.missing == "answer_reference_invalid", mutation
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+            page = (await client.get(f"/api/sessions/{sid}?view=browser")).json()
+            outcome = next(row["content"] for row in page["messages"] if row["type"] == "result")
+            assert outcome["status"] == "success" and not outcome.get("final_answer")
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND terminal_request_id=?",
+                             (json.dumps(fields), sid, terminal["request_id"]))
+        # An opening-only answer depends on the rejected steer just as a
+        # multi-input answer depends on its last effective write.
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].state','unknown') "
+                             "WHERE session_id=? AND client_id='correction'", (sid,))
+        contested = await db.read_session_result(sid, terminal["request_id"])
+        assert contested.outcome.status == "success" and contested.missing == "answer_reference_invalid"
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].state','rejected') "
+                             "WHERE session_id=? AND client_id='correction'", (sid,))
             await tx.execute("UPDATE messages SET tool_input=json_remove(tool_input,'$.acp_resume_exit.steer_writes') "
                              "WHERE session_id=? AND terminal_request_id=?", (sid, terminal["request_id"]))
         assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk == "retirement_unconfirmed"
     with closing(sqlite3.connect(work.parent / "product.sqlite")) as source, closing(sqlite3.connect(":memory:")) as backup:
         source.backup(backup)
-        with pytest.raises(RuntimeError, match="invalid ACP resume exit evidence"):
+        with pytest.raises(RuntimeError, match="invalid ACP group answer opening or member"):
             verify_main(backup)
 
 
-@pytest.mark.parametrize("ending", ["eof", "retirement_timeout", "collection_eof", "collection_lock"])
+@pytest.mark.parametrize("cut", ["stop-before-response", "disconnect-after-response"])
+async def test_acp_interrupted_authorization_survives_gate_seal(
+    acp_installation, monkeypatch, cut,
+):
+    boot, db, work, agent_id = acp_installation
+    managers, challenges = [], []
+    entered, release = asyncio.Event(), asyncio.Event()
+    activate = HarnessRun.activate_mcp_steer
+
+    def capture(run, scope, input_id, challenge):
+        activate(run, scope, input_id, challenge)
+        challenges.append(challenge)
+
+    monkeypatch.setattr(HarnessRun, "activate_mcp_steer", capture)
+    stop = cut == "stop-before-response"
+    mode = "tail-rejected-stop" if stop else "tail-authorization-disconnect"
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", f"fixture steering {mode}")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        manager = managers[0]
+        correction = await _steer(manager, sid, "correction", "Original correction")
+        async with asyncio.timeout(5):
+            while not challenges:
+                await asyncio.sleep(.01)
+        chat = manager.get_session(sid)
+        run = chat._run.backend
+        gate = mcp_input_gate(verify(mint(sid, user_id=chat.user_id, run_lease_id=run.run_lease_id)))
+        assert gate is not None
+        authorize = gate.authorize
+
+        async def hold_authorization():
+            entered.set()
+            await release.wait()
+            await authorize()
+
+        monkeypatch.setattr(gate, "authorize", hold_authorization)
+        async with _ticket_tools(client, chat) as call:
+            pending = asyncio.create_task(call("list", octopus_input_token=challenges[0]))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if stop:
+                    assert await manager.interrupt(sid)
+                else:
+                    (work / "release-steer-response").touch()
+                    async with asyncio.timeout(5):
+                        while (await db.get_client_submission(sid, "main"))["native_inputs"][0]["stop_reason"] is None:
+                            await asyncio.sleep(.01)
+                    # The reader sees EOF before it can publish the final parser output.
+                    async with run._driver_output_lock:
+                        (work / "exit-peer").touch()
+                        async with asyncio.timeout(5):
+                            while run.connection is not None:
+                                await asyncio.sleep(.01)
+                        assert gate.sealed
+                        release.set()
+                        assert (await pending).isError
+                assert gate.sealed and not gate.recognizes_challenge(challenges[0])
+            finally:
+                release.set()
+                (work / "exit-peer").touch()
+            assert (await pending).isError and not gate.input_seen(correction.request_id)
+        terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        assert terminal["content"]["status"] == ("interrupted" if stop else "failed")
+        steer, = (await db.get_submission_for_request(sid, correction.request_id))["native_inputs"]
+        assert (steer["state"], steer["response_error_code"]) == ("unknown", -32601)
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
+            f"fixture steering {mode}", "Original correction",
+        ]
+
+
+@pytest.mark.parametrize("ending", [
+    "eof", "retirement_timeout", "collection_eof", "collection_lock", "denied_before_timeout",
+    "denied_before_eof", "collection_conflict", "retirement_conflict",
+    "collection_registered", "retirement_registered",
+])
 async def test_acp_stop_retires_pending_steer_response_observation(
-    acp_installation, concurrent_acp_profile, monkeypatch, ending,
+    acp_installation, monkeypatch, ending,
 ):
     boot, db, work, agent_id = acp_installation
     entered, release, received, eof, release_response = (asyncio.Event() for _ in range(5))
@@ -2054,7 +3091,12 @@ async def test_acp_stop_retires_pending_steer_response_observation(
     managers, challenges, response_tasks = [], [], []
     retirement_failed = asyncio.Event()
     fatal = []
-    forced_timeout = ending == "retirement_timeout"
+    registered = ending.endswith("_registered")
+    conflict = registered or ending.endswith("_conflict")
+    if conflict:
+        (work / ("conflict-before-opening" if registered else "hold-conflict")).touch()
+    settled = ending.startswith("denied_before_") or conflict
+    forced_timeout = ending.startswith("retirement_") or ending == "denied_before_timeout"
     collection_timeout = ending.startswith("collection_")
     activate, receive = HarnessRun.activate_mcp_steer, AntigravityDriver.receive_frame
     original_eof = AntigravityDriver.connection_eof
@@ -2109,14 +3151,23 @@ async def test_acp_stop_retires_pending_steer_response_observation(
         stop_process = run._stop_process
         if forced_timeout:
             monkeypatch.setattr(run, "_stop_process", time_out_retirement)
-        if collection_timeout:
+        if collection_timeout or conflict:
             opening_rpc = (await db.get_client_submission(sid, "main"))["native_inputs"][0]["rpc_id"]
+            steer_rpc = (await db.get_client_submission(sid, "correction"))["native_inputs"][0]["rpc_id"]
             handle_line = run._handle_line
             deliver = run.deliver_driver_output
 
             async def hold_reader_after_opening(line):
+                frame = json.loads(line)
+                if conflict and frame.get("id") == steer_rpc and "result" in frame:
+                    reader_held.set()
+                    try:
+                        await handle_line(line)
+                    finally:
+                        reader_cancelled.set()
+                    return
                 await handle_line(line)
-                if json.loads(line).get("id") == opening_rpc:
+                if not conflict and frame.get("id") == opening_rpc:
                     reader_held.set()
                     try:
                         await asyncio.Future()
@@ -2139,6 +3190,8 @@ async def test_acp_stop_retires_pending_steer_response_observation(
         async def wait_to_authorize():
             entered.set()
             await release.wait()
+            if settled:
+                raise PermissionError
             await authorize()
 
         monkeypatch.setattr(gate, "authorize", wait_to_authorize)
@@ -2149,14 +3202,32 @@ async def test_acp_stop_retires_pending_steer_response_observation(
                     await asyncio.wait_for(entered.wait(), 5)
                     (work / "release-steer-response").touch()
                     await asyncio.wait_for(received.wait(), 5)
-                    (work / "release-root-response").touch()
-                    async with asyncio.timeout(5):
-                        while (opening := (await db.get_client_submission(sid, "main"))["native_inputs"][0])["stop_reason"] is None:
-                            await asyncio.sleep(.01)
-                    assert (opening["state"], opening["stop_reason"]) == ("unknown", "end_turn")
-                    if collection_timeout:
+                    if not registered:
+                        (work / "release-root-response").touch()
+                        async with asyncio.timeout(5):
+                            while (opening := (await db.get_client_submission(sid, "main"))["native_inputs"][0])["stop_reason"] is None:
+                                await asyncio.sleep(.01)
+                        assert (opening["state"], opening["stop_reason"]) == ("unknown", "end_turn")
+                    if settled:
+                        release.set()
+                        assert (await pending_call).isError
+                    if registered:
+                        release_response.set()
+                        await asyncio.wait_for(asyncio.shield(response_tasks[0]), 5)
+                        assert not gate.sealed and not gate.recognizes_challenge(challenges[0])
+                    if collection_timeout and not conflict:
                         await asyncio.wait_for(reader_held.wait(), 5)
-                    if ending == "collection_lock":
+                    if conflict:
+                        async with run._driver_output_lock:
+                            (work / "release-conflict").touch()
+                            await asyncio.wait_for(reader_held.wait(), 5)
+                            assert await manager.interrupt(sid)
+                            if forced_timeout:
+                                with pytest.raises(TimeoutError):
+                                    await asyncio.wait_for(run.wait_retirement(), 5)
+                            else:
+                                await asyncio.wait_for(reader_cancelled.wait(), 5)
+                    elif ending == "collection_lock":
                         # Stop wakes the authorization waiter. Keep its delivery
                         # queued on the original lock through the reader cutoff.
                         async with run._driver_output_lock:
@@ -2167,15 +3238,16 @@ async def test_acp_stop_retires_pending_steer_response_observation(
                     else:
                         assert await manager.interrupt(sid)
                     if forced_timeout:
-                        with pytest.raises(TimeoutError):
-                            await asyncio.wait_for(run.wait_retirement(), 5)
+                        if not conflict:
+                            with pytest.raises(TimeoutError):
+                                await asyncio.wait_for(run.wait_retirement(), 5)
                         assert run.retirement_state == "failed" and not eof.is_set()
                     else:
                         await asyncio.wait_for(run.wait_retirement(), 5)
                         assert run.retirement_state == "proven" and eof.is_set()
                     assert gate.sealed
                     response_task, = response_tasks
-                    response_joined = response_task is not None and response_task.cancelled()
+                    response_joined = response_task.done() and response_task.cancelled() is not registered
                 finally:
                     release.set()
                 assert (await pending_call).isError
@@ -2185,29 +3257,30 @@ async def test_acp_stop_retires_pending_steer_response_observation(
             if forced_timeout:
                 await stop_process()
                 await asyncio.wait_for(retirement_failed.wait(), 5)
-        assert response_joined, "retirement did not cancel and join the pending steer response"
+        assert response_joined, "retirement did not join the original steer response"
         opening, = (await db.get_client_submission(sid, "main"))["native_inputs"]
         steer, = (await db.get_client_submission(sid, "correction"))["native_inputs"]
+        complete = ending == "denied_before_eof"
+        assert (steer["state"], steer["response_error_code"]) == ("rejected" if complete else "unknown", -32601)
+        assert (opening["state"], opening["stop_reason"]) == ("accepted" if complete else "unknown", None if registered else "end_turn")
         if forced_timeout:
             assert run.collection_error is not None and run.collection_error.error_code == "native_retirement_failed"
-            assert (steer["state"], steer["response_error_code"]) == ("unknown", None)
             assert len(fatal) == 1 and isinstance(fatal[0], TimeoutError)
             return
         terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+        saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()
+        assert saved["execution"]["recoverable_input"] is complete
+        if not complete:
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
         if collection_timeout:
             assert reader_cancelled.is_set()
             assert run.collection_error is not None and run.collection_error.error_code == "native_collection_incomplete"
-            assert (steer["state"], steer["response_error_code"]) == ("unknown", None)
-            assert (opening["state"], opening["stop_reason"]) == ("unknown", "end_turn")
             return
         assert terminal["content"]["status"] == "interrupted"
-        assert (opening["state"], opening["stop_reason"]) == ("accepted", "end_turn")
-        assert (steer["state"], steer["response_error_code"]) == ("rejected", -32601)
-        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
 
 
 async def test_acp_clean_group_resumes_from_its_own_responses_after_backup(
-    acp_installation, concurrent_acp_profile, tmp_path,
+    acp_installation, tmp_path,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2305,7 +3378,7 @@ async def test_acp_clean_group_resumes_from_its_own_responses_after_backup(
 
 
 async def test_acp_last_unwritten_reservation_requeues_then_releases_terminal(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2370,7 +3443,7 @@ async def test_acp_last_unwritten_reservation_requeues_then_releases_terminal(
 
 
 async def test_acp_pending_budget_and_required_output_under_subscriber_pressure(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2406,6 +3479,7 @@ async def test_acp_pending_budget_and_required_output_under_subscriber_pressure(
                 await asyncio.wait_for(blocked.wait(), 3)
                 for number in range(2, 9):
                     receipts.append(await _steer(managers[0], sid, f"correction-{number}", f"Correction {number}"))
+                assert managers[0].dispatch_snapshot(sid)["input_action"] == "steer_pending_limit"
                 overflow = await managers[0].start_message(sid, "Queued overflow", client_request_id="overflow", steerable=True)
                 assert overflow.disposition == "accepted"
                 async with asyncio.timeout(5):
@@ -2430,7 +3504,7 @@ async def test_acp_pending_budget_and_required_output_under_subscriber_pressure(
 
 @pytest.mark.parametrize("timing", ["before pending", "after terminal", "owner failed"])
 async def test_acp_explicit_rejection_preserves_receipt_and_restart_recovery(
-    acp_installation, concurrent_acp_profile, monkeypatch, timing,
+    acp_installation, monkeypatch, timing,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2514,7 +3588,7 @@ async def test_acp_explicit_rejection_preserves_receipt_and_restart_recovery(
 
 
 async def test_acp_stop_keeps_independent_late_proofs_and_interrupted_outcome(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2550,7 +3624,7 @@ async def test_acp_stop_keeps_independent_late_proofs_and_interrupted_outcome(
 
 @pytest.mark.parametrize("action", ["cancel input", "stop turn"])
 async def test_acp_steer_claim_before_native_reservation_survives_cancellation(
-    acp_installation, concurrent_acp_profile, monkeypatch, action,
+    acp_installation, monkeypatch, action,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2589,7 +3663,7 @@ async def test_acp_steer_claim_before_native_reservation_survives_cancellation(
 
 
 async def test_acp_stop_commits_observed_opening_proof_with_missing_steer_reply(
-    acp_installation, concurrent_acp_profile,
+    acp_installation,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2615,7 +3689,7 @@ async def test_acp_stop_commits_observed_opening_proof_with_missing_steer_reply(
 
 @pytest.mark.parametrize(("leave_other", "stop_first"), [(False, False), (True, False), (False, True)])
 async def test_acp_failed_owner_with_unwritten_preparation_claim_releases_saved_input(
-    acp_installation, concurrent_acp_profile, monkeypatch, leave_other, stop_first,
+    acp_installation, monkeypatch, leave_other, stop_first,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2667,7 +3741,7 @@ async def test_acp_failed_owner_with_unwritten_preparation_claim_releases_saved_
 
 
 async def test_acp_failed_owner_waits_for_steer_writer_to_prove_it_never_sent(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2708,7 +3782,7 @@ async def test_acp_failed_owner_waits_for_steer_writer_to_prove_it_never_sent(
 
 @pytest.mark.parametrize("phase", ["execute", "commit"])
 async def test_acp_failed_owner_cancels_steer_during_write_transaction(
-    acp_installation, concurrent_acp_profile, monkeypatch, phase,
+    acp_installation, monkeypatch, phase,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2770,7 +3844,7 @@ async def test_acp_failed_owner_cancels_steer_during_write_transaction(
 
 
 async def test_acp_stop_keeps_nonoverlapping_main_proof_when_rejection_commit_is_held(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -2830,7 +3904,7 @@ async def test_acp_stop_keeps_nonoverlapping_main_proof_when_rejection_commit_is
 
 
 async def test_acp_failed_owner_closes_pending_notices_after_retiring(
-    acp_installation, concurrent_acp_profile, monkeypatch,
+    acp_installation, monkeypatch,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []

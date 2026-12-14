@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { IconArrowRight, IconClock, IconTrash } from "@tabler/icons-react";
 import { useSessionStore, type Agent, type Schedule } from "../stores/sessionStore";
-import { schedules as scheduleList, selectNextScheduleRun } from "../lib/scheduleList";
+import { nextRunLabel, scheduleDestination, schedules as scheduleList, selectNextScheduleRun } from "../lib/scheduleList";
 import { selectSession } from "../lib/selectSession";
 import { PageHeader } from "./PageHeader";
 
@@ -41,18 +41,6 @@ function ScheduleKnowledgeControl({ schedule }: { schedule: Schedule }) {
     {missing && <p className="mt-1">Review the message and choose permission for future runs. The schedule stays paused.</p>}
     {error && <p role="alert" className="mt-1 text-destructive">{error}</p>}
   </div>;
-}
-
-/** Format the next fire the way the design's header does: "next 09:00". */
-function formatNext(d: Date): string {
-  const time = d.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-  return d.toDateString() === new Date().toDateString()
-    ? time
-    : `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
 }
 
 function formatWhen(iso: string | null | undefined): string {
@@ -183,7 +171,7 @@ export function SchedulesPage({
         meta={
           <>
             {schedules.length} schedule{schedules.length === 1 ? "" : "s"}
-            {soonest && ` · next ${formatNext(soonest)}`}
+            {soonest && ` · ${nextRunLabel(soonest)}`}
           </>
         }
         onToggleSidebar={onToggleSidebar}
@@ -217,6 +205,7 @@ export function SchedulesPage({
               const agent = sched.agent_id ? agentById(sched.agent_id) : undefined;
               const { active_fire_id: fireId, active_request_id: requestId } = sched;
               const cancelled = sched.last_run_outcome === "cancelled_before_start";
+              const invalidTiming = sched.invalid_reason === "invalid_run_at" || sched.invalid_reason?.startsWith("invalid_recurrence");
               const completedLabel = cancelled ? "Cancelled" : "Completed";
               return (
                 <div key={sched.id} className={`schedule-item card overflow-hidden ${sched.enabled ? "" : "disabled"}`}>
@@ -229,7 +218,7 @@ export function SchedulesPage({
                         {sched.name}
                       </div>
                       <div className="schedule-interval mt-1 flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-gray-700">
-                        {sched.cron && <span>{sched.cron}</span>}
+                        {sched.cron && sched.recurrence_label !== `Cron ${sched.cron}` && <span>{sched.cron}</span>}
                         <span className="text-gray-800">
                           {sched.recurrence_label}
                         </span>
@@ -289,6 +278,7 @@ export function SchedulesPage({
                           {agent?.name ?? "Unknown agent"}
                         </span>
                       </div>
+                      <p className="mt-2 text-[12.5px] text-gray-700">{scheduleDestination(sched)}</p>
                       <div className="mt-4 text-[12.5px] text-gray-700">
                         First message
                       </div>
@@ -297,8 +287,9 @@ export function SchedulesPage({
                       </div>
                       <ScheduleKnowledgeControl schedule={sched} />
                       {sched.invalid_reason && sched.invalid_reason !== "knowledge_contract_missing" && <p role="alert" className="mt-2 text-xs text-destructive">
-                        This schedule's target could not be verified. It is paused;
-                        delete it and create a schedule with a matching agent and conversation.
+                        {invalidTiming
+                          ? "This schedule is paused because it has invalid timing. Correct the timing before resuming."
+                          : "This schedule's target could not be verified. It is paused. Create a schedule with a matching agent and conversation."}
                       </p>}
                     </div>
                     <div>
@@ -348,7 +339,9 @@ export function SchedulesPage({
                           <div className="flex items-center gap-2.5 py-2">
                             <span className="inline-block size-1.5 shrink-0 rounded-full bg-primary-200" />
                             <span className="text-[13px] text-gray-900">
-                              {formatWhen(sched.next_run_at)}
+                              <time dateTime={sched.next_run_at} title={sched.next_run_at}>
+                                {formatWhen(sched.next_run_at)} local time
+                              </time>
                             </span>
                             <span className="ml-auto font-mono text-[11px] text-gray-700">
                               next

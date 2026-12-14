@@ -359,6 +359,35 @@ def test_hook_rejects_deleted_intermediate_link(vitest_checkout, tmp_path, hook,
     assert all(row["returncode"] is None for row in receipt["gates"])
 
 
+@pytest.mark.parametrize("change", ["modified", "renamed", "deleted", "unrelated"])
+def test_vitest_reporter_invalidates_shared_backend_coverage(pytest_checkout, tmp_path, change):
+    root, env = pytest_checkout
+    reporter = root / "web/tests/vitestEvidence.ts"
+    reporter.parent.mkdir()
+    shutil.copyfile(PROJECT / "web/tests/vitestEvidence.ts", reporter)
+    git(root, env, "add", "--", "web/tests")
+    commit_fixture(root, env)
+    selected = {"tests/test_gate.py"}
+    baseline = backend_inputs(root, output=tmp_path / "baseline").shared_key(selected, "same-env")
+
+    if change == "renamed":
+        reporter.rename(reporter.with_name("moved.ts"))
+    elif change == "deleted":
+        reporter.unlink()
+    elif change == "modified":
+        reporter.write_text("throw new Error('broken reporter')\n")
+    else:
+        reporter.with_name("unrelated.test.ts").write_text("export {}\n")
+
+    relevant = change != "unrelated"
+    local = backend_inputs(root, output=tmp_path / "local")
+    assert (local.shared_key(selected, "same-env") != baseline) is relevant
+    git(root, env, "add", "-A", "--", "web/tests")
+    staged = backend_inputs(root, output=tmp_path / "staged", all_gates=True)
+    assert bool(staged.git.staged & staged.git.indexed_inputs(root, backend_uses_path)) is relevant
+    assert (staged.for_ledger().shared_key(selected, "same-env") != baseline) is relevant
+
+
 def test_index_link_resolution_decides_skip_versus_reject(pytest_checkout, tmp_path):
     root, env = pytest_checkout
     fixtures = root / "web/src"

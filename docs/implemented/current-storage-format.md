@@ -934,6 +934,14 @@ source and candidate declarations. The candidate's read-only verifier checks
 structure, integrity, foreign keys and typed retained facts; a matching marker
 alone is insufficient.
 
+The ACP group reader checks original opening and member identities for
+both retained steering contracts and `agy-negotiated-v1`. An installation
+observation establishes history membership independently of delivery.
+A destination still awaiting its human opening requires a fresh review
+when the target computes a different source revision or the physical
+directory changes. Account exports omit these chat and execution records.
+Use a complete backup and isolated restore to verify their readers.
+
 A rollback target must also understand the retained records' semantics.
 Check group answer references, history installation evidence and any
 pending conversation handoff bindings with that target's readers and

@@ -1,10 +1,12 @@
 from dataclasses import asdict
-from typing import Literal
+from typing import Annotated, Literal
+from urllib.parse import unquote_to_bytes
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
+from starlette.convertors import PathConvertor, register_url_convertor
 
 from ..agent_configuration import AgentConfigurationError
 from ..auth import verify_token
@@ -16,7 +18,9 @@ from ..browser_messages import (
     tool_history_view,
 )
 from ..conversation_handoff import (
+    ConversationHandoffAuthorityChanged,
     ConversationHandoffChanged,
+    ConversationHandoffNotRetired,
     ConversationHandoffReadIncomplete,
     build_handoff_draft,
     handoff_snapshot,
@@ -183,7 +187,8 @@ async def create_owned_session(
         )
     except AgentConfigurationError:
         raise
-    except (ConversationHandoffChanged, ConversationHandoffReadIncomplete) as error:
+    except (ConversationHandoffChanged, ConversationHandoffReadIncomplete, ConversationHandoffAuthorityChanged,
+            ConversationHandoffNotRetired) as error:
         raise HTTPException(409, {"code": error.code, "message": str(error)}) from error
     except RuntimeRecordError as error:
         raise HTTPException(409, {"code": "invalid_runtime_record", "message": str(error)}) from error
@@ -212,7 +217,7 @@ async def get_handoff_draft(
             if snapshot is None:
                 raise HTTPException(404, "Session not found")
             return await build_handoff_draft(tx, session_manager, snapshot)
-    except (ConversationHandoffChanged, ConversationHandoffReadIncomplete) as error:
+    except (ConversationHandoffChanged, ConversationHandoffReadIncomplete, ConversationHandoffAuthorityChanged) as error:
         raise HTTPException(409, {"code": error.code, "message": str(error)}) from error
     except RuntimeRecordError as error:
         raise HTTPException(409, {"code": "invalid_runtime_record", "message": str(error)}) from error
@@ -337,8 +342,29 @@ async def get_recoverable_inputs(session_manager: SessionMgr, session_id: str,
     return {"items": items, "next_cursor": cursor}
 
 
+async def _submission_id(request: Request, client_id: str) -> str:
+    # Routing sees decoded segments. An escaped slash can select another
+    # operation, and lossy UTF-8 decoding can alias a real U+FFFD identity.
+    path = request.scope.get("raw_path") or b""
+    legacy = "client_id" in request.path_params
+    try:
+        unquote_to_bytes(path).decode("utf-8")
+        if not legacy:
+            unquote_to_bytes(request.scope["query_string"].decode("ascii")).decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise HTTPException(422, "Invalid client request identity") from error
+    if (b"%2f" in path.lower() or not 1 <= len(client_id) <= 128
+            or len(request.query_params.getlist("client_id")) != (0 if legacy else 1)):
+        raise HTTPException(422, "Invalid client request identity")
+    return client_id
+
+
+SubmissionId = Annotated[str, Depends(_submission_id)]
+
+
 @router.get("/{session_id}/submissions/{client_id}", response_model=ClientSubmissionStatus)
-async def get_submission_status(session_manager: SessionMgr, session_id: str, client_id: str,
+@router.get("/{session_id}/submission", response_model=ClientSubmissionStatus)
+async def get_submission_status(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
                                 user_id: ScopeUser = None, _: str = Depends(verify_token)):
     from ..sessions.client_submissions import submission_status
     if not await session_manager.session_belongs_to(session_id, user_id):
@@ -350,13 +376,11 @@ async def get_submission_status(session_manager: SessionMgr, session_id: str, cl
 
 
 @router.post("/{session_id}/submissions/{client_id}/close-handoff", response_model=ClientSubmissionStatus)
-async def close_handoff_submission(session_manager: SessionMgr, session_id: str, client_id: str,
+@router.post("/{session_id}/submission/close-handoff", response_model=ClientSubmissionStatus)
+async def close_handoff_submission(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
                                    user_id: ScopeUser = None, _: str = Depends(verify_token)):
-    from ..session_operations import is_utf8_text
     from ..sessions.client_submissions import status_from_row
 
-    if not 1 <= len(client_id) <= 128 or not is_utf8_text(client_id):
-        raise HTTPException(422, "Invalid client request identity")
     row = await session_manager.input_database().close_handoff_admission(session_id, user_id, client_id)
     if row is None:
         raise HTTPException(404, "Handoff submission not found")
@@ -364,7 +388,8 @@ async def close_handoff_submission(session_manager: SessionMgr, session_id: str,
 
 
 @router.delete("/{session_id}/submissions/{client_id}/recovery", status_code=204)
-async def dismiss_recoverable_input(session_manager: SessionMgr, session_id: str, client_id: str,
+@router.delete("/{session_id}/submission/recovery", status_code=204)
+async def dismiss_recoverable_input(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
                                     user_id: ScopeUser = None, _: str = Depends(verify_token)):
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(404, "Session not found")
@@ -373,7 +398,8 @@ async def dismiss_recoverable_input(session_manager: SessionMgr, session_id: str
 
 
 @router.get("/{session_id}/submissions/{client_id}/attachments/{attachment_id}")
-async def recover_submission_attachment(session_manager: SessionMgr, session_id: str, client_id: str,
+@router.get("/{session_id}/submission/attachments/{attachment_id}")
+async def recover_submission_attachment(session_manager: SessionMgr, session_id: str, client_id: SubmissionId,
                                          attachment_id: str, user_id: ScopeUser = None, _: str = Depends(verify_token)):
     import asyncio
     import hashlib
@@ -413,6 +439,22 @@ async def recover_submission_attachment(session_manager: SessionMgr, session_id:
     return Response(content, media_type=saved["mime_type"], headers={
         "Cache-Control": "no-store", "Content-Disposition": f"attachment; filename*=utf-8''{quote(saved['filename'])}",
     })
+
+
+class _SubmissionTail(PathConvertor):
+    # A single-segment ID can contain newlines, unlike Starlette's path
+    # converter. Match every remaining multi-segment path, including those.
+    regex = r"(?s:.*/.*)"
+
+
+# Keep this after all valid legacy routes. A slash redirect in either direction
+# would rebuild the URL from decoded text before _submission_id can check it.
+register_url_convertor("submission_tail", _SubmissionTail())
+
+
+@router.api_route("/{session_id}/submissions/{tail:submission_tail}", methods=["GET", "POST", "DELETE"], include_in_schema=False)
+async def reject_ambiguous_submission_path():
+    raise HTTPException(404, "Submission not found")
 
 
 @router.get("/{session_id}/info", response_model=SessionInfo)

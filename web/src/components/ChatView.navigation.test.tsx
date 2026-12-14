@@ -125,7 +125,7 @@ function mount() {
 
 function command(text: string) {
   fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
-  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  fireEvent.click(screen.getByRole("button", { name: text === "/archive" ? "Archive session" : "Open rewind dialog" }));
 }
 
 function server() {

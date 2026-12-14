@@ -525,7 +525,7 @@ for (const outcome of ["refusal", "lost-reply", "partial-failure"] as const) {
       await expect(page.locator(".msg-user .msg-content")).toContainText("Original archive feedback history");
       await expect(page.locator(".conn-status.on")).toBeVisible();
       await page.locator(".chat-input-bar textarea").fill("/archive");
-      await page.getByRole("button", { name: "Send message" }).click();
+      await page.locator(".chat-input-bar").getByRole("button", { name: "Archive session" }).click();
       if (outcome === "refusal") {
         await expect(page.getByRole("alert")).toContainText("Archive deliberately refused");
         await page.locator(".chat-input-bar textarea").fill("New draft after refusal");
@@ -599,7 +599,7 @@ for (const receipt of ["lost", "received"] as const) {
       await expect(page.locator(".conn-status.on")).toBeVisible();
       const chat = page.locator(".chat-view");
       await chat.locator(".chat-input-bar textarea").fill("/archive");
-      await chat.getByRole("button", { name: "Send message" }).click();
+      await chat.locator(".chat-input-bar").getByRole("button", { name: "Archive session" }).click();
       const busy = chat.getByRole("status").filter({ hasText: "Checking archive…" });
       if (receipt === "lost") {
         await expect.poll(() => confirmations).toBeGreaterThan(0);
@@ -662,7 +662,7 @@ test("an archive header deadline keeps a manual GET-only confirmation in the rea
     await expect(page.locator(".conn-status.on")).toBeVisible();
     await page.clock.install();
     await page.locator(".chat-input-bar textarea").fill("/archive");
-    await page.getByRole("button", { name: "Send message" }).click();
+    await page.locator(".chat-input-bar").getByRole("button", { name: "Archive session" }).click();
     await expect.poll(() => writes).toBe(1);
     // Virtual time verifies the browser's actual fetch/timer/UI handoff;
     // this does not claim a 30-second wall-clock observation.

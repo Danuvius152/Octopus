@@ -19,6 +19,7 @@ from server.question_resolution import AnswerSource
 from server.routers.sessions import router
 from server.sessions import SessionManager
 from server.sessions.client_submissions import submission_status, submit_client_message
+from server.storage_verification import verify_main
 from tests import native_app_server as native_tests
 from tests.native_app_server import ROOT, child_start, inject, item, terminal, until
 from tests.session_runtime import wait_dispatch_idle
@@ -52,7 +53,10 @@ async def saved_native(native_runtime, tmp_path):
             await asyncio.sleep(.01)
         while (await database.get_client_submission(session.id, "steer"))["native_inputs"][0]["state"] != "accepted":
             await asyncio.sleep(.01)
-    inject(tmp_path, child_start(), item("child", "child-turn", "partial", "Retained helper partial"),
+    spawn = {"method": "item/completed", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
+        "id": "late-spawn", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
+        "receiverThreadIds": ["child"], "senderThreadId": ROOT, "agentsStates": {}}}}
+    inject(tmp_path, child_start(), item("child", "child-turn", "partial", "Retained helper partial"), spawn,
            item(ROOT, "turn-1", "answer", "Bound root answer"), terminal())
     await wait_dispatch_idle(manager, session.id)
     (tmp_path / "native-injections.jsonl").unlink()
@@ -104,6 +108,7 @@ async def test_database_and_referenced_file_backup_preserves_results_without_res
         with closing(sqlite3.connect(Path(database._db_path).as_uri() + "?mode=ro", uri=True)) as source:
             with closing(sqlite3.connect(root / "product.db")) as target:
                 source.backup(target)
+                verify_main(target)
 
     await asyncio.to_thread(snapshot)
     before = await database.load_messages(session.id)
@@ -134,6 +139,8 @@ async def test_database_and_referenced_file_backup_preserves_results_without_res
         detail = await restored.read_native_details(session.id, session.user_id,
             next(row["seq"] for row in before if row["type"] == "native_subagent"))
         assert [row.content for row in detail.messages] == ["Retained helper partial"]
+        spawn, = [row for row in before if row["type"] == "tool_result" and row["tool_name"] == "spawnAgent"]
+        assert detail.child.tool_call_id and detail.child.tool_call_id == spawn["runtime_metadata"]["tool_call_id"]
     finally:
         await replacement.close_session_owners()
         await restored.close()

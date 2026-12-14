@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { readSubmission, type SubmissionReply } from "../lib/submission";
+import { readSubmission, submissionUrl, type SubmissionReply } from "../lib/submission";
 import { useSessionStore } from "../stores/sessionStore";
 
 type Execution = Pick<NonNullable<SubmissionReply["execution"]>, "state" | "delivery_state">;
@@ -41,8 +41,7 @@ export function ManagedReturnStatus({ sessionId, clientId, requestId }: {
   useEffect(() => {
     if (!token || settled) return;
     const controller = new AbortController();
-    const path = "/api/sessions/" + encodeURIComponent(sessionId) + "/submissions/" + encodeURIComponent(clientId);
-    void readSubmission(window.location.origin + path, {
+    void readSubmission(submissionUrl(sessionId, clientId), {
       headers: { Authorization: `Bearer ${token}` }, method: "GET", signal: controller.signal,
     }, { sessionId, clientId, operation: "message" }).then((receipt) => {
       if (controller.signal.aborted) return;

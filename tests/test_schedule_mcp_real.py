@@ -161,7 +161,6 @@ async def test_real_claude_finds_and_pauses_an_existing_schedule(tmp_path, monke
             "Queue poll",
             "poll the job queue and report anything stuck",
             interval_seconds=900,
-            recurrence_label="Every 15m",
             origin_session_id=session.id,
         )
 

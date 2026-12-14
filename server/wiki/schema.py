@@ -62,7 +62,7 @@ def validate_filesystem_ledger(db):
 
 def repair_projections(db):
     """Projection owners rebuild only their disposable state, in one transaction."""
-    from . import catalog, maintenance_inputs, materials, search_index
+    from . import catalog, format, maintenance_inputs, materials, search_index
 
     maintenance_inputs.prepare_repair(db)
     search_changed = search_index.initialize(db)
@@ -70,7 +70,12 @@ def repair_projections(db):
     catalog_changed = catalog.initialize(db)
     if material_changed or catalog_changed:
         db.execute("UPDATE documents SET signature=''")
-    if search_changed or material_changed or catalog_changed:
+    # A parser upgrade alone can change body ranges and searchable metadata.
+    # Refresh already selects the stale rows even when file signatures match.
+    if search_changed or material_changed or catalog_changed or db.execute(
+        "SELECT 1 FROM documents WHERE json_extract(metadata,'$.format_version') != ? LIMIT 1",
+        (format.VERSION,),
+    ).fetchone():
         db.execute("UPDATE index_state SET checked_at=NULL")
     maintenance_inputs.initialize(db)
 

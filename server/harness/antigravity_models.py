@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..file_viewer import WorkingDirectoryUnavailable
+from ..process_groups import child_environment
 from ._agy_acp_codec import (
     FRAME_LIMIT,
     AcpCapabilities,
@@ -198,10 +200,15 @@ def discovery_identity(binary: str, cwd: str | None) -> tuple[object, ...]:
     config_root = home / HOST_CONFIG
     project = Path(cwd) if cwd else None
     project_revisions = tuple(revision(project / path) for path in PROJECT_SETTINGS) if project is not None else ()
+    # Host login and project resolution can also depend on the inherited
+    # environment. Keep only a digest in the in-process directory key.
+    environment = hashlib.sha256()
+    for key, value in sorted(child_environment(os.environ).items()):
+        environment.update(os.fsencode(f"{key}={value}\0"))
     return (
         executable, revision(executable), os.getuid(), config_root, *(revision(config_root / path) for path in HOST_SETTINGS),
         project_revisions,
-        client_info()["version"],
+        client_info()["version"], environment.digest(),
     )
 
 

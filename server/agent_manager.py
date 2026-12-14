@@ -217,7 +217,7 @@ class AgentManager:
 
     async def update_agent(
         self, agent_id: str, user_id: str | None = None, *, bearer: str | None = None,
-        configuration_committed: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        configuration_committed: Callable[[dict[str, Any]], None] | None = None,
         **fields: Any,
     ) -> dict[str, Any]:
         fields = self.db.normalize_agent_update(fields)
@@ -235,7 +235,9 @@ class AgentManager:
                 if agent is None:
                     raise AgentError("Agent not found")
                 if not validates_controls:
-                    return await complete_cleanup(self._update_agent(agent, fields))
+                    return await complete_cleanup(self._update_agent(
+                        agent, fields, configuration_committed=configuration_committed,
+                    ))
                 candidate = {**agent, **fields}
                 backend, owner = candidate["backend"], candidate["user_id"]
                 revision = self._model_revision(backend, candidate, owner)
@@ -263,7 +265,7 @@ class AgentManager:
 
     async def _update_agent(
         self, agent: dict[str, Any], fields: dict[str, Any], *, verify_evidence: ConfigurationGuard | None = None,
-        configuration_committed: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        configuration_committed: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         agent_id = agent["id"]
         credential_id = fields.get("credential_id", agent.get("credential_id"))
@@ -301,7 +303,7 @@ class AgentManager:
                 raise AgentError(str(binding_error)) from exc
             raise
         if configuration_committed is not None:
-            configuration_committed(agent, {**agent, **fields})
+            configuration_committed({**agent, **fields})
         updated = await self.db.get_agent(agent_id)
         assert updated is not None
         return updated

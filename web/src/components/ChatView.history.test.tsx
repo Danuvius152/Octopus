@@ -235,7 +235,8 @@ it.each(["HTTP", "wrong seq", "assistant", "tool type", "non-string", "still pre
 it.each(["/compact ", "/reset ", "/model another-model "])("blocks %s before rendering disabled and permits sending after editing", async command => {
   const { sendMessage } = mount([prompt(1, "Preview…", true)]);
   edit(command);
-  const button = send();
+  const button = screen.getByRole("button", { name: command.startsWith("/model") ? "Open model settings" :
+    command.startsWith("/reset") ? "Reset session" : "Send message" });
   act(() => {
     box().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
     button.click();

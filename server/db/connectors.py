@@ -69,6 +69,7 @@ class ConnectorsMixin(DatabaseBase):
                 )
             assert row is not None
             installation = self._row_to_connector(row)
+            tx.tool_installations.add(installation["id"])
             await tx.execute(
                 "INSERT INTO connector_installation_secrets(installation_id, secret_encrypted) "
                 "VALUES (?, ?) ON CONFLICT(installation_id) DO UPDATE SET "
@@ -200,6 +201,7 @@ class ConnectorsMixin(DatabaseBase):
                 return "obsolete", False
             changed = not row[4]
             if changed:
+                tx.tool_installations.add(installation_id)
                 await tx.execute("UPDATE connector_installations SET needs_reconnect=1,last_refresh_error_code=? WHERE id=?",
                                  (code, installation_id))
             return "applied", changed
@@ -248,6 +250,8 @@ class ConnectorsMixin(DatabaseBase):
             secret_value = fields.get("secret_encrypted")
 
             if meta_updates:
+                if {"label", "external_account_id", "scopes", "needs_reconnect"} & meta_updates.keys():
+                    tx.tool_installations.add(installation_id)
                 set_clause = ", ".join(f"{k} = ?" for k in meta_updates)
                 values = list(meta_updates.values()) + [installation_id]
                 await tx.execute(
@@ -269,6 +273,7 @@ class ConnectorsMixin(DatabaseBase):
     async def delete_connector_installation(self, installation_id: str) -> bool:
         async with self.transaction(write=True) as tx:
             # ON DELETE CASCADE drops the secret row and any agent_connectors links.
+            tx.tool_installations.add(installation_id)
             cursor = await tx.execute(
                 "DELETE FROM connector_installations WHERE id = ?", (installation_id,)
             )
@@ -328,6 +333,7 @@ class ConnectorsMixin(DatabaseBase):
             cursor = await tx.execute(
                 "DELETE FROM connector_installations WHERE kind = ?", (kind,)
             )
+            tx.tool_kinds.add(kind)
             return cursor.rowcount
     # --- custom (user-defined) connector definitions ----------------------
 
@@ -395,6 +401,7 @@ class ConnectorsMixin(DatabaseBase):
             if await tx.fetch_one("SELECT 1 FROM custom_connectors WHERE kind=?", (kind,)) is None:
                 return False
             # Secret and agent links cascade from installation deletion.
+            tx.tool_kinds.add(kind)
             await tx.execute("DELETE FROM connector_installations WHERE kind = ?", (kind,))
             await tx.execute("DELETE FROM connector_oauth_clients WHERE kind = ?", (kind,))
             cursor = await tx.execute(

@@ -678,6 +678,8 @@ class WikiHistory:
                 origin_state = origins.change_state(db, change_id, side)
                 selected_sources = source_bindings.change_plan(db, change_id, side)
             origins.bound(origin_state, row["document_id"], digest)
+            if selected_sources and selected_sources["source_doc"] != row["document_id"]:
+                raise source_bindings.unavailable("restore proof belongs to another document")
 
             def restored_origin(db, document_id, before, after):
                 # Restored bytes may form a copy while the source identity is
@@ -814,6 +816,15 @@ class WikiHistory:
         # or a later replacement of its destination.
         restored = entry.get("restored")
         policies = entry.get("source_policies")
+        if restored and restored["path"] in before and restored["path"] in after:
+            target = restored["path"]
+            occupant = before[target]
+            if occupant["document_id"] != restored.get("document_id") and occupant["hash"] == revision(after[target]):
+                # The application refused to overwrite another document.
+                # A replay may already have journaled the attempted selection.
+                restored = None
+                if policies is not None:
+                    policies = {path: policy for path, policy in policies.items() if path != target}
         if policies is None:
             policies = {}
             for relative in after:
@@ -838,6 +849,10 @@ class WikiHistory:
             journal = self.state / "external-change.json"
             with file_effect(self.store.health):
                 atomic(journal, json.dumps(entry).encode())
+        if restored and restored.get("document_id") and restored["path"] in after:
+            prior = policies[restored["path"]].get("prior")
+            if prior and prior["source_doc"] != restored["document_id"]:
+                raise source_bindings.unavailable("trash proof belongs to another document")
         self.store.synchronize(
             dirty=False, removed_paths=set(before) - set(after),
             journal_moves=[(old, new, before[old]["document_id"]) for old, new in moves],

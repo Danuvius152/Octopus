@@ -20,6 +20,7 @@ from ..credential_use import CredentialUse
 from ..database import Database
 from ..db.applications import ApplicationDeleting
 from ..db.base import DatabaseBusy, DatabaseLockAdmission
+from ..db.tool_grants import ToolGrant
 from ..diagnostics import exception_diagnostic
 from ..fork_git import (
     DirectoryIdentity,
@@ -261,6 +262,8 @@ class QueuedGitAnchor:
     head: str | None
     clean: bool | None
     ignored_baseline: str | None
+    # A local steer may already have published its one durable message.
+    recorded: tuple[int, str] | None = None
 
 
 @dataclass
@@ -494,7 +497,7 @@ class Session:
     # set; the original owner installs and releases this lifecycle reservation.
     _forking: bool = field(default=False, repr=False)
     # Stop revokes history observation for the rest of the source reservation.
-    _fork_history_cancelled: bool = field(default=False, repr=False)
+    _fork_history_source: Session | None = field(default=None, repr=False)
     _run: ActiveRun = field(default_factory=ActiveRun, repr=False)
     _deletion_task: asyncio.Task[bool] | None = field(default=None, repr=False)
     _command_receipts: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict, repr=False)
@@ -702,7 +705,9 @@ class SessionManagerBase:
     async def _load_agent(self, session: Session) -> dict[str, Any] | None:
         raise NotImplementedError  # provided by a mixin
 
-    async def capture_request_configuration(self, context: Session) -> tuple[Session, dict[str, Any] | None]:
+    async def capture_request_configuration(
+        self, context: Session, *, tools: ToolGrant | None = None,
+    ) -> tuple[Session, dict[str, Any] | None]:
         raise NotImplementedError  # provided by a mixin
 
     async def _accept_context(self, session: Session, attempt: _Attempt, event: HarnessEvent) -> None:

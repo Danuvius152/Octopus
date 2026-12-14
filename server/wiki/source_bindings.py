@@ -81,16 +81,22 @@ def metadata(db, doc_id, path, raw, management):
     extracted = extract(raw, PurePosixPath(path).suffix.lower())
     text, result = extracted["text"], extracted["metadata"]
     parsed = document_format.parse(text)
-    try:
-        result |= portable_metadata.from_document(parsed)
-    except (ValueError, TypeError, RecursionError):
-        pass
+    retained = {}
     if parsed.error:
         previous = db.execute("SELECT metadata FROM documents WHERE id=?", (doc_id,)).fetchone()
         if previous:
             old = json.loads(previous[0])
             if not old.get("frontmatter_error") or old.get("frontmatter_retained_from"):
-                result |= {key: old[key] for key in ("sources", "x_wiki") if key in old}
+                retained = {key: old[key] for key in ("sources", "x_wiki") if key in old}
+    return _metadata(parsed, result, management, retained)
+
+
+def _metadata(parsed, result, management, retained):
+    try:
+        result |= portable_metadata.from_document(parsed)
+    except (ValueError, TypeError, RecursionError):
+        pass
+    result |= retained
     result |= parsed.metadata(result)
     managed = (management or {}).get("metadata", {})
     return result | (json.loads(managed) if isinstance(managed, str) else managed)
@@ -133,13 +139,22 @@ def same_entries(left, right):
         [{key: item.get(key) for key in fields} for item in right])
 
 
+def _by_selector(items):
+    previous = {}
+    for entry in items:
+        previous.setdefault(selector(ParsedReference.restore(entry["reference"])), []).append(entry)
+    return previous
+
+
+def _binding_choice(bindings):
+    signatures = {(binding["policy"], binding["target_doc"], binding["base"]) for binding in bindings}
+    return bindings[0] if len(signatures) == 1 else None
+
+
 def plan(db, doc_id, path, revision, source_entries, context, *, prior=None, historical=False):
     """Reserve proof/occurrence IDs without confirming any proposed after facts."""
     prior = current(db, doc_id) if prior is None else prior
-    previous = {}
-    if prior:
-        for entry in prior["entries"]:
-            previous.setdefault(selector(ParsedReference.restore(entry["reference"])), []).append(entry)
+    previous = _by_selector(prior["entries"]) if prior else {}
     planned = []
     for ordinal, source in enumerate(source_entries):
         reference = ParsedReference.restore(source["reference"])
@@ -154,8 +169,7 @@ def plan(db, doc_id, path, revision, source_entries, context, *, prior=None, his
         if not bindings and not historical:
             bindings = db.execute("SELECT * FROM source_bindings WHERE source_doc=? AND selector=? ORDER BY rowid",
                                   (doc_id, key)).fetchall()
-        signatures = {(binding["policy"], binding["target_doc"], binding["base"]) for binding in bindings}
-        binding = bindings[0] if len(signatures) == 1 else None
+        binding = _binding_choice(bindings)
         if binding is None and bindings:
             policy = "unknown"
         elif binding is not None:
@@ -173,12 +187,142 @@ def plan(db, doc_id, path, revision, source_entries, context, *, prior=None, his
             "revision": revision, "context": context, "entries": planned, "confirmed": False}
 
 
-def selected_plan(db, doc_id, path, revision, source_entries, context, selected):
+def _check_observed_bindings(db, owner, items):
+    for item in items:
+        key = selector(ParsedReference.restore(item["reference"]))
+        binding = db.execute("SELECT base,policy,target_doc FROM source_bindings WHERE id=? AND source_doc=? AND selector=?",
+                             (item["binding_id"], owner, key)).fetchone()
+        if not binding or item["selector"] != key or binding["base"] != item["base"]:
+            raise unavailable("historical proof is missing or mismatched")
+        # Only a previously unresolved binding can gain a target later.
+        if not (item["policy"] == "unresolved" and binding["policy"] == "bound"):
+            if binding["policy"] != item["policy"] or binding["target_doc"] != item["target_doc"]:
+                raise unavailable("historical binding changed")
+
+
+def _move_destination(db, empty):
+    """An absent destination path need not interrupt the document's history."""
+    if not empty["context"].endswith(":before"):
+        return False
+    change_id = empty["context"].removesuffix(":before")
+    change = db.execute("""
+        SELECT c.after_hash, s.before_plan, s.after_plan FROM changes c
+        JOIN change_retention r ON r.change_id=c.id
+        JOIN change_source_bindings s ON s.change_id=c.id
+        WHERE c.id=? AND c.status='applied' AND c.path=? AND r.document_id=?
+          AND c.before_hash IS NULL AND c.after_hash IS NOT NULL
+        """, (change_id, empty["path"], empty["source_doc"])).fetchone()
+    if not change:
+        return False
+    try:
+        before, after = json.loads(change["before_plan"]), json.loads(change["after_plan"])
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if before != observation(db, empty["id"]) or before["entries"] or not isinstance(after, dict):
+        return False
+    # A verified same-byte move reuses the earlier observation verbatim.
+    # Creation and restore instead seal a new observation after the empty side.
+    if not isinstance(after.get("id"), str) or not db.execute("""
+        SELECT 1 FROM source_binding_observations
+        WHERE id=? AND source_doc=? AND revision=? AND rowid<?
+        """, (after.get("id"), empty["source_doc"], change["after_hash"], empty["rowid"])).fetchone():
+        return False
+    return after == (observation(db, after["id"]) | {"change_id": change_id})
+
+
+def _preceding_entries(db, selected):
+    # Filesystem edits and interrupted external saves may have no change
+    # row. Skip repeated captures of this revision, stopping at a deletion.
+    rows = db.execute("""
+        SELECT prior.rowid, prior.id, prior.source_doc, prior.context, prior.revision, prior.path
+        FROM source_binding_observations prior
+        JOIN source_binding_observations chosen ON chosen.source_doc=prior.source_doc
+        WHERE chosen.id=? AND prior.rowid<chosen.rowid AND prior.revision IS NOT chosen.revision
+        ORDER BY prior.rowid DESC
+        """, (selected["id"],))
+    for previous in rows:
+        if previous["revision"] is not None:
+            return observation(db, previous["id"])["entries"]
+        if not _move_destination(db, previous):
+            break
+    return None
+
+
+def _retained_sources(db, selected, parsed, extracted, management):
+    """Check the preceding version in the append-only observation ledger."""
+    old = _preceding_entries(db, selected)
+    if old is None:
+        return False
+    # v12 retained entire fields independently, after reading portable
+    # comments and before applying the selected side's managed metadata.
+    retained = {}
+    for item in old:
+        if item["reference"]["relation"] == "representation_of":
+            retained["x_wiki"] = {"representation_of": item["source"]["resource"]}
+        else:
+            retained.setdefault("sources", []).append(item["source"])
+    # An empty list and an x_wiki without representation_of leave no
+    # occurrences. Only suppress a portable field absent on both sides.
+    relations = {item["reference"]["relation"] for item in selected["entries"]}
+    if "derived_from" not in relations:
+        retained.setdefault("sources", [])
+    if "representation_of" not in relations:
+        retained.setdefault("x_wiki", {})
+    merged = entries(_metadata(parsed, extracted, management, retained))
+    if not same_entries(merged, selected["entries"]):
+        return False
+
+    # Replay the writer's choice using the signatures recorded at that time.
+    # Two labels may share a selector and both reuse its first binding.
+    groups = _by_selector(old)
+    for key, items in _by_selector(selected["entries"]).items():
+        candidates = groups.get(key)
+        if not candidates:
+            continue
+        _check_observed_bindings(db, selected["source_doc"], candidates)
+        binding = _binding_choice(candidates)
+        if binding is None:
+            if any(item["policy"] != "unknown" for item in items):
+                return False
+        elif any(binding["binding_id"] != item["binding_id"] for item in items):
+            return False
+    return True
+
+
+def _legacy_selection(db, selected, path, raw, management):
+    """Prove the discrepancy from retained bytes without editing the old observation."""
+    if raw is None:
+        return False
+    extracted = extract(raw, PurePosixPath(path).suffix.lower())
+    parsed = document_format.legacy_empty_header(extracted["text"])
+    if parsed is None:
+        return False
+    owner = selected["source_doc"]
+    # A v12 YAML error may have yielded an empty observation. The current
+    # document is not evidence of any metadata retained at that time.
+    old = entries(_metadata(parsed, extracted["metadata"].copy(), management, {}))
+    if not same_entries(selected["entries"], old):
+        if not parsed.error or not _retained_sources(db, selected, parsed, extracted["metadata"], management):
+            return False
+    _check_observed_bindings(db, owner, selected["entries"])
+    return True
+
+
+def selected_plan(db, doc_id, path, revision, source_entries, context, selected, *, raw=None, management=None):
     """Restore an exact side, reowning proved targets when restoration is a copy."""
     if selected is None or not selected.get("confirmed"):
         return plan(db, doc_id, path, revision, source_entries, context, prior={"entries": []}, historical=True)
+    # A same-byte save can attach its change_id to an existing observation.
+    # Compare every fact owned by the observation, not the change envelope.
+    saved = observation(db, selected.get("id"))
+    if saved["revision"] != revision or any(selected.get(key) != value for key, value in saved.items()):
+        raise unavailable("restore proof does not match the saved observation")
     if not same_entries(selected["entries"], source_entries):
-        raise unavailable("restore evidence does not match the selected side")
+        if not _legacy_selection(db, selected, path, raw, management):
+            raise unavailable("restore evidence does not match the selected side")
+        # Current declarations must stand on their own. Never resolve prose
+        # against today's targets or transfer an old confirmation to it.
+        return plan(db, doc_id, path, revision, source_entries, context, prior={"entries": []}, historical=True)
     if selected["source_doc"] == doc_id:
         return plan(db, doc_id, path, revision, source_entries, context, prior=selected, historical=True)
     copied = plan(db, doc_id, path, revision, source_entries, context, prior={"entries": []}, historical=True)
@@ -195,12 +339,25 @@ def selected_plan(db, doc_id, path, revision, source_entries, context, selected)
     return copied
 
 
-def incoming(db, doc_id, path, revision, source_entries, policy):
+def incoming(db, doc_id, path, revision, source_entries, policy, *, raw=None, management=None):
     context = policy["context"]
     previous = policy.get("prior")
     mode = policy["mode"]
+    if raw is not None:
+        # External recovery may have committed an observation under v12
+        # before reattaching the trash identity. Keep that observation and
+        # give the corrected projection its own deterministic replay key.
+        existing = db.execute("SELECT id FROM source_binding_observations WHERE source_doc=? AND context=?",
+                              (doc_id, context)).fetchone()
+        if existing:
+            saved = observation(db, existing[0])
+            if (saved["revision"] == revision and saved["path"] == path
+                    and not same_entries(saved["entries"], source_entries)
+                    and _legacy_selection(db, saved, path, raw, management)):
+                context += ":" + document_format.VERSION
     if mode == "selected":
-        return selected_plan(db, doc_id, path, revision, source_entries, context, previous)
+        return selected_plan(db, doc_id, path, revision, source_entries, context, previous,
+                             raw=raw, management=management)
     if mode == "fresh":
         return plan(db, doc_id, path, revision, source_entries, context, prior={"entries": []})
     if mode != "continuation" or not previous or not previous.get("confirmed"):
@@ -321,8 +478,11 @@ def record(db, change_id, doc_id, path, before, after, before_management, after_
     before_revision = revision(before) if before is not None else None
     before_entries = entries(metadata(db, doc_id, path, before, before_management))
     if before_selected is not None:
+        if before_selected.get("plan") and before_selected["plan"]["source_doc"] != doc_id:
+            raise unavailable("captured proof belongs to another document")
         before_draft = selected_plan(db, doc_id, path, before_revision, before_entries,
-                                     change_id + ":before", before_selected.get("plan"))
+                                     change_id + ":before", before_selected.get("plan"),
+                                     raw=before, management=before_management)
     else:
         before_draft = plan(db, doc_id, path, before_revision, before_entries,
                             change_id + ":before", historical=True)
@@ -330,9 +490,11 @@ def record(db, change_id, doc_id, path, before, after, before_management, after_
     after_revision = revision(after) if after is not None else None
     after_entries = entries(metadata(db, doc_id, path, after, after_management))
     if selected is not None:
-        after_plan = selected_plan(db, doc_id, path, after_revision, after_entries, change_id + ":after", selected.get("plan"))
+        after_plan = selected_plan(db, doc_id, path, after_revision, after_entries, change_id + ":after",
+                                   selected.get("plan"), raw=after, management=after_management)
     elif transition is not None:
-        after_plan = incoming(db, doc_id, path, after_revision, after_entries, transition | {"context": change_id + ":after"})
+        after_plan = incoming(db, doc_id, path, after_revision, after_entries, transition | {"context": change_id + ":after"},
+                              raw=after, management=after_management)
     else:
         prior = current(db, doc_id) if before_revision == after_revision else before_plan
         after_plan = incoming(db, doc_id, path, after_revision, after_entries,

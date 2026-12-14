@@ -738,8 +738,6 @@ class WikiRegistry:
             for store in stores:
                 if self._stopping.is_set():
                     return
-                if "synchronize" not in store.__dict__ and store.is_idle_clean():
-                    continue
                 try:
                     await self.run_sync(store.synchronize)
                 except Exception:

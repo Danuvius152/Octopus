@@ -9,7 +9,7 @@ import type { QuestionDraft } from "../lib/questionDrafts";
 import type { AcpFormInfo } from "../lib/acpForms";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { readActiveAttempt, readDispatchState, type ActiveAttempt, type DispatchState } from "../lib/sessionDispatch";
-import { nativeItemKey, subagentCacheKey, thinkingItemKey } from "../lib/nativeOutput";
+import { boundChildTerminal, nativeItemKey, subagentCacheKey, thinkingItemKey } from "../lib/nativeOutput";
 import { readAttemptIdentity, sameAttempt, type AttemptIdentity } from "../lib/toolIdentity";
 import { readContextState, type ContextState } from "../lib/sessionContext";
 import { reconcileVersionedAnswers, validVersionedText } from "../lib/versionedAnswer";
@@ -190,6 +190,7 @@ export interface Message {
   content?: string;
   compaction?: import("../lib/acpCompaction").AcpCompactionPatch;
   compactionView?: import("../lib/acpCompaction").AcpCompactionView;
+  acpMessageParts?: Message[];
   outcome?: import("../lib/turnOutcome").TurnOutcome;
   recovery?: import("../lib/turnOutcome").TurnRecovery;
   tool_name?: string;
@@ -208,6 +209,8 @@ export interface Message {
   tool_raw_output?: unknown;
   tool_content?: unknown[];
   tool_output_capture?: Record<string, unknown>;
+  tool_writers?: Partial<Record<ToolPatchField, Message>>;
+  tool_call_complete?: boolean;
   tool_records?: Message[];
   tool_output_message?: Message;
   /** Display projection of helper entries attached to a visible parent tool. */
@@ -351,6 +354,15 @@ export interface Identity {
 }
 
 type DispatchReadStart = Pick<SessionStore, "accountGeneration" | "dispatchGeneration" | "dispatchStates" | "executionObservations">;
+
+type WikiJobTarget = Pick<WikiJobCard, "job_id" | "vault_id" | "state_version">;
+type WikiJobAcceptance = Pick<WikiJobCard, "attempt" | "state_version">;
+type WikiJobConfirmations = Record<string, { accepted: WikiJobAcceptance; confirmedBy: ReadonlySet<string> }>;
+type WikiJobReadStart = { generation: string | null; confirmations: WikiJobConfirmations };
+
+export function wikiJobConfirmationKey(generation: string, card: WikiJobCard) {
+  return JSON.stringify([generation, card.vault_id, card.job_id]);
+}
 
 export interface ToolHistoryReadScope {
   account: number;
@@ -527,9 +539,11 @@ interface SessionStore {
     start?: DispatchReadStart) => void;
   wikiJobs: Record<string, WikiJobCard[]>;
   wikiJobReadErrors: Record<string, string>;
-  wikiJobDirty: Record<string, Record<string, Pick<WikiJobCard, "job_id" | "vault_id" | "state_version">>>;
-  invalidateWikiJob: (sessionId: string, target: Pick<WikiJobCard, "job_id" | "vault_id" | "state_version">) => void;
-  mergeWikiJobs: (sessionId: string, cards: WikiJobCard[]) => void;
+  wikiJobDirty: Record<string, Record<string, WikiJobTarget>>;
+  wikiJobConfirmations: WikiJobConfirmations;
+  invalidateWikiJob: (sessionId: string, target: WikiJobTarget) => void;
+  acceptWikiJob: (card: WikiJobCard, generation: string) => void;
+  mergeWikiJobs: (sessionId: string, cards: WikiJobCard[], atStart?: WikiJobReadStart) => void;
   dispatchGeneration: string | null;
   retiredDispatchGenerations: string[];
   sessionMembership: Record<string, { generation: string; revision: number }>;
@@ -1502,6 +1516,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (!key) return s;
       const forSession = s.subagents[sessionId] || {};
       const prev = forSession[key];
+      if (prev?.status_seq != null && run.status_seq != null && prev.status_seq > run.status_seq) return s;
       // Each update is partial by design — a status patch carries no name, a
       // summary carries no counters — so the merge keeps whatever this one
       // doesn't restate. The step trail is built here rather than sent: the
@@ -1516,6 +1531,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         updated.status = record.observation.status;
         updated.stop_reason = record.observation.stop_reason ?? null;
         Object.assign(updated, record.observation.presentation);
+      } else if (boundChildTerminal(run)) {
+        updated.stop_reason = run.stop_reason ?? null;
       } else if (run.card_id && prev && ["completed", "failed", "cancelled", "interrupted"].includes(prev.status)) {
         updated.status = prev.status;
       }
@@ -1532,7 +1549,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const current = s.subagents[sessionId];
       const merged = mergeCardSnapshot(runs.filter((r) => subagentCacheKey(r)), Object.values(current ?? {}),
         baseline === undefined ? undefined : Object.values(baseline), (r) => subagentCacheKey(r)!,
-        subagentUpdates, (r) => r.status === "running", advanceOnly);
+        subagentUpdates, (r) => r.status === "running", advanceOnly, (r) => r.runtime_metadata?.native ? r.status_seq : undefined);
       const next = Object.fromEntries(merged.slice(-64).map((r) => [subagentCacheKey(r)!, r]));
       // Compare after merging event provenance. Keep the observed rows when
       // an equivalent snapshot only inherits their existing markers.
@@ -1554,21 +1571,40 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   wikiJobs: {},
   wikiJobReadErrors: {},
   wikiJobDirty: {},
+  wikiJobConfirmations: {},
+  acceptWikiJob: (card, generation) => set((state) => {
+    // A detail can be newer than its session's card. Keep the latest acceptance
+    // for the task, and require each subscriber to refresh its own projection.
+    const key = wikiJobConfirmationKey(generation, card);
+    const prior = state.wikiJobConfirmations[key]?.accepted;
+    if (prior && prior.attempt > card.attempt) return state;
+    const accepted = { attempt: card.attempt, state_version: card.state_version };
+    return { wikiJobConfirmations: { ...state.wikiJobConfirmations, [key]: { accepted, confirmedBy: new Set<string>() } } };
+  }),
   invalidateWikiJob: (sessionId, target) => set((state) => {
     const key = `${target.vault_id}/${target.job_id}`;
     const dirty = state.wikiJobDirty[sessionId] || {};
-    if (dirty[key] && dirty[key].state_version >= target.state_version) return state;
-    return { wikiJobDirty: { ...state.wikiJobDirty, [sessionId]: { ...dirty, [key]: target } } };
+    const prior = dirty[key];
+    if (prior && prior.state_version >= target.state_version) return state;
+    const next = { job_id: target.job_id, vault_id: target.vault_id, state_version: target.state_version };
+    return { wikiJobDirty: { ...state.wikiJobDirty, [sessionId]: { ...dirty, [key]: next } } };
   }),
-  mergeWikiJobs: (sessionId, cards) => set((state) => {
+  mergeWikiJobs: (sessionId, cards, atStart) => set((state) => {
     const current = state.wikiJobs[sessionId] || [];
     const values = new Map(current.map((card) => [`${card.vault_id}/${card.job_id}`, card]));
     let changed = false;
     const dirty = { ...state.wikiJobDirty[sessionId] };
+    let confirmations = state.wikiJobConfirmations;
     let refreshed = false;
     for (const card of cards) {
       const key = `${card.vault_id}/${card.job_id}`;
       const previous = values.get(key);
+      const task = atStart?.generation && wikiJobConfirmationKey(atStart.generation, card);
+      const confirmation = task ? confirmations[task] : undefined;
+      // A page requested before acceptance cannot change a retained card's
+      // availability, even if it returns the same version as a later read.
+      const predatesAcceptance = task && confirmation && confirmation.accepted !== atStart?.confirmations[task]?.accepted;
+      if (previous && predatesAcceptance) continue;
       if (!previous || card.state_version > previous.state_version) {
         values.set(key, card);
         changed = true;
@@ -1583,11 +1619,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         delete dirty[key];
         refreshed = true;
       }
+      // A successful GET may return only the subscriber's historical summary.
+      if (!task || !confirmation || predatesAcceptance || confirmation.confirmedBy.has(sessionId)) continue;
+      const { accepted, confirmedBy } = confirmation;
+      if (card.current_state === "available" && card.attempt >= accepted.attempt
+          && card.state_version >= accepted.state_version && !dirty[key]) {
+        if (confirmations === state.wikiJobConfirmations) confirmations = { ...confirmations };
+        confirmations[task] = { accepted, confirmedBy: new Set(confirmedBy).add(sessionId) };
+      }
     }
-    if (!changed && !refreshed) return state;
+    if (!changed && !refreshed && confirmations === state.wikiJobConfirmations) return state;
     return { wikiJobs: { ...state.wikiJobs, [sessionId]: [...values.values()]
       .sort((a, b) => b.received_at.localeCompare(a.received_at)) },
-      wikiJobDirty: { ...state.wikiJobDirty, [sessionId]: dirty } };
+      wikiJobDirty: { ...state.wikiJobDirty, [sessionId]: dirty }, wikiJobConfirmations: confirmations };
   }),
   dispatchStates: {},
   dispatchUnavailable: {},

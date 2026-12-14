@@ -77,6 +77,12 @@ Run `./scripts/check.sh --gate pytest` for formal coverage. Both this command an
 
 **Release and CI cold runs.** Both execute the full selected gates. CI leaves local ledgers untouched. A local release revokes matching backend and Vitest passes before dispatch. Interruption or incomplete evidence leaves those gaps open. A completed release can publish verified coverage for independent gates even when another test fails. Publication requires matching final inputs, valid evidence and a committed receipt. An optional cache write failure produces a `cache_warning`.
 
+The backend suite consumes the [Vitest evidence reporter](../web/tests/vitestEvidence.ts).
+Its path belongs to the [shared backend inputs](../scripts/backend_inputs.py).
+Changing, moving or removing it invalidates backend coverage, including
+when the change exists only in the staged candidate. Other gates compare
+their own inputs.
+
 **Backend coverage.** The runner checks native phases, JUnit, worker exits, cleanup and timing. A verified pass in `backend.json` can satisfy the next staged check. Keep the original reports. Missing or changed evidence puts the affected files back in the selection.
 
 - A failure inside a test or its helper can leave other files reusable. The runner excludes the failing file, consumers of shared writes and subsequent work on a worker whose state was not restored. Unknown write scope, setup errors or unexpected teardown failures prevent partial reuse. A private directory can contain links to shared files, so the observer resolves write destinations during execution.

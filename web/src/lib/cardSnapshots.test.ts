@@ -2,6 +2,8 @@ import { beforeEach, expect, it } from "vitest";
 import { useSessionStore, type BgTask, type Delegation, type SubagentRun, type ResearchJob } from "../stores/sessionStore";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { applySessionSnapshot } from "./hydrateSession";
+import { nativeCardState } from "./nativeOutput";
+import { deferred } from "../test-support/deferred";
 
 beforeEach(() => useSessionStore.setState({ subagents: {}, bgTasks: {}, research: {}, delegations: {} }));
 
@@ -25,6 +27,32 @@ it("reuses the subagent collection across five equivalent complete snapshots", (
 
   applySessionSnapshot("s", { ...snapshot, subagents: [...runs].reverse() });
   expect(Object.values(useSessionStore.getState().subagents.s).map((run) => run.card_id)).toEqual(["second-card", "card"]);
+});
+
+it.each([true, false])("keeps the newest App Server status and reason together (newer cache %s)", async (newerCache) => {
+  useSessionStore.getState().forgetSession("s");
+  const runtime_metadata = { request_id: "r", attempt_id: "a", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn",
+  } };
+  const work = { task_id: "child", card_id: "card", native_thread_id: "child", native_turn_id: "turn", runtime_metadata };
+  const wait = { ...work, status: "interrupted" as const, stop_reason: "native_interrupted" };
+  const completed = { ...work, status: "completed" as const, stop_reason: null };
+  const request = deferred<SubagentRun[]>();
+  const start = useSessionStore.getState();
+  const response = request.promise.then((subagents) => applySessionSnapshot("s", {
+    messages: [{ role: "system", type: "native_subagent", seq: 10, runtime_metadata, tool_input: wait }],
+    oldest_loaded_seq: 10, next_message_seq: 11, dispatch_state: subagentDispatch, active_attempt: null, subagents,
+  }, start));
+  handleWsMessage({ type: "subagent", session_id: "s", seq: 11, ...(newerCache ? wait : completed) });
+  request.resolve([{ ...(newerCache ? completed : wait), status_seq: newerCache ? 12 : 10,
+    name: "Helper", description: "", prompt: "", summary: "", steps: [] }]);
+  await response;
+  const state = useSessionStore.getState();
+  const [cached] = Object.values(state.subagents.s);
+  expect(cached.status_seq).toBe(newerCache ? 12 : 11);
+  expect(nativeCardState(state.messages.s, "card", cached)).toMatchObject({
+    status: "completed", stop_reason: null, status_seq: newerCache ? 12 : 11,
+  });
 });
 
 it("publishes a subagent's terminal status from a complete snapshot", () => {

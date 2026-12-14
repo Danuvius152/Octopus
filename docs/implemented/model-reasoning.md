@@ -179,6 +179,21 @@ restores the effective default for the captured configuration, including on
 resume. The native subscription tier is account metadata and does not
 populate the session speed control.
 
+The Agent and session editors keep backend-specific drafts and show the
+selection's source, including an unresolved source. The title follows the
+saved settings. Within the remaining 60-second cache lifetime, the visible ACP
+list can be read without launching a process. Changing the target retains
+that list but clears the previous effort choices and confirmation. A saved
+out-of-list value stays in the draft. Changes that need validation wait for
+the current target and effort. Clearing overrides and repairing conflicts
+remain available.
+
+A probe is shared only within the same authority, session scope, effective
+directory, configuration, environment, target and refresh generation. Late
+results cannot replace another draft. Leaving one editor releases that
+observer. When the last observer leaves, the probe owns cleanup. Unconfirmed
+exit blocks success, CLI fallback and a replacement probe until retirement.
+
 The managed ACP catalog probe has eight seconds for discovery and counts
 the entire response stream through close. Each frame, including its line
 ending when present, must fit in 4 MiB less 4 KiB. The connection allows

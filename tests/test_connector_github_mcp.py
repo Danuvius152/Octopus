@@ -182,7 +182,7 @@ async def test_create_issue_writes(monkeypatch, authed):
 
     def handler(method, url, **kw):
         cap["method"], cap["url"], cap["json"] = method, url, kw.get("json")
-        return FakeResp(json_body={"number": 7, "html_url": "https://github.com/o/n/issues/7"})
+        return httpx.Response(201, json={"number": 7, "html_url": "https://github.com/o/n/issues/7"})
 
     _patch_request(monkeypatch, handler)
     out = await gh.create_issue(repo="o/n", title="T", body="B")

@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,8 +19,26 @@ from server.harness import (
 )
 from server.harness.private_settings import PrivateSettings
 from server.mcp_identity import close_work
-from server.process_groups import group_has_live_members_after_kill
+from server.process_groups import (
+    group_exists,
+    group_has_live_members_after_kill,
+    wait_group_exit,
+)
 from tests.harness_profiles import oneshot_with_builder, process_profile
+
+
+async def test_group_exit_accepts_only_exited_members_then_an_empty_group():
+    from scripts.pytest_capabilities import require
+
+    require("linux-procfs")
+    with subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True) as child:
+        # Keep the sole member waitable so PID 1 and subreaper timing cannot
+        # collapse this case into the empty-group control below.
+        await asyncio.to_thread(os.waitid, os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        assert group_exists(child.pid)
+        await wait_group_exit(child.pid, timeout=1, after_kill=True)
+    assert not group_exists(child.pid)
+    await wait_group_exit(child.pid, timeout=1)
 
 
 @pytest.mark.parametrize("pipe", ["stdout", "stderr"])

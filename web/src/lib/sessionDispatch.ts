@@ -1,8 +1,32 @@
 import type { IdleWarning } from "../api";
 import type { components } from "../api/contracts";
 
+export type InputAction = components["schemas"]["DispatchState"]["input_action"];
+
+export const inputHints: Record<InputAction, string> = {
+  send: "Send message",
+  steer: "Send to the running turn",
+  paused: "Send as a priority message. Earlier messages stay paused.",
+  queued: "Queue behind earlier work.",
+  compact: "Queue until compaction finishes.",
+  wiki: "Queue as a separate Wiki request.",
+  preparing: "Queue while the current turn starts.",
+  retiring: "Queue until the current turn finishes.",
+  no_target: "Queue because the active model is no longer accepting input.",
+  unsupported: "Queue because this setup does not support additions to a running turn.",
+  resume: "Queue because this resumed turn does not support additions.",
+  restricted: "Queue because this conversation resumed with restricted tools.",
+  configuration_changed: "Queue because the running configuration changed.",
+  steer_pending_limit: "Queue because eight additions are already pending.",
+  steer_retention_limit: "Queue because this run reached its limit of 256 inputs.",
+};
+
+export const isInputAction = (value: unknown): value is InputAction =>
+  typeof value === "string" && Object.hasOwn(inputHints, value);
+
 /** The server's in-memory dispatch snapshot; revision is per session. */
 export interface DispatchState {
+  input_action?: InputAction;
   generation: string;
   revision: number;
   paused: boolean;
@@ -29,6 +53,7 @@ export function readDispatchState(value: unknown): DispatchState | null {
   const data = value as DispatchState;
   const warning = data.idle_warning;
   if (typeof data.generation !== "string" || !data.generation ||
+      (data.input_action !== undefined && !isInputAction(data.input_action)) ||
       !Number.isInteger(data.revision) || data.revision < 0 ||
       typeof data.paused !== "boolean" ||
       !(data.active_request_id === null || typeof data.active_request_id === "string") ||

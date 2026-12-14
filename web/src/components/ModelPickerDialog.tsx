@@ -8,10 +8,10 @@ import { withAgentRequest } from "../lib/refreshAgents";
 import { ArchiveDeadline } from "../lib/sessionArchive";
 import { sessions as sessionList, type SessionObservation } from "../lib/sessionList";
 import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
-import { codexDefaultReasoningEffort, effortSupport, modelOption, useModelSettings, type RuntimeModelDefault } from "../hooks/useModelSettings";
+import { codexDefaultReasoningEffort, confirmedControls, effortSupport, modelOption, useModelSettings, type RuntimeModelDefault } from "../hooks/useModelSettings";
 import { useSessionStore, type Agent, type BackendKind, type SessionInfo } from "../stores/sessionStore";
 import { BackendCatalogStatus } from "./BackendCatalogStatus";
-import { ModelSelect } from "./ModelSelect";
+import { ModelLookupStatus, ModelSelect } from "./ModelSelect";
 import { ReasoningEffortSelect } from "./ReasoningEffortSelect";
 import { ServiceTierSelect } from "./ServiceTierSelect";
 import { Button } from "./ui/button";
@@ -125,9 +125,10 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
   };
   const precondition = { expected_backend: initialBackend, expected_configuration_version: initial.configuration_version };
   const hasChanges = fieldsToSave.length > 0 || saveEngine || !!sourceEdit;
-  const { catalog: readCatalog, error: catalogError, conflict: previewConflict, loading, retry } = useModelSettings(
+  const { catalog: readCatalog, menu, error: catalogError, conflict: previewConflict, loading, retry, current, cancel } = useModelSettings(
     backend, catalogCredential, defaultsKnown, [switching ? null : initial.model, defaults?.model],
-    antigravity ? { sessionId: session.id, agentRevision: agent?.updated_at,
+    antigravity ? { sessionId: session.id, cwd: session.working_dir,
+      agentRevision: JSON.stringify([agent?.updated_at, session.configuration_version, session.defaults_source, session.backend]),
       preview: { mode: startNew ? "create" : "update", settings: { ...changes, ...precondition } } } : undefined,
   );
   const resolved = readCatalog?.effective_configuration;
@@ -169,15 +170,15 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
   const efforts = selectedModel?.reasoning_efforts ?? catalog?.reasoning_efforts;
   const tiers = selectedModel?.service_tiers ?? catalog?.service_tiers;
   const defaultModel = antigravity && resolved && !draft.model ? resolved.model.value : defaults?.model || readCatalog?.default_model;
-  const defaultModelName = modelOption(readCatalog, defaultModel)?.name ?? defaultModel;
+  const defaultModelName = modelOption(menu, defaultModel)?.name ?? defaultModel;
   const modelUnconfirmed = Boolean(draft.model && (switching || draft.model !== initial.model) &&
     (catalog?.models_verified === false || catalog?.selected_model_verified === false
-      || !catalog?.models?.some((item) => item.id === draft.model)));
+      || !catalog || !menu?.models?.some((item) => item.id === draft.model)));
   const requiresModelVerification = resolved
     ? Boolean([resolved.model, resolved.reasoning_effort].some(({ value, source }) => value && source !== "host"))
     : !!(draft.model || defaults?.model || draft.reasoning_effort || defaults?.reasoning_effort);
-  const previewBlocksSave = antigravity && (((requiresModelVerification || sourceEdit === "agent") && loading)
-    || (requiresModelVerification && !!catalogError)
+  const previewBlocksSave = antigravity && ((!defaultsKnown || (sourceEdit === "agent" && (loading || !!catalogError)))
+    || (requiresModelVerification && !confirmedControls(catalog, model, draft.reasoning_effort || resolved?.reasoning_effort.value))
     || (!!resolved?.issue && (requiresModelVerification || ["service_tier", "credential_id"].includes(resolved.issue.field))));
   const canApply = hasChanges && !modelUnconfirmed && !previewBlocksSave && unresolved.length === 0;
   const setDraft = <K extends keyof Draft>(field: K, value: Draft[K]) => {
@@ -260,6 +261,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
 
   const apply = async () => {
     if (!foreground.current || write.current || unconfirmed || handoffLoading || (!needsReload && !canApply)) return;
+    if (!needsReload && antigravity && requiresModelVerification && !current()) return;
     const observation = sessionList.capture();
     const deadline = new ArchiveDeadline();
     write.current = true;
@@ -512,9 +514,9 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
                 <option value="backend">Host defaults</option>
               </select>
             </div>}
-            <ModelSelect id="session-model" value={draft.model ?? ""} catalog={catalog} allowClear={allowClear}
+            <ModelSelect id="session-model" value={draft.model ?? ""} catalog={antigravity ? menu : catalog} allowClear={allowClear}
               inherited={inheritedModel} onChange={(value) => setDraft("model", value || null)} />
-            {modelUnconfirmed && catalog && <p className="text-xs text-destructive">
+            {modelUnconfirmed && catalog && !loading && <p className="text-xs text-destructive">
               {catalog.models_verified === false || catalog.selected_model_verified === false
                 ? "Model verification is pending." : "Choose a model from the current catalog."}
             </p>}
@@ -534,7 +536,9 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
             {incompatibleSpeed && !draft.service_tier && !tiers?.length &&
               <p className="text-xs text-destructive">In Agent settings, expand Model defaults and set Speed to Normal (default).</p>}
             {!defaultsKnown && <p className="text-xs text-muted-foreground">Agent defaults are unavailable.</p>}
-            {loading && <p role="status" className="text-xs text-muted-foreground">Loading model catalog…</p>}
+            {loading && <ModelLookupStatus cancel={cancel} hasNames={!!menu?.models?.length}
+              source={!antigravity ? undefined : draft.model ? "Session override"
+                : defaults?.model ? "Agent default" : "Checking default source"} />}
             {catalogError && <div className="flex flex-wrap items-center gap-2 text-xs text-destructive">
               {!resolved?.issue && <p role="alert">{catalogError}</p>}
               {!previewConflict && <Button type="button" size="sm" variant="outline" onClick={retry}>Retry catalog</Button>}

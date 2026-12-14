@@ -13,6 +13,7 @@ from server.config import settings
 from server.database import Database
 from server.portability import export_account, import_account
 from server.sessions import SessionManager, fork_directory, forking
+from server.wiki import material_proof, materials, origins
 from server.wiki.history import WikiHistory
 from server.wiki.portability import inspect_wiki
 from server.wiki.registry import WikiRegistry
@@ -318,6 +319,42 @@ async def transferable_wiki(tmp_path, monkeypatch):
     finally:
         registry.close()
     return home, config, owner, vault, state, receipt
+
+
+async def test_transfer_keeps_conflicting_prefix_evidence_without_reusing_material(
+    transferable_wiki, tmp_path, monkeypatch,
+):
+    home, config, owner, _, _, _ = transferable_wiki
+    raw = b"---\n---\ntitle: prose\n---\n# Original\n"
+    registry = WikiRegistry()
+    try:
+        store = registry.store(owner["id"])
+        history = WikiHistory(store)
+        history.write("old.md", raw, None, "human", "Input")
+        doc = store.read("old.md")
+        state = material_proof.seeded(doc["id"], raw, {"kind": "maintenance_revision"})
+        state["proof"]["source_prefix_size"] = len(b"---\n---\ntitle: prose\n---\n")
+        with history.locked():
+            change = history.write_locked("old.md", raw, doc["revision"], "human", "Legacy proof", origin_state=state)
+    finally:
+        registry.close()
+
+    archive = tmp_path / "account.zip"
+    export_account(config, owner["id"], archive, home=home)
+    restored = import_account(archive, home=tmp_path / "target")
+    for name, value in restored.model_dump().items():
+        monkeypatch.setattr(settings, name, value)
+    registry = WikiRegistry()
+    try:
+        store = registry.store(owner["id"])
+        assert store.path("old.md").read_bytes() == raw
+        assert store.read(doc["id"])["title"] == "Original"
+        with WikiHistory(store).locked():
+            assert materials.find(store, raw) is None
+        with store.connect() as db:
+            assert origins.get(db, doc["id"]) == origins.change_state(db, change["change_id"], "after") == state
+    finally:
+        registry.close()
 
 
 async def test_import_refuses_wiki_rebind_at_an_absent_application_address(transferable_wiki, tmp_path):

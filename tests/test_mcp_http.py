@@ -126,17 +126,27 @@ class TestAssemblyEmitsHttpEntries:
     def test_gated_transport_covers_private_ask_and_connector_installation(self):
         from types import SimpleNamespace
 
-        connector = SimpleNamespace(kind="custom", mcp_key=lambda _: "demo_abcdef")
+        from server.harness.antigravity_acp import _session_params
+        from server.harness.profile import McpServerEntry, TurnContext
+
+        connector = SimpleNamespace(kind="custom", mcp_key=lambda row: f"demo_{row['id'][:6]}")
         entries = assembly.select_mcp_servers(
-            ["ask"], [(connector, {"id": "abcdef-1"})], {}, session_id="session", user_id="owner",
+            ["ask"], [(connector, {"id": key}) for key in ("abcdef-1", "123456-2")], {},
+            session_id="session", user_id="owner",
             wiki_task_id="wiki", run_lease_id="lease", work_id="work", transport_only=True,
         )
-        assert [e.key for e in entries] == ["ask", "wiki", "demo_abcdef"]
-        for entry, installation in zip(entries, [None, None, "abcdef-1"], strict=True):
+        assert [e.key for e in entries] == ["ask", "wiki", "demo_abcdef", "demo_123456"]
+        assert entries[2].url == entries[3].url
+        for entry, installation in zip(entries, [None, None, "abcdef-1", "123456-2"], strict=True):
             assert verify(entry.credential) is None
             assert verify(entry.credential, transport_only=True) == McpScope(
                 "session", installation, "owner", "wiki", "lease", "work",
             )
+        context = TurnContext("", "/tmp", None, "synthetic", None, None, None,
+                              [*entries, McpServerEntry("local", command="/usr/bin/false")], None)
+        params = _session_params(context, "/tmp", native_mcp=entries[0], eager_builtins=True)
+        assert [item["name"] for item in params["mcpServers"]] == ["wiki", "demo_abcdef", "demo_123456", "local"]
+        assert params["_meta"]["antigravity"]["eagerMcpServers"] == ["wiki"]
 
     def test_a_session_gets_http_entries(self):
         entries = assembly.select_mcp_servers(None, [], {}, session_id="s-1")

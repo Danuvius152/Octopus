@@ -120,7 +120,7 @@ test("Wiki cards persist, cancel their displayed attempt, and catch up after rec
     expect(response.ok()).toBeTruthy();
     expect(["pending", "confirmed"]).toContain((await response.json()).settlement_phase);
     expect(response.request().postDataJSON()).toEqual({
-      expected_attempt: 0, expected_vault_id: scope.vault_id,
+      expected_attempt: 0, expected_vault_id: scope.vault_id, operation_id: expect.stringMatching(/^[a-f\d-]{36}$/),
     });
     await settled(first.id);
     const received = await (await request.get(`${API}/sessions/${session.id}/wiki-jobs`, { headers })).json();
@@ -223,7 +223,9 @@ for (const [phase, recovery] of [["body", "timeout"], ["headers", "reconnect"]] 
       await card.getByRole("button", { name: "Cancel maintenance" }).click();
       const response = await accepted;
       expect(response.ok()).toBeTruthy();
-      expect(response.request().postDataJSON()).toEqual({ expected_attempt: 0, expected_vault_id: scope.vault_id });
+      expect(response.request().postDataJSON()).toEqual({
+        expected_attempt: 0, expected_vault_id: scope.vault_id, operation_id: expect.stringMatching(/^[a-f\d-]{36}$/),
+      });
       await expect(card.getByText("Cancellation request accepted for attempt 0.")).toBeVisible();
       await expect.poll(async () => (await (await request.get(`${fixture}/read-fault`, { headers })).json()).entered).toBe(phase);
       if (bodyHeaders) {

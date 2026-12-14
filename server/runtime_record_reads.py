@@ -807,6 +807,8 @@ class _JsonObject:
 
 
 _INVALID_JSON_VALUE = object()
+# The reference is unusable, but still requires independent opening proof.
+_INVALID_SCOPED_ACP_ANSWER = object()
 _JSON_SPACE = re.compile(r"[ \t\r\n]*")
 _JSON_SCALAR = json.JSONDecoder(parse_int=_ignore_number, parse_float=_ignore_number, parse_constant=_ignore_number)
 
@@ -941,6 +943,12 @@ def _validate_json_value(value: Any, *, containers_left: int | None = None) -> A
     return [_validate_json_value(child, containers_left=remaining) for child in value]
 
 
+def _declares_answer_connection(answer: object) -> bool:
+    return any(connection is not None
+               for source in _field_values(answer, "source")
+               for connection in _field_values(source, "connection_generation"))
+
+
 def _terminal_json(raw: str | bytes | None, *, versioned: bool) -> tuple[bool, dict[str, Any]]:
     """Identify the record and check the outcome independently of its answer."""
     try:
@@ -952,7 +960,7 @@ def _terminal_json(raw: str | bytes | None, *, versioned: bool) -> tuple[bool, d
             if key == "final_answer":
                 if not versioned and field.startswith("{"):
                     versioned = any(name == "version" for name, _ in _json_members(field))
-                pairs.append((key, _INVALID_JSON_VALUE))
+                pairs.append((key, _acp_group_json_claims(field, depth=2)))
             else:
                 pairs.append((key, json.loads(field, object_pairs_hook=_JsonObject, parse_int=_json_integer)))
         value = _JsonObject(pairs)
@@ -978,6 +986,11 @@ def _terminal_json(raw: str | bytes | None, *, versioned: bool) -> tuple[bool, d
             if key != "final_answer":
                 raise
             fields[key] = _INVALID_JSON_VALUE
+    # Check all occurrences once. No value from a damaged answer can prove ownership.
+    if versioned and fields.get("final_answer") is _INVALID_JSON_VALUE and any(
+        _declares_answer_connection(ref) for ref in _field_values(value, "final_answer")
+    ):
+        fields["final_answer"] = _INVALID_SCOPED_ACP_ANSWER
     return versioned, fields
 
 
@@ -1111,8 +1124,13 @@ def _fact_with_content(row: Any, content: Any) -> dict[str, Any]:
     }
 
 
-def runtime_fact_row(row: Any) -> dict[str, Any]:
+def runtime_fact_row(row: Any, *, separate_answer: bool = False) -> dict[str, Any]:
     try:
+        # A handoff can report a proven outcome without a readable answer.
+        # Full history and verification still require the complete raw row.
+        if separate_answer and row[2] == "result" and has_versioned_record(row[2], None, _runtime_json(row[4])):
+            _, content = _terminal_json(row[3], versioned=True)
+            return _fact_with_content(row, content)
         return _fact_with_content(row, _runtime_json(row[3]))
     except (ValueError, TypeError, RecursionError):
         raise RuntimeRecordError() from None
@@ -1170,8 +1188,24 @@ class VersionedTerminal:
     outcome: VersionedTurnOutcome
     invalid_reference: bool = False
     acp_answer_group: AcpAnswerGroup | None = None
+    acp_answer_exit: AcpResumeExit | None = None
+    acp_opening_only: AcpInputGroup | AcpResumeExit | None = None
     acp_group_imported: bool = False
     acp_group_owner_session_id: str | None = None
+    requires_acp_opening: bool = False
+
+    @property
+    def acp_steer_writes(self) -> dict[str, int] | None:
+        group = self.acp_answer_group or self.acp_opening_only
+        return group.steer_writes if group is not None else None
+
+    @property
+    def needs_acp_input_check(self) -> bool:
+        # A lone opening reference can outlive both terminal group declarations.
+        source = self.fact.record.source
+        return self.requires_acp_opening or self.acp_opening_only is not None or (
+            self.fact.answer is not None and isinstance(source, AcpRecordSource) and source.input_group_id is not None
+        )
 
 
 def acp_group_source(source: RecordSource) -> bool:
@@ -1179,8 +1213,7 @@ def acp_group_source(source: RecordSource) -> bool:
 
 
 def acp_group_failure(terminal: VersionedTerminal) -> bool:
-    return (terminal.acp_group_owner_session_id is not None and terminal.acp_answer_group is None
-            and not terminal.invalid_reference)
+    return terminal.acp_group_owner_session_id is not None and terminal.outcome.status == "failed"
 
 
 AcpOpeningObservation = tuple[int, str, str | None, str | None]
@@ -1197,8 +1230,10 @@ class AcpSteerLink:
     member_id_valid: bool
 
     def matches_attempt(self, fact: RuntimeFact) -> bool:
-        return (self.envelope_valid and self.requests == {fact.metadata.request_id}
-                and self.attempts == {fact.metadata.attempt_id})
+        return self.matches_identity(fact.metadata.request_id, fact.metadata.attempt_id)
+
+    def matches_identity(self, request: str, attempt: str) -> bool:
+        return self.envelope_valid and self.requests == {request} and self.attempts == {attempt}
 
 
 def _field_values(obj: Any, key: str) -> Iterable[Any]:
@@ -1461,21 +1496,88 @@ def acp_steer_link(seq: int, fields: Any, *, valid: bool = True) -> AcpSteerLink
     )
 
 
+def acp_history_group_claims(
+    input_id: str, seq: int, fields: Mapping[str, Any], owner: str | None, native: str | None,
+) -> set[tuple[str, str | None]]:
+    """Locate rosters by original request or ledger owner, and by attempt for links and native receipts."""
+    claims: set[tuple[str, str | None]] = {(input_id, None)}
+    if owner is not None:
+        claims.add((owner, None))
+    link = acp_steer_link(seq, fields)
+    if link is not None and len(link.requests) == len(link.attempts) == 1:
+        request, = link.requests
+        attempt, = link.attempts
+        claims.add((request, attempt))
+    if not native:
+        return claims
+    try:
+        entries = _acp_group_json_claims(native)
+    except (ValueError, TypeError, RecursionError):
+        return claims
+    if isinstance(entries, list):
+        for item in entries:
+            if (_string_claims((item,), "kind") != {"steer"}
+                    or _string_claims((item,), "input_id") != {input_id}):
+                continue
+            owners = _string_claims((item,), "owner_request_id")
+            attempts = _string_claims((item,), "attempt_id")
+            if len(owners) == len(attempts) == 1:
+                request, = owners
+                attempt, = attempts
+                claims.add((request, attempt))
+    return claims
+
+
+@dataclass(frozen=True)
+class AcpGroupScope:
+    """Coordinates for a message prefix, independent of answer and exit availability."""
+
+    seq: int
+    request: str
+    attempt: str
+    rpc: str | None
+    writes: dict[str, int] | None
+
+    @classmethod
+    def from_terminal(cls, terminal: VersionedTerminal) -> AcpGroupScope:
+        fact = terminal.fact
+        source = fact.record.source
+        scoped = terminal.requires_acp_opening or terminal.acp_opening_only is not None
+        rpc = source.input_group_id if scoped and isinstance(source, AcpRecordSource) else None
+        return cls(fact.seq, fact.metadata.request_id, fact.metadata.attempt_id, rpc, terminal.acp_steer_writes)
+
+    @classmethod
+    def from_input_group(cls, terminal: Mapping[str, Any], group: AcpInputGroup) -> AcpGroupScope:
+        return cls(terminal["seq"], terminal["terminal_request_id"], terminal["tool_input"]["attempt_context"]["attempt_id"],
+                   group.rpc_id, group.steer_writes)
+
+
 def matches_acp_group_links(
     terminal: VersionedTerminal, links: Iterable[AcpSteerLink], *, require_member_ids: bool = False,
 ) -> bool:
     """Each known correction names a distinct member of its opening."""
-    group = terminal.acp_answer_group
-    seen = {terminal.fact.metadata.request_id}
-    if group is not None and not seen.isdisjoint(group.steer_writes):
+    return _matches_member_ids(AcpGroupScope.from_terminal(terminal), links, require_member_ids,
+                               exit_only=isinstance(terminal.acp_opening_only, AcpResumeExit))
+
+
+def _matches_member_ids(
+    scope: AcpGroupScope, links: Iterable[AcpSteerLink], require_member_ids: bool, *, exit_only: bool = False,
+) -> bool:
+    writes = scope.writes
+    seen = {scope.request}
+    linked = 0
+    if writes is not None and not seen.isdisjoint(writes):
         return False
     for link in links:
         if (not link.member_id_valid or (require_member_ids and not link.input_ids)
                 or not seen.isdisjoint(link.input_ids)
-                or (group is not None and not link.input_ids.issubset(group.steer_writes))):
+                or (writes is not None and not link.input_ids.issubset(writes))):
             return False
         seen.update(link.input_ids)
-    return True
+        linked += 1
+    # The controlled writer persists a link for each possible write, even
+    # when it is refused. Exit-only recipes predate those message links.
+    return writes is None or exit_only or linked == len(writes)
 
 
 class AcpGroupObservations:
@@ -1532,42 +1634,52 @@ class AcpGroupObservations:
             self.by_input[input_id].append(link)
 
     def opening_links(self, terminal: VersionedTerminal) -> set[AcpSteerLink]:
-        fact, group = terminal.fact, terminal.acp_answer_group
-        source = fact.record.source
-        assert isinstance(source, AcpRecordSource) and source.input_group_id is not None
-        request, attempt = fact.metadata.request_id, fact.metadata.attempt_id
-        rpc = source.input_group_id
+        return self._scope_links(AcpGroupScope.from_terminal(terminal))
+
+    def matches_input_group(self, scope: AcpGroupScope) -> bool:
+        links = self._scope_links(scope)
+        return _matches_member_ids(scope, links, True) and all(
+            link.matches_identity(scope.request, scope.attempt) and link.rpcs == {scope.rpc} for link in links
+        )
+
+    def _scope_links(self, scope: AcpGroupScope) -> set[AcpSteerLink]:
+        request, attempt, rpc, writes = scope.request, scope.attempt, scope.rpc, scope.writes
+        if rpc is None:
+            return {link for link in self.by_request.get(request, ()) if link.seq < scope.seq and attempt in link.attempts}
         # An RPC identifies an opening within its execution. A prior
         # terminal bounds reuse of that RPC in the same saved session.
         stops = self.rpc_terminals.get(rpc, ())
-        previous = bisect_left(stops, fact.seq) - 1
+        previous = bisect_left(stops, scope.seq) - 1
         by_rpc = self.by_rpc.get(rpc, ())
         start = bisect_right(by_rpc, stops[previous], key=lambda link: link.seq) if previous >= 0 else 0
-        end = bisect_left(by_rpc, fact.seq, key=lambda link: link.seq)
+        end = bisect_left(by_rpc, scope.seq, key=lambda link: link.seq)
         return {link for link in chain(
             (link for link in self.by_request.get(request, ()) if attempt in link.attempts),
-            (link for link in by_rpc[start:end] if not self._other_opening(link, fact)),
-            chain.from_iterable(self.by_input.get(key, ()) for key in group.steer_writes) if group else (),
-        ) if link.seq < fact.seq}
+            (link for link in by_rpc[start:end] if not self._other_opening(link, scope)),
+            chain.from_iterable(self.by_input.get(key, ()) for key in writes) if writes else (),
+        ) if link.seq < scope.seq}
 
-    def _other_opening(self, link: AcpSteerLink, fact: RuntimeFact) -> bool:
+    def _other_opening(self, link: AcpSteerLink, opening: AcpGroupScope) -> bool:
         if len(link.requests) != 1 or len(link.attempts) != 1:
             return False
         scope = next(iter(link.requests)), next(iter(link.attempts))
-        if scope == (fact.metadata.request_id, fact.metadata.attempt_id):
+        if scope == (opening.request, opening.attempt):
             return False
         return any(
-            start < fact.seq and (stop is None or link.seq < stop)
+            start < opening.seq and (stop is None or link.seq < stop)
             for rpc, (start, stop) in self.scoped_openings.get(scope, {}).items() if rpc in link.rpcs
         )
 
-    def matches_source(self, fact: RuntimeFact) -> bool:
+    def matches_source(self, terminal: VersionedTerminal) -> bool:
+        fact = terminal.fact
         source = fact.record.source
         assert isinstance(source, AcpRecordSource)
+        generation = (terminal.acp_opening_only.connection_generation if terminal.acp_opening_only
+                      else source.connection_generation)
         request, attempt = fact.metadata.request_id, fact.metadata.attempt_id
         return not any(seq < fact.seq and attempt in attempts for seq, attempts in self.invalid_sources.get(request, ())) and all(
             root == source.root_session_id and rpc in (None, source.input_group_id)
-            and connection in (None, source.connection_generation)
+            and connection in (None, generation)
             for seq, root, rpc, connection in self.sources.get((request, attempt), ()) if seq < fact.seq
         )
 
@@ -1789,14 +1901,65 @@ class AcpGroupEvidence:
                         self.by_native_owner[request].append((slot, attempts))
 
     def for_terminal(self, terminal: VersionedTerminal) -> tuple[list[AcpGroupReceipt], list[AcpGroupReceipt]]:
-        request, attempt = terminal.fact.metadata.request_id, terminal.fact.metadata.attempt_id
-        opening = self.by_input.get(request, set())
-        members: set[int] = set()
-        if terminal.acp_answer_group is not None:
-            members.update(self.by_owner.get(request, ()))
-            members.update(slot for slot, attempts in self.by_native_owner.get(request, ()) if attempt in attempts)
-        return (self._before_terminal(opening, terminal.fact.seq),
-                self._before_terminal(members - opening, terminal.fact.seq))
+        scope = AcpGroupScope.from_terminal(terminal)
+        opening = self.by_input.get(scope.request, set())
+        members = self._members(scope) if scope.writes or terminal.fact.answer is not None else []
+        return self._before_terminal(opening, scope.seq), members
+
+    def _members(self, scope: AcpGroupScope) -> list[AcpGroupReceipt]:
+        members = set(self.by_owner.get(scope.request, ()))
+        members.update(slot for slot, attempts in self.by_native_owner.get(scope.request, ()) if scope.attempt in attempts)
+        members.difference_update(self.by_input.get(scope.request, ()))
+        return self._before_terminal(members, scope.seq)
+
+    def original_group_issue(self, scope: AcpGroupScope) -> Literal["opening", "member"] | None:
+        """Check the original ledger and prefix even when no answer was recorded."""
+        openings = self._before_terminal(self.by_input.get(scope.request, ()), scope.seq)
+        if (len(openings) != 1 or openings[0].copy is not None
+                or openings[0].input_id != scope.request or openings[0].owner != scope.request):
+            return "opening"
+        if not self.observations.matches_input_group(scope) or self.has_conflicting_writes(scope):
+            return "member"
+        return None
+
+    def can_project_installation(self, terminal: Mapping[str, Any], group: AcpInputGroup) -> bool:
+        """Copies cannot carry competing ledger rows, so verify the source before exporting confirmation."""
+        scope = AcpGroupScope.from_input_group(terminal, group)
+        if self.original_group_issue(scope) is not None:
+            return False
+        opening, = self._before_terminal(self.by_input[scope.request], scope.seq)
+        steers = [(member.input_id, member.native_inputs) for member in self._members(scope)
+                  if member.copy is None and member.owner == scope.request]
+        try:
+            validate_acp_input_group_opening(group, terminal, opening.native_inputs, execution_owner=opening.owner)
+            parsed = (inspect_runtime_terminal(terminal, "antigravity-cli")
+                      if has_versioned_record(terminal["type"], terminal["content"], terminal["runtime_metadata"])
+                      else None)
+            if parsed is not None and (parsed.invalid_reference or (
+                parsed.acp_steer_writes and acp_group_input_issue(parsed, group.owner_session_id, self) is not None
+            )):
+                return False
+            exit = validate_acp_resume_exit_terminal(terminal, "antigravity-cli", parsed=parsed)
+            validate_acp_input_group_members(group, exit, terminal, opening.native_inputs, json.dumps(steers))
+        except (ValueError, TypeError, RecursionError):
+            return False
+        return True
+
+    def has_conflicting_writes(self, scope: AcpGroupScope) -> bool:
+        """Either owner can identify a possible write. Both must agree with the original roster."""
+        writes = scope.writes or {}
+        for receipt in self._members(scope):
+            inputs = _acp_responses_for_attempt(receipt.native_inputs or "[]", scope.attempt)
+            if inputs is None:
+                return True
+            for item in inputs:
+                if (item.kind != "steer" or scope.request not in (receipt.owner, item.owner_request_id)
+                        or not (item.has_response or item.state in {"accepted", "unknown"})):
+                    continue
+                if (receipt.owner != scope.request or item.owner_request_id != scope.request
+                        or receipt.input_id != item.input_id or item.input_id not in writes):
+                    return True
+        return False
 
     def _before_terminal(self, slots: Iterable[int], terminal_seq: int) -> list[AcpGroupReceipt]:
         return [receipt for slot in slots if (receipt := self.receipts[slot]).seq is None or receipt.seq < terminal_seq]
@@ -1805,11 +1968,19 @@ class AcpGroupEvidence:
         return {seq for seq in self.uncopied_user_claims.get(fact.metadata.request_id, ()) if seq < fact.seq}
 
 
+def _effective_acp_tail(
+    writes: Mapping[str, int], saved: Mapping[str, AcpNativeInputEvidence],
+) -> str | None:
+    """A missing response still occupies its write slot. None selects the opening."""
+    return max((key for key in writes if not saved[key].is_dispatcher_rejection),
+               key=writes.__getitem__, default=None)
+
+
 def matches_acp_answer_members(terminal: VersionedTerminal, members: Iterable[tuple[str, str | None, str]]) -> bool:
     source, group = terminal.fact.record.source, terminal.acp_answer_group
     assert isinstance(source, AcpRecordSource) and group is not None
     request, attempt = terminal.fact.metadata.request_id, terminal.fact.metadata.attempt_id
-    effective: dict[str, int] = {}
+    saved: dict[str, AcpNativeInputEvidence] = {}
     seen: set[str | None] = {source.input_group_id}
     for input_id, owner, raw in members:
         matches = _acp_responses_for_attempt(raw, attempt)
@@ -1823,16 +1994,20 @@ def matches_acp_answer_members(terminal: VersionedTerminal, members: Iterable[tu
         if len(matches) != 1 or input_id not in group.steer_writes or owner != request:
             return False
         item = matches[0]
-        if (not _matches_acp_steer_binding(terminal, item, input_id) or item.rpc_id in seen
+        if (not _matches_acp_steer_binding(terminal, item, input_id) or item.rpc_id in seen or input_id in saved
                 or item.write_order != group.steer_writes.get(input_id)):
             return False
         seen.add(item.rpc_id)
+        saved[input_id] = item
         if item.is_dispatcher_rejection:
             continue
         if item.state not in {"unknown", "accepted"} or item.stop_reason != "end_turn":
             return False
-        effective[input_id] = group.steer_writes[input_id]
-    return len(seen) == len(group.steer_writes) + 1 and max(effective, key=effective.__getitem__, default=None) == group.tail_input_id
+    if saved.keys() != group.steer_writes.keys() or _effective_acp_tail(group.steer_writes, saved) != group.tail_input_id:
+        return False
+    return terminal.acp_answer_exit is None or matches_acp_exit_input(
+        terminal.acp_answer_exit, saved[group.tail_input_id], request, attempt,
+    )
 
 
 def acp_group_input_issue(
@@ -1840,24 +2015,40 @@ def acp_group_input_issue(
 ) -> Literal["opening", "member"] | None:
     group = terminal.acp_answer_group
     owner_session = terminal.acp_group_owner_session_id
-    assert owner_session is not None
+    if terminal.requires_acp_opening and owner_session is None:
+        return "opening"
     links = evidence.observations.opening_links(terminal)
-    if not evidence.observations.matches_source(terminal.fact):
+    if owner_session is None and terminal.acp_opening_only is None:
+        if links:
+            return "member"
+        return "member" if evidence.has_conflicting_writes(AcpGroupScope.from_terminal(terminal)) else None
+    if not evidence.observations.matches_source(terminal):
         return "opening"
     links_match_opening = evidence.observations.matches_links(terminal.fact, links)
-    if not links_match_opening and (group is not None or terminal.acp_group_imported):
-        return "opening"
+    if terminal.acp_opening_only is not None:
+        issue = _opening_only_issue(terminal, terminal.acp_opening_only, session_id, evidence)
+        if issue is not None:
+            return issue
+        if not links_match_opening or not matches_acp_group_links(
+            terminal, links, require_member_ids=not terminal.acp_group_imported,
+        ):
+            return "member"
+        return None
+    assert owner_session is not None
     opening_receipts, member_receipts = evidence.for_terminal(terminal)
     if terminal.acp_group_imported:
-        if owner_session == session_id or opening_receipts:
+        if owner_session == session_id or opening_receipts or not links_match_opening:
             return "opening"
         return "member" if member_receipts or not matches_acp_group_links(terminal, links) else None
     opening_proofs = [receipt for receipt in opening_receipts
                       if receipt.proves_opening(terminal, session_id, owner_session)]
     if len(opening_proofs) != 1:
         return "opening"
-    # A verified opening can report a failed outcome even when related
-    # correction rows are unavailable. The member issue still blocks export.
+    # A correction tied to this request and attempt can contradict its RPC
+    # without invalidating the independently proved opening. An ambiguous
+    # association still cannot establish which successful group it belongs to.
+    if terminal.outcome.status == "success" and any(not link.matches_attempt(terminal.fact) for link in links):
+        return "opening"
     # In the source session, submissions supply the opening's own carrier.
     uncopied_claims = evidence.uncopied_opening_claims(terminal.fact) if owner_session != session_id else set()
     if len(opening_receipts) > 1 or uncopied_claims:
@@ -1883,6 +2074,44 @@ def acp_group_input_issue(
         if not matches_acp_answer_members(terminal, ((key, *value) for key, value in members.items())):
             return "member"
     return None
+
+
+def _opening_only_issue(
+    terminal: VersionedTerminal, group: AcpInputGroup | AcpResumeExit, session_id: str, evidence: AcpGroupEvidence,
+) -> Literal["opening", "member"] | None:
+    """An unscoped opening answer is valid only if every possible steer was refused."""
+    openings, members = evidence.for_terminal(terminal)
+    if terminal.acp_group_imported:
+        return None if group.owner_session_id != session_id and not openings and not members else "opening"
+    owner, attempt = terminal.fact.metadata.request_id, terminal.fact.metadata.attempt_id
+    owner_session = group.owner_session_id or session_id
+    if len(openings) != 1 or (record := openings[0].record_for(session_id, owner_session)) is None:
+        return "opening"
+    inputs = _acp_responses_for_attempt(record[2], attempt)
+    if record[:2] != (owner, owner) or not inputs or len(inputs) != 1:
+        return "opening"
+    opening = inputs[0]
+    if (opening.kind != "start" or opening.input_id != owner or opening.owner_request_id not in (None, owner)
+            or (opening.thread_id, opening.connection_generation, opening.rpc_id)
+            != (group.root_session_id, group.connection_generation, group.rpc_id)
+            or opening.state != "accepted" or opening.stop_reason != "end_turn" or opening.response_error_code is not None):
+        return "opening"
+    inputs_group = group if isinstance(group, AcpInputGroup) else None
+    if opening.steer_contract != (inputs_group.contract if inputs_group else None):
+        return "member"
+    steers = []
+    for receipt in members:
+        member = receipt.record_for(session_id, owner_session)
+        if member is None or member[1] != owner:
+            return "member"
+        steers.append((member[0], member[2]))
+    writes = group.steer_writes or {}
+    try:
+        saved = _acp_group_steers(owner, attempt, group.root_session_id, group.connection_generation,
+                                  group.rpc_id, writes, steers, group=inputs_group)
+    except ValueError:
+        return "member"
+    return None if _effective_acp_tail(writes, saved) is None else "member"
 
 
 def _inspect_identity(
@@ -1993,8 +2222,96 @@ def inspect_runtime_relation(row: Any, backend: str) -> RuntimeFact:
         raise RuntimeRecordError() from None
 
 
+def requires_acp_opening(row: Mapping[str, Any], backend: str) -> bool:
+    """Recognize declarations before attempting to prove the terminal identity."""
+    fields = row.get("tool_input")
+    if claims_acp_group_record(row["type"], row.get("terminal_request_id"), fields):
+        return True
+    content, metadata = row["content"], row.get("runtime_metadata")
+    if backend != "antigravity-cli":
+        return False
+    payload = fields if isinstance(fields, dict) else {}
+    outcome = content if isinstance(content, dict) else {}
+    answer = outcome.get("final_answer")
+    if answer is _INVALID_SCOPED_ACP_ANSWER:
+        return True
+    if not has_versioned_record(row["type"], content, metadata):
+        return False
+    if "acp_group_opening" in payload:
+        return True
+    # A roster or scoped answer can survive loss of both connection and owner.
+    # The name of an opaque historical extension alone identifies no group.
+    roster = payload.get("acp_answer_group")
+    if isinstance(roster, dict) and ("steer_writes" in roster or "tail_input_id" in roster):
+        return True
+    if _declares_answer_connection(answer):
+        return True
+    record = metadata.get("record") if isinstance(metadata, dict) else None
+    source = record.get("source") if isinstance(record, dict) else None
+    return isinstance(source, dict) and source.get("connection_generation") is not None and (
+        answer is not None or "acp_answer_group" in payload
+        or outcome.get("operation", "message") == "message" and outcome.get("status") in ("success", "failed")
+    )
+
+
+def _answer_exit(payload: Mapping[str, Any]) -> AcpResumeExit | None:
+    return AcpResumeExit.model_validate(payload["acp_resume_exit"]) if "acp_resume_exit" in payload else None
+
+
+def _inspect_acp_opening(terminal: VersionedTerminal, payload: Mapping[str, Any]) -> VersionedTerminal:
+    """Establish the required opening before parsing either the roster or the answer."""
+    source = terminal.fact.record.source
+    outcome = terminal.outcome
+    failed = outcome.status == "failed"
+    key = "acp_group_opening" if failed else "acp_answer_group"
+    other = "acp_answer_group" if failed else "acp_group_opening"
+    raw = payload.get(key)
+    marker = payload.get("imported_acp_answer_group", False)
+    terminal = replace(terminal, requires_acp_opening=True)
+    if (not isinstance(source, AcpRecordSource) or source.connection_generation is None
+            or source.input_group_id is None or source.session_id != source.root_session_id
+            or source.parent_session_id is not None or outcome.operation != "message"
+            or outcome.status not in ("success", "failed") or not isinstance(marker, bool)
+            or other in payload or not isinstance(raw, dict)):
+        return replace(terminal, invalid_reference=True)
+    try:
+        opening = AcpGroupOpening.model_validate(raw if failed else {
+            "version": raw.get("version"), "owner_session_id": raw.get("owner_session_id"),
+        })
+    except ValidationError:
+        return replace(terminal, invalid_reference=True)
+    terminal = replace(terminal, acp_group_owner_session_id=opening.owner_session_id, acp_group_imported=marker)
+    if failed:
+        return terminal
+    try:
+        group = AcpAnswerGroup.model_validate(raw)
+        terminal = replace(terminal, acp_answer_group=group)
+        exit = _answer_exit(payload)
+    except ValidationError:
+        return replace(terminal, invalid_reference=True)
+    # The input roster can survive without exit evidence. Compare its
+    # coordinates independently of release qualification and coverage.
+    inputs = payload.get("acp_input_group")
+    if isinstance(inputs, dict) and _is_acp_input_group(inputs) and (
+        inputs.get("owner_session_id") != group.owner_session_id or inputs.get("steer_writes") != group.steer_writes
+        or inputs.get("root_session_id") != source.root_session_id or inputs.get("rpc_id") != source.input_group_id
+        or inputs.get("connection_generation") != source.connection_generation
+    ):
+        return replace(terminal, invalid_reference=True)
+    conflict = exit is not None and (
+        exit.owner_session_id not in (None, group.owner_session_id) or exit.steer_writes != group.steer_writes
+        or exit.steer_tail is None or exit.steer_tail.input_id != group.tail_input_id
+        or exit.steer_tail.opening_stop_reason != "end_turn" or exit.stop_reason != "end_turn"
+        or not matches_acp_terminal_source(source, exit.root_session_id, exit.rpc_id, exit.connection_generation)
+    )
+    return replace(terminal, acp_answer_exit=exit, invalid_reference=conflict or (
+        outcome.recording_integrity != "complete" or outcome.native_stop_reason != "end_turn"
+    ))
+
+
 def inspect_runtime_terminal(row: Mapping[str, Any], backend: str) -> VersionedTerminal:
     """Prove the saved outcome before checking its independently stored answer."""
+    needs_opening = requires_acp_opening(row, backend)
     content = row["content"]
     if row["type"] != "result" or not isinstance(content, dict) or content.get("kind") != "outcome":
         raise RuntimeRecordError()
@@ -2011,57 +2328,42 @@ def inspect_runtime_terminal(row: Mapping[str, Any], backend: str) -> VersionedT
             or context["request_id"] != outcome.request_id or context["attempt_id"] != metadata.attempt_id):
         raise RuntimeRecordError()
     validate_native_response_terminal(row, backend, outcome=outcome, context=context)
-    source = fact.record.source
-    if claims_acp_group_record("result", outcome.request_id, payload) and not acp_group_source(source):
-        return VersionedTerminal(fact, outcome, invalid_reference=True)
-    opening_claim = isinstance(source, AcpRecordSource) and "acp_group_opening" in payload
-    if opening_claim and (raw_answer is not None or outcome.status != "failed" or outcome.operation != "message"):
-        return VersionedTerminal(fact, outcome, invalid_reference=True)
-    if raw_answer is None:
-        if "final_answer" in content:
-            outcome = outcome.model_copy(update={"final_answer": None})
-        terminal = VersionedTerminal(fact, outcome)
-        if not opening_claim and claims_acp_group_record("result", outcome.request_id, payload):
+    if raw_answer is None and "final_answer" in content:
+        outcome = outcome.model_copy(update={"final_answer": None})
+    terminal = VersionedTerminal(fact, outcome)
+    if needs_opening:
+        terminal = _inspect_acp_opening(terminal, payload)
+        if terminal.invalid_reference or (raw_answer is None) != (outcome.status == "failed"):
             return replace(terminal, invalid_reference=True)
-        if isinstance(source, AcpRecordSource) and (opening_claim or (
-            acp_group_source(source) and outcome.status == "failed" and outcome.operation == "message"
-        )):
-            try:
-                opening = AcpGroupOpening.model_validate(payload.get("acp_group_opening"))
-            except ValidationError:
-                return replace(terminal, invalid_reference=True)
-            marker = payload.get("imported_acp_answer_group", False)
-            if (not isinstance(marker, bool) or source.connection_generation is None
-                    or source.input_group_id is None or source.session_id != source.root_session_id
-                    or source.parent_session_id is not None):
-                return replace(terminal, invalid_reference=True)
-            return replace(terminal, acp_group_imported=marker, acp_group_owner_session_id=opening.owner_session_id)
+    if raw_answer is None:
         return terminal
+    raw_exit = payload.get("acp_resume_exit")
+    if (not needs_opening and isinstance(fact.record.source, AcpRecordSource)
+            and (claims_acp_input_group(row["type"], outcome.request_id, payload)
+                 or isinstance(raw_exit, dict) and (raw_exit.get("steer_writes") or raw_exit.get("steer_tail")))):
+        try:
+            inputs = read_acp_input_group(row, backend)
+            terminal = replace(terminal, acp_opening_only=inputs,
+                               acp_group_imported=payload.get("imported_acp_input_group") is True)
+            exit = validate_acp_resume_exit_terminal(row, backend, parsed=terminal)
+        except ValueError:
+            return replace(terminal, invalid_reference=True)
+        if (outcome.native_stop_reason != "end_turn" or outcome.recording_integrity != "complete"
+                or exit is not None and (exit.steer_tail is not None or exit.stop_reason != "end_turn")):
+            return replace(terminal, invalid_reference=True)
+        if inputs is None:
+            terminal = replace(terminal, acp_opening_only=exit)
     try:
         answer = VersionedFinalAnswerRef.model_validate(raw_answer)
     except ValidationError:
-        return VersionedTerminal(fact, outcome, invalid_reference=True)
-    group = None
-    imported = False
-    if acp_group_source(answer.source):
-        try:
-            group = AcpAnswerGroup.model_validate(payload.get("acp_answer_group"))
-        except ValidationError:
-            return VersionedTerminal(fact, outcome, invalid_reference=True)
-        marker = payload.get("imported_acp_answer_group", False)
-        if (not isinstance(marker, bool) or group.owner_session_id is None or outcome.status != "success"
-                or outcome.recording_integrity != "complete" or outcome.native_stop_reason != "end_turn"):
-            return VersionedTerminal(fact, outcome, invalid_reference=True)
-        imported = marker
+        return replace(terminal, invalid_reference=True)
     if (outcome.operation != "message" or answer.attempt_id != metadata.attempt_id
             or not matches_answer_source(answer.source, fact.record.source)
             or isinstance(answer.source, AcpAnswerSource) and acp_group_source(answer.source)
                 and not matches_answer_source(fact.record.source, answer.source)
             or any(body_seq >= row["seq"] for body_seq in answer.message_seqs)):
-        return VersionedTerminal(fact, outcome, invalid_reference=True)
-    return VersionedTerminal(replace(fact, answer=answer), outcome.model_copy(update={"final_answer": answer}),
-                             acp_answer_group=group, acp_group_imported=imported,
-                             acp_group_owner_session_id=group.owner_session_id if group is not None else None)
+        return replace(terminal, invalid_reference=True)
+    return replace(terminal, fact=replace(fact, answer=answer), outcome=outcome.model_copy(update={"final_answer": answer}))
 
 
 def _has_acp_exit_identity(fields: object, keys: tuple[str, ...]) -> bool:
@@ -2247,11 +2549,8 @@ def validate_acp_exit_group(
     ):
         raise AcpExitOpeningMissing()
     saved = _acp_group_steers(owner, attempt, exit.root_session_id, exit.connection_generation, exit.rpc_id,
-                              writes, steers, group=group)
-    tail_id = max(
-        (request for request, item in saved.items() if not item.is_dispatcher_rejection),
-        key=writes.__getitem__, default=None,
-    )
+                              writes, _runtime_json(steers or "[]"), group=group)
+    tail_id = _effective_acp_tail(writes, saved)
     if tail_id is None:
         if exit.steer_tail is not None:
             raise RuntimeRecordError()
@@ -2276,11 +2575,11 @@ def _acp_saved_inputs(raw: str) -> list[AcpNativeInputEvidence]:
 
 def _acp_group_steers(
     owner: str, attempt: str, root: str, connection: str, opening_rpc: str, writes: dict[str, int],
-    steers: str | None, *, group: AcpInputGroup | None,
+    steers: Iterable[tuple[str, str]], *, group: AcpInputGroup | None,
 ) -> dict[str, AcpNativeInputEvidence]:
     saved: dict[str, AcpNativeInputEvidence] = {}
     rpc_ids = {opening_rpc}
-    for request, raw in _runtime_json(steers or "[]"):
+    for request, raw in steers:
         for item in _acp_saved_inputs(raw):
             if item.kind != "steer" or (item.owner_request_id, item.attempt_id) != (owner, attempt):
                 continue
@@ -2338,30 +2637,35 @@ def read_acp_input_group(terminal: Mapping[str, Any], backend: str) -> AcpInputG
     return group
 
 
+def _matches_input_group_opening(group: AcpInputGroup, owner: str, item: AcpNativeInputEvidence) -> bool:
+    return (item.kind == "start" and item.input_id == owner and item.state in {"accepted", "unknown"}
+            and (item.thread_id, item.connection_generation, item.rpc_id, item.steer_contract)
+            == (group.root_session_id, group.connection_generation, group.rpc_id, group.contract))
+
+
 def validate_acp_input_group_opening(
-    group: AcpInputGroup, terminal: Mapping[str, Any], opening: str | None,
+    group: AcpInputGroup, terminal: Mapping[str, Any], opening: str | None, *, execution_owner: str | None,
 ) -> None:
     owner = terminal["terminal_request_id"]
+    if execution_owner != owner:
+        raise AcpExitOpeningMissing()
     attempt = terminal["tool_input"]["attempt_context"]["attempt_id"]
-    original = [item for item in _acp_saved_inputs(opening or "[]") if item.attempt_id == attempt]
-    if len(original) != 1:
-        raise AcpExitOpeningMissing()
-    item, = original
-    if (item.kind != "start" or item.input_id != owner or item.state not in {"accepted", "unknown"}
-            or (item.thread_id, item.connection_generation, item.rpc_id, item.steer_contract)
-            != (group.root_session_id, group.connection_generation, group.rpc_id, group.contract)):
+    try:
+        original = [item for item in _acp_saved_inputs(opening or "[]") if item.attempt_id == attempt]
+    except (ValueError, TypeError, RecursionError):
+        raise AcpExitOpeningMissing() from None
+    if len(original) != 1 or not _matches_input_group_opening(group, owner, original[0]):
         raise AcpExitOpeningMissing()
 
 
-def validate_acp_input_group(
+def validate_acp_input_group_members(
     group: AcpInputGroup, exit: AcpResumeExit | None, terminal: Mapping[str, Any], opening: str | None, steers: str | None,
 ) -> None:
-    validate_acp_input_group_opening(group, terminal, opening)
     owner = terminal["terminal_request_id"]
     attempt = terminal["tool_input"]["attempt_context"]["attempt_id"]
     if exit is None:
         _acp_group_steers(owner, attempt, group.root_session_id, group.connection_generation, group.rpc_id,
-                          group.steer_writes, steers, group=group)
+                          group.steer_writes, _runtime_json(steers or "[]"), group=group)
     else:
         validate_acp_exit_group(exit, terminal, group.owner_session_id, opening, steers, group=group)
 
@@ -2704,12 +3008,17 @@ def previous_acp_delegation_query(
     """, {"session": session_id, "native": native_id, "work": json.dumps(sorted(work))}
 
 
-def acp_resume_exits_query(session_id: str, native_id: str) -> tuple[str, dict[str, Any]]:
+def acp_resume_exits_query(
+    session_id: str, native_id: str, *, selected: tuple[str, str] | None = None,
+) -> tuple[str, dict[str, Any]]:
     return f"""
         WITH current_acp_exits AS MATERIALIZED (
             SELECT terminal_request_id
             FROM messages
             WHERE session_id=:session AND terminal_request_id IS NOT NULL
+              AND (:owner IS NULL OR (terminal_request_id=:owner AND CASE WHEN json_valid(tool_input) THEN
+                  json_extract(tool_input,'$.attempt_context.attempt_id')=:attempt
+                  AND json_extract(tool_input,'$.acp_input_group.root_session_id')=:native END))
               AND CASE WHEN json_valid(tool_input) THEN (
                   json_extract(tool_input,'$.acp_input_group.root_session_id')=:native
                   OR json_extract(tool_input,'$.acp_resume_exit.root_session_id')=:native
@@ -2719,7 +3028,9 @@ def acp_resume_exits_query(session_id: str, native_id: str) -> tuple[str, dict[s
                         json_extract(runtime_metadata,'$.record.source.root_session_id')=:native END
               ) END
         ), acp_steers AS MATERIALIZED ({acp_exit_steer_groups(current_history_only=True)}), candidates AS (
-            SELECT {FACT_COLUMNS},opening.native_inputs AS opening_inputs,steers.inputs AS steer_inputs,
+            SELECT {FACT_COLUMNS},
+                CASE WHEN opening.execution_owner=m.terminal_request_id THEN m.terminal_request_id END AS execution_owner,
+                opening.native_inputs AS opening_inputs,steers.inputs AS steer_inputs,
                 coalesce(steers.member_count,0)<256 AND coalesce(steers.member_bytes,0)
                     + coalesce(length(CAST(opening.native_inputs AS BLOB)),0)<=262144
                 AND coalesce(length(CAST(m.content AS BLOB)),0)+coalesce(length(CAST(m.runtime_metadata AS BLOB)),0)
@@ -2728,11 +3039,13 @@ def acp_resume_exits_query(session_id: str, native_id: str) -> tuple[str, dict[s
             JOIN messages m ON m.session_id=:session AND m.terminal_request_id=exits.terminal_request_id
             {ACP_EXIT_JOIN_INPUTS}
         )
-        SELECT within_budget,CASE WHEN within_budget THEN opening_inputs END,CASE WHEN within_budget THEN steer_inputs END,
+        SELECT within_budget,execution_owner,CASE WHEN within_budget THEN opening_inputs END,
+            CASE WHEN within_budget THEN steer_inputs END,
             seq,role,type,CASE WHEN within_budget THEN content END,CASE WHEN within_budget THEN runtime_metadata END,
             CASE WHEN within_budget THEN tool_input END,terminal_request_id
         FROM candidates
-    """, {"session": session_id, "native": native_id, "bounded": 1}
+    """, {"session": session_id, "native": native_id, "bounded": 1,
+          "owner": selected[0] if selected else None, "attempt": selected[1] if selected else None}
 
 
 def acp_resume_inputs_query(

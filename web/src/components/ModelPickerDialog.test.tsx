@@ -72,7 +72,8 @@ it.each([
       issue: null,
     } });
     if (preview.mode === "update") modelReads.push(activeAgent.model);
-    return json(catalog);
+    return json({ ...catalog, models_verified: true, selected_model_verified: true,
+      models: catalog.models.map((option) => ({ ...option, reasoning_effort_support: "supported" })) });
   });
   const show = (open: boolean) => <>
     <ChatSessionHeading session={opened} connected onOpenModel={() => {}} onToggleSidebar={() => {}} />
@@ -131,7 +132,7 @@ it("rechecks the Agent and reviews a defaults-source-only draft after a conflict
     const preview = JSON.parse(url.searchParams.get("preview") ?? "{}");
     const refused = preview.mode === "update" && preview.settings.defaults_source === "agent"
       && preview.settings.expected_configuration_version === current.configuration_version;
-    return json({ ...catalog, effective_configuration: {
+    return json({ ...catalog, models_verified: true, selected_model_verified: !refused, effective_configuration: {
       model: { value: refused ? "retired-model" : "model-a", source: refused ? "agent" : "host" },
       reasoning_effort: { value: null, source: "host" }, service_tier: { value: null, source: "host" },
       credential_id: { value: null, source: "host" }, issue: refused ? { field: "model", message } : null,
@@ -166,7 +167,7 @@ it("retains an Antigravity defaults-source draft after another client changes th
     }
     if (input.endsWith("/info")) return json(saved);
     if (input.endsWith("/api/agents/agent1")) return json(agent);
-    return json(catalog);
+    return json({ ...catalog, models_verified: true, selected_model_verified: true });
   });
   const close = vi.fn();
   render(<ModelPickerDialog session={opened} open onOpenChange={close} />);
@@ -188,6 +189,190 @@ it("retains an Antigravity defaults-source draft after another client changes th
     { backend: "antigravity-cli", defaults_source: "agent", model: null, reasoning_effort: null,
       service_tier: null, credential_id: null, expected_backend: "codex", expected_configuration_version: 3 },
   ]);
+});
+
+it("keeps warm Antigravity names selectable across drafts without borrowing target controls", async () => {
+  const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "backend" as const,
+    model: "saved-only", reasoning_effort: "low" };
+  useSessionStore.setState({ sessions: [opened], backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+  const names = deferred<Response>();
+  const initialRead = deferred<Response>();
+  const target = deferred<Response>();
+  const corrected = deferred<Response>();
+  const options = catalog.models.map(({ id, name }) => ({ id, name }));
+  const reply = (body: unknown) => new Response(JSON.stringify(body), { headers: { "X-Model-Valid-Ms": "58000" } });
+  fetchMock.mockImplementation(async (input: string) => {
+    const query = new URL(input, window.location.origin).searchParams;
+    if (query.has("candidates_only")) return names.promise;
+    const draft = JSON.parse(query.get("preview")!).settings;
+    return draft.model === "model-b" ? draft.reasoning_effort ? corrected.promise : target.promise : initialRead.promise;
+  });
+  render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />);
+  const model = screen.getByLabelText("Model");
+  const apply = screen.getByRole("button", { name: "Apply" });
+  expect(model).toHaveValue("saved-only");
+  expect(screen.getByText(/Connecting to Antigravity/)).toBeVisible();
+  expect(fetchMock.mock.calls.some(([input]) => !String(input).includes("candidates_only"))).toBe(true);
+  await act(async () => names.resolve(reply({ models: options })));
+  expect(within(model).getByRole("option", { name: "Model B" })).toBeEnabled();
+  fireEvent.change(model, { target: { value: "model-b" } });
+  expect(within(model).getByRole("option", { name: "Model A" })).toBeEnabled();
+  expect(screen.getByLabelText("Reasoning effort")).toHaveValue("low");
+  expect(screen.queryByRole("option", { name: "Deep" })).toBeNull();
+  expect(apply).toBeDisabled();
+  const confirmed = { models_verified: true, selected_model_verified: true, models: [options[0], {
+    ...options[1], reasoning_efforts: ["high"], reasoning_effort_labels: { high: "Deep" }, reasoning_effort_support: "supported",
+  }] };
+  await act(async () => target.resolve(reply(confirmed)));
+  expect(screen.getByRole("option", { name: "Deep" })).toBeEnabled();
+  expect(apply).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "high" } });
+  expect(apply).toBeDisabled();
+  await act(async () => corrected.resolve(reply(confirmed)));
+  expect(apply).toBeEnabled();
+  await act(async () => initialRead.resolve(reply({ models: [], catalog_error: "Stale result" })));
+  expect(model).toHaveValue("model-b");
+  expect(screen.queryByText("Stale result")).toBeNull();
+});
+
+const runtimeChanged = () => json({ detail: {
+  code: "model_scope_changed", message: "The runtime settings changed during model discovery. Try again.",
+} }, 503);
+
+it.each(["names first", "target first", "CLI fallback", "probe unavailable", "revised runtime", "access revoked", "scope changed"])(
+  "orders Antigravity names independently from target controls (%s)", async (order) => {
+    const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "backend" as const };
+    useSessionStore.setState({ sessions: [opened], backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+    const names = deferred<Response>();
+    const target = deferred<Response>();
+    const read = (data: unknown, observed: number, revision = "same") => new Response(JSON.stringify(data), {
+      headers: { "X-Model-Revision": revision, ...(observed ? {
+        "X-Model-Observed": String(observed), "X-Model-Valid-Ms": String(observed * 1000),
+      } : {}) },
+    });
+    fetchMock.mockImplementation(async (input: string) => input.includes("candidates_only") ? (await names.promise).clone() : target.promise);
+    render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />);
+    const model = screen.getByLabelText("Model");
+    const showNames = () => act(async () => names.resolve(read({ models: [
+      { id: "model-a", name: "Current A" }, { id: "model-c", name: "New C" },
+    ] }, 55)));
+    const failed = order === "CLI fallback" || order === "revised runtime" || order === "probe unavailable";
+    if (order !== "target first") await showNames();
+    await act(async () => target.resolve(order === "access revoked" ? json({ detail: "private" }, 403)
+      : order === "scope changed" ? runtimeChanged()
+      : order === "probe unavailable" ? json({ detail: "Waiting for model probe exit. Retry after cleanup." }, 503)
+      : failed ? read({ models: [{ id: "cli", name: "CLI" }], models_verified: false, catalog_error: "Check login" },
+        0, order === "revised runtime" ? "different" : "same")
+      : read({ ...catalog, models_verified: true, selected_model_verified: true }, 30)));
+    if (order === "target first") await showNames();
+    if (order === "revised runtime" || order === "access revoked" || order === "scope changed") {
+      expect(within(model).queryByRole("option", { name: "New C" })).toBeNull();
+      if (order === "scope changed") {
+        expect(screen.getByRole("alert")).toHaveTextContent("The runtime settings changed");
+        expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("candidates_only"))).toHaveLength(1);
+      }
+      return;
+    }
+    expect(await within(model).findByRole("option", { name: "New C" })).toBeEnabled();
+    expect(model).toHaveDisplayValue("Current A");
+    expect(within(model).queryByRole("option", { name: "Model B" })).toBeNull();
+    if (!failed) expect(screen.getByRole("option", { name: "Maximum" })).toBeEnabled();
+    else expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+  },
+);
+
+it.each([
+  ["revision change", "names first"], ["revision change", "target first"],
+  ["cache miss after revision change", "names first"], ["cache miss after revision change", "target first"],
+  ["change during publication", "names first"], ["change during publication", "target first"],
+  ["access denied", "names first"], ["access denied", "target first"],
+])("withdraws Antigravity controls on a directory %s (%s)", async (reason, order) => {
+  const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "backend" as const };
+  useSessionStore.setState({ sessions: [opened], backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+  const names = deferred<Response>();
+  const target = deferred<Response>();
+  let retried = false;
+  const empty = () => new Response(JSON.stringify({ models: [] }), { headers: { "X-Model-Revision": "R2" } });
+  const read = (body: unknown, revision: string) => new Response(JSON.stringify(body), {
+    headers: { "X-Model-Revision": revision, "X-Model-Valid-Ms": "30000", "X-Model-Observed": revision === "R1" ? "1" : "2" },
+  });
+  const verified = { models_verified: true, selected_model_verified: true, models: [
+    catalog.models[0], { ...catalog.models[1], reasoning_effort_support: "supported", default_reasoning_effort: "low",
+      reasoning_effort_labels: { high: "Deep" } },
+  ] };
+  fetchMock.mockImplementation(async (input: string) => {
+    const query = new URL(input, window.location.origin).searchParams;
+    const draft = JSON.parse(query.get("preview")!).settings;
+    if (draft.model !== "model-b") return json(catalog);
+    if (retried) return query.has("candidates_only") ? empty() : read(verified, "R2");
+    return query.has("candidates_only") ? names.promise : target.promise;
+  });
+  render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />);
+  const model = screen.getByLabelText("Model");
+  const apply = screen.getByRole("button", { name: "Apply" });
+  await within(model).findByRole("option", { name: "Model B" });
+  fireEvent.change(model, { target: { value: "model-b" } });
+  const showNames = () => act(async () => {
+    if (reason === "access denied") names.resolve(json({ detail: "private" }, 403));
+    else if (reason === "cache miss after revision change") names.resolve(empty());
+    else if (reason === "change during publication") names.resolve(runtimeChanged());
+    else names.resolve(read({ models: [{ id: "model-b", name: "New B" }] }, "R2"));
+  });
+  if (order === "names first") await showNames();
+  await act(async () => target.resolve(read(verified, "R1")));
+  if (order === "target first") {
+    expect(apply).toBeEnabled();
+    expect(screen.getByRole("option", { name: "Deep" })).toBeEnabled();
+    await showNames();
+  }
+  expect(apply).toBeDisabled();
+  expect(model).toHaveValue("model-b");
+  expect(within(model).queryByRole("option", { name: "Model A" })).toBeNull();
+  expect(screen.queryByRole("option", { name: "Deep" })).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent(reason === "access denied" ? /Access changed/ : /settings changed/i);
+  retried = true;
+  fireEvent.click(screen.getByRole("button", { name: "Retry catalog" }));
+  await waitFor(() => expect(apply).toBeEnabled());
+});
+
+it("rereads expired retained names without restarting the pending preview or borrowing its controls", async () => {
+  vi.useFakeTimers();
+  try {
+    const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "backend" as const };
+    useSessionStore.setState({ sessions: [opened], backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+    const pending = deferred<Response>();
+    let previews = 0;
+    let projections = 0;
+    fetchMock.mockImplementation(async (input: string) => {
+      const query = new URL(input, window.location.origin).searchParams;
+      if (query.has("candidates_only")) {
+        if (++projections === 1) return json({ models: [] });
+        return new Response(JSON.stringify({ models: [{ id: "model-c", name: "New C" }] }),
+          { headers: { "X-Model-Valid-Ms": "45000" } });
+      }
+      if (++previews !== 1) return pending.promise;
+      return new Response(JSON.stringify({ ...catalog, models_verified: true, selected_model_verified: true }),
+        { headers: { "X-Model-Valid-Ms": "3000" } });
+    });
+    await act(async () => { render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />); });
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    const model = screen.getByLabelText("Model");
+    fireEvent.change(model, { target: { value: "model-b" } });
+    expect(within(model).getByRole("option", { name: "Model A" })).toBeEnabled();
+    expect(screen.queryByRole("option", { name: "Maximum" })).toBeNull();
+    expect(projections).toBe(1);
+    await act(async () => vi.advanceTimersByTimeAsync(1001));
+    expect(within(model).queryByRole("option", { name: "Model A" })).toBeNull();
+    expect(projections).toBe(2);
+    expect(within(model).getByRole("option", { name: "New C" })).toBeEnabled();
+    expect(screen.getByText(/Verifying model and reasoning effort/)).toBeVisible();
+    expect(screen.queryByRole("option", { name: "Maximum" })).toBeNull();
+    expect(model).toHaveValue("model-b");
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    expect(previews).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("keeps an Antigravity selection pending until the provider confirms the target", async () => {
@@ -219,7 +404,7 @@ it("shows the Antigravity capacity issue once and verifies the same draft on ret
     const failed = model === "model-b" && !query.has("refresh");
     return json({
       models: catalog.models.map(({ id, name }) => ({ id, name, reasoning_effort_support: failed ? "unknown" : "unsupported" })),
-      models_verified: !failed, catalog_error: failed ? error : null,
+      models_verified: !failed, selected_model_verified: !failed, catalog_error: failed ? error : null,
       effective_configuration: {
         model: { value: model, source: "session" }, reasoning_effort: { value: null, source: "host" },
         credential_id: { value: null, source: "host" }, service_tier: { value: null, source: "host" },
@@ -247,7 +432,9 @@ it("ignores a late Antigravity effort preview when the user clears the same fiel
     backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
   const slow = deferred<Response>();
   const observed: Array<{ reasoning_effort?: string | null }> = [];
-  const preview = { ...catalog, service_tiers: [], models: catalog.models.map((option) => ({ ...option, service_tiers: [] })),
+  const preview = { ...catalog, service_tiers: [], models: catalog.models.map((option) => ({
+    ...option, service_tiers: [], reasoning_effort_support: "supported",
+  })),
     models_verified: true, selected_model_verified: true, effective_configuration: {
     model: { value: "model-a", source: "session" }, reasoning_effort: { value: "low", source: "agent" },
     service_tier: { value: null, source: "host" }, credential_id: { value: null, source: "host" }, issue: null,
@@ -281,6 +468,28 @@ it("ignores a late Antigravity effort preview when the user clears the same fiel
   expect(JSON.parse(String(saved?.[1].body))).toEqual({
     reasoning_effort: null, expected_backend: "antigravity-cli", expected_configuration_version: 2,
   });
+});
+
+it("cancels both pending Antigravity reads and ignores late answers on retry", async () => {
+  const opened = { ...session, backend: "antigravity-cli" as const, defaults_source: "backend" as const };
+  useSessionStore.setState({ sessions: [opened], backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } });
+  const delayed = deferred<Response>();
+  const signals: AbortSignal[] = [];
+  fetchMock.mockImplementation(async (input: string, init: RequestInit) => {
+    if (input.includes("refresh=true")) return json({ ...catalog, models_verified: true, selected_model_verified: true });
+    signals.push(init.signal!);
+    return (await delayed.promise).clone();
+  });
+  render(<ModelPickerDialog session={opened} open onOpenChange={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel check" }));
+  expect(signals).toHaveLength(2);
+  expect(signals.every((signal) => signal.aborted)).toBe(true);
+  expect(screen.getByLabelText("Model")).toHaveValue("model-a");
+  fireEvent.click(screen.getByRole("button", { name: "Retry catalog" }));
+  await screen.findByRole("option", { name: "Model B" });
+  await act(async () => delayed.resolve(json({ models: [], catalog_error: "Stale result" })));
+  expect(screen.queryByText("Stale result")).toBeNull();
+  expect(screen.getByLabelText("Model")).toHaveDisplayValue("Model A");
 });
 
 it("defaults to Normal and changes only speed while retaining the conversation", async () => {

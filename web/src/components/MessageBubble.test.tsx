@@ -52,7 +52,7 @@ it.each([
   try {
     const view = render(card);
     expect(await view.findByText("Native input accepted · awaiting parent turn")).toBeInTheDocument();
-    expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/submissions/${encodeURIComponent(clientId)}`), expect.anything());
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/submission?client_id=${encodeURIComponent(clientId)}`), expect.anything());
 
     state = "done";
     act(() => useSessionStore.setState({ dispatchStates: { [sessionId]: {
@@ -112,6 +112,100 @@ it.each([
     fetch.mockRestore();
   }
 });
+
+it("anchors paged ACP text at its first row while live replacements change the full read", async () => {
+  const sessionId = "live-acp";
+  const runtime_metadata = { request_id: "r", attempt_id: "a", record: { version: 1 as const,
+    source: { kind: "acp" as const, session_id: "root", root_session_id: "root" } } };
+  const part = (seq: number, content: string, append = false) => ({
+    role: "system" as const, type: "text", seq, content, runtime_metadata,
+    tool_input: { acp_session_message: { message_id: "note", ...(append
+      ? { mode: "append" } : { mode: "patch", replace_content: true }) } },
+  });
+  const preview = (seq: number, content: string, append = false) => ({ ...part(seq, content, append),
+    body_state: "preview" as const, detail_ref: `/api/sessions/${sessionId}/messages/${seq}` });
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+  applyTranscript(sessionId, { messages: [preview(3, "tail…", true)], oldest_loaded_seq: 3,
+    has_more_messages: true, next_message_seq: 4 });
+  const store = useSessionStore.getState();
+  store.prependMessages(sessionId, [part(1, "Start "), { role: "assistant", type: "text", seq: 2, content: "Between" }],
+    1, false, { window: store.messageWindows[sessionId], beforeSeq: 3 });
+  store.setActiveAttempt(sessionId, { request_id: "r", attempt_id: "a" });
+  const bubble = () => {
+    const rows = nativeChatMessages(useSessionStore.getState().messages[sessionId]);
+    expect(rows.map((row) => row.seq)).toEqual([1, 2]);
+    return <MessageBubble sessionId={sessionId} message={rows[0]} />;
+  };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(part(3, "tail", true)))
+    .mockResolvedValueOnce(Response.json(part(4, "Replacement"))).mockResolvedValueOnce(Response.json(part(6, "Latest")));
+  try {
+    const view = render(bubble());
+    const expand = async (content: string) => {
+      fireEvent.click(view.getByRole("button", { name: "View full message" }));
+      expect(await view.findByText(content)).toBeVisible();
+    };
+    const send = (row: Message) => {
+      handleWsMessage({ ...row, type: "assistant_text", session_id: sessionId });
+      view.rerender(bubble());
+    };
+    await expand("Start tail");
+    send(preview(4, "Repl…"));
+    send(part(5, " after", true));
+    await expand("Replacement after");
+    send(preview(6, "Lat…"));
+    await expand("Latest");
+    send(part(7, "Short"));
+    expect(view.getByText("Short")).toBeVisible();
+    expect(view.queryByRole("button", { name: /View full message|Show preview/ })).toBeNull();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([3, 4, 6].map((seq) =>
+      `/api/sessions/${sessionId}/messages/${seq}?view=browser`));
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each(["old session URL", "wrong URL sequence", "wrong response sequence", "other ACP session", "other patch"])(
+  "keeps the entire ACP preview when an append resolves to %s", async (error) => {
+    const sessionId = "imported";
+    const source = { kind: "acp" as const, session_id: "root", root_session_id: "root", connection_generation: "1" };
+    const runtime_metadata = { request_id: "r", attempt_id: "a", record: { version: 1 as const, source } };
+    const saved = (seq: number, content: string) => ({
+      seq, content, role: "system" as const, type: "text", runtime_metadata,
+      tool_input: { acp_session_message: { message_id: "note", ...(seq === 1
+        ? { mode: "patch", replace_content: true } : { mode: "append" }) } },
+    });
+    const preview = (seq: number, content: string) => ({ ...saved(seq, content), body_state: "preview" as const,
+      detail_ref: `/api/sessions/imported/messages/${seq}` });
+    const last = preview(3, "end…");
+    if (error === "old session URL") last.detail_ref = "/api/sessions/original/messages/3";
+    if (error === "wrong URL sequence") last.detail_ref = "/api/sessions/imported/messages/2";
+    const wrong = saved(3, "wrong");
+    if (error === "wrong response sequence") wrong.seq = 1;
+    if (error === "other ACP session") wrong.runtime_metadata = { ...runtime_metadata, record: {
+      version: 1, source: { ...source, session_id: "other", root_session_id: "other" },
+    } };
+    if (error === "other patch") wrong.tool_input.acp_session_message.message_id = "different";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+      Response.json(String(url).includes("/messages/1?") ? saved(1, "complete") : wrong));
+    try {
+      useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "owned" });
+      const [message] = nativeChatMessages([preview(1, "start…"), saved(2, " + "), last]);
+      const view = render(<MessageBubble sessionId={sessionId} message={message} />);
+      fireEvent.click(view.getByRole("button", { name: "View full message" }));
+      expect(await view.findByRole("alert")).toBeVisible();
+      expect(view.getByText("start… + end…")).toBeVisible();
+      expect(fetch.mock.calls.every(([url]) => /^\/api\/sessions\/imported\/messages\/[13]\?view=browser$/.test(String(url)))).toBe(true);
+      if (!error.includes("URL")) {
+        fetch.mockImplementation(async (url) => Response.json(String(url).includes("/messages/1?")
+          ? saved(1, "complete") : saved(3, "tail")));
+        fireEvent.click(view.getByRole("button", { name: "Retry full message" }));
+        expect(await view.findByText("complete + tail")).toBeVisible();
+      }
+    } finally {
+      fetch.mockRestore();
+    }
+  },
+);
 
 it.each(["first", "later"] as const)("loads the %s compaction preview by its saved sequence", async (position) => {
   const sessionId = "saved-compaction";
@@ -576,9 +670,13 @@ it("shows saved ACP output and capture from a settlement page, then follows an e
   const show = () => nativeChatMessages(useSessionStore.getState().messages[sessionId])[0];
   const view = render(<MessageBubble sessionId={sessionId} message={show()} />);
   fireEvent.click(view.getByRole("button", { name: /Result/ }));
-  expect(view.getByText(/First line/)).toHaveTextContent("Last line");
-  expect(view.getByText(/First line/)).toHaveTextContent("file:///saved.txt");
-  expect(view.getByText(/First line/)).toHaveTextContent("60 of 80 characters omitted");
+  const stdout = view.getByText(/First line/);
+  expect(stdout).toHaveTextContent("Last line");
+  const detail = stdout.closest(".tool-detail");
+  expect(detail).toHaveTextContent("file:///saved.txt");
+  expect(detail).toHaveTextContent("60 of 80 characters omitted");
+  expect(detail?.textContent).toBe("First line\nLast line\n\n" + JSON.stringify(patch.content.content, null, 2) +
+    "\n\n60 of 80 characters omitted from saved output.");
 
   const cleared = { role: "tool" as const, type: "tool_patch", seq: 4, runtime_metadata,
     content: { mode: "update", raw_output: null } };

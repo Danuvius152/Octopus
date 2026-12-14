@@ -10,14 +10,20 @@ import pytest
 from server.database import Database
 from server.harness import HarnessEvent
 from server.knowledge import encode, for_account
+from server.models import UpdateScheduleRequest
 from server.routers import schedules
-from server.schedule_ai import build_explicit_schedule, cron_trigger
+from server.schedule_ai import (
+    ScheduleParseError,
+    build_explicit_schedule,
+    cron_trigger,
+    validate_parsed,
+)
 from server.scheduler import ScheduleRunner
 from server.session_manager import SessionManager, session_manager
 from tests.accounts import create_account
 from tests.fake_run import FakeRunBase, model_run_factory
 from tests.schedule_support import client as client
-from tests.schedule_support import create_session, dispatch_schedule
+from tests.schedule_support import create_session, dispatch_schedule, save_schedule
 
 
 def fire_times(expr, start, count, timezone="UTC"):
@@ -29,6 +35,23 @@ def fire_times(expr, start, count, timezone="UTC"):
         assert previous is not None
         times.append(previous)
     return times
+
+
+@pytest.mark.parametrize("field,days,label", [
+    ("6-1,3", [1, 2, 4, 7], "Sun, Mon, Wed, Sat"),
+    ("5-1,3", [1, 2, 4, 6, 7], "Sun, Mon, Wed, Fri, Sat"),
+    ("6-1,0,7,1", [1, 2, 7], "Sun, Mon, Sat"),
+])
+def test_weekly_label_matches_a_full_week_of_fires(field, days, label):
+    expr = f"0 9 * * {field}"
+    times = fire_times(expr, datetime(2026, 11, 1, tzinfo=UTC), len(days) + 1)
+    assert [time.day for time in times] == [*days, 8]
+    assert build_explicit_schedule(prompt="check", cron=expr, tz="UTC").recurrence_label == f"Every {label} at 09:00"
+
+
+@pytest.mark.parametrize("expr", ["*/40 * * * *", "0 */5 * * *", "0 9 1 * 6-1,3"])
+def test_uneven_steps_and_combined_dates_show_the_full_expression(expr):
+    assert build_explicit_schedule(prompt="check", cron=expr, tz="UTC").recurrence_label == f"Cron {expr}"
 
 
 def test_numeric_sunday_range_applies_step_before_alias_normalization():
@@ -98,6 +121,7 @@ def test_other_fields_keep_their_existing_cron_trigger_vocabulary():
     "? 9 * * 1", "0 ? * * 1", "0 9 ? * 1", "0 9 * ? 1",
     "0 9 * * 8", "0 9 * * */0", "0 9 * * mon-funday", "0 9 0 * mon",
     "0 9 * * 1-", "0 9 * * -1", "0 9 * *",
+    "0 9 * * ,1", "0 9 * * 1,", "0 9 * * 1,,3", "0 9 * * /2", "0 9 * * mon,/2",
 ])
 def test_invalid_fields_are_rejected_without_expanding_question_alias(expr):
     with pytest.raises(ValueError):
@@ -131,6 +155,66 @@ def calendar_clock(monkeypatch):
 
     # Registration/preview uses the scheduler's clock, not a parallel calculator.
     monkeypatch.setattr("apscheduler.schedulers.base.datetime", Clock)
+
+
+async def test_bad_weekday_cannot_replace_or_reenable_a_schedule(client):
+    sid = await create_session(client)
+    url = f"/api/sessions/{sid}/schedules"
+    bad = "0 9 * * 1,,3"
+    with pytest.raises(ScheduleParseError):
+        validate_parsed({"prompt": "check", "recurrence": {"kind": "cron", "cron": bad}},
+                        default_tz="UTC", original_text="check")
+    assert (await client.post(url, json={"prompt": "check", "cron": bad})).status_code == 422
+    row = (await client.post(url, json={"prompt": "check", "cron": "0 9 * * 1"})).json()
+    identifier = row["id"]
+    paths = [f"{url}/{identifier}", f"/api/schedules/{identifier}"]
+    before = (await client.get(url)).json()
+    for path in paths:
+        assert (await client.patch(path, json={"cron": "0 9 * * /2"})).status_code == 422
+        assert (await client.get(url)).json() == before
+
+    db, runner = schedules._get_db(), schedules._get_runner()
+    async with db.transaction(write=True) as tx:
+        await tx.execute("UPDATE schedules SET cron=? WHERE id=?", (bad, identifier))
+    await runner.reconcile(identifier)
+    invalid = await db.get_schedule_definition(identifier)
+    assert not invalid["enabled"] and invalid["invalid_reason"].startswith("invalid_recurrence")
+    for path in paths:
+        assert (await client.patch(path, json={"enabled": True})).status_code == 422
+        assert await db.get_schedule_definition(identifier) == invalid
+    fixed = await client.patch(paths[0], json={"enabled": True, "cron": "0 9 * * 6-1,3"})
+    assert fixed.status_code == 200 and fixed.json()["next_run_at"]
+    assert not fixed.json()["invalid_reason"]
+
+
+@pytest.mark.parametrize("reason", ["invalid_recurrence", "invalid_run_at", "origin_agent_mismatch"])
+async def test_repair_while_paused_clears_only_timing_errors_then_allows_resume(client, reason):
+    sid = await create_session(client)
+    agent = (await client.get(f"/api/sessions/{sid}")).json()["agent_id"]
+    db, runner = schedules._get_db(), schedules._get_runner()
+    timing = {"cron": "0 9 * * 1,,3"}
+    if reason == "invalid_run_at":
+        timing = {"run_at": "bad-time"}
+    elif reason == "origin_agent_mismatch":
+        agent = (await client.post("/api/agents", json={"name": "Other agent"})).json()["id"]
+        timing = {"cron": "0 9 * * 1"}
+    await save_schedule(db, schedule_id="repair", agent_id=agent, origin_session_id=sid,
+                        name="Morning", prompt="check", created_at="2026-01-01T00:00Z", **timing)
+    await runner.reconcile("repair")
+    url = "/api/schedules/repair"
+    renamed = (await client.patch(url, json={"name": "Daily"})).json()
+    assert renamed["invalid_reason"].startswith(reason) and not renamed["enabled"]
+    fixed = await client.patch(url, json={"cron": "0 9 * * 6-1,3"})
+    assert fixed.status_code == 200, fixed.text
+    assert not fixed.json()["enabled"] and fixed.json()["next_run_at"] is None
+    blocked = reason == "origin_agent_mismatch"
+    assert fixed.json()["invalid_reason"] == (reason if blocked else None)
+    assert (await client.get("/api/schedules")).json() == [fixed.json()]
+    resumed = await client.patch(url, json={"enabled": True})
+    if blocked:
+        assert resumed.status_code == 409 and runner.next_run_at("repair") is None
+    else:
+        assert resumed.status_code == 200 and resumed.json()["next_run_at"]
 
 
 async def test_public_create_and_patch_preview_the_single_corrected_job(client, calendar_clock):
@@ -199,6 +283,42 @@ async def test_original_expression_and_dates_survive_storage_reopen(tmp_path, ca
         finally:
             await runner.shutdown()
             await db.close()
+
+
+async def test_restart_isolates_bad_weekdays_and_preserves_one_time_instants(tmp_path):
+    path = tmp_path / "schedule.db"
+    db = Database(str(path))
+    await db.initialize()
+    await create_account(db, extra_roots=[tmp_path])
+    agent = await db.get_system_agent()
+    common = dict(agent_id=agent["id"], prompt="check", name="Reminder", created_at="2026-01-01T00:00Z")
+    times = {f"once-{i}": "2030-01-01T18:00" + suffix for i, suffix in enumerate(("Z", "+00:00", ""))}
+    try:
+        await save_schedule(db, schedule_id="bad", cron="0 9 * * /2", **common)
+        for identifier, raw in times.items():
+            await save_schedule(db, schedule_id=identifier, run_at=raw, timezone="UTC", **common)
+            row = await db.get_schedule_definition(identifier)
+            edit = UpdateScheduleRequest(timezone="Asia/Taipei")
+            await db.update_schedule(identifier, expected=row, **schedules.schedule_updates(row, edit))
+    finally:
+        await db.close()
+    db = Database(str(path))
+    await db.initialize()
+    manager = SessionManager()
+    await manager.initialize(db)
+    runner = ScheduleRunner(manager, db)
+    try:
+        await runner.initialize(paused=True)
+        bad = await db.get_schedule_definition("bad")
+        assert not bad["enabled"] and bad["invalid_reason"].startswith("invalid_recurrence")
+        assert runner.next_run_at("bad") is None
+        for identifier, raw in times.items():
+            saved = await db.get_schedule_definition(identifier)
+            assert saved["run_at"] == raw and saved["timezone"] == "Asia/Taipei"
+            assert runner.next_run_at(identifier) == "2030-01-01T18:00:00+00:00"
+    finally:
+        await runner.shutdown()
+        await db.close()
 
 
 @pytest.mark.parametrize("operation", ["pause", "delete"])

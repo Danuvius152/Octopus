@@ -4,6 +4,12 @@ import type { components } from "../api/contracts";
 
 type HttpSubmissionReceipt = ClientSubmissionStatus | components["schemas"]["ClientSubmissionRefusal"];
 
+/** Submission IDs are opaque UTF-8 text, including slashes and literal percent escapes. */
+export function submissionUrl(sessionId: string, clientId: string, action?: "close-handoff" | "recovery" | { attachmentId: string }) {
+  const suffix = typeof action === "object" ? `/attachments/${encodeURIComponent(action.attachmentId)}` : action ? `/${action}` : "";
+  return `${window.location.origin}/api/sessions/${encodeURIComponent(sessionId)}/submission${suffix}?client_id=${encodeURIComponent(clientId)}`;
+}
+
 export class SubmissionReceiptUnavailable extends Error {
   readonly status: number;
   constructor(status: number) {
@@ -29,9 +35,12 @@ export async function readSubmission(url: string, init: RequestInit,
       const response = await accountFetch(url, { ...init, signal: controller.signal });
       if (!response.ok) throw new SubmissionReceiptUnavailable(response.status);
       const receipt = await response.json() as HttpSubmissionReceipt | null;
+      // Only admission can refuse before an operation exists. Closing an
+      // opening is also a POST, but always returns the original status.
+      const admission = init.method === "POST" && init.body != null;
       if (!receipt || receipt.session_id !== original.sessionId || receipt.client_request_id !== original.clientId ||
           typeof receipt.accepted !== "boolean" ||
-          ("operation" in receipt ? receipt.operation !== original.operation : receipt.accepted || init.method === "GET")) {
+          ("operation" in receipt ? receipt.operation !== original.operation : receipt.accepted || !admission)) {
         throw new Error("The receipt does not identify the original submission.");
       }
       return submissionReply(receipt);

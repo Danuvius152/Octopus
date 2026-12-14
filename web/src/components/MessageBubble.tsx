@@ -40,10 +40,8 @@ import { markdownImageOptions } from "./MarkdownImage";
 import { chatLinkUrl } from "../lib/fileReference";
 import { ChatLink } from "./MarkdownFileLink";
 import type { ConversationHandoffSelection } from "../lib/conversationHandoff";
-import {
-  toolResultCardClass, toolResultHeaderClass, toolResultIconClass, toolResultLabelClass,
-  toolResultPresentation, toolResultPreviewClass, usesSavedAcpOutput,
-} from "./toolResultPresentation";
+import { acpToolKind, foldedSuccess, toolResultPresentation, usesSavedAcpOutput } from "./toolResultPresentation";
+import { ToolResultBlock } from "./ToolResultBlock";
 
 // Store and composer updates still render the card's controls and attribution.
 // Only unchanged completed prose skips the synchronous Markdown pipeline.
@@ -246,7 +244,10 @@ export function MessageBubble(props: MessageBubbleProps) {
           toolRecord={result} expandWithMessage>{(settlement, loadResult) => {
             const shown = result && settlement !== result ? withFullToolRecord(visible, normalizeMessage(settlement)) : visible;
             return <>
-              <MessageBody {...props} message={shown} onExpand={loadDetail} onExpandResult={loadResult} updates={updates} />
+              {shown.type !== "tool_result" && <MessageBody {...props} message={shown} onExpand={loadDetail} updates={updates} />}
+              {result && !foldedSuccess(shown.tool_output_message) && <ToolResultBlock sessionId={props.sessionId} call={shown} onExpand={loadResult}
+                message={shown.tool_output_message ?? shown} />}
+              {shown.type === "tool_result" && updates}
               <ToolReceiptControls message={shown} sessionId={props.sessionId} />
             </>;
           }}
@@ -275,9 +276,8 @@ function MessageBody({
   onStartNewConversation,
   formPrompts,
   onExpand,
-  onExpandResult,
   updates,
-}: MessageBubbleProps & { onExpand?: () => void; onExpandResult?: () => void; updates: ReactNode }) {
+}: MessageBubbleProps & { onExpand?: () => void; updates: ReactNode }) {
   const assistantLabel = agentName || "Assistant";
   // Mirror the header's avatar treatment: show the agent's emoji, falling
   // back to the default octopus when an agent exists but set no avatar.
@@ -430,11 +430,11 @@ function MessageBody({
       );
 
     case "tool_use":
-      return <ToolUseBlock message={message} sessionId={sessionId} onExpand={onExpand} onExpandResult={onExpandResult}
+      return <ToolUseBlock message={message} onExpand={onExpand}
         updates={updates} />;
 
     case "tool_result":
-      return <><ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpandResult ?? onExpand} />{updates}</>;
+      return <><ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpand} />{updates}</>;
 
     case "tool_approval_request":
       return (
@@ -527,21 +527,21 @@ function MessageBody({
 
 function ToolUseBlock({
   message,
-  sessionId,
   onExpand,
-  onExpandResult,
   updates,
 }: {
   message: Message;
-  sessionId: string;
   onExpand?: () => void;
-  onExpandResult?: () => void;
   updates: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const input = effectiveToolInput(message);
+  const folded = foldedSuccess(message.tool_output_message);
   const preview = (() => {
     if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+    const kind = acpToolKind(message);
+    if (kind === "command" && "CommandLine" in input && typeof input.CommandLine === "string") return input.CommandLine;
+    if (kind === "file" && "Path" in input && typeof input.Path === "string") return input.Path;
     if ("command" in input) return String(input.command).slice(0, 80);
     if ("file_path" in input) return String(input.file_path);
     return null;
@@ -565,6 +565,7 @@ function ToolUseBlock({
           <span className="tool-name shrink-0 font-medium text-primary">
             {message.tool_name}
           </span>
+          {folded && <span className="text-green-700">Completed</span>}
           {preview && (
             <code className="tool-preview truncate text-xs text-muted-foreground font-mono">
               {preview}
@@ -573,6 +574,7 @@ function ToolUseBlock({
         </button>
         {expanded && <>
           <ToolInputDetails message={message} />
+          {folded && <p className="px-4 py-2 text-xs">{toolResultPresentation(message.tool_output_message!).detail()}</p>}
           {message.tool_output_capture ? <pre className="tool-detail whitespace-pre-wrap break-words px-4 py-2.5 font-mono text-xs">
             {toolResultPresentation(message).detail()}
           </pre> : <>
@@ -588,7 +590,6 @@ function ToolUseBlock({
           {updates}
         </>}
       </div>
-      {message.tool_output_message && <ToolResultBlock sessionId={sessionId} onExpand={onExpandResult} message={message.tool_output_message} />}
     </div>
   );
 }
@@ -665,71 +666,6 @@ function BgTaskResultMessage({ body, summary, status }: { body: string; summary:
           </div>
         </button>
       </div>
-    </div>
-  );
-}
-
-function ToolResultBlock({ message, sessionId, onExpand }: { message: Message; sessionId: string; onExpand?: () => void }) {
-  const [expanded, setExpanded] = useState(false);
-  const [copyStatus, setCopyStatus] = useState("Copy path");
-  const { detail, preview, errored, savedPath, label } = toolResultPresentation(message);
-
-  return (
-    <div
-      className={`${toolResultCardClass} ${
-        errored
-          ? "error border-destructive/50 bg-destructive/5"
-          : "border-border bg-card"
-      }`}
-    >
-      <button
-        type="button"
-        /* `pr-12` — the same reserved corner. */
-        className={`${toolResultHeaderClass} hover:bg-accent/50 transition-colors`}
-        aria-expanded={expanded}
-        onClick={() => { if (!expanded) onExpand?.(); setExpanded(!expanded); }}
-      >
-        <span className={toolResultIconClass}>
-          {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
-        </span>
-        <span
-          className={`${toolResultLabelClass} ${
-            errored ? "text-destructive" : "text-green-700"
-          }`}
-          data-tool-result-error={errored || undefined}
-        >
-          {label}
-        </span>
-        {!expanded && (
-          <code className={toolResultPreviewClass}>
-            {preview}
-          </code>
-        )}
-      </button>
-      {savedPath && <div className="px-3 pb-2 space-y-1 text-xs">
-        <code className="block select-text break-all" data-tool-result-path>{savedPath}</code>
-        <div className="flex gap-3">
-          <button type="button" className="underline" onClick={() => {
-            if (!navigator.clipboard) { setCopyStatus("Copy unavailable"); return; }
-            navigator.clipboard.writeText(savedPath).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy failed"));
-          }}>{copyStatus}</button>
-          <button type="button" className="underline" onClick={() => useSessionStore.getState().openViewer(sessionId, savedPath)}>
-            Open in viewer
-          </button>
-        </div>
-        <p className="text-muted-foreground">If the viewer cannot open this path, open it on the host. The original file may change or disappear.</p>
-      </div>}
-      {expanded && (
-        <pre
-          className={`tool-detail border-t px-4 py-2.5 text-xs font-mono whitespace-pre-wrap break-words max-h-80 overflow-y-auto ${
-            errored
-              ? "border-destructive/30 bg-destructive/5 text-destructive"
-              : "border-border bg-muted/40 text-foreground"
-          }`}
-        >
-          {detail()}
-        </pre>
-      )}
     </div>
   );
 }

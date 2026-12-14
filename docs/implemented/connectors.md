@@ -317,6 +317,15 @@ This does not assert that those providers' operations are necessarily
 non-idempotent; no sufficient remote deduplication contract has been established
 for the current tools. Local UUIDs and HTTP method names do not establish one.
 
+Before recording success, Gmail checks the draft ID for draft creation and
+the message ID for sending. Label changes require the original message ID
+and an explicit label list reflecting the requested changes, including an
+empty list after removal. GitHub checks the positive issue number and its
+repository URL. A comment link must identify the target issue or pull
+request and agree with the comment ID when supplied. Malformed JSON and
+invalid resource receipts are recorded as `json_decode` and `resource_decode`
+respectively. An unverified write uses the same unknown-outcome path.
+
 An uncertain write returns `outcome_unknown`, a bounded description of the
 original operation, its reason and a concrete check target. The caller must
 check the original result before considering another write. This covers 429,

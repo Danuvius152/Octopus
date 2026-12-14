@@ -810,9 +810,11 @@ class WikiStore:
             source_bindings.stage(db, draft)
         elif source_policy is not None:
             managed = db.execute("SELECT * FROM managed_notes WHERE path=?", (relative,)).fetchone()
-            supplied = source_bindings.metadata(db, doc_id, relative, raw, dict(managed) if managed else None)
+            management = dict(managed) if managed else None
+            supplied = source_bindings.metadata(db, doc_id, relative, raw, management)
             source_bindings.stage(db, source_bindings.incoming(
-                db, doc_id, relative, digest, source_bindings.entries(supplied), source_policy))
+                db, doc_id, relative, digest, source_bindings.entries(supplied), source_policy,
+                raw=raw, management=management))
         if (
             prepared is None and source_policy is None
             and

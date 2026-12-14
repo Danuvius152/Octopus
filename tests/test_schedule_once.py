@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from server import schedule_ai
+from server.db.schedules import ScheduleFire
 from server.harness import get_harness
 from server.routers import schedules
 from server.schedule_ai import (
@@ -18,7 +19,14 @@ from server.schedule_ai import (
     parse_schedule_text,
     validate_parsed,
 )
-from tests.schedule_support import call_tool, create_session
+from server.session_manager import session_manager
+from tests.fake_run import capture_model_runs
+from tests.schedule_support import (
+    call_tool,
+    create_session,
+    dispatch_schedule,
+    save_schedule,
+)
 from tests.schedule_support import client as client
 
 
@@ -197,6 +205,48 @@ async def test_creation_entries_validate_and_persist_once(client, clock, monkeyp
         assert rows[0]["timezone"] == "Asia/Shanghai"
         assert rows[0]["cron"] is None and rows[0]["interval_seconds"] is None
         assert schedules._get_runner().next_run_at(rows[0]["id"]) is not None
+
+
+@pytest.mark.parametrize("suffix", ["Z", "+00:00", ""])
+async def test_display_zone_edit_preserves_stored_delivery_and_actual_receipt(client, monkeypatch, suffix):
+    sid = await create_session(client)
+    agent = (await client.get(f"/api/sessions/{sid}")).json()["agent_id"]
+    runner, db = schedules._get_runner(), schedules._get_db()
+    runner._scheduler.pause()
+    raw = "2020-01-01T18:00" + suffix
+    await save_schedule(db, schedule_id="legacy", agent_id=agent, origin_session_id=sid, name="Reminder",
+                        prompt="check", created_at="2019-01-01T00:00Z", run_at=raw, timezone="America/New_York",
+                        recurrence_label="Midnight")
+    await runner.reconcile("legacy")
+    before = ScheduleFire.once("legacy", raw)
+    response = await client.patch("/api/schedules/legacy", json={"timezone": "Asia/Taipei"})
+    assert response.status_code == 200, response.text
+    row = response.json()
+    assert row["run_at"] == raw and row["recurrence_label"] == "Once on 2020-01-02 at 02:00:00+08:00"
+    assert (await db.get_schedule_definition("legacy"))["run_at"] == raw
+    runs = capture_model_runs(session_manager, monkeypatch)
+    await dispatch_schedule(runner, "legacy")
+    target, receipt = await session_manager.source_receipt("schedule", before.delivery_id)
+    assert target == sid and receipt.request_id == before.request_id
+    assert (await receipt.wait()).outcome.status == "success"
+    assert len(runs) == 1 and row["recurrence_label"] in runs[0].prompt
+    assert "Midnight" not in runs[0].prompt
+
+
+@pytest.mark.parametrize("raw,zone,label", [
+    ("2030-01-01T18:00Z", "Asia/Taipei", "2030-01-02 at 02:00:00+08:00"),
+    ("2030-11-03T05:30:07Z", "America/New_York", "2030-11-03 at 01:30:07-04:00"),
+    ("2030-11-03T06:30:07Z", "America/New_York", "2030-11-03 at 01:30:07-05:00"),
+])
+async def test_once_label_uses_display_zone_and_registered_instant(client, clock, raw, zone, label):
+    sid = await create_session(client)
+    url = f"/api/sessions/{sid}/schedules"
+    row = (await client.post(url, json={"prompt": "check", "run_at": raw, "timezone": "UTC"})).json()
+    edited = (await client.patch(f"{url}/{row['id']}", json={"timezone": zone})).json()
+    assert edited["run_at"] == row["run_at"]
+    assert edited["next_run_at"] == row["next_run_at"]
+    assert datetime.fromisoformat(edited["next_run_at"]) == datetime.fromisoformat(raw)
+    assert edited["recurrence_label"] == f"Once on {label}"
 
 
 async def test_shared_creation_rejects_a_conflicting_internal_candidate(client, clock):

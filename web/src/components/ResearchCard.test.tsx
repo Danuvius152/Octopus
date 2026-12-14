@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 describe("ResearchCard", () => {
-  it.each(["all_failed", "refuted"] as const)("retains actual %s evidence through WS validation, store and card", (sample) => {
+  it.each(["all_failed", "refuted", "duplicate_vote"] as const)("retains actual %s evidence through WS validation, store and card", (sample) => {
     useSessionStore.getState().setResearch("s1", [job()]);
     handleWsMessage({ type: "research_completed", session_id: "s1", research_id: "r1",
       evidence_state: "available", evidence: evidenceSamples[sample], verified: 9, sources: ["stale source"] });
@@ -49,11 +49,17 @@ describe("ResearchCard", () => {
       expect(screen.getByText(/All searches failed/)).toBeTruthy();
       expect(screen.getByText(/safety: 0 finding.*controlled provider refusal/)).toBeVisible();
       expect(screen.getByText(/cost: 0 finding.*controlled provider refusal/)).toBeVisible();
-    } else {
+    } else if (sample === "refuted") {
       expect(screen.getByText(/Refuted claims are excluded/)).toBeTruthy();
       expect(screen.getByText(/Fails under load.*above 100 requests.*https:\/\/counter.test\/load/)).toBeTruthy();
       expect(screen.getByText(/failed.*lost response/)).toBeTruthy();
       expect(screen.getByText(/all 3 scheduled votes/)).toBeTruthy();
+    } else {
+      expect(screen.getByText(/0 verified findings.*1 unverified/)).toBeTruthy();
+      expect(screen.getByText(/all 3 scheduled votes/)).toBeTruthy();
+      expect(screen.getByText(/\[unverified\] Always reliable.*Support 1; refute 0; unverified 0; failed 2/)).toBeTruthy();
+      expect(screen.getByText(/failed.*Invalid verification output/)).toBeTruthy();
+      expect(screen.getByText(/failed.*lost response/)).toBeTruthy();
     }
   });
 

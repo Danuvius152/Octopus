@@ -38,29 +38,50 @@ def discover_sessions(project_dir: Path) -> list[dict]:
     return sessions
 
 
+def _preview_message_text(message: object) -> str | None:
+    """Check the whole message. Valid non-text blocks have no preview text."""
+    if not isinstance(message, dict):
+        raise ValueError("Invalid transcript message")
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        # JSON escapes can produce unpaired surrogates even in valid UTF-8 files.
+        content.encode("utf-8")
+        return content
+    if not isinstance(content, list) or not content:
+        raise ValueError("Invalid message content")
+    first = None
+    for block in content:
+        if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+            raise ValueError("Invalid content block")
+        if block["type"] != "text":
+            continue
+        text = block.get("text")
+        if not isinstance(text, str) or not text:
+            raise ValueError("Invalid text block")
+        text.encode("utf-8")
+        if first is None:
+            first = text
+    return first
+
+
 def _get_session_preview(path: Path) -> str:
-    """Extract first user message from a JSONL file as a preview."""
+    """Preview the first user text unless a malformed record precedes it."""
     try:
         with path.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    break
+                role = data.get("type")
+                if role not in ("user", "assistant"):
                     continue
-                if data.get("type") != "user":
-                    continue
-                message = data.get("message", {})
-                content = message.get("content")
-                if isinstance(content, str):
-                    return content[:100]
-                if isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            return block.get("text", "")[:100]
-    except OSError:
+                text = _preview_message_text(data.get("message"))
+                if role == "user" and text is not None:
+                    return text[:100]
+    except (OSError, ValueError, RecursionError):
         pass
     return "(no preview)"
 

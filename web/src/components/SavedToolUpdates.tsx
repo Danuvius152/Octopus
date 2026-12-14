@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useSessionStore, type Message, type ToolHistoryReadScope } from "../stores/sessionStore";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { hasVerifiedToolOpening, isVersionedToolOpening, savedToolRowKey, versionedToolOrigin, withFullToolRecords, withSavedToolContexts } from "../lib/versionedTool";
-import { MessageDetails, SavedMessageRecord, parseSavedMessage, useSavedRead } from "./MessageDetails";
+import { MessageDetails, SavedMessageRecord, messageUrl, parseSavedMessage, useSavedRead } from "./MessageDetails";
 
 function SavedToolUpdate({ sessionId, row, onBody }: {
   sessionId: string; row: Message; onBody: (seq: number, body: MessageInput | null) => void;
@@ -43,11 +43,14 @@ function ToolContextRead({ sessionId, anchor, onContext }: {
     const page = value as { message?: unknown; predecessors?: MessageInput[]; references?: MessageInput["tool_context_refs"] } | null;
     const row = parseSavedMessage(page?.message, anchorSeq);
     const withContext = { ...row, tool_context: page?.predecessors, tool_context_refs: page?.references };
-    if (!anchorKey || anchorKey !== savedToolRowKey(row) || !origin || !hasVerifiedToolOpening(withContext, origin)) {
+    if (!anchorKey || anchorKey !== savedToolRowKey(row) || !origin || !hasVerifiedToolOpening(withContext, origin) ||
+        [row, ...page?.predecessors ?? []].some(item => item.session_id != null && item.session_id !== sessionId ||
+          item.detail_ref != null && !messageUrl(sessionId, item.seq, item.detail_ref)) ||
+        page?.references?.some(ref => !messageUrl(sessionId, ref.seq, ref.detail_ref))) {
       throw new Error("The saved tool opening could not be verified for this call.");
     }
     return withContext;
-  }, [anchorSeq, anchorKey, origin]);
+  }, [anchorSeq, anchorKey, origin, sessionId]);
   const url = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${anchorSeq}/tool-context`;
   const { body, load, error, publicationScope } = useSavedRead(sessionId, url, parse, { publish: true });
   useEffect(() => {

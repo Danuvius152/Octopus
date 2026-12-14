@@ -13,7 +13,6 @@ import httpx
 _CLI_NAMES = {"claude", "codex", "agy"}
 _HARNESS = Path(__file__).resolve().parents[1] / "server/harness"
 _AGY_LAUNCH_CHECK = str(_HARNESS / "_agy_mcp_config.py")
-_AGY_LOGIN_HOLDER = str(_HARNESS / "_agy_login_holder.py")
 _PYTHON = Path(sys.executable).resolve()
 _CODEX_TEXT_WORKER = str(_HARNESS / "codex_text.py")
 _CLI_VIOLATION = "Hermetic test attempted a real model CLI; replace its execution boundary or mark the test real"
@@ -50,9 +49,9 @@ def _python_script(arguments):
 
 
 def _login_target(executable, argv, cwd, env):
-    if "acp" not in argv and _AGY_LOGIN_HOLDER not in argv:
+    if "acp" not in argv:
         return None
-    # Only the mount entry can introduce a holder after --. A direct peer may
+    # Only the mount entry can introduce a launcher after --. A direct peer may
     # itself receive -- and arbitrary data after its ACP arguments.
     launch = [executable, *argv[1:]]
     if argv[1:4] == ["--dev-bind", "/", "/"] or os.path.basename(executable) == "bwrap":
@@ -68,12 +67,8 @@ def _login_target(executable, argv, cwd, env):
             or _executable_path(launch[0], cwd, env) == _PYTHON):
         return None
     script = _python_script(launch[1:])
-    if script[:1] == [_AGY_LOGIN_HOLDER]:
-        if (not os.path.isabs(launch[0]) or Path(launch[0]).resolve() != _PYTHON
-                or launch[1:3] != ["-I", _AGY_LOGIN_HOLDER] or script[1:2] not in (["hold"], ["exec"])):
-            return []
-        return script[3:]
-    # Wrapper failure retries the original peer without the holder.
+    if script[:2] == [_AGY_LAUNCH_CHECK, "--observed"]:
+        return script[2:]
     return launch if script[1:3] == acp[:2] else None
 
 
@@ -88,7 +83,7 @@ class Guard(list):
         self.fake_executables.add(Path(path).resolve())
 
     def allows_login_command(self, command):
-        # The holder uses execv after changing directory in the mount namespace.
+        # The mount helper uses execv after changing directory in the mount namespace.
         if not command or not os.path.isabs(command[0]):
             return False
         target = Path(command[0]).resolve()

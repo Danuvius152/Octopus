@@ -14,9 +14,11 @@ from server.routers.ws import router as ws_router
 
 
 @asynccontextmanager
-async def session_client(manager, session=None, *, bearer=None):
+async def session_client(manager, session=None, *, bearer=None, extra_routers=()):
     app = FastAPI()
     app.include_router(sessions_router)
+    for router in extra_routers:
+        app.include_router(router)
     app.dependency_overrides[get_session_manager] = lambda: manager
     if bearer is None:
         bearer = await deps.get_user_manager().issue_token(session.user_id)

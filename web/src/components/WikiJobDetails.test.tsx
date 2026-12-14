@@ -103,15 +103,53 @@ it.each([
     }));
     return Response.json([card]);
   }));
-  render(<WikiJobDetails card={card} sessionId="s" close={close} setUnavailable={unavailable} />);
+  const dialog = <WikiJobDetails card={card} sessionId="s" close={close} setUnavailable={unavailable} />;
+  const view = render(dialog);
   fireEvent.click(await screen.findByText(button));
   await screen.findByText("lost response");
-  fireEvent.click(screen.getByText(button));
+  view.unmount();
+  render(dialog);
+  const retry = await screen.findByText(button);
+  expect(posts).toHaveLength(1);
+  fireEvent.click(retry);
   await waitFor(() => expect(posts).toHaveLength(2));
   expect(posts[0]).toEqual(posts[1]);
   expect(paths.every((path) => path.endsWith(`/${action}`))).toBe(true);
   expect(posts[0].operation_id).toMatch(/^[a-f\d-]{36}$/);
   expect(random).toHaveBeenCalledTimes(1);
+});
+
+it("recovers detail evidence with GET alone and starts a fresh verification after acceptance", async () => {
+  const ids: string[] = [];
+  let lists = 0;
+  let details = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      ids.push(JSON.parse(String(init.body)).operation_id);
+      return Response.json({ id: "job-1", attempt: 1 });
+    }
+    if (url.includes("/outputs/")) return Response.json({ view: "history", path: saved.path, content: "Saved text", next_start: null });
+    if (!url.includes("/details")) { lists++; return Response.json([wikiJob()]); }
+    if (++details === 2) return Response.json({ detail: "Readback failed" }, { status: 503 });
+    return Response.json(detail({ outputs: [saved], actions: { verify: true, retry: false, readmit: false, blocked_reason: null } }));
+  }));
+  render(<WikiJobDetails card={wikiJob()} sessionId="s" close={close} setUnavailable={unavailable} />);
+  const verify = await screen.findByText("Verify saved result and index");
+  fireEvent.click(verify);
+  await screen.findByText("Readback failed");
+  expect(screen.getByRole("status")).toHaveTextContent("Verification request accepted for attempt 1.");
+  fireEvent.click(screen.getByText("Historical output"));
+  await screen.findByText("Saved text");
+  await act(async () => { fireEvent.click(verify); });
+  expect([ids.length, lists, details]).toEqual([1, 1, 2]);
+  expect(verify).toBeDisabled();
+  await act(async () => { fireEvent.click(screen.getByText("Refresh task details")); });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect([ids.length, lists, details]).toEqual([1, 1, 3]);
+  expect(verify).toBeEnabled();
+  await act(async () => { fireEvent.click(verify); });
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).not.toBe(ids[0]);
 });
 
 it("shows operation ID failures in the dialog", async () => {

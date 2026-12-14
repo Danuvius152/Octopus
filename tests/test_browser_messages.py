@@ -122,6 +122,33 @@ def test_acp_message_controls_take_precedence_over_optional_preview(mode, contro
         assert shown["content"] == live["content"] and shown["content"].endswith("…")
 
 
+async def test_browser_socket_keeps_acp_replacement_and_appends_in_saved_order(export_runtime):
+    db, manager, session, client, _, _ = export_runtime
+    session.backend = "antigravity-cli"
+    await db.update_session_field(session.id, backend=session.backend)
+    metadata = {"request_id": "request", "attempt_id": "attempt", "record": {"version": 1,
+        "source": {"kind": "acp", "session_id": "root", "root_session_id": "root"}}}
+    # Each event fits the ACP producer budget even though the combined body exceeds a browser preview.
+    chunks = ["old", "A" * 12_000, "B" * 12_000, "C" * 11_000]
+    async with connection(manager, client.headers["Authorization"].removeprefix("Bearer ")) as browser:
+        for seq, content in enumerate(chunks):
+            mode = {"mode": "patch", "replace_content": True} if seq < 2 else {"mode": "append"}
+            inputs = {"acp_session_message": {"message_id": "note", **mode}}
+            await db.append_message(session.id, seq, "system", "text", content, runtime_metadata=metadata, tool_input=inputs)
+            await manager._broadcast({"type": "assistant_text", "session_id": session.id, "seq": seq,
+                                      "content": content, "tool_input": inputs, "runtime_metadata": metadata})
+        live = [await frame(browser[1]) for _ in chunks]
+    saved = (await client.get(f"/api/sessions/{session.id}?view=browser")).json()["messages"]
+    assert [event["content"] for event in live] == chunks
+    patches = [event["tool_input"]["acp_session_message"] for event in live]
+    assert [(p["mode"], p.get("replace_content")) for p in patches] == [("patch", True)] * 2 + [("append", None)] * 2
+    for seq, (event, row) in enumerate(zip(live, saved, strict=True)):
+        assert event["type"] == "assistant_text" and event["session_id"] == session.id
+        assert event["seq"] == row["seq"] == seq and event["body_state"] == "inline"
+        for field in ("content", "tool_input", "runtime_metadata", "body_state", "detail_ref"):
+            assert event[field] == row[field]
+
+
 async def test_large_acp_message_keeps_patch_controls_in_browser_reads_and_typed_import(export_runtime):
     db, _, session, client, _, _ = export_runtime
     session.backend = "antigravity-cli"
@@ -158,6 +185,53 @@ async def test_large_acp_message_keeps_patch_controls_in_browser_reads_and_typed
         detail = await client.get(row["detail_ref"], params={"view": "browser"})
         assert detail.status_code == 200, detail.text
         assert detail.json()["tool_input"] == complete
+
+
+def test_unnamed_acp_edits_for_browser_replay(request):
+    from server.browser_messages import native_view, page_view, record_view
+    from server.models import (
+        MessagePage,
+        NativeDetailPage,
+        RuntimeToolResultMessage,
+        RuntimeToolUseMessage,
+        SubagentRun,
+        ToolPatchMessage,
+    )
+
+    actual = {}
+    for subject in ("root", "child"):
+        source = {"kind": "acp", "session_id": subject, "root_session_id": "root"}
+        record = {"version": 1, "source": source}
+        if subject == "child":
+            record["work"] = {"card_id": "helper"}
+        identity = {"request_id": "r", "attempt_id": "a", "record": record}
+        call = {"tool_name": "ACP tool", "tool_use_id": "edit", "runtime_metadata": {**identity, "tool_call_id": "call"}}
+        edit = {"version": 1, "kind": "edit", "ambiguous_paths": False}
+        change = {"type": "diff", "path": "/saved.ts", "oldText": "before", "newText": "after" + "x" * 32000}
+        opening = RuntimeToolUseMessage(**call, role="assistant", type="tool_use", seq=1, tool_input={"_acp": edit})
+        arguments = ToolPatchMessage(**call, role="tool", type="tool_patch", seq=2,
+            content={"mode": "update", "raw_input": {"Replacement": "x" * 32000}})
+        patch = ToolPatchMessage(**call, role="tool", type="tool_patch", seq=3, tool_input={"_acp": edit},
+            content={"mode": "update", "content": [change]})
+        result = RuntimeToolResultMessage(**call, role="tool", type="tool_result", seq=4, content="", is_error=False,
+            tool_input={"acp_output": "content", "_acp": {**edit, "status": "completed"}})
+        rows = [opening, arguments, patch, result]
+        if subject == "root":
+            page = page_view("s", MessagePage(messages=rows))
+        else:
+            child = SubagentRun(task_id="helper", card_id="helper", runtime_metadata=identity)
+            page = native_view("s", NativeDetailPage(anchor_seq=0, availability="available", child=child, messages=rows))
+        assert [row.tool_patch_omitted for row in page.messages] == [None, ["raw_input"], ["content"], None]
+        full = record_view(patch).model_dump(mode="json", exclude_none=True)
+        assert full["content"]["content"][0] == change
+        # Drop only the padding after testing the actual preview budget and full record.
+        full["content"]["content"][0]["newText"] = "after"
+        actual[subject] = {"page": page.model_dump(mode="json", exclude_none=True), "full": full}
+    samples = json.loads(CONTROL_SAMPLES.read_text())
+    if request.config.getoption("--update-ws-fixtures"):
+        samples["unnamed_acp_edit"] = actual
+        CONTROL_SAMPLES.write_text(json.dumps(samples, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    assert samples["unnamed_acp_edit"] == actual
 
 
 def test_equal_width_tool_previews_for_browser_replay(request):

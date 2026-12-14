@@ -1,7 +1,7 @@
 import type { components } from "../api/contracts";
 import type { Agent, Application, AttachmentMetadata, Delegation, QuestionItem, SessionInfo } from "../stores/sessionStore";
 import { isResearchReceipt } from "./researchProjection";
-import { readDispatchState, type DispatchState } from "./sessionDispatch";
+import { isInputAction, readDispatchState, type DispatchState } from "./sessionDispatch";
 import { readRuntimeMetadata } from "./toolIdentity";
 import { readContextState, type ContextState } from "./sessionContext";
 import { isDelegationState } from "./delegationState";
@@ -76,7 +76,7 @@ export const isSessionInfo: Guard<SessionInfo> = fields({
   has_inputs: optional(nullable(boolean)),
   handoff_source: optional(nullable(isConversationHandoffSource)),
   parent_session_id: maybeText, delegation_request: maybeText, app_id: maybeText,
-  can_steer: boolean, can_observe_context: boolean, can_compact: boolean, compact_unavailable_reason: maybeText,
+  can_steer: boolean, input_action: optional(nullable(isInputAction)), can_observe_context: boolean, can_compact: boolean, compact_unavailable_reason: maybeText,
   can_fork: boolean, forked_from_session_id: maybeText, fork_after_seq: maybeNumber,
   fork_prefilled_prompt: maybeText, fork_revert_record: optional(nullable(fields({ ran: boolean, files: array(text),
     stash_ref: maybeText, status: text, refused_reason: maybeText, error: maybeText }))),
@@ -197,7 +197,8 @@ const definitions = [
   event("question_snoozed", { ...inSession, question_id: id, deadline: nullable(text), snoozed: boolean }),
   event("question_answer", { ...inSession, question_id: id, content: text }),
   event("question_closed", { ...inSession, question_id: id, message: text, reason: maybeText }),
-  event("status", { ...inSession, status: oneOf("idle", "running"), can_steer: optional(boolean) }),
+  event("status", { ...inSession, status: oneOf("idle", "running"), can_steer: optional(boolean),
+    input_action: optional(isInputAction), generation: optional(id), revision: optional(integer) }),
   event("result", { ...inSession, content: optional(legacyOr(outcome)), message: maybeText, is_error: optional(boolean),
     cost: maybeNumber, claude_session_id: maybeText, code: maybeText,
     terminal: optional(boolean), answer_promotions: optional(orderedAnswerSequences) }),

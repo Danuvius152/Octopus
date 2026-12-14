@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import time
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,6 +12,8 @@ import pytest
 
 from server.applications import ApplicationManager
 from server.config import settings
+from server.conversation_handoff import ConversationHandoffChanged
+from server.db.base import DatabaseBusy
 from server.harness.run import HarnessRun
 from server.mcp_identity import McpScope, scope_is_live
 from server.routers.sessions import (
@@ -22,7 +25,7 @@ from server.session_results import LiveReply
 from server.sessions import SessionManager, owner_runtime
 from server.sessions.client_submissions import submit_client_message
 from server.sessions.owner import SessionOwner
-from server.sessions.runtime_types import PreviousWriterUnconfirmed
+from server.sessions.runtime_types import PreviousWriterUnconfirmed, SessionMailboxFull
 from tests.claude_runtime import MODEL, SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.session_runtime import wait_dispatch_idle
@@ -64,7 +67,74 @@ async def test_claude_opening_uses_the_original_installed_user_record(claude_run
     assert (await get_session(manager, target.id, user_id=target.user_id)).handoff_source is None
 
 
-@pytest.mark.parametrize("action", ["revoke", "stop"])
+@pytest.mark.parametrize("damage", ["reference", "body"])
+async def test_handoff_keeps_proven_outcome_when_answer_is_unavailable(claude_runtime, tmp_path, damage):
+    manager, db, original, _, _ = claude_runtime
+    await (await manager.start_message(original.id, "Selected goal")).wait()
+    await wait_dispatch_idle(manager, original.id)
+    await manager.stop_all_held_processes()
+    saved = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+    request, attempt = saved.source.request_id, saved.source.attempt_id
+    result = await db.read_session_result(original.id, request)
+    assert result.message_seqs and not result.missing
+    assert "answer could not be verified" not in saved.prompt
+    async with db.transaction(write=True) as tx:
+        if damage == "reference":
+            await tx.execute("UPDATE messages SET content=json_set(content,'$.final_answer.message_seqs[0]',seq+1) "
+                             "WHERE session_id=? AND terminal_request_id=?", (original.id, request))
+        else:
+            await tx.execute("DELETE FROM messages WHERE session_id=? AND seq=?", (original.id, result.message_seqs[0]))
+    damaged = await db.read_session_result(original.id, request)
+    assert damaged.missing == "answer_reference_invalid" and damaged.outcome.status == "success"
+    draft = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=request, attempt_id=attempt)
+    assert "Selected goal" in draft.prompt and "success" in draft.prompt
+    assert "answer could not be verified" in draft.prompt and "outcome unverified" not in draft.prompt
+    assert draft.source.attempt_id == attempt
+    await manager.create_session(original.agent_id, "Target", str(tmp_path), backend="claude-code", handoff_source=draft.source)
+
+
+async def test_handoff_requires_unambiguous_terminal_attempt_when_no_native_proof(claude_runtime, tmp_path):
+    manager, db, original, _, _ = claude_runtime
+    await (await manager.start_message(original.id, "Selected goal")).wait()
+    await wait_dispatch_idle(manager, original.id)
+    await manager.stop_all_held_processes()
+    saved = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+    request, attempt = saved.source.request_id, saved.source.attempt_id
+    assert request and attempt
+    assert not (await db.get_submission_for_request(original.id, request))["native_inputs"]
+    target = await manager.create_session(original.agent_id, "Target", str(tmp_path), backend="claude-code",
+                                          handoff_source=saved.source)
+    async with db.transaction(write=False) as tx:
+        inputs_json, metadata = await tx.fetch_one(
+            "SELECT tool_input,runtime_metadata FROM messages WHERE session_id=? AND terminal_request_id=?",
+            (original.id, request))
+    assert json.loads(metadata)["record"] and "success" in saved.prompt
+    for fields, meta in (
+        (inputs_json, json.dumps({**json.loads(metadata), "attempt_id": "other"})),
+        (inputs_json, json.dumps({**json.loads(metadata), "request_id": "other"})),
+        (json.dumps({"attempt_context": {"request_id": request, "attempt_id": "other"}}), metadata),
+        (json.dumps({"attempt_context": {"request_id": "other", "attempt_id": attempt}}), metadata),
+        ('{"attempt_context":{"request_id":"' + request + '","attempt_id":"' + attempt + '","attempt_id":"other"}}', metadata),
+    ):
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE messages SET tool_input=?,runtime_metadata=? WHERE session_id=? AND terminal_request_id=?",
+                             (fields, meta, original.id, request))
+        default = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=None, attempt_id=None)
+        assert "Handoff is blocked" in default.prompt
+        changed = await get_handoff_draft(manager, original.id, user_id=original.user_id, request_id=request, attempt_id=attempt)
+        assert "Handoff is blocked" in changed.prompt and changed.source != saved.source
+        for source in (saved.source, changed.source, default.source):
+            with pytest.raises(ConversationHandoffChanged):
+                await manager.create_session(original.agent_id, "Stale", str(tmp_path), backend="claude-code",
+                                             handoff_source=source)
+        refused = await submit_client_message(manager, target.id, "Keep edits", [], "stale", wiki_mode=None,
+                                              handoff_source=saved.source)
+        assert not refused["accepted"] and refused["code"] == "handoff_source_changed"
+        assert await db.get_client_submission(target.id, "stale") is None
+    assert len(await inputs(tmp_path, 1)) == 1
+
+
+@pytest.mark.parametrize("action", ["revoke", "stop", "attempt"])
 async def test_claude_handoff_rejected_before_write_can_recover_the_original_id(claude_runtime, tmp_path, monkeypatch, action):
     manager, database, original, _, _ = claude_runtime
     (tmp_path / "claude-fresh-ids.json").write_text(json.dumps(["source", "refused", "recovered"]))
@@ -99,6 +169,12 @@ async def test_claude_handoff_rejected_before_write_can_recover_the_original_id(
         assert sent_intent["execution"]["delivery_state"] == "unknown"
         if action == "stop":
             assert await manager.interrupt(target.id)
+        elif action == "attempt":
+            async with database.transaction(write=True) as tx:
+                fields, = await tx.fetch_one("SELECT tool_input FROM messages WHERE session_id=? AND terminal_request_id=?",
+                                             (original.id, draft.source.request_id))
+                await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,'$.attempt_context.request_id','other') "
+                                 "WHERE session_id=? AND terminal_request_id=?", (original.id, draft.source.request_id))
         else:
             async with database.transaction(write=True) as tx:
                 await tx.execute("UPDATE users SET extra_roots='[]' WHERE id=?", (target.user_id,))
@@ -109,11 +185,16 @@ async def test_claude_handoff_rejected_before_write_can_recover_the_original_id(
     receipt = await get_submission_status(manager, target.id, "first-opening", user_id=target.user_id)
     assert receipt["execution"]["delivery_state"] == "none"
     assert receipt["execution"]["state"] == "withdrawn"
-    assert receipt["execution"]["reason_code"] == ("handoff_opening_unsent" if action == "stop" else "handoff_authority_changed")
+    expected_code = {"attempt": "handoff_source_changed", "stop": "handoff_opening_unsent", "revoke": "handoff_authority_changed"}
+    assert receipt["execution"]["reason_code"] == expected_code[action]
     assert receipt["outcome"]["status"] == ("interrupted" if action == "stop" else "failed")
     assert receipt["execution"]["recoverable_input"] is True and receipt["input"]["content"] == edited
     assert len(await inputs(tmp_path, 1)) == 1
 
+    if action == "attempt":
+        async with database.transaction(write=True) as tx:
+            await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=? AND terminal_request_id=?",
+                             (fields, original.id, draft.source.request_id))
     if action == "revoke":
         async with database.transaction(write=True) as tx:
             await tx.execute("UPDATE users SET extra_roots=? WHERE id=?", (json.dumps([str(tmp_path)]), target.user_id))
@@ -1315,7 +1396,16 @@ async def test_held_observation_backpressure_preserves_current_root_before_deadl
 
     manager.on_broadcast("held-deadline-publication", block_publication)
     try:
-        assert await manager.retain_result_notice(session.id, "deadline-barrier", "X" * 1024**2)
+        # The oversized barrier needs the whole publisher. The first stdin
+        # write does not imply delivery of the opening dispatch observations.
+        barrier = "X" * 1024**2
+        async with asyncio.timeout(1):
+            while True:
+                try:
+                    assert await manager.retain_result_notice(session.id, "deadline-barrier", barrier)
+                    break
+                except SessionMailboxFull:
+                    await asyncio.sleep(.01)
         await asyncio.wait_for(publishing.wait(), 3)
         late = assistant(previous, "old-while-publisher-blocked")
         late["message"]["content"] = [{"type": "text", "text": "Original late observation"}]
@@ -1538,17 +1628,27 @@ async def test_claude_preparing_steer_does_not_delay_a_completed_root(claude_run
         release_owner.set()
 
 
-async def test_claude_requeued_steer_can_be_withdrawn_before_terminal_delivery(claude_runtime, tmp_path, monkeypatch):
+@pytest.mark.parametrize("claimed", [False, True])
+async def test_claude_requeued_steer_can_be_withdrawn_before_terminal_delivery(
+    claude_runtime, tmp_path, monkeypatch, claimed,
+):
     manager, database, session, _, _ = claude_runtime
+    app = ApplicationManager()
+    (tmp_path / "index.html").write_text("<p>Built by the root</p>")
+    await database.save_application(
+        app_id="root-build", name="Root build", app_dir=str(tmp_path),
+        created_at=session.created_at, updated_at=session.created_at, user_id=session.user_id, session_id=session.id,
+    )
+    app.bind(manager, database)
     (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
     preparing, terminal_waiting, release_preparation, release_terminal = (asyncio.Event() for _ in range(4))
     prepare = owner_runtime.OwnerRuntime._prepare_steer
 
     async def hold_preparation(runtime, *args):
-        prepared = await prepare(runtime, *args)
+        prepared = await prepare(runtime, *args) if claimed else None
         preparing.set()
         await release_preparation.wait()
-        return prepared
+        return prepared if claimed else await prepare(runtime, *args)
 
     async def hold_terminal(event):
         if event.get("terminal") and event.get("request_id") == first.request_id:
@@ -1563,32 +1663,46 @@ async def test_claude_requeued_steer_can_be_withdrawn_before_terminal_delivery(c
         async with asyncio.timeout(2):
             while not session._steer_open:
                 await asyncio.sleep(.01)
-        steer = await manager.start_message(session.id, "Withdraw this unsent correction", steerable=True)
+        steer = await manager.start_message(session.id, "Withdraw this unsent correction", steerable=True, client_request_id="first")
         assert steer.disposition == "steered"
         await asyncio.wait_for(preparing.wait(), 2)
-        claimed = await database.get_submission_for_request(session.id, steer.request_id)
-        assert (claimed["execution_state"], claimed["execution_owner"]) == ("running", first.request_id)
+        waiting = await manager.start_message(session.id, "Another correction", steerable=True, client_request_id="second")
+        assert waiting.disposition == "steered"
+        before = await database.get_submission_for_request(session.id, steer.request_id)
+        assert (before["execution_state"], before["execution_owner"]) == (
+            ("running", first.request_id) if claimed else ("pending", None)
+        )
         inject(tmp_path, terminal(opening))
         await asyncio.wait_for(terminal_waiting.wait(), 2)
         assert first.completion is None
-        requeued = await database.get_submission_for_request(session.id, steer.request_id)
-        assert await manager.cancel_request(session.id, steer.request_id)
-        withdrawn = await asyncio.wait_for(steer.wait(), 2)
-        assert withdrawn.state == "withdrawn" and withdrawn.request_id == steer.request_id
+        for key, receipt in (("first", steer), ("second", waiting)):
+            row = await database.get_submission_for_request(session.id, receipt.request_id)
+            assert (row["execution_state"], row["delivery_state"], row["execution_owner"]) == ("pending", "none", None)
+            assert row["receipt"]["disposition"] == "steered"
+            status = await get_submission_status(manager, session.id, key, user_id=session.user_id)
+            assert (status["request_id"], status["disposition"]) == (receipt.request_id, "accepted")
+            assert await manager.cancel_request(session.id, receipt.request_id)
+            withdrawn = await asyncio.wait_for(receipt.wait(), 2)
+            assert withdrawn.state == "withdrawn" and withdrawn.request_id == receipt.request_id
+        release_terminal.set()
+        assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+        async with asyncio.timeout(3):
+            while (build := await database.get_application("root-build"))["status"] == "building":
+                await asyncio.sleep(.01)
+        assert build["status"] == "ready" and build["last_built_at"] is not None
     finally:
         release_preparation.set()
         release_terminal.set()
-    assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "success"
+        app.shutdown()
     await wait_dispatch_idle(manager, session.id)
     await manager.stop_all_held_processes()
     restarted = SessionManager()
     try:
         await restarted.initialize(database, previous_writers_retired=True)
-        stored = await database.get_submission_for_request(session.id, steer.request_id)
-        assert (stored["execution_state"], stored["delivery_state"], stored["execution_owner"]) == (
-            "withdrawn", "none", steer.request_id)
-        assert (requeued["execution_state"], requeued["delivery_state"], requeued["execution_owner"]) == (
-            "pending", "none", None)
+        for receipt in (steer, waiting):
+            stored = await database.get_submission_for_request(session.id, receipt.request_id)
+            assert (stored["execution_state"], stored["delivery_state"], stored["execution_owner"]) == (
+                "withdrawn", "none", receipt.request_id)
         assert len(await inputs(tmp_path, 1)) == 1
     finally:
         await restarted.close_session_owners()
@@ -1868,6 +1982,9 @@ async def test_claude_overall_timeout_cancels_original_steer_write(
     ("delivery_reserved", 1, "none", "withdrawn"),
     ("stdin_drain", 2, "unknown", "unknown"),
     ("delivery_confirmed", 2, "confirmed", "unknown"),
+    ("stdin_drain", 2, "unknown", "busy"),
+    ("delivery_confirmed", 2, "confirmed", "busy"),
+    ("delivery_reserved", 1, "unknown", "busy"),
     ("terminal_committed", 2, "confirmed", "done"),
 ])
 async def test_failed_claude_owner_settles_original_steer_before_receipt(
@@ -1891,6 +2008,25 @@ async def test_failed_claude_owner_settles_original_steer_before_receipt(
     commit = database.conn.commit
     prepare_steer = owner_runtime.OwnerRuntime._prepare_steer
     committing_terminal = False
+    timed_out = asyncio.Event()
+    if state == "busy":
+        transaction = database.transaction
+
+        @asynccontextmanager
+        async def contend_for_settlement(**kwargs):
+            if (asyncio.current_task() is owner.state_cleanup and kwargs.get("lock_timeout") == 5.0
+                    and not timed_out.is_set()):
+                async with database._write_lock:
+                    try:
+                        async with transaction(**{**kwargs, "lock_timeout": .05}):
+                            pytest.fail("Settlement acquired the held transaction lock")
+                    except DatabaseBusy:
+                        timed_out.set()
+                        raise
+            async with transaction(**kwargs) as tx:
+                yield tx
+
+        monkeypatch.setattr(database, "transaction", contend_for_settlement)
 
     async def hold_writer():
         entered.set()
@@ -2010,9 +2146,21 @@ async def test_failed_claude_owner_settles_original_steer_before_receipt(
             assert not any(event.get("terminal") for event in events)
         else:
             assert receipt.state == "unavailable" and receipt.request_id == root.request_id and receipt.outcome is None
-            assert (receipt.reason == "steer_delivery_unknown") is (delivery == "unknown")
+            if state == "busy":
+                assert timed_out.is_set()
+                assert receipt.reason == "Session owner failed; retained input requires review"
+            else:
+                assert (receipt.reason == "steer_delivery_unknown") is (delivery == "unknown")
         saved = await database.get_submission_for_request(session.id, steer.request_id)
-        assert (saved["execution_state"], saved["delivery_state"], saved["execution_owner"]) == (state, delivery, root.request_id)
+        expected = "running" if state == "busy" else state
+        assert (saved["execution_state"], saved["delivery_state"], saved["execution_owner"]) == (expected, delivery, root.request_id)
+        if writes == 2:
+            attempt, = steer.execution.attempts
+            assert steer.execution.attempts == root.execution.attempts
+            assert attempt.run_lease_id == run.run_lease_id
+            assert await asyncio.wait_for(steer.execution.wait_resources(), 3) == ("proven",)
+        elif state == "busy":
+            assert steer.execution.attempts == ()
         assert len(await inputs(tmp_path, writes)) == writes
         if wait_at == "message_committed":
             messages = await database.load_messages(session.id)
@@ -2029,7 +2177,8 @@ async def test_failed_claude_owner_settles_original_steer_before_receipt(
         await restarted.initialize(database, previous_writers_retired=True)
         restored = await get_submission_status(restarted, session.id, steer.request_id, user_id=session.user_id)
         assert restored["request_id"] == steer.request_id
-        assert (restored["execution"]["state"], restored["execution"]["delivery_state"]) == (state, delivery)
+        expected = "unknown" if state == "busy" else state
+        assert (restored["execution"]["state"], restored["execution"]["delivery_state"]) == (expected, delivery)
         if state == "done":
             assert restored["outcome"]["status"] == "success"
         else:
@@ -2321,10 +2470,9 @@ async def test_replacing_held_claude_resumes_history_committed_during_preparatio
     try:
         await asyncio.wait_for(prepared.wait(), 2)
         assert original.is_alive() and len(starts) == 1
-        inject(tmp_path, {"type": "system", "subtype": "init", "session_id": new_history})
-        async with asyncio.timeout(2):
-            while await database.get_session_resume_id(session.id) != new_history:
-                await asyncio.sleep(.01)
+        # Simulate an independent commit while preparation still holds the
+        # old snapshot. A second init on the held pipe cannot change history.
+        await database.update_session_field(session.id, claude_session_id=new_history)
     finally:
         release.set()
     completion = await asyncio.wait_for(second.wait(), 3)

@@ -1140,14 +1140,12 @@ class ApplicationManager:
     async def _on_broadcast(self, msg: dict[str, Any]) -> None:
         """Publish committed admission; delayed progress never writes state."""
         sid = msg.get("session_id")
-        if not sid or self.db is None or self.session_mgr is None:
+        if not sid or self.db is None or self.session_mgr is None or msg.get("_dispatch_observation"):
             return
         if msg.get("type") not in {"queued", "dispatch_state"} and not (
                 msg.get("type") == "status" and msg.get("status") == "running" and msg.get("operation") == "message"):
             return
         if msg.get("type") in {"queued", "dispatch_state"}:
-            if msg.get("_dispatch_observation"):
-                return
             dispatch = msg.get("dispatch_state") or {}
             if dispatch.get("active_operation") != "message" and not any(
                     item.get("operation") == "message" for item in dispatch.get("items", [])):

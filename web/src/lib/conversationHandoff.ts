@@ -38,8 +38,11 @@ export async function readConversationHandoff(
   if (!isConversationHandoffSource(draft?.source) || draft.source.session_id !== sessionId ||
       (selection?.request_id && selection.request_id !== draft.source.request_id) ||
       (selection?.request_id && selection.attempt_id && selection.attempt_id !== draft.source.attempt_id) ||
-      draft.working_dir !== workingDir || typeof draft.prompt !== "string") {
+      draft.working_dir !== workingDir || typeof draft.prompt !== "string" ||
+      (draft.acp_history_unverified != null && (!Array.isArray(draft.acp_history_unverified) ||
+        !draft.acp_history_unverified.every((id) => typeof id === "string" && id.length > 0)))) {
     throw new Error("The handoff source or working directory changed. Check the original conversation.");
   }
-  return { source: draft.source, working_dir: draft.working_dir, prompt: draft.prompt };
+  return { source: draft.source, working_dir: draft.working_dir, prompt: draft.prompt,
+    acp_history_unverified: draft.acp_history_unverified };
 }

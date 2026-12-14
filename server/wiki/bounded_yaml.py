@@ -29,6 +29,14 @@ class MetadataLoader(yaml.SafeLoader):
         finally:
             self.metadata_depth -= 1
 
+    def construct_object(self, node, deep=False):
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ValueError, TypeError, OverflowError, LookupError) as exc:
+            raise yaml.constructor.ConstructorError(
+                None, None, "Invalid frontmatter value", node.start_mark,
+            ) from exc
+
 
 # Dates remain their original source spelling, as in the document format.
 MetadataLoader.add_constructor("tag:yaml.org,2002:timestamp", lambda loader, node: loader.construct_scalar(node))

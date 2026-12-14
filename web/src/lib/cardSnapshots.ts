@@ -3,6 +3,7 @@
 export function mergeCardSnapshot<T extends object>(
   snapshot: T[], current: T[], baseline: T[] | undefined, key: (item: T) => string,
   updates: WeakMap<T, symbol>, active: (item: T) => boolean, advanceOnly = false,
+  statusSeq?: (item: T) => number | null | undefined,
 ): T[] {
   if (baseline === undefined) return snapshot;
   const start = new Map(baseline.map((item) => [key(item), item]));
@@ -13,7 +14,15 @@ export function mergeCardSnapshot<T extends object>(
   };
   const result = new Map(snapshot.map((item) => {
     const previous = live.get(key(item));
-    if (previous && (changed(previous) || !active(previous) && active(item) || advanceOnly && active(previous) === active(item))) return [key(item), previous];
+    if (previous) {
+      const savedSeq = statusSeq?.(item);
+      const liveSeq = statusSeq?.(previous);
+      if (savedSeq != null && liveSeq != null && savedSeq !== liveSeq) {
+        if (liveSeq > savedSeq) return [key(item), previous];
+      } else if (changed(previous) || !active(previous) && active(item) || advanceOnly && active(previous) === active(item)) {
+        return [key(item), previous];
+      }
+    }
     const adopted = { ...item };
     const marker = previous && updates.get(previous);
     if (marker) updates.set(adopted, marker);

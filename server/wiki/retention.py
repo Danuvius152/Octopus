@@ -199,8 +199,10 @@ def collect(history, now=None):
                             f"UPDATE change_management SET {side}_state=NULL WHERE change_id=?",
                             (row["id"],),
                         )
+                        # JSON null records that there was no claim. Only a
+                        # real payload should become an unknown (expired) side.
                         db.execute(
-                            f"UPDATE change_material_origins SET {side}_state=NULL WHERE change_id=?",
+                            f"UPDATE change_material_origins SET {side}_state=NULL WHERE change_id=? AND {side}_state!='null'",
                             (row["id"],),
                         )
                 # A recoverable preimage still needs its original candidate

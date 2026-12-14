@@ -146,7 +146,7 @@ it("keeps the original continuation identity when its receipt is unknown across 
   vi.stubGlobal("fetch", fetch);
   fireEvent.click(screen.getByRole("button", { name: "Check original receipt" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Continue as new message" })).not.toBeInTheDocument());
-  expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/submissions/${id}`), expect.any(Object));
+  expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/submission?client_id=${id}`), expect.any(Object));
   expect(sendMessage).toHaveBeenCalledTimes(1);
 });
 

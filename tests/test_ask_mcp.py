@@ -20,6 +20,7 @@ from server.harness import run as run_module
 from server.harness.antigravity_mcp import AntigravityAskSettings
 from server.harness.events import HarnessDeadlineExceeded, HarnessPreparationError
 from server.harness.profile import McpServerEntry
+from server.mcp_identity import mint
 from server.process_groups import group_has_live_members_after_kill
 from server.routers.questions import router
 from tests.callback_api import start_callback_api
@@ -32,7 +33,8 @@ from tests.test_question_run_scope import question_runtime as question_runtime
 async def served_ask(question_runtime, monkeypatch):
     manager, session, client, _events, _starts = question_runtime
     token, _scope = await begin_run(question_runtime)
-    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
     try:
         @asynccontextmanager

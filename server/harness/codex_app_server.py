@@ -617,7 +617,13 @@ class AppServerDriver(RunDriver):
                 self._steers[identifier] = evidence
                 self._steer_started[identifier] = time.monotonic()
                 writing = True
-                await io.write_steering_input(scope, request.data, verify=verify_target)
+                try:
+                    await io.write_steering_input(scope, request.data, verify=verify_target)
+                except ConnectionError:
+                    # The peer can reply before drain finishes. As at EOF, a
+                    # matched reply owns its waiter until the proof commits.
+                    if identifier not in self._protected_rpc_proofs():
+                        raise
                 async with asyncio.timeout(codex_rpc.RPC_TIMEOUT):
                     await request.response
                 return InputDispatch(input_id, identifier, "accepted")
@@ -1339,7 +1345,9 @@ class AppServerDriver(RunDriver):
                 elif root_output and source.phase == "final_answer":
                     event.text_purpose = "root_final"
                     event.answer_group = 0
-        observations = self._output.observe(method, params, spawn_call_id=spawn_call_id)
+        interrupt_reason = (self._io.native_end_reason if self._io and self._io.admission_closed_at is not None
+                            else "native_interrupted")
+        observations = self._output.observe(method, params, spawn_call_id=spawn_call_id, interrupt_reason=interrupt_reason)
         output.events.extend(observations)
         if observer is not None and self._output.contains_turn(params["threadId"], turn_id):
             observer.start_live()
@@ -1349,9 +1357,6 @@ class AppServerDriver(RunDriver):
             # A newly observed child terminal is progress; repeating its
             # diagnostic after that state is known cannot renew idle.
             output.activity = True
-        for event in output.events:
-            if event.subagent is not None and event.subagent.status == "interrupted":
-                event.subagent.stop_reason = self._io.native_end_reason if self._io and self._io.admission_closed_at is not None else "native_interrupted"
         return output
 
     def retirement_events(self, reason: str, *, reconcile: bool = False) -> list[HarnessEvent]:

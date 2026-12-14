@@ -29,7 +29,8 @@ from .owner_runtime import RetireHeldProcess
 
 class ProcessesMixin(SessionManagerBase):
 
-
+    def held_process_count(self) -> int:
+        return len(self._held_processes())
 
     def _held_processes(self) -> list[tuple[Session, RetireHeldProcess]]:
         held = []

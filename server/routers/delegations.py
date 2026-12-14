@@ -1,15 +1,13 @@
 """REST endpoints for agent-to-agent delegations (agent-collaboration.md).
 
-Shape mirrors the bg-tasks router: a thin translation layer between
-HTTP and the in-process `DelegationManager`. The `ask_agent` MCP server
-(Phase 2) will POST to these endpoints from inside a running harness;
-in Phase 1 the only caller is tests, by design.
+The session in /api/sessions/{sid}/delegations is the parent. The
+ask_agent MCP tool posts a target name to start a child or uses the
+delegation ID (the child session ID) to request a follow-up round.
+With an MCP scope it pins the caller's request ID before the HTTP call.
 
-All routes are session-scoped (`/api/sessions/{sid}/delegations`)
-because a delegation always has a parent session. The delegation id
-*is* the child session id — there's no parallel id space.
-
-Auth: same bearer token as every other API surface.
+REST authenticates the bearer and resolves the account. DelegationManager
+checks the live parent, caller scope and round eligibility on admission.
+Formal ticket review requires a matching original caller request ID.
 """
 
 from __future__ import annotations

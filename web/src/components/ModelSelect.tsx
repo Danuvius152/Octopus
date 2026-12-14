@@ -1,5 +1,19 @@
 import type { ModelSettings } from "../api";
+import { Button } from "./ui/button";
 import { Label } from "./ui/label";
+
+export function ModelLookupStatus({ source, hasNames, cancel }: {
+  source?: string;
+  hasNames: boolean;
+  cancel: () => void;
+}) {
+  return <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+    <p role="status">{source
+      ? `${source} · ${hasNames ? "Verifying model and reasoning effort…" : "Connecting to Antigravity…"}`
+      : "Loading model catalog…"}</p>
+    {source && <Button type="button" size="sm" variant="outline" onClick={cancel}>Cancel check</Button>}
+  </div>;
+}
 
 export function ModelSelect({
   id, value, onChange, catalog, inherited, disabled, allowClear,

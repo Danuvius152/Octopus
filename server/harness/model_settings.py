@@ -36,7 +36,7 @@ class ModelAdmission:
 async def model_settings_for(
     database: Database, backend: str, credential_id: str | None, user_id: str | None,
     *, working_dir: str | None = None, model: str | None = None, refresh: bool = False,
-    cached_only: bool = False, account_bearer: str | None = None,
+    cached_only: bool = False, candidates_only: bool = False, account_bearer: str | None = None,
     native_defaults_only: bool = False, require_live: ModelAdmission | None = None,
     expected_cwd: os.stat_result | None = None, timeout: float = 15.0,
     publish_under: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
@@ -159,6 +159,7 @@ async def model_settings_for(
             catalog = await harness.discover_model_settings(
                 credential, working_dir=directory, model=model, authorize_spawn=authorize, directory_fd=fd,
                 scope=(owner, credential_id, expected.st_dev, expected.st_ino), refresh=refresh, cached_only=cached_only,
+                candidates_only=candidates_only,
                 native_defaults_only=native_defaults_only,
                 flight_authority=(bearer_hash, require_live.key if require_live is not None else None), timeout=timeout,
                 track_retirement=track_retirement,
@@ -304,6 +305,9 @@ class ModelSettings:
         # Hidden models constrain validation. Only explicitly requested saved
         # IDs are projected for editing; they stay out of the picker.
         self._known_models = {model.id: model for model in self.models}
+        self.remaining_ms: Callable[[], int] | None = None
+        self.observed_at: float | None = None
+        self.directory_revision: str | None = None
         self.current_projection: Callable[[], ModelSettings] | None = None
         self.native_evidence: NativeModelEvidence | None = None
         self.unverified_control: Literal["model", "reasoning_effort"] | None = None
@@ -420,6 +424,49 @@ def antigravity_configuration_preview(
     )
 
 
+def _antigravity_save_guard(
+    db: Database, owner: str, bearer: str | None, directory: str | None,
+    admission: ModelAdmission | None, catalog: ModelSettings | None, conflict: Callable[[], Exception],
+) -> ConfigurationGuard:
+    from ..db.base import ConfigurationGuard
+    from ..mcp_identity import scope_is_live, verify
+    from ..users import token_digest
+    from ..workspace import WorkspaceError, confine, decode_extra_roots
+    from .events import HarnessOneshotError
+
+    scope = verify(bearer)
+    digest = token_digest(bearer) if bearer is not None and scope is None else None
+    grant: Callable[[], dict[str, Any] | None] | None = None
+
+    async def authorize(tx: Transaction) -> None:
+        nonlocal grant
+        grant = await db.viewer_run_grant_in(tx, owner, digest)
+        check()
+
+    def check() -> None:
+        if scope is not None and (scope.user_id != owner or not scope_is_live(scope)):
+            raise conflict()
+        if admission is not None:
+            admission.check()
+        try:
+            # Some creation paths also check the runtime before opening the
+            # write transaction. The transaction itself owns the final grants.
+            if grant is not None:
+                user = grant()
+                if user is None:
+                    raise conflict()
+                if directory is not None and confine(
+                    directory, user_id=owner, extra_roots=decode_extra_roots(user["extra_roots"]),
+                ) != directory:
+                    raise conflict()
+            if catalog is not None:
+                catalog.check_current()
+        except (HarnessOneshotError, WorkspaceError, OSError) as error:
+            raise conflict() from error
+
+    return ConfigurationGuard(check, authorize)
+
+
 async def validate_saved_controls(
     db: Database, backend: str, credential: str | None, user_id: str | None,
     *, model: str | None, effort: str | None, tier: str | None, working_dir: str | None = None,
@@ -431,6 +478,8 @@ async def validate_saved_controls(
 
     antigravity = backend == "antigravity-cli"
     if effort is None and tier is None and (not antigravity or model is None):
+        if antigravity and user_id is not None and account_bearer is not None:
+            return _antigravity_save_guard(db, user_id, account_bearer, working_dir, require_live, None, conflict)
         return None
     from .registry import get_harness
 
@@ -446,6 +495,8 @@ async def validate_saved_controls(
     if antigravity:
         selected = resolve_antigravity_catalog_model(catalog, model, effort)
         resolve_antigravity_effort(selected, effort, catalog._known_models.get(selected))
+        if user_id is not None:
+            return _antigravity_save_guard(db, user_id, account_bearer, working_dir, require_live, catalog, conflict)
     else:
         validate_controls(catalog, model, effort, tier)
     if catalog.current_projection is None:

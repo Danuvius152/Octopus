@@ -401,13 +401,13 @@ async def test_agent_archive_interrupts_an_admitted_turn_during_configuration_ca
     reading, release_read = asyncio.Event(), asyncio.Event()
     closing, release_archive = asyncio.Event(), asyncio.Event()
     preparing, release_preparation = asyncio.Event(), asyncio.Event()
-    load_agent = manager._load_agent
-    load_connectors = manager._load_connectors
+    capture = manager.db.capture_run_agent
+    resolve = manager._resolve_credential
     evict = manager.evict_agent_sessions
     await_execution = manager.await_session_execution
 
-    async def hold_agent_read(original):
-        agent = await load_agent(original)
+    async def hold_agent_read(tools):
+        agent = await capture(tools)
         reading.set()
         await release_read.wait()
         return agent
@@ -417,10 +417,10 @@ async def test_agent_archive_interrupts_an_admitted_turn_during_configuration_ca
         await release_archive.wait()
         await evict(agent_id)
 
-    async def hold_preparation(agent):
+    async def hold_preparation(*args):
         preparing.set()
         await release_preparation.wait()
-        return await load_connectors(agent)
+        return await resolve(*args)
 
     async def allow_preparation_to_unwind(session_id, **kwargs):
         # Archiving joins the execution only after the Owner has selected interruption.
@@ -428,9 +428,9 @@ async def test_agent_archive_interrupts_an_admitted_turn_during_configuration_ca
             release_preparation.set()
         return await await_execution(session_id, **kwargs)
 
-    monkeypatch.setattr(manager, "_load_agent", hold_agent_read)
+    monkeypatch.setattr(manager.db, "capture_run_agent", hold_agent_read)
     monkeypatch.setattr(manager, "evict_agent_sessions", hold_archive)
-    monkeypatch.setattr(manager, "_load_connectors", hold_preparation)
+    monkeypatch.setattr(manager, "_resolve_credential", hold_preparation)
     monkeypatch.setattr(manager, "await_session_execution", allow_preparation_to_unwind)
     receipt = await manager.start_message(session.id, "Archive while preparing this request")
     completion = asyncio.create_task(receipt.wait())
@@ -524,15 +524,14 @@ async def test_default_changes_after_capture_do_not_change_retry_configuration(c
 async def test_default_updates_after_capture_apply_to_the_queued_request(configuration_host, monkeypatch):
     client, manager, session, credential_ids, effects = configuration_host
     captured, release = asyncio.Event(), asyncio.Event()
-    read = manager.db.get_enabled_connectors_for_agent
+    resolve = manager._resolve_credential
 
-    async def hold_assembly(agent_id):
-        rows = await read(agent_id)
+    async def hold_assembly(*args):
         captured.set()
         await release.wait()
-        return rows
+        return await resolve(*args)
 
-    monkeypatch.setattr(manager.db, "get_enabled_connectors_for_agent", hold_assembly)
+    monkeypatch.setattr(manager, "_resolve_credential", hold_assembly)
     first = await manager.start_message(session.id, "Keep the original request's defaults")
     try:
         await asyncio.wait_for(captured.wait(), 3)
@@ -657,15 +656,14 @@ async def test_failed_credential_delete_does_not_unbind_session_defaults(configu
 async def test_backend_default_update_keeps_current_session_backend_and_changes_new_sessions(configuration_host, monkeypatch):
     client, manager, session, credential_ids, effects = configuration_host
     captured, release = asyncio.Event(), asyncio.Event()
-    read = manager.db.get_enabled_connectors_for_agent
+    resolve = manager._resolve_credential
 
-    async def hold_assembly(agent_id):
-        rows = await read(agent_id)
+    async def hold_assembly(*args):
         captured.set()
         await release.wait()
-        return rows
+        return await resolve(*args)
 
-    monkeypatch.setattr(manager.db, "get_enabled_connectors_for_agent", hold_assembly)
+    monkeypatch.setattr(manager, "_resolve_credential", hold_assembly)
     receipt = await manager.start_message(session.id, "Keep the current backend")
     try:
         await asyncio.wait_for(captured.wait(), 3)

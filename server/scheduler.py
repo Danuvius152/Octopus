@@ -26,6 +26,8 @@ from .schedule_ai import (
     cron_trigger,
     interval_trigger,
     local_timezone,
+    recurrence_label_for,
+    stored_run_at,
 )
 from .schedule_targets import ScheduleTargetError, resolve_schedule_target
 from .service_health import ServiceUnavailable
@@ -52,7 +54,6 @@ from .db.schedules import (
     ScheduleFireOutstanding,
     ScheduleOriginChanged,
     schedule_delivery_id,
-    stored_run_at,
 )
 from .monitor import Event as _MonEvent
 from .monitor import record as _mon_record
@@ -191,8 +192,7 @@ class ScheduleRunner:
             self._scheduler.add_job(self._fire, DateTrigger(run_date=run_date), misfire_grace_time=None, **common)
         elif timing.cron is not None:
             # cron_trigger, not CronTrigger.from_crontab: crontab counts
-            # day-of-week from Sunday and APScheduler from Monday
-            # (schedule_ai._crontab_dow_field).
+            # day-of-week from Sunday and APScheduler from Monday.
             try:
                 trigger = cron_trigger(timing.cron, timing.timezone or "UTC")
             except (ValueError, ZoneInfoNotFoundError) as exc:
@@ -469,11 +469,15 @@ class ScheduleRunner:
         """
         if not row:
             return prompt
-        from .schedule_ai import recurrence_label_for
-
         name = (row.get("name") or "").strip() or "Scheduled task"
+        timing = recurrence_label_for(row)
+        if row.get("cron") or row.get("run_at"):
+            timing += f" ({row.get('timezone') or 'UTC'})"
+        origin = row.get("origin_session_id")
+        destination = f"conversation {origin} when live, otherwise a separate session" if origin else "a separate session"
         return (
-            f"[scheduled:{name} — {recurrence_label_for(row)}]\n"
+            f"[scheduled:{name} — {timing}]\n"
+            f"Configured destination: {destination}.\n"
             f"This turn was started by a schedule, not by the user. Do the "
             f"work and report the result; nobody is waiting to answer "
             f"questions.\n\n{prompt}"

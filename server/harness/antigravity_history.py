@@ -31,6 +31,21 @@ HISTORY_LOAD_FRAMES = 4096
 HISTORY_LOAD_BYTES = 8 * 1024 * 1024
 
 
+class AcpHistoryBudget:
+    """Charge the complete JSONL wire prefix through the session/load response."""
+
+    def __init__(self, deadline: float) -> None:
+        self._deadline = deadline
+        self._frames = HISTORY_LOAD_FRAMES
+        self._bytes = HISTORY_LOAD_BYTES
+
+    def charge(self, size: int) -> None:
+        self._frames -= 1
+        self._bytes -= size
+        if self._frames < 0 or self._bytes < 0 or asyncio.get_running_loop().time() >= self._deadline:
+            raise AcpProtocolError("History verification exceeded its wire or time limit")
+
+
 def private_input_block(field: str, challenge: str) -> str:
     return (f"For Octopus HTTP MCP calls initiated by this input, pass {field}={challenge}. "
             "Use this token only for the current input. Do not include it in your reply.")
@@ -129,29 +144,23 @@ def _replay_messages(
 class AcpHistoryReplay:
     """Match complete, uniquely marked user inputs in a single load response."""
 
-    def __init__(self, root: str, members: dict[str, AcpHistoryInstallation], *, opening_id: str | None = None) -> None:
+    def __init__(self, root: str, members: dict[str, AcpHistoryInstallation], *, opening_id: str | None = None,
+                 refused: frozenset[str] = frozenset()) -> None:
         self.root = root
         self.members = members
+        self._refused = refused
+        self.uncontested_refusals: set[str] = set()
         self.opening_id = opening_id if opening_id in members else None
         self.opening_matched = False
-        self._frames = self._bytes = 0
+        self._frames = 0
         self._runs: list[list[_ReplayMessage]] = [[]]
         self._message_ids: set[str] = set()
         self._ambiguous = False
         self._first_compaction: int | None = None
-        self._exhausted = False
         self._reply_before_user = False
 
-    def observe(self, frame: dict[str, Any], size: int) -> None:
-        if self._exhausted:
-            return
+    def observe(self, frame: dict[str, Any]) -> None:
         self._frames += 1
-        self._bytes += size
-        if self._frames > HISTORY_LOAD_FRAMES or self._bytes > HISTORY_LOAD_BYTES:
-            self._exhausted = True
-            self._runs.clear()
-            self._message_ids.clear()
-            return
         if frame.get("method") != "session/update" or self._ambiguous:
             return
         params = object_fields(frame.get("params"))
@@ -199,8 +208,6 @@ class AcpHistoryReplay:
     def finish(self, result: dict[str, Any]) -> tuple[str, ...]:
         if result.get("sessionId") != self.root:
             raise AcpProtocolError("Antigravity returned a different history identity")
-        if self._exhausted:
-            raise AcpProtocolError("Antigravity history observation exceeded its budget")
         if self._ambiguous:
             return ()
         counts = Counter(member.fingerprint for member in self.members.values())
@@ -222,6 +229,15 @@ class AcpHistoryReplay:
         unique = {input_id: match for input_id, match in matches.items()
                   if match.marker_fingerprint == self.members[input_id].marker_fingerprint
                   and len(marker_positions[match.marker_fingerprint]) == 1}
+        # Seeing the original marker contradicts exclusion even if an order
+        # gap or compaction prevents a positive installation proof.
+        # Compaction can omit a member and its marker together. Only an
+        # uncompacted replay can corroborate the absence of a refused input.
+        if self._first_compaction is None:
+            self.uncontested_refusals = {
+                input_id for input_id in self._refused if input_id in self.members
+                and self.members[input_id].marker_fingerprint not in marker_positions
+            }
         opening_match = unique.get(self.opening_id) if self.opening_id is not None else None
         self.opening_matched = (opening_match is not None and not self._reply_before_user and opening_match.start == 0
                                 and (self._first_compaction is None or opening_match.last_frame < self._first_compaction))
@@ -249,6 +265,10 @@ class AcpHistoryReplay:
                 continue
             cursor = first.start
             for input_id in group:
+                if input_id in self.uncontested_refusals:
+                    continue
+                if input_id in self._refused:
+                    break
                 matched = unique.get(input_id)
                 if matched is None or matched.start != cursor:
                     break
@@ -266,12 +286,13 @@ class AcpHistoryDriver(RunDriver):
     stdout_line_limit_bytes = FRAME_LIMIT
     private_protocol_diagnostics = True
 
-    def __init__(self, profile: RuntimeProfile, observation: AcpHistoryReplay) -> None:
+    def __init__(self, profile: RuntimeProfile, observation: AcpHistoryReplay, deadline: float) -> None:
         super().__init__(profile)
         self._connection = AcpConnection()
         self._observation = observation
+        self.history_root = observation.root
+        self._deadline = deadline
         self._task: asyncio.Task[None] | None = None
-        self._loading = False
         self.confirmed: tuple[str, ...] = ()
 
     async def start_input(self, io: DriverHost, context: TurnContext) -> None:
@@ -284,7 +305,8 @@ class AcpHistoryDriver(RunDriver):
         async def request(method: str, params: dict[str, Any] | Callable[[str], dict[str, Any]], *,
                           start_load: bool = False) -> dict[str, Any]:
             def mark_write() -> None:
-                self._loading = start_load
+                if start_load:
+                    self.charge_stdout_frame = AcpHistoryBudget(self._deadline).charge
 
             def verify() -> None:
                 if callable(params):
@@ -302,7 +324,7 @@ class AcpHistoryDriver(RunDriver):
             else:
                 request_params = params
             def loaded(result: dict[str, Any]) -> None:
-                self._loading = False
+                self.charge_stdout_frame = None
                 self.confirmed = self._observation.finish(result)
 
             async with self._connection.request(
@@ -311,20 +333,24 @@ class AcpHistoryDriver(RunDriver):
                 await io.write_active_control(scope, data, on_write=mark_write, verify=verify)
                 return await response
 
-        async with asyncio.timeout(HISTORY_LOAD_TIMEOUT):
+        async with asyncio.timeout_at(self._deadline):
             capabilities = AcpCapabilities.read(await request("initialize", initialize_params({})))
             if not capabilities.close or not capabilities.load:
                 return
             root = self._observation.root
-            await request("session/close", lambda _: {"sessionId": root})
-            await request("session/load", lambda cwd: {"sessionId": root, "cwd": cwd, "mcpServers": []},
-                          start_load=True)
+            self.abort_stdout_observation = self._connection.close
+            try:
+                await request("session/close", lambda _: {"sessionId": root})
+                await request("session/load", lambda cwd: {"sessionId": root, "cwd": cwd, "mcpServers": []},
+                              start_load=True)
+            finally:
+                self.charge_stdout_frame = self.abort_stdout_observation = None
 
     def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
         try:
             require_envelope(obj)
-            if self._loading:
-                self._observation.observe(obj, len(raw.encode()) if raw is not None else FRAME_LIMIT)
+            if self.charge_stdout_frame is not None:
+                self._observation.observe(obj)
             if "method" not in obj:
                 self._connection.resolve(obj)
             elif "id" in obj:

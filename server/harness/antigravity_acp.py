@@ -7,7 +7,6 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 import secrets
 import time
 import uuid
@@ -73,14 +72,13 @@ from ._agy_acp_codec import (
 )
 from ._agy_acp_compaction import COMPACTION_UPDATES, AcpCompactionGaps, AcpCompactions
 from ._agy_acp_messages import AcpMessageFrame, AcpSessionMessages
-from .antigravity_execution import AcpReleaseProcess, release_executable_digest
 from .antigravity_history import (
     HISTORY_LOAD_TIMEOUT,
+    AcpHistoryBudget,
     AcpHistoryReplay,
     history_commitment,
     private_input_block,
 )
-from .antigravity_login_view import AntigravityLoginView
 from .antigravity_mcp import AntigravityAskSettings
 from .antigravity_redaction import (
     AcpOutputRedactor,
@@ -88,17 +86,13 @@ from .antigravity_redaction import (
     json_text_bytes,
     sensitive_field,
 )
-from .antigravity_steering import (
-    RELEASED_ACP_STEERING,
-    AcpSteerRelease,
-    bound_mcp_routes,
-    match_release_launch,
-)
+from .antigravity_steering import bound_mcp_routes
 from .driver import (
     MAX_PENDING_STEERS,
     InputDispatch,
     InputTarget,
     RunDriver,
+    SteeringBlock,
     SteerNotAccepted,
 )
 from .driver_host import (
@@ -133,7 +127,6 @@ from .model_settings import (
 from .profile import (
     McpServerEntry,
     ParseOutput,
-    PreparedExecutable,
     RuntimeProfile,
     TurnContext,
 )
@@ -149,9 +142,7 @@ SESSION_ID_RESERVE = "0" * 256
 CHALLENGE_RESERVE = "0" * 48
 ACP_INPUT_FIELD = "octopus_input_token"
 
-AcpSteerRecipe = Callable[
-    [PreparedExecutable, AcpCapabilities, dict[str, Any], TurnContext, str, str | None], AcpSteerContract | None,
-]
+STEER_CONTRACT = AcpSteerContract(protocol="acp-v1", recipe="agy-negotiated-v1")
 
 
 def _tool_call_id(update: dict[str, Any]) -> str:
@@ -284,6 +275,7 @@ class _OpeningReplay:
     boundary: bool = False
     mismatch: bool = False
     joined_inputs: bool = False
+    uncontested_refusals: set[str] = field(default_factory=set)
 
     def update(self, params: dict[str, Any], *, grouped_opening: bool = False) -> None:
         if self.phase != "loading" or self.mismatch:
@@ -779,7 +771,9 @@ def _session_params(
     entries = [entry for entry in context.mcp_servers if entry is not native_mcp]
     antigravity: dict[str, Any] = {"systemPrompt": {"append": context.system_prompt}}
     if eager_builtins:
-        antigravity["eagerMcpServers"] = [entry.key for entry in entries if entry.installation_id is None]
+        antigravity["eagerMcpServers"] = [
+            entry.key for entry in entries if entry.is_http and entry.installation_id is None
+        ]
     params = {
         "cwd": working_dir, "mcpServers": _mcp_servers(entries),
         "_meta": {"antigravity": antigravity},
@@ -836,6 +830,23 @@ class _SteerPrompt:
     evidence: AcpNativeInputEvidence
     may_have_written: bool = False
     response: _PromptResponse | None = None
+    pending_error_proof: asyncio.Task[None] | None = None
+    authorization_waiter: asyncio.Task[None] | None = None
+
+
+@dataclass
+class _SteerReply:
+    """Keep correlation after releasing the in-flight slot, without retaining the frame."""
+
+    write_order: int
+    digest: bytes
+    intact_refusal: bool
+    conflict: bool = False
+    pending_exclusion: tuple[AcpNativeInputEvidence, asyncio.Task[None]] | None = None
+
+    @property
+    def can_exclude(self) -> bool:
+        return self.intact_refusal and not self.conflict
 
 
 @dataclass(frozen=True)
@@ -872,18 +883,13 @@ class AntigravityDriver(RunDriver):
     prompt_finishes_execution = True  # ordinary process-per-session recipe
     child_cancel_enabled = False
 
-    def __init__(
-        self, profile: RuntimeProfile, *, steer_recipe: AcpSteerRecipe | None = None,
-        steer_releases: tuple[AcpSteerRelease, ...] = RELEASED_ACP_STEERING,
-    ) -> None:
+    def __init__(self, profile: RuntimeProfile) -> None:
         super().__init__(profile)
-        self._steer_recipe = steer_recipe
-        self._steer_releases = steer_releases
         self._steer_host: DriverHost | None = None
-        self._steer_process: AcpReleaseProcess | None = None
         self._steer_interval_covered: bool | None = None
         self._steer_contract: AcpSteerContract | None = None
-        self._steer_configuration: dict[str, str] = {}
+        self._steer_configuration: dict[str, str] | None = None
+        self._selecting: tuple[str, str] | None = None
         self._steer_revision = 0
         self._steer_closed = False
         self._steer_invalidated = False
@@ -905,6 +911,7 @@ class AntigravityDriver(RunDriver):
         self._opening: tuple[str, ...] = ()
         self._replay: _OpeningReplay | None = None
         self._replay_validation: asyncio.Task[None] | None = None
+        self._pending_group_result: AcpPromptResult | None = None
         self._group_replay: AcpHistoryReplay | None = None
         self._history_commitments: dict[str, AcpHistoryInstallation] = {}
         self._verified_members: dict[str, AcpHistoryInstallation] = {}
@@ -934,6 +941,7 @@ class AntigravityDriver(RunDriver):
         self._root_message_limit_reached = False
         self._child_presentation_limit_reached = False
         self._retirement_close_confirmed = False
+        self._forced_before_close = False
         self._stdout_eof_clean = False
         self._prompt_id: str | None = None
         self._tail_response: _PromptResponse | None = None
@@ -941,6 +949,7 @@ class AntigravityDriver(RunDriver):
         self._terminal_stop_reason: str | None = None
         self._resume_steer_tail: AcpResumeSteerTail | None = None
         self._steers: dict[tuple[str, str], _SteerPrompt] = {}
+        self._steer_replies: dict[tuple[str, str], _SteerReply] = {}
         self._steer_write_order = 0
         self._possibly_joined_steers = 0
         self._group_response_incomplete = False
@@ -1137,19 +1146,24 @@ class AntigravityDriver(RunDriver):
                                           verify=verify, on_write=lambda: io.cancel_native_responses(root))
 
     @property
-    def observes_acp_release_configuration(self) -> bool:
-        return bool(self._steer_releases)
+    def observes_acp_configuration(self) -> bool:
+        return True
 
     @property
     def can_steer(self) -> bool:
         host = self._steer_host
         if host is not None and not self._steer_closed:
-            if self._steer_process is not None:
-                self._verify_steer_binding(host)
-            elif not host.protocol_stream_intact:
-                self.invalidate_steering()
+            self._verify_steer_binding(host)
         return (host is not None and host.input_may_have_run
                 and not (self._steer_closed or self._connection.closed))
+
+    @property
+    def steering_block(self) -> SteeringBlock | None:
+        if self._steer_invalidated:
+            return "configuration_changed"
+        if self._steer_contract is None:
+            return "resume" if self._resumed else "unsupported"
+        return None
 
     def invalidate_steering(self) -> None:
         self._steer_invalidated = True
@@ -1168,11 +1182,11 @@ class AntigravityDriver(RunDriver):
             io.verify_execution_binding(self._working_dir)
         except HarnessPreparationError:
             self.invalidate_steering()
-        if not io.protocol_stream_intact or (
-            self._steer_process is not None
-            and (not io.mcp_input_available or not self._steer_process.verify())
-        ):
+        if not self._configuration_current(io):
             self.invalidate_steering()
+
+    def _configuration_current(self, io: DriverHost) -> bool:
+        return io.protocol_stream_intact and io.mcp_input_available and io.acp_configuration_current()
 
     @property
     def active_input_target(self) -> InputTarget | None:
@@ -1193,11 +1207,16 @@ class AntigravityDriver(RunDriver):
     def pending_steer_inputs(self) -> frozenset[str]:
         return frozenset(prompt.evidence.input_id for prompt in self._steers.values())
 
-    def diagnostic_secrets(self, context: TurnContext) -> tuple[str, ...]:
-        self._secrets = tuple(filter(None, (settings.auth_token, *(
-            entry.credential for entry in context.mcp_servers
-        ), *(value for entry in context.mcp_servers for name, value in entry.env.items()
-             if any(word in name.upper() for word in ("TOKEN", "SECRET", "PASSWORD", "API_KEY"))))))
+    def steer_retention_full(self, reservations: set[str]) -> bool:
+        # Write order is allocated before the durable send marker. A writer
+        # crossing that await already owns its slot even before stdin.write.
+        unassigned = reservations.difference(self._written_steers)
+        unassigned.difference_update(prompt.evidence.input_id for prompt in self._steers.values()
+                                     if prompt.evidence.write_order is not None)
+        return self._steer_write_order + len(unassigned) >= MAX_ACP_STEER_WRITE_ORDER
+
+    def diagnostic_secrets(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
+        self._secrets = tuple(filter(None, (settings.auth_token, *context.mcp_diagnostic_secrets())))
         assert self.mcp_input_binding is not None
         self._secrets += (self.mcp_input_binding.challenge,)
         self._root_messages = AcpSessionMessages(self._secrets)
@@ -1216,50 +1235,22 @@ class AntigravityDriver(RunDriver):
             options["private_settings"] = self._ask_settings
         return argv, options
 
-    async def prepare(self, io: DriverHost, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
-        await super().prepare(io, context, argv, kwargs)
-        if (self._ask_settings is not None or context.operation != "message" or not self._steer_releases
-                or not io.mcp_input_available):
-            return
-        platform = os.uname()
-        environment = kwargs["env"]
-        candidates = tuple(release for release in self._steer_releases if (
-            release.sealed_login_view and release.arguments == tuple(argv[1:])
-            and release.platform == f"{platform.sysname.lower()}-{platform.machine}"
-            and release.auto_updates_disabled == (environment.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true")
-            and release.model == context.model and release.effort == context.reasoning_effort
-            and release.session_method == ("session/resume" if context.resume_id else "session/new")
-        ))
-        executable = io.prepared_executable
-        if not candidates or executable is None:
-            return
-        login_view = AntigravityLoginView.available(environment.get("HOME", ""))
-        if login_view is None:
-            return
-        digest = await asyncio.to_thread(release_executable_digest, Path(executable.path), executable)
-        candidates = tuple(release for release in candidates if release.executable_sha256 == digest)
-        if not candidates:
-            return
-        names = await _tool_identities(context.mcp_servers)
-        params = _session_params(context, context.working_dir, eager_builtins=True)
-        routes = bound_mcp_routes(params, context.mcp_servers, names)
-        login_view.approved_configurations = frozenset(
-            release.config_sha256 for release in candidates if release.mcp_routes == routes
-        )
-        if login_view.approved_configurations:
-            kwargs["private_settings"] = login_view
-
     def installed_input_history(self, *, should_stop: Callable[[], bool] | None = None) -> str | None:
         return self._verified_history
 
-    def installed_acp_members(self) -> dict[str, AcpHistoryInstallation]:
-        return self._verified_members
+    def installed_acp_history(self) -> tuple[AcpNativeInputEvidence | None, dict[str, AcpHistoryInstallation]]:
+        opening = None
+        if self._verified_history is not None and self._proof is None:
+            assert self._input is not None
+            opening = self._input.model_copy(update={"stop_reason": self._main_stop_reason})
+        return opening, self._verified_members
 
     @property
     def private_protocol_diagnostics(self) -> bool:
         return self._replay is not None and self._replay.joined_inputs
 
     async def begin_input(self, io: DriverHost, resume_id: str | None, *, operation: Literal["message", "compact"]) -> None:
+        self.history_root = resume_id
         request_id, attempt_id = io.input_identity
         self._input = AcpNativeInputEvidence(
             input_id=request_id, attempt_id=attempt_id, connection_generation=self._connection.generation,
@@ -1316,17 +1307,50 @@ class AntigravityDriver(RunDriver):
 
     def _replace_config(self, result: dict[str, Any]) -> None:
         self._config_options = _config_option_list(result)
-        if self._steer_contract is not None and self._configuration_values() != self._steer_configuration:
+        if self._steer_closed:
+            return
+        previous = self._steer_configuration
+        current = self._steer_configuration = self._configuration_values()
+        if current is None:
+            self.invalidate_steering()
+        elif previous is not None and current != previous:
+            # A set_config_option notification can precede its RPC reply.
+            # Selecting a model can also replace its effort control.
+            if self._selecting is not None:
+                key, value = self._selecting
+                expected = {**previous, key: value}
+                if key == "model" and previous["model"] != value:
+                    expected.pop("thought_level", None)
+                    current = {k: v for k, v in current.items() if k != "thought_level"}
+                if current == expected:
+                    return
             self.invalidate_steering()
 
     def _configuration_values(self) -> dict[str, str] | None:
-        values: dict[str, str] = {}
+        from .antigravity_models import AcpModelOptions
+
+        try:
+            controls = AcpModelOptions.read({"configOptions": self._config_options})
+        except AcpProtocolError:
+            return None
+        values = {"model": controls.model.current}
+        if controls.thought is not None:
+            values["thought_level"] = controls.thought.current
         for option in self._config_options:
-            fields = object_fields(option)
-            identifier, value = fields.get("id"), fields.get("currentValue")
-            if not isinstance(identifier, str) or not identifier or identifier in values or not isinstance(value, str):
+            if option["id"] != "mode":
+                continue
+            mode = option.get("currentValue")
+            if not isinstance(mode, str) or not mode:
                 return None
-            values[identifier] = value
+            if "options" in option or option.get("type") == "select":
+                choices = option.get("options")
+                if not isinstance(choices, list):
+                    return None
+                labels = [object_fields(choice).get("value") for choice in choices]
+                if (any(not isinstance(label, str) or not label for label in labels)
+                        or len(set(labels)) != len(labels) or mode not in labels):
+                    return None
+            values["mode"] = mode
         return values
 
     def _config_value(self, identifier: str) -> Any:
@@ -1440,23 +1464,14 @@ class AntigravityDriver(RunDriver):
 
             ask = self._ask_settings
             native_mcp = ask.entry if ask is not None and ask.materialized else None
-            release, release_process = None, None
-            eligible: tuple[AcpSteerRelease, ...] = ()
-            if not compact and native_mcp is None and self._steer_releases:
-                eligible, release_process = await match_release_launch(
-                    self._steer_releases, io, context, capabilities, client_capabilities, method,
-                )
+            routes_bound = False
 
             def session_params(cwd: str) -> dict[str, Any]:
-                nonlocal release
-                if eligible and release_process is not None and release_process.verify():
-                    params = _session_params(context, cwd, eager_builtins=True)
-                    routes = bound_mcp_routes(params, context.mcp_servers, self._tool_names)
-                    matching = [candidate for candidate in eligible if candidate.mcp_routes == routes]
-                    if len(matching) == 1:
-                        release = matching[0]
-                        return params
-                return _session_params(context, cwd, native_mcp=native_mcp)
+                nonlocal routes_bound
+                eager = not compact and challenge is not None and not self._steer_closed
+                params = _session_params(context, cwd, native_mcp=native_mcp, eager_builtins=eager)
+                routes_bound = eager and bound_mcp_routes(params, context.mcp_servers, native_mcp, scope.connection.run_lease_id)
+                return params
 
             try:
                 initial = AcpModelOptions.read(await self._request_in_directory(
@@ -1485,6 +1500,7 @@ class AntigravityDriver(RunDriver):
             async def configure(field: Literal["model", "reasoning_effort"], value: str) -> AcpModelOptions:
                 control = "model" if field == "model" else "thought_level"
                 try:
+                    self._selecting = control, value
                     result = await self._request(io, "session/set_config_option", {
                         "sessionId": self._session_id, "configId": control, "value": value,
                     }, on_result=self._replace_config)
@@ -1494,12 +1510,17 @@ class AntigravityDriver(RunDriver):
                     if error.error_code == "-32602":
                         raise control_failure(ModelControlError(field, str(error)), error) from error
                     raise
+                finally:
+                    self._selecting = None
                 return AcpModelOptions.read(result)
 
             identifier = self._session_id
             assert identifier is not None
             self._input = self._input.model_copy(update={"thread_id": identifier})
             await self._record_input(self._input)
+            # Subsequent controls must match the root that just committed, including
+            # model and effort selection before the first business prompt.
+            self.history_root = identifier
             model = resolve_antigravity_model(
                 context.model, await native_defaults() if context.model is None else None, initial.model.labels,
             )
@@ -1528,20 +1549,18 @@ class AntigravityDriver(RunDriver):
             prompt = _prompt_params(identifier, "/compact" if compact else context.prompt, challenge)
             data = encode_frame(id=rpc_id, method="session/prompt", params=prompt)
             contract = None
-            configuration = self._configuration_values() if release is not None or self._steer_recipe is not None else None
-            if not compact and configuration is not None:
-                if (release is not None and release_process is not None and io.mcp_input_available
-                        and release.model == model and release.effort == effort
-                        and release.configuration == configuration and release_process.verify()):
-                    self._steer_process = release_process
-                    contract = release.contract
-                elif self.profile.can_steer and self._steer_recipe is not None and (executable := io.prepared_executable) is not None:
-                    contract = self._steer_recipe(executable, capabilities, client_capabilities, context, model, effort)
-                if contract is not None:
+            # Rewind requires proof that the opening was installed. An optional
+            # handoff observation does not change ordinary chat eligibility.
+            history_ready = not io.needs_input_history_proof or (capabilities.close and capabilities.load)
+            if routes_bound and history_ready and not self._steer_closed:
+                configuration = self._steer_configuration
+                if configuration is not None and self._configuration_current(io):
+                    contract = STEER_CONTRACT
                     self._steer_revision += 1
                     self._steer_host = io
-                    self._steer_configuration = configuration
                     self._steer_contract = contract
+                else:
+                    self.invalidate_steering()
             opening = self._input = self._input.model_copy(update={
                 "rpc_id": rpc_id, "state": "unknown", "steer_contract": contract,
             })
@@ -1566,9 +1585,7 @@ class AntigravityDriver(RunDriver):
             if compact:
                 self._require_compact_advertisement()
             binding = io.verify_execution_binding(working_dir)
-            if not io.protocol_stream_intact or (
-                self._steer_process is not None and (not io.mcp_input_available or not self._steer_process.verify())
-            ):
+            if not self._configuration_current(io):
                 self.invalidate_steering()
             if uses_defaults and evidence is not None:
                 try:
@@ -2778,7 +2795,7 @@ class AntigravityDriver(RunDriver):
         return task
 
     async def _validate_installed_opening(
-        self, io: DriverHost, replay: _OpeningReplay, reason: str, terminal: HarnessEvent,
+        self, io: DriverHost, replay: _OpeningReplay, terminal: HarnessEvent,
     ) -> None:
         params = {"sessionId": replay.session_id}
         events = [terminal]
@@ -2801,33 +2818,41 @@ class AntigravityDriver(RunDriver):
             def load_started() -> None:
                 self._children.reset_binding()
                 replay.phase = "loading"
+                self.charge_stdout_frame = AcpHistoryBudget(deadline).charge
 
             def load_failed() -> None:
+                self.charge_stdout_frame = None
                 self._children.reset_binding()
                 replay.phase = "closed"
 
             def load_finished(result: dict[str, Any]) -> None:
+                self.charge_stdout_frame = None
                 if group is not None:
                     self._verified_members = {input_id: group.members[input_id] for input_id in group.finish(result)}
+                    replay.uncontested_refusals = group.uncontested_refusals
                 replay.finish(result, grouped_opening=group.opening_matched if group and group.opening_id else None)
 
-            async with asyncio.timeout(HISTORY_LOAD_TIMEOUT if group is not None else None):
+            deadline = asyncio.get_running_loop().time() + HISTORY_LOAD_TIMEOUT
+            self.history_deadline = deadline
+            async with asyncio.timeout_at(deadline):
                 await self._close_session(params, partial(io.write_active_control, scope, on_write=close_written),
                                           on_result=close_confirmed)
                 await self._request_in_directory(io, "session/load", lambda cwd: {**params, "mcpServers": [], "cwd": cwd},
                                                  on_write=load_started, on_result=load_finished, on_error=load_failed)
-            # Installation and RPC acceptance are distinct facts. The exact
-            # replay can corroborate which opening was accepted during overlap.
-            io.require_live_input_history_commit()
-            if group is not None and self._input_proofs:
-                await asyncio.wait(tuple(self._input_proofs))
-            if required:
-                if self._opening_observation is not None:
-                    await asyncio.shield(self._opening_observation)
-                self._save_opening_proof(io, reason)
-                assert self._proof is not None
-                await asyncio.shield(self._proof)
+                # Installation and RPC acceptance are distinct facts. The exact
+                # replay can corroborate which opening was accepted during overlap.
                 io.require_live_input_history_commit()
+                if group is not None and self._input_proofs:
+                    await asyncio.wait(tuple(self._input_proofs))
+                if required:
+                    if self._opening_observation is not None:
+                        await asyncio.shield(self._opening_observation)
+                    if self._proof is not None:
+                        await asyncio.shield(self._proof)
+            # The database rechecks this deadline at COMMIT. Do not cancel a
+            # queued commit while its acknowledgement is still in flight.
+            io.require_live_input_history_commit()
+            if required:
                 self._verified_history = replay.session_id
                 await io.record_installed_input()
             else:
@@ -2853,14 +2878,23 @@ class AntigravityDriver(RunDriver):
                 )
                 events = [diagnostic, terminal]
         finally:
+            self.charge_stdout_frame = self.abort_stdout_observation = None
             self._opening = ()
             replay.expected = ()
             self._group_replay = None
-        stop = acp_prompt_stop(getattr(terminal, "native_stop_reason", None))
-        self._status = ("failed" if terminal.is_error and terminal.error_code != "native_turn_interrupted"
-                        else stop.status if stop is not None else "completed")
+
+        def finish() -> ParseOutput:
+            if not required:
+                if self._pending_group_result is None:
+                    return ParseOutput()
+                self._pending_group_result = None
+            stop = acp_prompt_stop(getattr(terminal, "native_stop_reason", None))
+            self._status = ("failed" if terminal.is_error and terminal.error_code != "native_turn_interrupted"
+                            else stop.status if stop is not None else "completed")
+            return ParseOutput(events, end_of_stream=True)
+
         try:
-            await io.deliver_driver_output(lambda: ParseOutput(events, end_of_stream=True))
+            await io.deliver_driver_output(finish)
         except Exception as error:
             io.fail_stream("native_collection_incomplete", io.format_exception(error))
 
@@ -2892,7 +2926,11 @@ class AntigravityDriver(RunDriver):
             self._main_stop_reason is None or self._group_response_incomplete
         )
         answer_group = self._opening_answer_group if answer_proved else None
-        if self._possibly_joined_steers:
+        # The terminal can precede EOF. Only uncontested refusals can
+        # provisionally move the tail while the reader still owns the RPCs.
+        excluded = {reply.pending_exclusion[0].input_id for reply in self._steer_replies.values()
+                    if reply.pending_exclusion is not None and not reply.conflict}
+        if self._possibly_joined_steers > len(excluded):
             answer_group = None
             if (complete and self._output is not None and not self._compact_may_have_written
                     and not group_responses_incomplete and self._group_answer_stops_valid
@@ -2967,12 +3005,18 @@ class AntigravityDriver(RunDriver):
                     self._status = None
                     joined = bool(self._written_steers)
                     replay = self._replay = _OpeningReplay(self._session_id, self._opening, joined_inputs=joined)
+                    self.abort_stdout_observation = self._connection.close
                     if joined:
                         self._group_replay = AcpHistoryReplay(
                             self._session_id, self._history_commitments, opening_id=self._input.input_id,
+                            refused=frozenset(excluded),
                         )
+                    if not io.needs_input_history_proof:
+                        # The optional observation owns no part of the matched business result.
+                        # EOF and validation consume it under the same driver output lock.
+                        self._pending_group_result = terminal
                     self._replay_validation = asyncio.create_task(
-                        self._validate_installed_opening(io, replay, opening_reason, terminal),
+                        self._validate_installed_opening(io, replay, terminal),
                         name="antigravity-opening-replay",
                     )
                     return ParseOutput(events)
@@ -2996,55 +3040,88 @@ class AntigravityDriver(RunDriver):
             return self._maybe_finalize(io)
         return ParseOutput()
 
+    def _save_pending_refusal(self, io: DriverHost, steer: _SteerPrompt) -> None:
+        # Retirement may cut off the waiter, but the matched RPC is already known.
+        proof = steer.evidence.model_copy(update={"response_error_code": METHOD_NOT_FOUND})
+        steer.pending_error_proof = self._save_input_proof(io, proof)
+
+    def _finish_steer_refusals(self, io: DriverHost, *, complete: bool) -> None:
+        # A frozen prefix can omit a frame already queued on the output lock.
+        # A private replay can also refute the RPC without another response.
+        for reply in self._steer_replies.values():
+            if reply.pending_exclusion is None:
+                continue
+            proof, saved = reply.pending_exclusion
+            reply.pending_exclusion = None
+            if reply.conflict:
+                continue
+            if not complete or self._forced_before_close or self._replay is not None and (
+                self._replay.phase != "verified" or proof.input_id not in self._replay.uncontested_refusals
+            ):
+                self._group_response_incomplete = True
+                io.note_protocol_issue("unconfirmed_steer_refusal", "", context={"write_order": reply.write_order})
+                continue
+            self._save_input_proof(io, proof.model_copy(update={"state": "rejected"}), after=saved)
+            self._possibly_joined_steers -= 1
+            if not self._possibly_joined_steers:
+                self._corroborate_opening_response(io)
+
     def _record_steer_response(self, io: DriverHost, correlation: tuple[str, str], steer: _SteerPrompt) -> None:
         assert steer.response is not None and steer.evidence.write_order is not None
         del self._steers[correlation]
+        io.steering_changed()
         response = steer.response
         frame = response.frame
         reason = object_fields(frame.get("result")).get("stopReason")
         error_code = object_fields(frame.get("error")).get("code")
         input_id = steer.evidence.input_id
         observed = io.mcp_input_observed(input_id)
-        # A dispatcher rejection excludes the input only when no authorized
-        # observation conflicts with it.
-        rejected = error_code == METHOD_NOT_FOUND and not observed
+        reply = self._steer_replies[correlation]
         accepted = observed and isinstance(reason, str)
         proof = steer.evidence.model_copy(update={
-            "state": "accepted" if accepted else "rejected" if rejected else "unknown",
+            "state": "accepted" if accepted else "unknown",
             "acceptance_source": "prompt_response" if accepted else None,
             "stop_reason": reason, "response_error_code": error_code,
         })
-        saved = self._save_input_proof(io, proof)
+        saved = steer.pending_error_proof or self._save_input_proof(io, proof)
+        if reply.can_exclude and io.try_reject_mcp_input(input_id):
+            reply.pending_exclusion = (proof, saved)
+            return
         if not observed and isinstance(reason, str):
             corroborated = proof.model_copy(update={"state": "accepted", "acceptance_source": "prompt_response"})
 
             def corroborate() -> None:
-                self._save_input_proof(io, corroborated, after=saved)
+                if not reply.conflict:
+                    self._save_input_proof(io, corroborated, after=saved)
 
             io.when_mcp_input_observed(input_id, corroborate)
-        if rejected:
-            self._history_commitments.pop(input_id, None)
-            io.reject_mcp_input(input_id)
-            self._possibly_joined_steers -= 1
-            self._corroborate_opening_response(io)
-        else:
-            self._group_response_incomplete |= acp_prompt_stop(reason) is None
-            self._group_answer_stops_valid &= reason == "end_turn"
-            if self._tail_response is None or self._tail_response.write_order < steer.evidence.write_order:
-                self._tail_response = response
+        self._group_response_incomplete |= acp_prompt_stop(reason) is None
+        self._group_answer_stops_valid &= reason == "end_turn"
+        if self._tail_response is None or self._tail_response.write_order < steer.evidence.write_order:
+            self._tail_response = response
 
     async def _resolve_steer_authorization(self, io: DriverHost, correlation: tuple[str, str],
                                            steer: _SteerPrompt, pending: asyncio.Future[None]) -> None:
-        await asyncio.shield(pending)
+        waiting: asyncio.Future[None] | None = pending
 
         def resolve() -> ParseOutput:
+            nonlocal waiting
+            waiting = None
             if self._steer_responses_sealed or self._steers.get(correlation) is not steer:
                 return ParseOutput()
+            # Only exclusion depends on the absence of a new authorization
+            # started while the response was waiting for the output lock.
+            if self._steer_replies[correlation].can_exclude:
+                waiting = io.pending_mcp_input_authorization(steer.evidence.input_id, for_rejection=True)
+                if waiting is not None:
+                    return ParseOutput()
             self._record_steer_response(io, correlation, steer)
             return self._observe_prompt_group(io)
 
         try:
-            await io.deliver_driver_output(resolve)
+            while waiting is not None:
+                await asyncio.shield(waiting)
+                await io.deliver_driver_output(resolve)
         except Exception as error:
             io.fail_stream("native_collection_incomplete", io.format_exception(error))
         io.recheck_completion_candidate()
@@ -3202,17 +3279,52 @@ class AntigravityDriver(RunDriver):
                 return
 
     def receive_frame(self, io: DriverHost, obj: dict[str, Any], *, raw: str | None = None) -> ParseOutput:
-        require_envelope(obj)
+        try:
+            require_envelope(obj)
+        except AcpProtocolError:
+            if "method" not in obj and isinstance(rpc := obj.get("id"), str):
+                damaged = self._steer_replies.get((self._connection.generation, rpc))
+                if damaged is not None:
+                    damaged.conflict = True
+                    self._group_response_incomplete = True
+                    io.note_protocol_issue("conflicting_steer_response", raw or "", context={"write_order": damaged.write_order})
+            raise
         if self._group_replay is not None and self._replay is not None and self._replay.phase == "loading":
-            self._group_replay.observe(obj, len(raw.encode()) if raw is not None else len(encode_frame(**obj)))
+            self._group_replay.observe(obj)
         method = obj.get("method")
         if method is None:
             correlation = (self._connection.generation, obj["id"])
             steer = self._steers.get(correlation)
             main = obj["id"] == self._prompt_id
             order = 0 if main else steer.evidence.write_order if steer is not None and steer.may_have_written else None
-            if order is not None and steer is not None and steer.response is not None:
-                return ParseOutput(diagnostics=[(logging.DEBUG, "Ignored a duplicate ACP response")])
+            if previous := self._steer_replies.get(correlation):
+                if previous.digest == _text_digest(json.dumps(obj, sort_keys=True)):
+                    return ParseOutput(diagnostics=[(logging.DEBUG, "Ignored a duplicate ACP response")])
+                previous.conflict = True
+                self._group_response_incomplete = True
+                context = {"write_order": previous.write_order}
+                issue = "conflicting_steer_response"
+                if object_fields(obj.get("error")).get("code") == METHOD_NOT_FOUND:
+                    self._close_steering()
+                    # The issue count survives even when all location samples are occupied.
+                    issue = "conflicting_steer_method_not_found"
+                    context["response_error_code"] = METHOD_NOT_FOUND
+                    if steer is not None and steer.pending_error_proof is None:
+                        steer.response = _PromptResponse(
+                            previous.write_order, obj, io.stdout_frame_position, steer.evidence.input_id,
+                        )
+                        self._save_pending_refusal(io, steer)
+                # A committed stop reason cannot be replaced by a second RPC
+                # outcome. Record the conflict on the original group instead.
+                io.note_protocol_issue(issue, raw or "", context=context)
+                if steer is not None and steer.pending_error_proof is not None:
+                    # Neither a pending denial nor a success can resolve a
+                    # contradictory RPC. Release even an ordinary reply waiter.
+                    if steer.authorization_waiter is not None:
+                        steer.authorization_waiter.cancel()
+                    self._record_steer_response(io, correlation, steer)
+                    return self._observe_prompt_group(io)
+                return ParseOutput()
             if order is not None:
                 reason = prompt_stop_reason(object_fields(obj["result"]).get("stopReason")) if "result" in obj else None
                 error_code = object_fields(obj.get("error")).get("code")
@@ -3250,16 +3362,24 @@ class AntigravityDriver(RunDriver):
                 else:
                     assert steer is not None
                     steer.response = response
+                    # Only written RPCs enter this index, bounded by the per-run input limit.
+                    self._steer_replies[correlation] = _SteerReply(
+                        order, _text_digest(json.dumps(obj, sort_keys=True)),
+                        error_code == METHOD_NOT_FOUND and io.protocol_stream_intact,
+                    )
                     if error_code == METHOD_NOT_FOUND:
-                        # This refusal closes the future write entrance. The
-                        # saved member still waits for its own authorization evidence.
                         self._close_steering()
-                    pending = io.pending_mcp_input_authorization(steer.evidence.input_id)
+                    pending = io.pending_mcp_input_authorization(
+                        steer.evidence.input_id, for_rejection=error_code == METHOD_NOT_FOUND,
+                    )
                     if pending is None:
                         self._record_steer_response(io, correlation, steer)
                     else:
+                        if error_code == METHOD_NOT_FOUND:
+                            self._save_pending_refusal(io, steer)
                         task = asyncio.create_task(self._resolve_steer_authorization(io, correlation, steer, pending),
                                                    name="antigravity-steer-authorization")
+                        steer.authorization_waiter = task
                         self._pending_response_tasks.add(task)
                         task.add_done_callback(self._pending_response_tasks.discard)
                 output = self._observe_prompt_group(io)
@@ -3329,6 +3449,8 @@ class AntigravityDriver(RunDriver):
                             id=obj["id"], error={"code": -32602, "message": "Unknown ACP session"},
                         ), terminal=True)
             else:
+                if self.abort_stdout_observation is not None:
+                    raise AcpProtocolError("Unsupported ACP request during history verification")
                 if request is not None:
                     io.queue_native_reply(request,
                         encode_frame(id=obj["id"], error={"code": -32601, "message": "Method not found"}), terminal=True)
@@ -3344,6 +3466,12 @@ class AntigravityDriver(RunDriver):
     def begin_retirement(self) -> None:
         if self._replay_validation is not None and self._verified_history is None:
             self._replay_validation.cancel()
+
+    def retirement_escalated(self) -> None:
+        # A signal handler can exit with code zero or reply after escalation.
+        # Keep only a close already witnessed on the original connection.
+        if not self._retirement_close_confirmed and not (self._replay and self._replay.phase == "verified"):
+            self._forced_before_close = True
 
     async def interrupt(self, io: DriverHost) -> None:
         connection = io.connection
@@ -3369,6 +3497,9 @@ class AntigravityDriver(RunDriver):
     def flush_retirement_output(self) -> list[HarnessEvent]:
         # The reader may still enter EOF cleanup after the collection cutoff.
         self._seal_steer_responses()
+        # Every matched refusal already has an ordered unknown/error write.
+        if self._steer_host is not None:
+            self._finish_steer_refusals(self._steer_host, complete=False)
         return [*self._finish_output(complete=False), *self._finish_compactions(observation_complete=False)]
 
     def retirement_events(self, reason: str, *, reconcile: bool = False) -> list[HarnessEvent]:
@@ -3393,6 +3524,10 @@ class AntigravityDriver(RunDriver):
             for correlation, steer in list(self._steers.items()):
                 if steer.response is not None:
                     self._record_steer_response(io, correlation, steer)
+        # A frame boundary alone cannot distinguish an orderly exit from a
+        # crash. Without a protocol close, wait for the original process result.
+        if not clean or self._retirement_close_confirmed or self._replay is not None:
+            self._finish_steer_refusals(io, complete=clean)
         tail = self._tail_response
         keep_matched = (
             clean and io.admission_closed_at is None
@@ -3414,6 +3549,11 @@ class AntigravityDriver(RunDriver):
             io.note_protocol_issue("native_input_group_incomplete", "Antigravity disconnected with an unsettled input group")
         self._close_connection()
         io.close_admission()
+        pending, self._pending_group_result = self._pending_group_result, None
+        if keep_matched and pending is not None:
+            stop = acp_prompt_stop(pending.native_stop_reason)
+            assert stop is not None
+            self._status = stop.status
         answer_complete = clean and self._answer_sealed and self._status == "completed"
         events = self._finish_output(complete=answer_complete and self._retirement_close_confirmed,
                                      answer_complete=answer_complete)
@@ -3423,6 +3563,9 @@ class AntigravityDriver(RunDriver):
         events.extend(self._finish_compactions(
             observation_complete=clean and (not close_required or self._retirement_close_confirmed),
         ))
+        if keep_matched and pending is not None:
+            events.append(pending)
+            return ParseOutput(events, end_of_stream=True)
         return ParseOutput(events, activity=False)
 
     def _seal_steer_responses(self) -> tuple[asyncio.Task[None], ...]:
@@ -3445,6 +3588,8 @@ class AntigravityDriver(RunDriver):
 
     async def finish_observations(self) -> None:
         await self._finish_pending_responses()
+        if self._steer_host is not None and self._stdout_eof_clean:
+            self._finish_steer_refusals(self._steer_host, complete=self._steer_host.process_exit_code == 0)
         validation = self._replay_validation
         if validation is not None:
             try:

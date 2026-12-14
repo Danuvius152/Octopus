@@ -166,6 +166,7 @@ export function projectVersionedToolRows(rows: Message[]): Message[] {
     const lastWriters = basis && new Set(contextRecords(basis, origin).map((row) => row.seq));
     let patch: Partial<ToolPatch> = {};
     const captures: Record<string, unknown> = {};
+    const writers: NonNullable<Message["tool_writers"]> = {};
     const omitted = new Set<ToolPatchField>();
     for (const row of records) {
       const beforeBasis = basis !== undefined && row.seq! < basis.seq!;
@@ -174,6 +175,8 @@ export function projectVersionedToolRows(rows: Message[]): Message[] {
       for (const field of row.tool_context_deferred && !beforeBasis ? toolPatchFields : row.tool_patch_omitted ?? []) {
         delete patch[field];
         delete captures[field];
+        if (row.tool_patch_omitted?.includes(field)) writers[field] = row;
+        else delete writers[field];
         omitted.add(field);
       }
       const capture = row.tool_input?.output_capture;
@@ -181,6 +184,7 @@ export function projectVersionedToolRows(rows: Message[]): Message[] {
         patch = { ...patch, ...row.tool_patch };
         for (const field of toolPatchFields) {
           if (!Object.hasOwn(row.tool_patch, field)) continue;
+          writers[field] = row;
           omitted.delete(field);
           delete captures[field];
         }
@@ -205,11 +209,12 @@ export function projectVersionedToolRows(rows: Message[]): Message[] {
       ...(Object.hasOwn(patch, "content") && { tool_content: patch.content }),
     };
     const captured = Object.keys(captures).length ? { tool_output_capture: captures } : {};
+    const name = omitted.has("name") || patch.name === null ? "ACP tool"
+      : patch.name ?? anchor.tool_name ?? records.at(-1)?.tool_name ?? "ACP tool";
     const view: Message = {
       ...anchor,
       ...(showCall && { type: "tool_use", role: "assistant", content: undefined, tool_input: undefined, is_error: undefined }),
-      tool_name: omitted.has("name") || patch.name === null ? "ACP tool"
-        : patch.name ?? anchor.tool_name ?? records.at(-1)?.tool_name ?? "ACP tool",
+      tool_name: name,
       ...(omitted.has("raw_input") || patch.raw_input === null ? { tool_input: undefined } : {}),
       ...(Object.hasOwn(patch, "raw_input") && patch.raw_input !== null && { tool_raw_input: patch.raw_input }),
       ...output,
@@ -217,11 +222,19 @@ export function projectVersionedToolRows(rows: Message[]): Message[] {
       ...(!sealed && omitted.size > 0 && { tool_patch_omitted: [...omitted] }),
       ...(sealed && { tool_output_message: {
         ...sealed,
+        ...(opening && sealed.runtime_metadata?.record?.source.kind === "acp" && {
+          tool_name: name,
+          tool_writers: writers,
+          tool_call_complete: !omitted.size && !sealed.tool_receipt_deferred &&
+            records.every(row => !row.tool_context_reference && !row.tool_context_deferred &&
+              row.body_state !== "preview" && validVersionedTool(row)) && consistentVersionedTools(records),
+        }),
         ...output,
         ...captured,
         tool_patch_omitted: [...omitted],
       } }),
       tool_records: records,
+      tool_writers: writers,
     };
     if (position !== anchor && anchor.seq !== undefined) {
       moved.push(view);

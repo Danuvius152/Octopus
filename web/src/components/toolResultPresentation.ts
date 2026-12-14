@@ -88,49 +88,162 @@ export function usesSavedAcpOutput(message: Message) {
     (field === "raw_output" || field === "content");
 }
 
+export type SavedChange = { type: "diff"; path: string; oldText?: string | null; newText: string };
+function savedChange(value: unknown): value is SavedChange {
+  const block = record(value);
+  return block?.type === "diff" && typeof block.path === "string" && !!block.path &&
+    (block.oldText == null || typeof block.oldText === "string") && typeof block.newText === "string";
+}
+
+function fileEvidence(message: Message) {
+  return [message.tool_writers?.content, message].map(row => record(row?.tool_input?._acp));
+}
+
+export function pendingToolName(result?: Message) {
+  return result?.tool_patch_omitted?.includes("name") ? result.tool_writers?.name : undefined;
+}
+
+export function acpToolKind(message: Message) {
+  if (message.runtime_metadata?.record?.source.kind !== "acp") return;
+  // The generic heading can also stand for an unread name patch. In that
+  // case a connector could still own the apparent file operation.
+  if ((message.tool_output_message ?? message).tool_patch_omitted?.includes("name")) return;
+  switch (message.tool_name) {
+    case "edit_file": case "write_file": return "file";
+    case "run_command": case "command_status": return "command";
+    case "update_steps": return "progress";
+    case "call_mcp_tool": return;
+  }
+  // Native ACP file operations have provider-defined names. The adapter
+  // normalizes resolved connector names before saving their records.
+  if (!message.tool_name?.startsWith("mcp__") && fileEvidence(message).some(meta => meta?.version === 1 &&
+      (meta.kind === "edit" || meta.kind === "move" || meta.kind === "delete"))) return "file";
+}
+
+export function foldedSuccess(result?: Message) {
+  if (!result?.tool_call_complete || !usesSavedAcpOutput(result) || !acpToolKind(result)) return false;
+  return result.is_error === false && record(result.tool_input?._acp)?.status === "completed" &&
+    !result.runtime_metadata?.receipt && (result.tool_raw_output == null || result.tool_raw_output === "") &&
+    !result.tool_content?.length && !omission(result.tool_output_capture?.raw_output) && !omission(result.tool_output_capture?.content);
+}
+
+const notice = "[输出已缩短：仅保存收到输出的头尾，中间未归档；以下不是完整日志。]\n";
+const separator = "\n[... 中段已省略 ...]\n";
+
+function omission(value: unknown) {
+  const capture = record(value);
+  const received = capture?.received_chars;
+  const omitted = capture?.omitted_chars;
+  if (capture?.state === "head_tail" && typeof received === "number" && Number.isSafeInteger(received) &&
+      typeof omitted === "number" && Number.isSafeInteger(omitted) && omitted > 0 && omitted <= received) {
+    return { received, omitted };
+  }
+}
+
+function savedOutput(text: string, capture: ReturnType<typeof omission>) {
+  if (capture && text.startsWith(notice) && text.includes(separator, notice.length) &&
+      Array.from(text).length - notice.length - separator.length === capture.received - capture.omitted) {
+    return text.slice(notice.length);
+  }
+  return text;
+}
+
+export function conflictingPaths(message: Message, input: unknown, changes: SavedChange[]) {
+  const path = record(input)?.Path;
+  const paths = new Set(changes.map(change => change.path));
+  return paths.size < changes.length || typeof path === "string" && !!path && !paths.has(path) ||
+    fileEvidence(message).some(meta => meta?.ambiguous_paths === true ||
+      Array.isArray(meta?.locations) && meta.locations.some(item => !paths.has(String(record(item)?.path))));
+}
+
+function blockText(value: unknown) {
+  const block = record(value);
+  const content = block?.type === "content" ? record(block.content) : block;
+  if (content?.type === "text" && typeof content.text === "string" && Object.keys(content).length === 2 &&
+      (block === content || block && Object.keys(block).length === 2)) return content.text;
+  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+}
+
 export function toolResultPresentation(message: Message) {
   const raw = message.tool_raw_output;
   const omitted = message.tool_patch_omitted ?? [];
-  const useRaw = Object.hasOwn(message, "tool_raw_output") && raw !== null;
+  const kind = usesSavedAcpOutput(message) || message.type === "tool_use" ? acpToolKind(message) : undefined;
+  const file = kind === "file";
+  const fields = kind === "command" ? record(raw) : undefined;
+  const command = fields && ("output" in fields || "exit_code" in fields) ? fields : undefined;
+  const exit = typeof command?.exit_code === "number" && Number.isSafeInteger(command.exit_code) ? command.exit_code : undefined;
+  const output = command && (command.output == null || typeof command.output === "string") ? command.output : raw;
+  const extra = command && output !== raw ? Object.fromEntries(Object.entries(command).filter(([key]) =>
+    key !== "output" && (key !== "exit_code" || exit === undefined))) : undefined;
+  const changes = file ? message.tool_content?.filter(savedChange) ?? [] : [];
+  const blocks = changes.length ? message.tool_content?.filter(block => !savedChange(block)) : message.tool_content;
+  const envelope = file && (message.tool_content?.length || omitted.includes("content")) ? record(raw) : undefined;
+  const wrapper = envelope && !Object.keys(envelope).length;
+  const useRaw = !wrapper && output != null && !(kind && output === "" && blocks?.length);
   const acp = message.runtime_metadata?.record?.source.kind === "acp";
   const outputField = message.tool_input?.acp_output;
   const acpRaw = acp && outputField === "raw_output";
   const patchBacked = usesSavedAcpOutput(message) || message.type === "tool_use" && acp && !!message.tool_output_capture;
-  const useContent = raw === null || !acpRaw;
-  const unavailable = omitted.includes("raw_output") || omitted.includes("content") && (patchBacked || !useRaw && useContent);
-  const original = unavailable ? "Tool output is available in the saved update." : useRaw
-    ? typeof raw === "string" ? raw : JSON.stringify(raw, null, 2) ?? ""
-    : message.tool_content !== undefined && useContent && (!patchBacked || message.tool_content.length > 0)
-      ? JSON.stringify(message.tool_content, null, 2) : raw === null ? "" : message.content || "";
+  const useContent = !!kind || raw === null || !acpRaw || patchBacked && omitted.includes("raw_output");
+  const showBlocks = (items: unknown[]) => kind ? items.map(blockText).join("\n\n") : JSON.stringify(items, null, 2);
+  const pending = omitted.includes("raw_output") || omitted.includes("content") && (patchBacked || !useRaw && useContent);
+  const placeholder = "Tool output is available in the saved update.";
+  const unavailable = pending && !changes.length && !(useRaw && output !== "") && !(useContent && blocks?.length);
+  const original = unavailable ? placeholder : useRaw
+    ? typeof output === "string" ? savedOutput(output, kind ? omission(message.tool_output_capture?.raw_output) : undefined) : JSON.stringify(output, null, 2) ?? ""
+    : blocks !== undefined && useContent && (!patchBacked || blocks.length > 0)
+      ? showBlocks(blocks) : output === null ? "" : message.content || "";
   let preview = nativeResultPreviews.get(message);
   if (preview === undefined) {
-    preview = (formatFileChange(nativeFileChange(message, original), true) ?? original).slice(0, previewLength);
+    preview = (changes[0]?.path ?? formatFileChange(nativeFileChange(message, original), true) ?? original).slice(0, previewLength);
     if (message.runtime_metadata?.native) nativeResultPreviews.set(message, preview);
   }
-  const errored = !!message.is_error;
+  const terminal = usesSavedAcpOutput(message) ? record(message.tool_input?._acp)?.status : undefined;
+  const outcome = terminal === "failed" ? "Failed" : terminal === "cancelled" ? "Cancelled" : undefined;
+  const errored = !!message.is_error || !!outcome;
   const nativeItem = message.runtime_metadata?.native && message.tool_input?.native_item;
   const native = nativeItem && typeof nativeItem === "object" ? nativeItem as Record<string, unknown> : undefined;
   const savedPath = native?.type === "imageGeneration" && native.status === "completed" && !errored
     && typeof native.savedPath === "string" ? native.savedPath : undefined;
-  const label = native?.type === "hookPrompt" ? "Hook prompt" : errored ? "Error" : "Result";
-  const detail = () => {
-    if (!patchBacked || unavailable) return formatFileChange(nativeFileChange(message, original)) ?? original;
-    const sections = [original];
-    if (useRaw && message.tool_content?.length) sections.push(JSON.stringify(message.tool_content, null, 2));
+  const status = outcome ? `Error · ${outcome}` : native?.type === "hookPrompt" ? "Hook prompt" : errored ? "Error" : "Result";
+  const label = exit === undefined ? status : `${status} · Exit ${exit}`;
+  const abnormal = errored || exit !== undefined && exit !== 0;
+  // A local read can put an earlier field before a newly delivered one.
+  // Keep their identities even when both fields have identical text.
+  const parts = () => {
+    const sections: { field?: "raw_output" | "content" | "message"; text: string }[] = [];
+    if (unavailable) {
+      sections.push({ text: placeholder });
+      return sections;
+    }
+    if (!patchBacked) {
+      const text = formatFileChange(nativeFileChange(message, original)) ?? original;
+      if (text) sections.push({ field: "message", text });
+      return sections;
+    }
+    if (original) sections.push({ field: useRaw ? "raw_output" : "content", text: original });
+    if (useRaw && blocks?.length) {
+      const text = showBlocks(blocks);
+      if (text) sections.push({ field: "content", text });
+    }
+    if (command && blocks?.length && (output === null || output === "")) {
+      sections.push({ text: output === null ? "Tool reported null output." : "Tool reported empty output." });
+    }
+    if (pending) sections.push({ text: placeholder });
     const captures = message.tool_output_capture;
     for (const field of ["raw_output", "content"]) {
-      const capture = record(captures?.[field]);
-      if (capture?.state === "head_tail" && Number.isSafeInteger(capture.received_chars) &&
-          Number.isSafeInteger(capture.omitted_chars)) {
-        sections.push(`${capture.omitted_chars} of ${capture.received_chars} characters omitted from saved ${field === "content" ? "content" : "output"}.`);
+      if (kind === "command" && field !== "raw_output") continue;
+      const capture = omission(captures?.[field]);
+      if (capture) {
+        sections.push({ text: `${capture.omitted} of ${capture.received} characters omitted from saved ${field === "content" ? "content" : "output"}.` });
       }
     }
-    if (!sections.some(Boolean)) {
-      if (raw === null) return "Tool reported null output.";
-      if (raw === "" || message.tool_content?.length === 0) return "Tool reported empty output.";
-      return "Tool did not report output.";
+    if (!sections.length && !changes.length) {
+      sections.push({ text: output === null ? "Tool reported null output." :
+        output === "" || message.tool_content?.length === 0 ? "Tool reported empty output." : "Tool did not report output." });
     }
-    return sections.filter(Boolean).join("\n\n");
+    return sections;
   };
-  return { detail, preview, unavailable, errored, savedPath, label };
+  const detail = () => parts().map(part => part.text).join("\n\n");
+  return { parts, detail, preview, unavailable, errored: abnormal, savedPath, label, changes, extra, outcome, exit };
 }

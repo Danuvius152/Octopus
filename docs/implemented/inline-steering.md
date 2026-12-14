@@ -1,80 +1,52 @@
 # 轮内输入、流式交互与宿主复用
 
-> **Status:** implemented — Claude stream-JSON 引导及条件复用、普通 Codex 活动根引导和符合配方的 AGY 新建会话人工引导。
+> **Status:** implemented — Claude stream-JSON 引导及条件复用、普通 Codex 活动根引导和按当前连接协商的 AGY 新建与恢复会话人工引导。
 
 ## Current capability and delivery
 
 Claude declares steering and process reuse. Codex App Server declares
 steering, and the independent Research exec leaf declares neither capability.
-Antigravity ACP uses the current Run's release qualification. The
-[catalog](../../server/harness/antigravity_steering.py) qualifies one Linux
-x86_64 AGY 1.5.29 executable by SHA-256 for human steering on `session/new`.
-It requires a sealed login view, all nine configuration slots absent, automatic
-updates disabled, a root in default mode with `gemini-4-hydrogen` and `low`
-effort, and only eager `bg` with `cancel`, `list` and `run`. A resumed session,
-a connector or a different tool selection keeps follow-up inputs on the
-ordinary queue. Managed returns also stay on the queue. Reading a
-covered group from history does not qualify the next Run for steering.
-AGY HTTP and session handshake capabilities describe interfaces.
-A catalog entry requires near-boundary prompt traces, settlement and MCP
-authorization evidence, including applicable native child checks.
+Antigravity negotiates human steering on the current ACP connection.
+The Driver opens a root with `session/new` or resumes the original root with
+`session/resume`. History inspection uses `session/load`. Conversation startup
+requires ACP v1, HTTP MCP, system prompt append and, for resume, native resume
+support. When the operation requires installation proof, steering also
+requires close and load. An optional handoff observation can fail independently.
+The Driver checks the effective model, thought level and applicable mode,
+including their identities and valid selections. Compatible extensions and
+version changes are allowed. A CLI version or a previous group's coverage
+cannot establish eligibility on a new connection.
 
-The AGY Driver compares the running executable's digest, direct launch
-arguments, settings observed from before launch, negotiated capabilities,
-session method, effective model options and the MCP entries sent on that connection. Approved
-built-ins load eagerly and approved connectors load lazily. The Owner publishes
-capability changes over WebSocket and uses the same lease and active target
-for dispatch. The final write checks the target and its qualification revision.
-For every AGY prompt the Owner rechecks account, credential, directory and
-application authority inside the [write transaction](harness-layer.md#execution-and-resources).
-If application deletion commits after admission but before this check, the
-writer withholds the steer and closes steering for this attempt. Once durable
-evidence confirms no write, the original input returns to the queue with its ID
-and position intact.
-Local settings observation starts before spawning ACP and ends when the Run
-closes admission. The recipe requires agent and plugin directories, their
-discovery manifests and `hooks.json` to be absent in the workspace and each
-ancestor's `.agents/` directory and in `~/.gemini/config/`. It also requires
-workspace `mcp_config.json` in those `.agents/` directories, the alternate
-project customization folders (`.agent/`, `_agents/`, `_agent/`), project
-`.gemini/config.json` redirects and ancestor `.agents/settings.json` files
-to be absent. Checking every ancestor covers repository
-discovery when a run starts in a subdirectory. Creating one of these entries
-closes steering for the run even if the entry is immediately removed.
-The root session should call Octopus HTTP MCP tools directly. Native
-subagents use AGY's default model and effort settings for their own work.
-They can inherit the tool list while starting with a clean conversation.
-Keep private input tokens out of delegation requests.
+The [mount check](../../server/harness/antigravity_steering.py) matches the
+actual Run lease, route, installation and transport credential for each entry.
+Built-ins load eagerly and connectors lazily. Empty tool sets are valid.
+A [private ask](harness-layer.md#antigravity-的长-ask) retains its Run route
+and is omitted from the ACP list to avoid a second mount. Text sent during
+a question steers the root. Only the original question's answer operation
+settles the waiter. Managed returns and inputs on an attempt with restricted
+MCP access after cold resume stay on the ordinary queue.
 
-A sealed launch recipe first matches the executable, MCP
-routes and observed configuration while MCP input still has authorization.
-Its Run owns the sealed login, binds the
-current history directories and provides private command and MCP caches.
-The Run verifies that view at the active session control and business writes.
-Replacing a bound history directory invalidates it even if the original
-directory returns before the next write. The Run detects wrapper exit even
-when unread output pauses the pipes. If the wrapper exited before receiving
-login material, the Run can use ordinary launch after joining the process
-group and pipes and checking launch authority again. A cold resume with
-restricted MCP input uses ordinary launch.
+The Run observes the executable, effective user, physical working directory,
+history directories, host settings and login, project instructions, MCP and
+customization sources from before the first read. It follows symlink targets
+and watches discovery entries even when absent. Project observation extends
+through the outermost detected Git root, or just the working directory when
+there is none. Stable nonempty settings are eligible. The launch view binds
+the observed file contents and verifies the mounted sources before permission
+to start. The Run retains its observers through cleanup. A material change,
+a gap in observation or a loss of authorization closes steering for that
+attempt even if the old contents return. A later Run can qualify afresh.
 
-Configuration files and the login material seen by a qualified process must
-have kernel seals that prevent content and size changes. Login material stays
-outside the release digest. Changes to the settings, login, history binding
-or chosen executable revoke the same qualification used by WebSocket and the
-final write. Restoration does not reopen admission. Mutable configuration or
-unavailable observation leaves the attempt on ordinary dispatch. Material
-ACP configuration changes also close steering for the rest of the attempt.
-The Owner captures an ACP input target in one read. If qualification closes
-before a target can be captured, queued inputs retain their original identity
-and order for ordinary dispatch.
-A matched dispatcher refusal closes future writes while its own MCP
-authorization settles. The selected recipe binds
-root answer text to the original connection for the duration of the attempt.
-At the matched group end, the Driver checks the live executable and tool
-grant and records the original interval's conclusion before retirement.
-Cold resume uses that coverage together with independently saved replies,
-output and effect settlement.
+SessionOwner combines the Driver's active target with dispatch order, pause
+state and capacity. Snapshots and WebSocket updates carry the same action and
+reason revision, including changes to the reason alone. The browser adds
+draft restrictions. Admission recalculates eligibility and the writer checks
+the original reservation, connection, root and qualification revision again.
+All three backends revalidate the effective assembly and authority in the
+[write transaction](harness-layer.md#execution-and-resources). A revocation
+committed first prevents a further write. An eligible input proved unsent
+keeps its ID, place and applicable Git anchor on return to the queue. A
+possible write stays with its original execution for settlement.
 
 | Evidence | Current guarantee |
 | --- | --- |
@@ -242,10 +214,14 @@ The adapter retains the last possible write order and the matching response
 on each original submission. The last eligible write supplies the root's
 native result, including on clean EOF if no later possible write remains
 unanswered. Evidence gaps elsewhere in the group can leave a matched
-native result without a proved group answer. A dispatcher method rejection
-with no conflicting evidence excludes that input from the tail and withdraws
-the original submission for recovery in Saved Inputs. A generic RPC error
-at the effective tail supplies a failed result. A newer possible write
+native result without a proved group answer. A matching `-32601` closes steering immediately.
+The input stays uncertain while its outstanding tool authorizations settle.
+Only complete observation with no successful, unresolved or conflicting
+authorization allows the final check and revocation of that input's grant
+in one synchronous step. A persisted rejection excludes the input from the
+tail and permits manual recovery under its original ID. An interruption
+during evidence collection leaves the code and uncertain delivery visible.
+A generic RPC error at the effective tail supplies a failed result. A newer possible write
 with no response leaves the native outcome unknown and records a gap.
 A matched cancellation still governs the outcome if an earlier response is
 missing. A correlated refusal settles its RPC and can retain independently
@@ -253,7 +229,7 @@ proved retirement evidence. Stop and the original deadline govern product
 settlement through SessionOwner.
 
 When all effective members return correlated `end_turn` responses and the
-original execution retains their evidence, the controlled profile can save
+original execution retains their evidence, the Driver can save
 the root text after the last applicable tool boundary through the effective
 tail's response. An early opening response settles that RPC and can fall
 inside the selected text. When every steer is definitively rejected, the
@@ -307,7 +283,7 @@ The server has no separate live child identity. If the root includes an
 active input token in a delegation, a caller sharing the transport can
 exercise that input's authority on mounted routes until revocation or Stop.
 
-On the released AGY 1.5.29 recipe, the root completed an authorized
+In an AGY 1.5.29 experiment, the root completed an authorized
 `bg list` and two overlapping appends. A separate default `self` invocation
 reached the same route with an invalid input value. The gate denied the
 request with zero tool executions. Live ACP reported one session ID and
@@ -316,6 +292,11 @@ only the delegation. The unique new non-root history contained the marker
 added to the failed `bg list` response after the gate decision. The marker
 was absent from the tool input. This identifies the denied call. It leaves
 `research` access and isolation unverified.
+
+Isolated AGY 1.5.30 runs with `gemini-4-hydrogen` at `low` exercised new
+roots, cross-process resume and private questions. The live observations
+cover that combination. Controlled ACP tests cover option changes, route
+conflicts and loss of eligibility during a write.
 
 The [original experiments and rationale](https://github.com/Danuvius152/Octopus/blob/a8abac5ae0a9e3b98b7e71df003cfcd88c211571/docs/plans/inline-steering.md)
 retain their tested CLI version and conditions. Current test policy is in

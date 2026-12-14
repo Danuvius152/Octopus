@@ -1284,7 +1284,9 @@ def test_acp_checks_required_state_before_changing_child_labels(monkeypatch, pre
     )
 
 
-@pytest.mark.parametrize("root_length, present", [(48166, True), (48194, True), (48195, False)])
+@pytest.mark.parametrize("root_length, present", [
+    (48166, True), (48184, True), (48185, False), (48194, False), (48195, False),
+])
 def test_acp_child_scope_measures_required_event_shapes_near_limit(root_length, present):
     from server.harness._agy_acp_children import AcpChildren
     from server.harness._agy_acp_codec import new_rpc_id
@@ -1303,7 +1305,12 @@ def test_acp_child_scope_measures_required_event_shapes_near_limit(root_length, 
         child.state, child.stop_reason = "requires_action", "max_turn_requests"
         state = child.observe(root, group)
         close = child.observe(root, group, close_reason="native_session_closed")
-        assert max(map(event_payload_size, (anchor, state, close))) == WORK_STATE_EVENT_BYTES - 2 * (48194 - root_length)
+        # The root is also the parent. The widest required event includes
+        # every serialized field, even an unset status_seq.
+        events = (anchor, state, close)
+        sizes = [len(json.dumps(event, default=vars).encode()) for event in events]
+        assert sizes == list(map(event_payload_size, events))
+        assert max(sizes) == WORK_STATE_EVENT_BYTES - 2 * (48184 - root_length)
 
 
 async def test_acp_load_history_never_arms_child_cancel_but_addresses_new_requests(acp_installation, monkeypatch):

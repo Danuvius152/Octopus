@@ -96,12 +96,6 @@ class ScheduleAdmission:
                 and payload.get("delivery_id") == self.fire.delivery_id)
 
 
-def stored_run_at(run_at: str) -> datetime:
-    """Legacy timestamps without an offset represent UTC in the runner."""
-    when = datetime.fromisoformat(run_at)
-    return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
-
-
 def schedule_delivery_id(schedule_id: str, run_at: str) -> str:
     return f"schedule:{schedule_id}:{run_at}"
 

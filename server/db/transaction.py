@@ -56,6 +56,10 @@ class Transaction:
         self._deadline = deadline
         self._cursors: list[TransactionCursor] = []
         self.cancelled: asyncio.CancelledError | None = None
+        self.tool_agents: set[str] = set()
+        self.tool_installations: set[str] = set()
+        self.tool_kinds: set[str] = set()
+        self.tool_users: set[str] = set()
 
     async def _wait[T](self, operation: Awaitable[T]) -> T:
         # Cancelling a waiter must not discard the driver's acknowledgment.

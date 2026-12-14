@@ -272,6 +272,7 @@ class BackendState:
     # Temporary operation/spawn tasks cannot identify it after startup exits.
     _resource_identity: object | None = field(default=None, repr=False)
     _proxy_transport: httpx.AsyncHTTPTransport | None = field(default=None, repr=False)
+    _proxy_close: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -304,7 +305,7 @@ class BackendSupervisor:
         self._blocked_apps: set[str] = set()
         # Event-loop-owned reservations. Selection/insertion/release contain
         # no await; each original state keeps its slot until cleanup confirms
-        # its spawn, process group and readers have all retired.
+        # its process, readers, requests and proxy pool have all retired.
         self._slots: dict[int, BackendState] = {}
 
     # ---------------------------------------------------------------- state
@@ -553,9 +554,15 @@ class BackendSupervisor:
                             st.state = ABSENT
                             st.installed = False
                             return st
+                    elif st.state == RUNNING and st.process is not None and st.process.returncode is None:
+                        return st
+                    elif st._uses:
+                        raise BackendCapacityError("Original application requests have not retired")
+                    elif st.process is not None or st._readers or st._spawn is not None:
+                        # A crashed instance still owns its identity and pool.
+                        # Retire it before accepting a replacement lifecycle.
+                        retirement = self._begin_retirement(st)
                     else:
-                        if st._uses and (st.process is None or st.process.returncode is not None):
-                            raise BackendCapacityError("Original application requests have not retired")
                         st._operation = asyncio.current_task()
                         try:
                             result = await self._ensure_running(st, resource_identity)
@@ -570,14 +577,12 @@ class BackendSupervisor:
                     # The original owner outlives this observer. Process exit
                     # precedes use cleanup, and neither waits under st.lock.
                     await self._join_retirement(retirement)
-                    continue  # Recheck a script that may have been restored.
+                    continue  # Recheck admission and script validity.
                 # Never hold A's lifecycle lock while stopping B. A different
                 # app may take the freed slot, so recheck under A's lock.
                 await self._evict_one()
 
     async def _ensure_running(self, st: BackendState, resource_identity: object) -> BackendState | None:
-        if st.state == RUNNING and st.process and st.process.returncode is None:
-            return st
         if (
             st.state == FAILED
             and st.failed_at
@@ -586,9 +591,6 @@ class BackendSupervisor:
             return st  # don't retry a crash in a tight loop
 
         st._resource_identity = resource_identity
-        if st.process is not None or st._readers or st._spawn is not None:
-            await self._stop_state(st)
-
         if not st.installed and not await self._install(st):
             st.failed_at = time.monotonic()
             return st
@@ -698,8 +700,7 @@ class BackendSupervisor:
 
     async def _retire_process(self, st: BackendState) -> None:
         try:
-            # Idle reaping also holds this lock through process/reader cleanup,
-            # without an _operation. Every prior lock owner gets that window.
+            # Allow the previous lock owner its process and reader cleanup windows.
             await asyncio.wait_for(st.lock.acquire(), timeout=_process_stop_timeout())
         except TimeoutError as error:
             raise RuntimeError(f"Application {st.app_id} stop lock did not become available") from error
@@ -822,10 +823,22 @@ class BackendSupervisor:
 
     async def _close_transport(self, st: BackendState) -> None:
         transport = st._proxy_transport
-        if transport is not None:
-            st._proxy_transport = None
-            with contextlib.suppress(Exception):
-                await transport.aclose()
+        if transport is None:
+            return
+        # HTTPcore detaches the connections before awaiting their closes.
+        # Only this first task can confirm that the original pool retired.
+        if st._proxy_close is None:
+            st._proxy_close = asyncio.create_task(transport.aclose(), name=f"app-{st.app_id}-proxy-close")
+        close = st._proxy_close
+        done, _ = await asyncio.wait({close}, timeout=_TASK_DRAIN_SECONDS)
+        if not done:
+            raise BackendCapacityError(f"Application {st.app_id} proxy pool close timed out")
+        if close.cancelled():
+            raise BackendCapacityError(f"Application {st.app_id} proxy pool close cancelled")
+        if (error := close.exception()) is not None:
+            raise BackendCapacityError(f"Application {st.app_id} proxy pool close failed") from error
+        st._proxy_close = None
+        st._proxy_transport = None
 
     def _release_process(self, st: BackendState) -> None:
         # Process, readers and consumers finish before ownership is released.
@@ -868,36 +881,30 @@ class BackendSupervisor:
     # ---------------------------------------------------------------- reaper
 
     async def _evict_one(self) -> None:
-        # Selection and acquisition of an unlocked lock do not suspend. Other
-        # admissions cannot choose this lifecycle once its stop has begun.
+        # Selection and sealing do not suspend. Keep the requesting app's
+        # admission lock through this bounded retirement even on cancellation,
+        # so another opener for that app cannot evict a second victim.
         candidates = [st for st in self._slots.values() if st.state == RUNNING and not st.lock.locked()
                       and not st._uses and not st._retiring]
         if not candidates:
             raise BackendCapacityError("Application backend capacity is unavailable; all slots are starting or retiring")
         st = min(candidates, key=lambda item: item.last_used)
-        async with st.lock:
-            st._operation = asyncio.current_task()
-            self._log(st, "stopped to stay under the running-backend cap")
-            try:
-                await complete_cleanup(self._stop_state(st))
-            except Exception as exc:
-                raise BackendCapacityError("Application backend capacity is unavailable; retirement unconfirmed") from exc
-            finally:
-                st._operation = None
+        self._log(st, "stopping to stay under the running-backend cap")
+        try:
+            await complete_cleanup(self._join_retirement(self._begin_retirement(st)))
+        except Exception as exc:
+            raise BackendCapacityError("Application backend capacity is unavailable; retirement unconfirmed") from exc
 
     async def reap_idle(self) -> int:
         now = time.monotonic()
         stopped = 0
         for st in list(self._backends.values()):
-            if st.state != RUNNING or st._uses or st._retiring:
+            if st.state != RUNNING or st._uses or st._retiring or st.lock.locked():
                 continue
             if now - st.last_used < IDLE_TIMEOUT_S:
                 continue
-            async with st.lock:
-                if st._uses or st._retiring:
-                    continue
-                self._log(st, "stopped after idle timeout")
-                await self._stop_state(st)
+            self._log(st, "stopping after idle timeout")
+            await self._join_retirement(self._begin_retirement(st))
             stopped += 1
         return stopped
 
@@ -921,8 +928,11 @@ class BackendSupervisor:
 
     def drain_blockers(self) -> tuple[str, ...]:
         # Running idle servers remain resources for normal shutdown to retire.
+        states = self._owned_states()
+        if any(st._proxy_close is not None for st in states):
+            return ("backend proxy pool retirement unconfirmed",)
         if any(st._uses or st._retiring or st.lock.locked() or st._admission.locked() or st._spawn is not None
-               or st._operation is not None for st in self._owned_states()):
+               or st._operation is not None for st in states):
             return ("backend start, stop or spawn cleanup",)
         return ()
 

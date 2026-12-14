@@ -303,7 +303,7 @@ class VaultEvents:
             changed.lifecycle.append(FileEvent("delete", path, directory=bool(mask & 0x40000000) or bool(record.get("self"))))
 
     def has_pending_work(self) -> bool:
-        """Non-blocking check whether the observer has kernel, queued, move or error work."""
+        """Take the observer lock, then poll for work without waiting for kernel events."""
         with self._lock:
             if (
                 self._closed

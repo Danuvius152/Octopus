@@ -359,7 +359,12 @@ Ordinary proxy requests reuse an instance-scoped HTTP connection pool
 shared cookie jar across visitors; protected Wiki mutations continue to use
 their own client and `202` follower lifecycle. Stopping or replacing the
 instance closes the pool after all in-flight uses settle, and a restarted
-instance creates a fresh pool.
+instance creates a fresh pool. Idle reaping, eviction, explicit stop,
+rebuild and shutdown join the same instance-owned close operation.
+Cancelling a waiter leaves cleanup running. The instance retains its slot,
+references and blocking reason until process, requests and original pool
+have retired. A timeout or failure cannot be cleared by closing an empty
+replacement pool.
 
 The original supervisor consumes the merged stdout/stderr pipe in reads of at
 most 4 KiB, without waiting for a newline. The UTF-8 decoder retains at most

@@ -563,6 +563,28 @@ async def test_token_refreshes_near_expiry(mgr, db, provider, owner):
     assert ts.refresh_token == REFRESH_TOKEN  # carried over when refresh omits it
 
 
+@pytest.mark.parametrize("scopes", [[], ["s", "read"], ["s"]])
+async def test_refresh_publishes_scope_changes_to_original_run(mgr, db, provider, owner, monkeypatch, scopes):
+    from server.db.tool_grants import ToolGrant
+
+    tokens = _token_set(10)
+    tokens.scopes = ["read", "s"]
+    inst = await mgr.complete_install(kind="fakekind", token_set=tokens, user_id=owner["id"])
+    agent = await db.get_system_agent()
+    await db.set_owned_agent_connector(agent["id"], inst["id"], True, owner["id"])
+    grant = ToolGrant(db, agent["id"], owner["id"], frozenset(), lambda: None, lambda: True)
+    await db.capture_run_agent(grant)
+
+    async def refresh(**kwargs):
+        return OAuthTokenSet(ROTATED_TOKEN, None, time.time() + 3600, scopes=scopes)
+
+    monkeypatch.setattr(provider, "refresh", refresh)
+    await mgr.get_access_token(inst["id"], user_id=owner["id"])
+    saved = await mgr.get_installation(inst["id"])
+    assert set(saved["scopes"]) == set(scopes or tokens.scopes)
+    assert grant.can_steer == grant.permits("custom", inst["id"], "search") == (scopes != ["s"])
+
+
 @pytest.mark.asyncio
 async def test_refresh_failure_marks_needs_reconnect(mgr, provider, owner):
     provider.refresh_should_fail = True

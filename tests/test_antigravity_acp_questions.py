@@ -2,21 +2,29 @@
 
 import asyncio
 import json
+import mmap
+import os
+import shutil
+import signal
 import sqlite3
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 from websockets.asyncio.client import connect
 
+from scripts.pytest_capabilities import require
 from server import process_groups
 from server.config import settings
 from server.db.schema import CURRENT_VERSION
-from server.harness import antigravity_acp
+from server.harness import antigravity_acp, antigravity_execution
+from server.harness.antigravity_execution import AcpExecutionObservation
 from server.harness.antigravity_mcp import AntigravityAskSettings
+from server.harness.driver import SteerNotAccepted
 from server.harness.run import HarnessRun
-from server.mcp_identity import mint
+from server.mcp_identity import mcp_input_gate, mint, scope_rejection_reason, verify
 from server.process_groups import group_exists
 from server.storage_verification import verify_main
 from tests.agy_acp_support import (
@@ -24,12 +32,701 @@ from tests.agy_acp_support import (
     _conversation,
     _events,
     _send,
+    _steer,
     _stop,
     _turn,
     _wire,
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+
+
+def _private_host(monkeypatch, limit=30):
+    require("mount")
+    config = Path.home() / ".gemini/config"
+    config.mkdir(parents=True)
+    (config / ".migrated").touch()
+    monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", shutil.which("bwrap"))
+    monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", limit)
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    return config
+
+
+@pytest.mark.parametrize("phase", ["prepared", "permit", "waiting", "linked-plugin", "GEMINI.md", "settings.json"])
+async def test_private_ask_watches_the_mounted_view(acp_installation, monkeypatch, phase):
+    boot, _, work, agent_id = acp_installation
+    config = _private_host(monkeypatch)
+    original = '{"mcpServers":{}}'
+    source = config / "mcp_config.json"
+    source.write_text(original)
+    if phase == "waiting":
+        (config.parent / "settings.json").write_text('{"theme":"light"}')
+        (config.parent / "new-extension").mkdir()
+    if phase == "linked-plugin":
+        (config / "installed").mkdir()
+        (config / "plugins").symlink_to("installed")
+    linked_source = phase in {"GEMINI.md", "settings.json"}
+    if linked_source:
+        target_file = config.parent / "linked-source"
+        target_file.write_text('{"theme":"light"}')
+        (config.parent / phase).symlink_to(target_file.name)
+    (config / "plugins/probe").mkdir(parents=True)
+    (config / "plugins/probe/plugin.json").write_text('{"name":"probe"}')
+
+    def change_then_restore():
+        source.write_text('{"mcpServers":{"changed":{}}}')
+        source.write_text(original)
+
+    if phase == "prepared":
+        prepare = AntigravityAskSettings.prepare
+
+        async def after_read(view, **kwargs):
+            await prepare(view, **kwargs)
+            change_then_restore()
+
+        monkeypatch.setattr(AntigravityAskSettings, "prepare", after_read)
+    if phase == "permit":
+        bind = HarnessRun.bind_private_launch
+
+        def bind_guard(run, guard):
+            async def before_permit(permit):
+                change_then_restore()
+                await guard(permit)
+
+            bind(run, before_permit)
+
+        monkeypatch.setattr(HarnessRun, "bind_private_launch", bind_guard)
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "private", "fixture ask")
+        question = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        path = f"/api/sessions/{sid}"
+        if phase in {"waiting", "linked-plugin"} or linked_source:
+            assert (await client.get(path)).json()["can_steer"]
+            run = managers[0].get_session(sid)._run.backend
+            target = run.active_input_target
+            assert target is not None
+            peer = next(frame for frame in _wire(work) if "prompt" in frame)
+            mounted = next(frame["private_mcp_path"] for frame in _wire(work) if "private_mcp_path" in frame)
+            private = Path(f"/proc/{peer['pid']}/root") / Path(mounted).relative_to("/").parent
+            if phase == "waiting":
+                host_entries = {
+                    name for name in ("settings.json", "new-extension")
+                    if (private.parent / name).is_symlink()
+                    and (private.parent / name).samefile(config.parent / name)
+                }
+            if linked_source:
+                assert (private.parent / phase).samefile(target_file)
+                (config.parent / "unrelated.log").touch()
+                assert (await client.get(path)).json()["can_steer"]
+                backup = target_file.rename(target_file.with_suffix(".old"))
+                target_file.write_text('{"theme":"dark"}')
+                backup.replace(target_file)
+            else:
+                relative = "plugins/probe/hooks.json" if phase == "linked-plugin" else "hooks.json"
+                hooks = private / relative
+                hooks.write_text("{}")
+                assert not (config / relative).exists()
+                hooks.unlink()
+            assert not (await client.get(path)).json()["can_steer"]
+            await _events(socket, lambda event: event["type"] == "status" and event.get("can_steer") is False)
+            with pytest.raises(SteerNotAccepted):
+                await run.steer("Late instruction", input_id="late", target=target)
+        assert (await client.get(path)).json()["input_action"] == "configuration_changed"
+        reply = await client.post(f"{path}/questions/{question['question_id']}/answer",
+                                  json={"answers": [{"text": "Approved fixture answer"}]})
+        assert reply.status_code == 200
+        tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert tail[-1]["content"]["status"] == "success"
+        assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["fixture ask"]
+        if phase == "waiting":
+            assert host_entries == {"settings.json", "new-extension"}
+            assert source.read_text() == original
+
+
+@pytest.mark.parametrize("ending", ["stop", "timeout", "private-timeout"])
+async def test_blocked_mount_reader_retires_before_fallback_or_stop_completion(
+    acp_installation, monkeypatch, ending,
+):
+    require("mount")
+    boot, _, work, agent_id = acp_installation
+    config = Path.home() / ".gemini/config"
+    config.mkdir(parents=True)
+    (config / ".migrated").touch()
+    if ending != "timeout":
+        monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", shutil.which("bwrap"))
+        monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", 30)
+    if ending != "stop":
+        monkeypatch.setattr(antigravity_execution, "_MOUNT_READY_TIMEOUT", 1.0)
+    loop = asyncio.get_running_loop()
+    blocked = loop.create_future()
+    release = threading.Event()
+    mounted = AcpExecutionObservation.mounted
+
+    def hold(observation, group, pid):
+        if not release.is_set():
+            loop.call_soon_threadsafe(blocked.set_result, (observation, group, pid))
+            assert release.wait(8)
+        mounted(observation, group, pid)
+
+    monkeypatch.setattr(AcpExecutionObservation, "mounted", hold)
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        manager, = managers
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "opening", "fixture steering reservation")
+        observation, group, _ = await asyncio.wait_for(blocked, 5)
+        descriptor = observation.fd
+        run = manager.get_session(sid)._run.backend
+        reader = run._acp_reader_exit
+        wrapper = run._process
+        assert wrapper.pid == group
+        writes = []
+        write = wrapper.stdin.write
+
+        def record(data):
+            writes.append(data)
+            write(data)
+
+        monkeypatch.setattr(wrapper.stdin, "write", record)
+        spawn = asyncio.create_subprocess_exec
+
+        async def after_reader(*args, **kwargs):
+            assert reader.done() and observation.fd == -1
+            assert not process_groups.group_has_live_members_after_kill(group)
+            assert wrapper.stdout.at_eof() and wrapper.stderr.at_eof()
+            return await spawn(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", after_reader)
+        stop = asyncio.create_task(manager.interrupt(sid)) if ending == "stop" else None
+        try:
+            code = await asyncio.wait_for(wrapper.wait(), 3)
+            if stop:
+                assert code == -signal.SIGKILL
+            await process_groups.wait_group_exit(group, timeout=2, after_kill=True)
+            assert not writes and not _wire(work)
+            assert reader is not None and not reader.done()
+            assert observation.fd == descriptor >= 0
+            os.fstat(descriptor)
+        finally:
+            release.set()
+            if stop:
+                assert await stop
+        if stop:
+            await manager.await_session_execution(sid, timeout=5)
+            assert reader.done() and observation.fd == -1 and not _wire(work)
+            assert run.retirement_state == "proven"
+            return
+        frames = await _events(socket, lambda event: event["type"] in {"assistant_delta", "result"})
+        assert frames[-1]["type"] == "assistant_delta", frames[-1]
+        assert reader.done() and observation.fd == -1 and not writes
+        assert not (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
+        queued = await manager.start_message(sid, "After timeout", client_request_id="later", steerable=True)
+        assert queued.disposition == "accepted"
+        opening, = [f for f in _wire(work) if "prompt" in f]
+        assert opening["pid"] != group and opening["prompt"] == "fixture steering reservation"
+        (work / "release-steering").touch()
+        completion = await asyncio.wait_for(queued.wait(), 8)
+        assert completion.input_request_id == completion.request_id == queued.request_id
+        assert completion.outcome.status == "success"
+        first, later = [f for f in _wire(work) if "prompt" in f]
+        assert first == opening and later["pid"] != first["pid"] and later["prompt"] == "After timeout"
+
+
+@pytest.mark.parametrize("change", ["mapping", "mismatch", "private-alias"])
+async def test_mount_uses_only_verified_bytes(
+    acp_installation, monkeypatch, change,
+):
+    require("mount")
+    boot, _, work, agent_id = acp_installation
+    config = work / ".agents"
+    if change == "private-alias":
+        config = Path.home() / ".gemini/config"
+        config.mkdir(parents=True)
+        (config / ".migrated").touch()
+        monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", shutil.which("bwrap"))
+        monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", 30)
+    plugin = config / "plugins/probe/plugin.json"
+    plugin.parent.mkdir(parents=True)
+    original_bytes = b'{"name":"probe"}'
+    plugin.write_bytes(original_bytes)
+    mount = AcpExecutionObservation.mount
+    confirm = AcpExecutionObservation.confirm_launch
+    permits = []
+    views = []
+    seal = antigravity_execution.sealed_input
+
+    def change_between_aliases(data):
+        fd = seal(data)
+        if change == "private-alias" and data == original_bytes:
+            mapping[:] = b'{"name":"other"}'
+        return fd
+
+    def after_copy(observation, argv, **kwargs):
+        result = mount(observation, argv, **kwargs)
+        if change == "mapping":
+            mapping[:] = b'{"name":"other"}'
+        elif change == "mismatch":
+            observation.copies[plugin] = b"mismatch"
+        return result
+
+    async def check_mount(observation, process, admit):
+        original = observation.mounted
+
+        def inspect(group, pid):
+            root = Path(f"/proc/{pid}/root")
+            contents = [(root / plugin.relative_to("/")).read_bytes()]
+            if change == "private-alias":
+                native, view = observation.private_config
+                contents.append((root / view.relative_to("/") / plugin.relative_to(native)).read_bytes())
+            views.append((pid, contents))
+            mapping[:] = original_bytes
+            original(group, pid)
+
+        observation.mounted = inspect
+
+        async def record(permit):
+            permits.append(process.pid)
+            await admit(permit)
+
+        await confirm(observation, process, record)
+
+    monkeypatch.setattr(antigravity_execution, "sealed_input", change_between_aliases)
+    monkeypatch.setattr(AcpExecutionObservation, "mount", after_copy)
+    monkeypatch.setattr(AcpExecutionObservation, "confirm_launch", check_mount)
+    with plugin.open("r+b") as source, mmap.mmap(source.fileno(), 0) as mapping:
+        mapping[:] = original_bytes  # Dirty the page before the observation baseline.
+        async with boot() as (client, address), connect(address) as socket:
+            sid = await _conversation(client, work, agent_id)
+            await _send(socket, sid, "opening", "fixture steering reservation")
+            frames = await _events(socket, lambda event: event["type"] in {"assistant_delta", "result"})
+            assert frames[-1]["type"] == "assistant_delta", frames[-1]
+            (pid, data), = views
+            assert data == [original_bytes] * (2 if change == "private-alias" else 1)
+            opening, = [frame for frame in _wire(work) if "prompt" in frame]
+            if change == "mismatch":
+                assert not permits and opening["pid"] != pid
+                assert not Path(f"/proc/{pid}").exists()
+                assert not (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
+            else:
+                assert len(permits) == 1 and opening["pid"] == pid
+            (work / "release-steering").touch()
+            tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert tail[-1]["content"]["status"] == "success"
+
+
+
+@pytest.mark.parametrize("failure", ["exit", "private-exit", "stalled"])
+async def test_failed_observation_mount_falls_back_before_cli_start(
+    acp_installation, monkeypatch, tmp_path, failure,
+):
+    require("mount")
+    private = failure == "private-exit"
+    event_type = "question_request" if private else "assistant_delta"
+    boot, db, work, agent_id = acp_installation
+    config = Path.home() / ".gemini/config"
+    config.mkdir(parents=True)
+    (config / ".migrated").touch()
+    wrapper = tmp_path / "reject-observation"
+    original = shutil.which
+    bwrap = original("bwrap")
+    wrapper.write_text(f"""#!{sys.executable}
+import os, sys
+if "--ro-bind-data" in sys.argv:
+    with open("rejected", "a") as log:
+        print(os.getpid(), file=log)
+    if {failure == "stalled"}:
+        import signal
+        signal.pause()
+    sys.exit(1)
+os.execv({bwrap!r}, [{bwrap!r}, *sys.argv[1:]])
+""")
+    wrapper.chmod(0o700)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: str(wrapper) if name == "bwrap" else original(name, *a, **kw))
+    if failure == "stalled":
+        monkeypatch.setattr(antigravity_execution, "_MOUNT_READY_TIMEOUT", 1.0)
+    if private:
+        monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", str(wrapper))
+        monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", 30)
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        for attempt in ("new", "resume"):
+            if failure != "exit" and attempt == "resume":
+                await _send(socket, sid, attempt, "fixture ask" if private else "fixture steering reservation")
+                active = (await _events(socket, lambda event: event["type"] == event_type))[-1]
+                path = f"/api/sessions/{sid}"
+                assert not (await client.get(path)).json()["can_steer"]
+                assert all(not group_exists(int(pid)) for pid in (work / "rejected").read_text().splitlines())
+                queued = await managers[0].start_message(sid, "After answer", client_request_id="later", steerable=True)
+                assert queued.disposition == "accepted"
+                assert (await db.get_client_submission(sid, "later"))["request_id"] == queued.request_id
+                assert not any(f.get("prompt") == "After answer" for f in _wire(work))
+                if private:
+                    reply = await client.post(f"{path}/questions/{active['question_id']}/answer",
+                                              json={"answers": [{"text": "Proceed"}]})
+                    assert reply.is_success
+                else:
+                    (work / "release-steering").touch()
+                completion = await asyncio.wait_for(queued.wait(), 8)
+                assert completion.input_request_id == completion.request_id == queued.request_id
+                assert completion.outcome.status == "success"
+                opening, ask, later = [f for f in _wire(work) if "prompt" in f]
+                assert ask["prompt"] == ("fixture ask" if private else "fixture steering reservation")
+                assert later["prompt"] == "After answer"
+                assert len({opening["pid"], ask["pid"], later["pid"]}) == 3
+                continue
+            await _send(socket, sid, attempt, "fixture steering reservation")
+            frames = await _events(socket, lambda event: event["type"] in {"assistant_delta", "result"})
+            assert frames[-1]["type"] == "assistant_delta", frames[-1]
+            assert not (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
+            (work / "release-steering").touch()
+            tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert tail[-1]["content"]["status"] == "success"
+            (work / "release-steering").unlink()
+        groups = (work / "rejected").read_text().splitlines()
+        assert len(groups) == (2 if failure == "exit" else 3) and all(not group_exists(int(pid)) for pid in groups)
+        assert [f["method"] for f in _wire(work) if f.get("method") in {"session/new", "session/resume"}] == [
+            "session/new", "session/resume", *(["session/resume"] if failure != "exit" else []),
+        ]
+
+
+@pytest.mark.parametrize("ending", ["stop", "revoke", "snapshot"])
+async def test_private_final_permit_checks_current_authority(acp_installation, monkeypatch, ending):
+    require("mount")
+    boot, db, work, agent_id = acp_installation
+    config = Path.home() / ".gemini/config"
+    config.mkdir(parents=True)
+    (config / ".migrated").touch()
+    monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", shutil.which("bwrap"))
+    monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", 30)
+    confirm = AntigravityAskSettings.confirm_launch
+    ready = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def hold_final(view, process, admit):
+        count = 0
+
+        async def gated(permit):
+            nonlocal count
+            count += 1
+            if count == 2:
+                ready.set_result((process, view.observation, Path(view._directory.name)))
+                await release.wait()
+            await admit(permit)
+
+        await confirm(view, process, gated)
+
+    monkeypatch.setattr(AntigravityAskSettings, "confirm_launch", hold_final)
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        manager, = managers
+        sid = await _conversation(client, work, agent_id)
+        owner = (await db.get_agent(agent_id))["user_id"]
+        await db.save_application(app_id="mount-app", name="Mount app", app_dir=str(work), user_id=owner,
+                                  session_id=sid, created_at="2026-12-01", updated_at="2026-12-01")
+        await _send(socket, sid, "private", "fixture response")
+        try:
+            process, observation, private = await asyncio.wait_for(ready, 4)
+            if ending == "stop":
+                assert await manager.interrupt(sid)
+            elif ending == "snapshot":
+                snapshot = private / "agy-executable"
+                image = Path(f"/proc/{observation.pid}/root") / Path(settings.antigravity_cli_binary).relative_to("/")
+                assert image.stat().st_nlink == 0 and not image.samefile(snapshot)
+                snapshot.chmod(0o700)
+                snapshot.write_text("#!/bin/false\n")
+            else:
+                await db.set_application_deletion("mount-app", {"phase": "retiring", "keep_files": True})
+        finally:
+            release.set()
+        tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        result = tail[-1]["content"]
+        if ending == "stop":
+            assert result["status"] == "interrupted"
+        elif ending == "snapshot":
+            assert result["provider_code"] == "executable_changed"
+        else:
+            assert result["provider_code"] == "configuration_changed"
+        await manager.await_session_execution(sid, timeout=3)
+        assert not _wire(work)
+        assert observation.fd == -1 and not private.exists()
+        assert process.returncode is not None
+        if process.returncode == -signal.SIGKILL:
+            # A subreaper can still own an inert mount child after the Run retires.
+            assert not process_groups.group_has_live_members_after_kill(process.pid)
+        else:
+            assert not group_exists(process.pid)
+
+
+
+async def test_private_ask_view_preserves_unrelated_host_entries(acp_installation, monkeypatch):
+    config = _private_host(monkeypatch)
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=["ask", "bg"])
+    (config.parent / "GEMINI.md").write_text("Host instructions")
+    (config.parent / "settings.json").write_text("{}")
+    (config.parent / "new-extension").mkdir()
+    original = json.dumps({"mcpServers": {key: {"command": "/usr/bin/false"} for key in ("ask", "bg", "other")}})
+    (config / "mcp_config.json").write_text(original)
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "view", "fixture ask")
+        question = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        mount, = [frame for frame in _wire(work) if "private_mcp_path" in frame]
+        view = Path(mount["private_mcp_path"]).parent.parent
+        links = {item.name for item in view.iterdir() if item.is_symlink()}
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        reply = await client.post(f"/api/sessions/{sid}/questions/{question['question_id']}/answer",
+                                  json={"answers": [{"text": "Keep going"}]})
+        assert reply.status_code == 200
+        tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert tail[-1]["content"]["status"] == "success"
+        assert detail["can_steer"]
+        assert mount["native_mcp_names"] == ["ask", "other"]
+        assert mount["acp_mcp_names"] == ["bg"]
+        assert "GEMINI.md" in links and "config" not in links
+        for name in ("settings.json", "new-extension"):
+            assert name in links
+        assert (config / "mcp_config.json").read_text() == original
+
+
+@pytest.mark.parametrize("selection", ["empty", "ask", "installations", "resume"])
+async def test_private_ask_and_empty_acp_parameters_preserve_run_routes(
+    acp_installation, monkeypatch, selection,
+):
+    _private_host(monkeypatch)
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=[] if selection == "empty" else ["ask"])
+    owner = (await db.get_agent(agent_id))["user_id"]
+    installations = ["abcdef-1", "123456-2"] if selection in {"installations", "resume"} else []
+    for account_id, key in enumerate(installations, start=1):
+        await db.save_connector_installation(
+            installation_id=key, user_id=owner, kind="github", auth_type="oauth", label=key,
+            secret_encrypted="fixture", external_account_id=str(account_id), created_at="2026-01-01", scopes=["read"],
+        )
+        await db.set_owned_agent_connector(agent_id, key, True, owner)
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        if selection == "resume":
+            from server.wiki.registry import registry
+
+            await _send(socket, sid, "first", "Hello")
+            first = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert first[-1]["content"]["status"] == "success"
+            await managers[0].await_session_execution(sid, timeout=5)
+            vault = work.parent / "vault"
+            vault.mkdir()
+            registry.configure(owner, vault, agent_id)
+        offset = len(_wire(work)) if selection == "resume" else 0
+        await _send(socket, sid, "chat", "fixture steering reservation" if selection == "empty" else "fixture ask")
+        events = await _events(socket, lambda event: event["type"] in {"question_request", "assistant_delta", "result"})
+        run = managers[0].get_session(sid)._run.backend
+
+        async def rejection(namespace, installation=None, transport=True):
+            bearer = mint(sid, installation, owner, run_lease_id=run.run_lease_id, transport_only=transport)
+            scope = verify(bearer, transport_only=transport)
+            assert scope is not None
+            return await scope_rejection_reason(scope, mcp_path=f"/mcp/{namespace}/mcp", transport_only=transport)
+
+        try:
+            assert (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
+            assert await rejection("bg") == "unselected_mcp_route"
+            assert await rejection("github", "abcdef-unselected") == "unselected_mcp_route"
+            assert await rejection("ask", transport=False) == "wrong_credential_purpose"
+            for key in installations:
+                assert await rejection("github", key) is None
+            if selection == "empty":
+                assert await rejection("ask") == "unselected_mcp_route"
+                assert not any("private_mcp_path" in frame for frame in _wire(work))
+                (work / "release-steering").touch()
+            else:
+                assert await rejection("ask") is None
+                mount, = [frame for frame in _wire(work)[offset:] if "acp_mcp_names" in frame]
+                expected = ["github_123456", "github_abcdef"] if installations else []
+                if selection == "resume":
+                    assert await rejection("wiki") is None
+                    assert managers[0].get_session(sid)._run.wiki_mode == "auto"
+                    expected.append("wiki")
+                    assert any(frame["pid"] == mount["pid"] and frame.get("method") == "session/resume"
+                               for frame in _wire(work)[offset:])
+                assert sorted(mount["acp_mcp_names"]) == expected
+                qid = events[-1]["question_id"]
+                reply = await client.post(f"/api/sessions/{sid}/questions/{qid}/answer",
+                                          json={"answers": [{"text": "Keep going"}]})
+                assert reply.status_code == 200
+            tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            assert tail[-1]["content"]["status"] == "success"
+            opening, = [frame for frame in _wire(work)[offset:] if "prompt" in frame]
+            eager, = [frame["eager_mcp"] for frame in _wire(work) if "eager_mcp" in frame and frame["pid"] == opening["pid"]]
+            assert eager == (["wiki"] if selection == "resume" else [])
+        finally:
+            await managers[0].interrupt(sid)
+
+
+@pytest.mark.parametrize(("source", "key"), [("project", "ask"), ("project", "bg"), ("project", "other"),
+                                             ("host", "bg"), ("host", "other")])
+async def test_acp_keeps_chat_when_native_namespace_is_ambiguous(
+    acp_installation, monkeypatch, source, key,
+):
+    config = _private_host(monkeypatch)
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=["ask", "bg"] if source == "project" else ["bg"])
+    directory = work / ".agents" if source == "project" else config
+    directory.mkdir(exist_ok=True)
+    (directory / "servers.json").write_text(json.dumps({"mcpServers": {key: {"command": "/usr/bin/false"}}}))
+    (directory / "mcp_config.json").symlink_to("servers.json")
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "chat", "fixture steering reservation")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        (work / "release-steering").touch()
+        tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert tail[-1]["content"]["status"] == "success"
+        assert detail["can_steer"] == (key == "other")
+        assert [frame["eager_mcp"] for frame in _wire(work) if "eager_mcp" in frame] == [
+            ["bg"] if key == "other" else None
+        ]
+
+
+async def test_private_ask_expires_at_the_original_deadline_after_steer(
+    acp_installation, monkeypatch,
+):
+    _private_host(monkeypatch, limit=3)
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        manager, = managers
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "original", "fixture steering private-ask")
+        opening = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        pending, = manager.get_pending_questions(sid)
+        deadline = pending.expires_at
+        assert deadline is not None and pending.question_id == opening["question_id"]
+        await _steer(manager, sid, "correction", "List jobs")
+        await _events(socket, lambda event: event["type"] == "assistant_delta")
+        current, = manager.get_pending_questions(sid)
+        assert current is pending and current.expires_at == deadline
+        tail = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert tail[-1]["content"]["status"] == "success"
+        answer, = [event for event in tail if event["type"] == "question_answer"]
+        assert answer["question_id"] == pending.question_id and answer["auto"]
+        saved = (await client.get(f"/api/sessions/{sid}?view=browser")).json()
+        assert not saved["pending_questions"]
+        settled, = [row for row in saved["messages"] if row["type"] == "question_answer"]
+        resolution = settled["tool_input"]["question_resolution"]
+        assert resolution["disposition"] == "expired"
+        assert resolution["question_id"] == pending.question_id
+        assert (resolution["request_id"], resolution["attempt_id"]) == (pending.request_id, pending.attempt_id)
+
+
+@pytest.mark.parametrize("limit", [30, 0], ids=["http", "stdio"])
+@pytest.mark.parametrize("correction", ["List jobs", "Stop", "Disconnect", "Reject"])
+async def test_private_ask_keeps_original_question_during_steer(
+    acp_installation, monkeypatch, limit, correction,
+):
+    config = _private_host(monkeypatch, limit)
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=["ask", "bg"])
+    original = json.dumps({"mcpServers": {name: {"command": "/usr/bin/false"} for name in ("ask", "bg", "other")}})
+    (config / "mcp_config.json").write_text(original)
+    managers, calls = [], []
+    if correction == "Reject":
+        reject = HarnessRun.try_reject_mcp_input
+
+        def reject_input(run, input_id):
+            accepted = reject(run, input_id)
+            if accepted:
+                (work / "input-revoked").touch()
+            return accepted
+
+        monkeypatch.setattr(HarnessRun, "try_reject_mcp_input", reject_input)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        manager, = managers
+        register = manager.register_mcp_question_call
+
+        def record(*args):
+            call = register(*args)
+            calls.append(call)
+            return call
+
+        monkeypatch.setattr(manager, "register_mcp_question_call", record)
+        sid = await _conversation(client, work, agent_id)
+        path = f"/api/sessions/{sid}"
+        await _send(socket, sid, "main", "fixture steering private-ask")
+        prefix = await _events(socket, lambda event: event["type"] in {"question_request", "result"})
+        assert prefix[-1]["type"] == "question_request", prefix[-1]
+        qid = prefix[-1]["question_id"]
+        before, = (await client.get(path)).json()["pending_questions"]
+        assert before["question_id"] == qid and bool(before["deadline"]) == bool(limit)
+        run = manager.get_session(sid)._run.backend
+        gate = mcp_input_gate(calls[0].scope)
+        assert gate is not None
+        written = gate.input_written
+        challenges = [gate.binding.challenge]
+
+        def capture(owner, attempt, input_id, challenge=None):
+            written(owner, attempt, input_id, challenge)
+            challenges.append(challenge)
+
+        monkeypatch.setattr(gate, "input_written", capture)
+        try:
+            receipt = await _steer(manager, sid, "correction", correction)
+            await _events(socket, lambda event: event["type"] == "assistant_delta")
+            if correction != "Disconnect":
+                assert (await client.get(path)).json()["pending_questions"] == [before]
+                if correction in {"Stop", "Reject"}:
+                    await _stop(socket, sid, prefix)
+                else:
+                    await socket.close()
+                    assert (await client.get(path)).json()["pending_questions"] == [before]
+                    reply = await client.post(f"{path}/questions/{qid}/answer",
+                                              json={"answers": [{"text": "Approved fixture answer"}]})
+                    assert reply.status_code == 200
+            await manager.await_session_execution(sid, timeout=10)
+        finally:
+            if manager.get_pending_questions(sid):
+                await manager.interrupt(sid)
+        call, = calls
+        assert gate.sealed
+        assert len(challenges) == 2 and challenges[0] != challenges[1] and all(challenges)
+        for challenge in challenges:
+            assert await gate.permits(call.scope, challenge, "ask", "/mcp/ask/mcp", "user") is None
+        if correction == "Reject":
+            assert not gate.input_seen(receipt.request_id)
+        await asyncio.wait_for(call.consumed.wait(), 5)
+        assert call.pending.question_id == qid and call.pending.waiters_released.is_set()
+        assert call.task.done() and call.error is None and run.retirement_state == "proven"
+        saved = (await client.get(f"{path}?view=browser")).json()
+        assert not saved["pending_questions"]
+        questions = [row for row in saved["messages"] if row["type"].startswith("question_")]
+        answered = correction == "List jobs"
+        assert [row["type"] for row in questions] == ["question_request", "question_answer" if answered else "question_closed"]
+        assert questions[-1]["tool_input"]["question_resolution"]["question_id"] == qid
+        assert [row["content"] for row in saved["messages"] if row["role"] == "user" and row["type"] == "text"] == [
+            "fixture steering private-ask", correction,
+        ]
+        frames = _wire(work)
+        mount, = [frame for frame in frames if "private_mcp_path" in frame]
+        assert mount["native_mcp_names"] == ["ask", "other"] and mount["acp_mcp_names"] == ["bg"]
+        assert mount["native_ask_timeout"] == (300 if limit else -1)
+        assert not Path(mount["private_mcp_path"]).parents[2].exists()
+        assert (config / "mcp_config.json").read_text() == original
+        prompts = [frame for frame in frames if "prompt" in frame]
+        assert [frame["prompt"] for frame in prompts] == ["fixture steering private-ask", correction]
+        assert len({frame["rpc"] for frame in prompts}) == 2
+        assert {frame["pid"] for frame in prompts} == {mount["pid"]}
+        results = [(frame["mcp"], frame["accepted"]) for frame in frames if "mcp" in frame]
+        assert results[:2] == [("missing", False), ("invalid", False)]
+        if correction == "Reject":
+            assert results[2:4] == [("revoked", False), ("still active", True)]
+        if answered:
+            assert results[2:] == [("original", True), ("after answer", True)]
+            assert "Approved fixture answer" in call.task.result()
+        assert [frame["eager_mcp"] for frame in frames if "eager_mcp" in frame] == [["bg"]]
 
 
 async def test_acp_ask_routes_original_question_and_answer_over_mcp(acp_installation):
@@ -63,7 +760,7 @@ async def test_acp_native_ask_preserves_connection_budget_and_original_tool(
     native_dir.mkdir(parents=True)
     (native_dir / ".migrated").touch()
     native_config = native_dir / "mcp_config.json"
-    original = '{"mcpServers":{"other":{"command":"/usr/bin/false"}}}\n'
+    original = json.dumps({"mcpServers": {name: {"command": "/usr/bin/false"} for name in ("other", "ask", "bg")}})
     native_config.write_text(original)
     monkeypatch.setenv("HOME", str(host))
     monkeypatch.setattr(settings, "ask_user_question_timeout_seconds", ask_limit)
@@ -77,29 +774,17 @@ async def test_acp_native_ask_preserves_connection_budget_and_original_tool(
             return materialize(launch, [str(tmp_path / "unused-argv-entry"), *argv[1:]], **options)
 
         monkeypatch.setattr(AntigravityAskSettings, "materialize", materialize_prepared)
-    wrapper = tmp_path / "bwrap"
-    wrapper.write_text(f"""#!{sys.executable}
-import os
-import sys
-from pathlib import Path
-
-arguments = sys.argv[1:]
-private_dir = arguments[arguments.index("--tmp-overlay") - 1]
-os.environ["OCTOPUS_TEST_AGY_PRIVATE_MCP"] = str(Path(private_dir) / "mcp_config.json")
-command = arguments[arguments.index("--") + 1:]
-command = command[command.index("--mounted") + 3:]
-assert Path(command[command.index("--gemini-dir") + 1]) / "config" == Path(arguments[arguments.index("--tmp-overlay") + 1])
-os.write(1, b"mounted\\n")
-os.execv(command[0], command)
-""")
-    wrapper.chmod(0o700)
-    monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", str(wrapper))
+    require("mount")
+    monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", shutil.which("bwrap"))
 
     boot, _, work, agent_id = acp_installation
     async with boot() as (client, address), connect(address) as socket:
         sid = await _conversation(client, work, agent_id)
         await _send(socket, sid, "private-ask", "fixture ask")
         question = (await _events(socket, lambda event: event["type"] == "question_request"))[-1]
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        assert detail["input_action"] == detail["dispatch_state"]["input_action"] == "steer"
+        assert detail["can_steer"]
         path = f"/api/sessions/{sid}/questions/{question['question_id']}/answer"
         reply = await client.post(path, json={"answers": [{"text": "One answer to the original tool"}]})
         assert reply.status_code == 200, reply.text
@@ -126,7 +811,9 @@ async def test_acp_private_ask_startup_retirement(acp_installation, tmp_path, mo
     (home / ".gemini/config/.migrated").touch()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    require("mount")
     wrapper = tmp_path / "bwrap"
+    original = shutil.which("bwrap")
     wrapper.write_text(f"""#!{sys.executable}
 import os
 import sys
@@ -137,9 +824,7 @@ command = sys.argv[sys.argv.index("--") + 1:]
 if {ending == "snapshot_not_mounted"}:
     # Run the mounted-side verifier without supplying the expected file mount.
     os.execv(command[0], command)
-command = command[command.index("--mounted") + 3:]
-os.write(1, b"mounted\\n")
-os.execv(command[0], command)
+os.execv({original!r}, [{original!r}, *sys.argv[1:]])
 """)
     wrapper.chmod(0o700)
     monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", str(wrapper))
@@ -230,7 +915,9 @@ os.execv(command[0], command)
                 second_turn = asyncio.create_task(_turn(address, second, "other-start", "fixture response", match_request=True))
                 await asyncio.sleep(2.2)
                 assert db.health.cause is None and not manager.session_owner_failed(sid)
-                assert (await second_turn)[-1]["content"]["status"] == "success"
+                other_result = (await second_turn)[-1]["content"]
+                assert other_result["status"] == "success", other_result
+                assert any(frame.get("native_mcp_names") == ["ask"] for frame in _wire(other))
                 release_drain.set()
             frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")
                                    and event.get("session_id") == sid)

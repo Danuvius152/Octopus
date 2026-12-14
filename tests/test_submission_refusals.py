@@ -308,8 +308,8 @@ async def test_committed_submission_with_unreadable_receipt_is_confirmed_by_orig
     read = db.get_client_submission
     lost = []
 
-    async def lose_first_committed_read(session_id, client_id):
-        row = await read(session_id, client_id)
+    async def lose_first_committed_read(session_id, client_id, **kwargs):
+        row = await read(session_id, client_id, **kwargs)
         if client_id == "lost-receipt" and row is not None and not lost:
             lost.append(row["request_id"])
             if fault == "decode":
@@ -351,9 +351,9 @@ async def test_concurrent_duplicate_confirms_original_when_owner_receipt_read_fa
     prechecked = 0
     unobserved = []
 
-    async def read_at_admission_boundary(session_id, client_id):
+    async def read_at_admission_boundary(session_id, client_id, **kwargs):
         nonlocal prechecked
-        row = await read(session_id, client_id)
+        row = await read(session_id, client_id, **kwargs)
         if client_id != "concurrent-input":
             return row
         if asyncio.current_task().get_name() == f"session-owner-{session.id}":
@@ -387,8 +387,8 @@ async def test_transports_return_the_same_validated_receipt_types(runtime, monke
     payload = {"expected_backend": "codex", "client_request_id": "legacy-boolean", "content": "Process this once"}
     read = db.get_client_submission
 
-    async def read_snapshot_with_legacy_boolean(session_id, client_id):
-        row = await read(session_id, client_id)
+    async def read_snapshot_with_legacy_boolean(session_id, client_id, **kwargs):
+        row = await read(session_id, client_id, **kwargs)
         if client_id == "legacy-boolean" and row is not None:
             row["receipt"]["accepted"] = "true"
         return row

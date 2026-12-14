@@ -9,11 +9,6 @@ from ..models import SessionInfo, SessionStatus
 from .base import Session, fork_info_fields
 
 
-def has_live_steering_target(session: Session) -> bool:
-    run = session._run.backend
-    return session._steer_open and run is not None and run.active_input_target is not None
-
-
 def session_info(
     source: Session | dict[str, Any], message_count: int | None = None,
     archived: bool = False, *, transcript_integrity: str | None = None, has_inputs: bool | None = None,
@@ -27,12 +22,14 @@ def session_info(
     try:
         config = RunConfig()
         profile = get_harness(backend).runtime_profile(config)
-        can_steer, can_observe_context, supports_compact = profile.can_steer, profile.can_observe_context, profile.can_compact
+        can_steer = profile.can_steer and not profile.session_scoped_steering
+        can_observe_context, supports_compact = profile.can_observe_context, profile.can_compact
     except ValueError:
         can_steer = can_observe_context = supports_compact = False
-    else:
-        if profile.session_scoped_steering:
-            can_steer = isinstance(source, Session) and not archived and has_live_steering_target(source)
+    snapshot = get("_dispatch_projection") if not archived else None
+    action = snapshot["input_action"] if snapshot else "send"
+    if snapshot and (snapshot["active_request_id"] is not None or action != "send"):
+        can_steer = action == "steer"
     held = getattr(get("_run"), "backend", None)
     unavailable_environment = held is not None and not getattr(held, "can_compact", True)
     compact_reason = ("This runtime does not support native compaction." if not supports_compact else
@@ -51,7 +48,7 @@ def session_info(
         "has_inputs": bool(count or get("claude_session_id") or get("has_inputs") or has_inputs),
         "model": get("model"), "reasoning_effort": get("reasoning_effort"), "service_tier": get("service_tier"),
         "parent_session_id": get("parent_session_id"), "delegation_request": get("delegation_request"),
-        "app_id": get("app_id"), "archived": archived, "can_steer": can_steer,
+        "app_id": get("app_id"), "archived": archived, "can_steer": can_steer, "input_action": action,
         "can_observe_context": can_observe_context, "can_compact": compact_reason is None,
         "compact_unavailable_reason": compact_reason,
         **fork_info_fields(

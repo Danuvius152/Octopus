@@ -949,7 +949,7 @@ async def test_create_draft_builds_raw(monkeypatch, authed):
 
     def handler(method, url, **kw):
         cap["method"], cap["url"], cap["json"] = method, url, kw.get("json")
-        return FakeResp(json_body={"id": "d1"})
+        return httpx.Response(200, json={"id": "d1"})
 
     _patch(monkeypatch, handler)
     out = await gm.create_draft(to="bob@x.com", subject="Hi", body="Hello Bob")
@@ -965,7 +965,7 @@ async def test_send_draft(monkeypatch, authed):
 
     def handler(method, url, **kw):
         cap["url"], cap["json"] = url, kw.get("json")
-        return FakeResp(json_body={"id": "sent-1"})
+        return httpx.Response(200, json={"id": "sent-1"})
 
     _patch(monkeypatch, handler)
     out = await gm.send_draft(draft_id="d1")
@@ -979,7 +979,7 @@ async def test_label_modifies(monkeypatch, authed):
 
     def handler(method, url, **kw):
         cap["json"] = kw.get("json")
-        return FakeResp(json_body={"id": "m1", "labelIds": ["INBOX", "STARRED"]})
+        return httpx.Response(200, json={"id": "m1", "labelIds": ["INBOX", "STARRED"]})
 
     _patch(monkeypatch, handler)
     out = await gm.label(message_id="m1", label_ids=["STARRED"])

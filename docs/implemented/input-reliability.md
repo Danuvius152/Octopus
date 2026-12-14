@@ -117,24 +117,69 @@ saved evidence. A recovery notice can select the blocking request and attempt.
 The draft identifies the original goal, directory, evidence, changes, unresolved
 inputs and effects, next steps and gaps in the bounded read. Both session
 creation routes keep the reviewed source revision separate from the draft.
-Creating the new chat sends nothing to a model.
+The preview is read-only. A separate bounded lookup locates the selected
+goal and message even outside the latest 64 records. The draft labels nearby
+human context and marks excerpts and omitted entries, including unresolved
+inputs beyond the first 16. A later successful attempt cannot settle an
+earlier one. Copies carry only observations in their retained prefix, keyed
+by source session, opening, attempt and member. They convey no execution
+rights.
+
+During creation the source Owner can verify missing installation evidence
+under exclusive observation. Its transaction checks the old revision and
+advances the affected submission version only for a changed fact. Creation
+rebuilds the draft against the returned revision and checks it again when
+binding the destination. This revision includes the physical directory's
+device and inode. Editing the draft leaves the binding intact. Creating
+the new chat sends nothing to a model.
 
 Admission checks the human opening against the original source and destination.
 The original writer checks again in the transaction covering the first business
 write. It verifies current authorization, directory, the selected source revision
 and retirement of the original managed writers. A new attempt in the original
 conversation changes the revision even when the selected request is older.
+For ACP groups the revision also binds the selected terminal's content,
+runtime metadata and tool input, including its exit and effect evidence,
+along with the verified text and the results of the group and body checks.
+For an original group the revision also binds the selected attempt's
+installation check and unverified members, even without a final answer.
+If the wider history scan reaches its budget, the draft and new session
+keep the unverified members already identified for that attempt. The
+draft also reports that the scan was incomplete.
+An in-place change that invalidates a confirmed installation requires
+the user to review a new draft before the first business write.
+Revalidation uses the draft's 64-row window and 16 KiB per-row limit for
+recent context. The separate selected-message read limits the content and
+tool input to 1 MiB each. A missing or ambiguous binding cannot be repaired
+by substituting a nearby message.
+A receipt can establish the selected goal independently of a different
+attempt's terminal.
+If a correction conflicts with a verified opening, the draft keeps the
+independent outcome and flags the answer and group history as unverified.
+The user can review the updated draft and send it under the new revision.
 Managed startup can establish retirement of an earlier generation. Without
 that proof, the check needs evidence of the relevant process groups' exits.
 An active or retiring writer, a changed source or an incomplete check stops
 the write and leaves the draft recoverable. The check cannot establish the
 state of external writers or settle the original input's effects.
+An incomplete history scan still allows draft review and creation of an
+empty destination. Both admission and the first business write require a
+complete history scan, including when the destination already holds the
+reviewed source revision.
 
-After a lost admission receipt the browser checks the same client ID. Closing
-an unused ID records a refusal so a late submission cannot start work. A
-previously accepted ID returns its own outcome. The destination keeps its
+After a lost admission receipt the browser checks the same client ID.
+Once account identity is known, the current tab merges outstanding openings
+by destination and client ID independently of text edits. A response can
+consume only the matching version. Confirmed deletion clears that session's
+text, attachment references and pending IDs even with the editor unmounted.
+Archiving or a failed deletion preserves them.
+
+Closing an unused ID and admitting a late submission compete in one transaction.
+An existing ID returns its own facts. Otherwise closure requires the
 [opening binding](current-storage-format.md#json-facts-and-unknown-values)
-until confirmation of the matching human input.
+or a confirmed human handoff opening in the same destination, even when
+another tab already consumed the binding. A missing lookup alone keeps
+recovery available.
 
 ## Ticket handoffs
 
@@ -152,7 +197,7 @@ SessionOwner 等原轮成功、旧 Harness 和读写资源退出，复核原人�
 
 Antigravity 的 ACP 原生接纳使用对应 `session/prompt` 响应。重叠输入还需要该输入的独立接纳证据，历史安装沿原输入核验。响应仍在途时，源端可以登记精确绑定到原执行和输入的 `handoff_intent`，工具返回 `registered` 和 `pending_validation`。原轮成功、依赖输入逐条获得原生接纳且旧写者退休后，Owner 复核当前授权和原文条款，再激活交接。Stop、失败、拒收、投递未知或授权变化会使待核验提案失效，保留原编号和原因。`begin_ticket_batch` 与 `finish_ticket_batch` 遇到仍在途的人工 steer 时提示等待。
 
-AGY 写点复核该次运行的资格修订。资格失效后，已证明未发的输入按原身份和顺序返回普通队列。Owner 保留同目录和仓库的已捕获 Git anchor，普通派发重新核对目录授权。可能已写或已关联原生响应的输入沿原 RPC、写序与授权证据结算。当前运行的资格独立于原组证据。配方观察覆盖工作目录、全部上级目录和全局配置。未验收的钩子、代理、插件、发现清单及配置入口须持续不存在，创建后恢复原状也会撤销本次尝试的引导资格。[轮内引导合同](inline-steering.md#current-capability-and-delivery)
+AGY 写点复核该次运行的资格修订。资格失效后，已证明未发的输入按原身份和顺序返回普通队列。Owner 保留同目录和仓库的已捕获 Git anchor，普通派发重新核对目录授权。可能已写或已关联原生响应的输入沿原 RPC、写序与授权证据结算。当前连接的资格独立于原组证据，详见[轮内引导合同](inline-steering.md#current-capability-and-delivery)。
 
 离线核验分别检查领域回执、在途意图及正式采纳记录。正式采纳仍须满足原
 输入、原执行和终态的证据条件。完整恢复保留原聊天中的证明、启动回执和
@@ -278,6 +323,9 @@ Owner 在选定失败结论前组装正文。同一执行尝试的准备失败�
 子任务，原 cap、已启动的归档和生命周期效果继续由受管任务收束；不能统一取消
 全部 Manager 任务，也不能在 drain 已结束后才登记通知责任。
 
+Owner 先公布自动归档预留，再捕获派发修订。原进程正常退出期间保持
+`retiring`，避免自身退役使预留失效。Stop 会推进修订并切至 `paused`。
+随后接纳的排队请求保留原号和队列位置，并阻止旧预留完成归档。
 通知后的自动归档携带原 Session 对象身份，继续经过原 identity、reservation、
 revision、活动及 pending 输入门槛。通知期间有新输入、归档／恢复或同 ID 后继时，
 旧通知不能归档当前活动对象或丢弃待处理输入。`tests/test_session_dispatch.py`
@@ -422,8 +470,13 @@ admission. The browser refreshes the conversation and retains the rejected
 text and files for explicit restoration. The engine precondition does not
 participate in the input digest.
 
-`GET /api/sessions/{session_id}/submissions/{client_id}` returns the original
-input, attachment evidence and execution result. The collection GET returns
+The browser uses a single `client_id` query parameter on
+`GET /api/sessions/{session_id}/submission` and its action routes for
+lookup, closing an unused opening, hiding a notice and reading attachments.
+The entire 1–128 character identifier survives percent signs, slashes and
+Unicode. Legacy unambiguous single-segment paths remain available. Ambiguous
+paths fail before redirection. Each operation checks the original account,
+session and applicable permissions. The collection GET returns
 saved-input notices with a stable `before` cursor. It associates exact
 terminals, filters and sorts before applying the page limit in SQL.
 Committed native input changes trigger the original Owner's dispatch revision,
@@ -440,7 +493,12 @@ root completion; it does not resume execution or change an existing outcome.
 ## Session history import
 
 `POST /api/sessions/import` installs a new session from an authenticated
-history request. CLI handoff uses the same installation path and defaults to
+history request. The CLI previews each file independently. It stops at the
+first user text and shows up to 100 characters. A read error or malformed
+record encountered before obtaining that preview leaves the file listed
+with `(no preview)`. The preview does not validate later records. Selecting
+the file invokes the full importer and its validation.
+CLI handoff uses the same installation path and defaults to
 Claude when the engine is omitted. Import prepares and checks the history
 before taking the [configuration lock](model-reasoning.md#persistence-and-precedence).
 The configuration candidate, native resume ID, message order, timestamps
@@ -763,10 +821,9 @@ BG/Research/委派来源通过公共返回操作解释一次接管；生命周�
 Stop 暂停队列并保留确定未写的输入，人工纠偏后仍由显式 Resume 恢复积压。
 
 BG 与命名委派终态在原请求、work、执行尝试、队列和配置均适用时可以轮内派发。
-Codex 使用指定活动轮的保证。AGY 的 `session_scoped` 目标须来自同时合格的原生引导和
-托管用途配方。Owner 在接纳与准备时检查用途，ACP writer 在实际写前再次核对原请求、
-尝试、连接及根 session。当前 [AGY 新建会话配方](inline-steering.md#current-capability-and-delivery)
-仅开放人工轮内引导。BG 与命名委派的托管回传仍走普通队列。
+Codex 使用指定活动轮的保证。AGY 的
+[本次连接协商](inline-steering.md#current-capability-and-delivery)仅开放人工轮内引导。
+BG 与命名委派的托管回传仍走普通队列。
 
 机器正文供模型参考，沿已经绑定的运行及 Wiki 权限处理。原限制与活跃上下文相容时，
 两者保留原有可信人工正文和授权。需不同权限时，保存原身份并走独立输入。已登记批次
@@ -822,7 +879,12 @@ Legacy forward links are read during migration and have no runtime writer.
 An unknown input has no one-click restore-and-run action.
 An active steer with an unsent reservation or a possible-send marker displays
 acceptance pending. After the owning execution ends, an unconfirmed ACP steer
-has an unavailable completion receipt and remains unknown in Saved inputs.
+retains its unknown delivery fact. The reader can suppress a delivery-only
+notice for an overlapping opening or correction without HTTP MCP when
+the covered group's successful opening, matching member and effective tail
+responses, installation, observations, retirement and effects establish
+safe continuation. The filter runs before pagination. It does not rewrite
+delivery, hidden state or permission to recover, or suppress other risks.
 Only acceptance allows it to inherit the owning request's outcome. An explicit
 refusal settles the original input as withdrawn, including when the proof
 arrives after the owning terminal commit. The saved input can then be restored
@@ -911,14 +973,35 @@ fact for that opening.
 An incomplete load or exhausted collection budgets leave affected members unknown.
 
 A confirmed fork, rewind or handoff can reuse saved observations or check
-unknown members of a completed original group on demand. A new check requires
-writer retirement and current authority over the original history and
+unknown members of a completed original group on demand. Both candidate
+selection and confirmation check the original member links even when the
+group has no saved exit or answer. The original ledger must assign the
+opening to itself. A conflicting opening blocks handoff even if a member
+also has an invalid write order. Offline publication checks the same opening, member
+links and competing ownership claims. A possible write attributed to the same
+attempt by either the ledger or the native receipt must agree with both
+owners and the original roster. Once the opening is verified, a member
+conflict keeps the whole group in the handoff's unverified list and
+prevents installation confirmation.
+
+History observation has a 4,096-frame and 8 MiB budget per load. Groups
+checked together share the eight-second observation deadline. The original
+owner rechecks authorization, history and directory ownership, the reservation
+and Stop before control writes and confirmation. An exhausted budget leaves
+installation unknown. A required proof blocks dependent work, while an
+optional check preserves an independently established business outcome.
+
+A new check requires writer retirement and current authority over the original history and
 directory. The original requests and retained messages select the roots.
 Each root uses one close/load with an empty MCP server list under the
 operation's observation deadline. The source Owner retains each observer
 through retirement and evidence commit. Stop revokes observation for the
 rest of the reservation. Copying retains observations for the selected
 message prefix, including when the cut precedes the carrier terminal.
+Before carrying a confirmation into a copy or typed export, the source
+checks the original group against its messages and ledger, including
+competing writes without a message. A conflict leaves the retained group
+members unverified. The original installation records remain unchanged.
 Fork and handoff results report the requests whose installation remains
 unverified.
 Fork preview and draft reads use saved facts without loading native history.

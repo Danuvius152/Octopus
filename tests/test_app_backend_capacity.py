@@ -345,6 +345,193 @@ async def test_cancelled_late_spawn_keeps_slot_until_original_process_retires(
         await asyncio.gather(starting, return_exceptions=True)
 
 
+@pytest.mark.parametrize("peer_exits_first", [False, True])
+async def test_shutdown_joins_idle_proxy_close(tmp_path, monkeypatch, peer_exits_first):
+    supervisor = BackendSupervisor()
+    app = _app(tmp_path, "idle", ready=True)
+    # Keep the peers independent of the supervised process so its exit
+    # cannot produce the EOF that must come from the original client.
+    peers, streams = [], []
+    closing, release = asyncio.Event(), asyncio.Event()
+    shutdown = None
+
+    async def respond(reader, writer):
+        peers.append((reader, writer))
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+        await writer.drain()
+
+    def pause_close(close):
+        async def paused():
+            closing.set()
+            await release.wait()
+            await close()
+        return paused
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        try:
+            use = await supervisor.acquire("idle", str(app))
+            transport = use.proxy_transport()
+            try:
+                # Hold both bodies open until the second connection exists.
+                responses = [await transport.handle_async_request(httpx.Request("GET", url)) for _ in range(2)]
+                for response in responses:
+                    assert await response.aread() == b"x"
+                    streams.append(response.extensions["network_stream"])
+                assert len(peers) == 2
+                sockets = [stream.get_extra_info("socket") for stream in streams]
+                assert all(sock.fileno() >= 0 for sock in sockets)
+                if peer_exits_first:
+                    peers[0][1].close()
+                    await peers[0][1].wait_closed()
+                for stream in streams:
+                    monkeypatch.setattr(stream, "aclose", pause_close(stream.aclose))
+            finally:
+                await use.finish()
+
+            monkeypatch.setattr(app_backends, "IDLE_TIMEOUT_S", 0)
+            monkeypatch.setattr(app_backends, "REAP_INTERVAL_S", 0)
+            supervisor.start_reaper()
+            await asyncio.wait_for(closing.wait(), 3)
+            reaper = supervisor._reaper
+            shutdown = asyncio.create_task(supervisor.shutdown())
+            await asyncio.wait_for(asyncio.gather(reaper, return_exceptions=True), 2)
+            assert reaper.cancelled() and not shutdown.done()
+            assert supervisor.drain_blockers()
+            release.set()
+            await asyncio.wait_for(shutdown, 3)
+            assert supervisor.describe("idle", str(app))["state"] == app_backends.STOPPED
+            assert all(sock.fileno() == -1 for sock in sockets)
+            online = peers[1:] if peer_exits_first else peers
+            for reader, _ in online:
+                assert await asyncio.wait_for(reader.read(1), 1) == b""
+        finally:
+            release.set()
+            # Server exit waits for all peers. Initiate every close before
+            # awaiting fallible cleanup and preserve the original failure.
+            server.close()
+            for _, writer in peers:
+                writer.close()
+            results = await asyncio.gather(
+                shutdown if shutdown is not None else supervisor.shutdown(),
+                *(stream.aclose() for stream in streams),
+                *(writer.wait_closed() for _, writer in peers),
+                return_exceptions=True,
+            )
+            if sys.exception() is None:
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+
+
+@pytest.mark.parametrize("failure", ["failed", "cancelled", "timed out"])
+async def test_eviction_and_stop_share_original_proxy_close(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(app_backends, "MAX_RUNNING", 1)
+    first = _app(tmp_path, "first", ready=True)
+    second = _app(tmp_path, "second", ready=True)
+    supervisor = BackendSupervisor()
+    release = asyncio.Event()
+    signals, attempts = [], []
+    killpg = app_backends.os.killpg
+
+    def signal_group(pid, sig):
+        if sig and pid == process.pid:
+            signals.append(sig)
+        return killpg(pid, sig)
+
+    async def close():
+        attempts.append(asyncio.current_task())
+        await original_close()
+        # A second close of the now empty pool would appear to succeed.
+        if len(attempts) == 1:
+            if failure == "failed":
+                raise OSError("lost close receipt")
+            if failure == "cancelled":
+                raise asyncio.CancelledError
+            await asyncio.wait_for(release.wait(), 2)
+
+    try:
+        use = await supervisor.acquire("first", str(first))
+        process = use.target.process
+        pool = use.proxy_transport()
+        await use.finish()
+        original_close = pool.aclose
+        monkeypatch.setattr(pool, "aclose", close)
+        monkeypatch.setattr(app_backends.os, "killpg", signal_group)
+        monkeypatch.setattr(app_backends, "_TASK_DRAIN_SECONDS", .15)
+        with pytest.raises(BackendCapacityError, match="retirement unconfirmed"):
+            await asyncio.wait_for(supervisor.ensure_running("second", str(second)), 3)
+        assert process.returncode is not None and signals
+        original_signals = signals.copy()
+        with pytest.raises(RuntimeError, match=f"proxy pool close {failure}"):
+            await supervisor.stop("first")
+        assert supervisor.get("first").process is process
+        assert supervisor.describe("first", str(first))["state"] != app_backends.STOPPED
+        assert any("proxy pool" in reason for reason in supervisor.drain_blockers())
+        with pytest.raises(BackendCapacityError, match="retiring"):
+            await supervisor.ensure_running("second", str(second))
+        assert not (second / "started").exists()
+        if failure == "timed out":
+            release.set()
+            await supervisor.stop("first")
+            assert not supervisor.drain_blockers()
+            assert (await supervisor.ensure_running("second", str(second))).state == RUNNING
+        else:
+            with pytest.raises(RuntimeError, match=f"shutdown incomplete: .*proxy pool close {failure}"):
+                await supervisor.shutdown()
+        assert len(attempts) == 1 and signals == original_signals
+    finally:
+        release.set()
+        await asyncio.gather(supervisor.shutdown(), return_exceptions=True)
+
+
+async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, monkeypatch):
+    app = _app(tmp_path, "crash", ready=True)
+    supervisor = BackendSupervisor()
+    closing, release = asyncio.Event(), asyncio.Event()
+    restart = None
+
+    async def close():
+        closing.set()
+        await asyncio.wait_for(release.wait(), 3)
+        await original_close()
+
+    try:
+        use = await supervisor.acquire("crash", str(app))
+        process, pool = use.target.process, use.proxy_transport()
+        await use.finish()
+        original_close = pool.aclose
+        monkeypatch.setattr(pool, "aclose", close)
+        target = supervisor.capture_rebuild("crash")
+        process.kill()
+        await asyncio.wait_for(process.wait(), 3)
+        restart = asyncio.create_task(supervisor.acquire("crash", str(app)))
+        await asyncio.wait_for(closing.wait(), 3)
+        assert supervisor.capture_rebuild("crash") == target
+        restart.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await restart
+        assert supervisor.drain_blockers()
+        with pytest.raises(BackendCapacityError, match="retiring"):
+            await supervisor.acquire("crash", str(app))
+        release.set()
+        await supervisor.on_rebuild("crash", str(app), target=target)
+        assert supervisor.get("crash").state == app_backends.STOPPED
+        replacement = await supervisor.acquire("crash", str(app))
+        try:
+            assert replacement.target.process is not process
+            assert replacement.proxy_transport() is not pool
+        finally:
+            await replacement.finish()
+    finally:
+        release.set()
+        if restart is not None:
+            await asyncio.gather(restart, return_exceptions=True)
+        await supervisor.shutdown()
+
+
 async def test_failed_retirement_does_not_release_capacity(tmp_path, monkeypatch, short_process_shutdown):
     monkeypatch.setattr(app_backends, "MAX_RUNNING", 1)
     first = _app(tmp_path, "first", ready=True)
@@ -433,36 +620,61 @@ async def test_same_application_shares_one_start(tmp_path, monkeypatch, short_pr
         await asyncio.gather(*starts, return_exceptions=True)
 
 
+@pytest.mark.parametrize("cancel_during_proxy_close", [False, True])
 async def test_same_application_shares_admission_while_lru_victim_retires(
-    tmp_path, monkeypatch, short_process_shutdown,
+    tmp_path, monkeypatch, short_process_shutdown, cancel_during_proxy_close,
 ):
     monkeypatch.setattr(app_backends, "MAX_RUNNING", 2)
     monkeypatch.setattr(app_backends, "_TERM_TIMEOUT_SECONDS", 3)
-    a_dir = _app(tmp_path, "a", ready=True, hold_stop=True)
+    a_dir = _app(tmp_path, "a", ready=True, hold_stop=not cancel_during_proxy_close)
     b_dir = _app(tmp_path, "b", ready=True)
     c_dir = _app(tmp_path, "c", ready=True)
     supervisor = BackendSupervisor()
     starts = []
     second_entered = asyncio.Event()
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_close():
+        closing.set()
+        await asyncio.wait_for(release.wait(), 3)
+        await close()
 
     async def open_again():
         second_entered.set()
         return await supervisor.ensure_running("c", str(c_dir))
 
     try:
-        await supervisor.ensure_running("a", str(a_dir))
+        use = await supervisor.acquire("a", str(a_dir))
+        pool = use.proxy_transport()
+        await use.finish()
+        if cancel_during_proxy_close:
+            close = pool.aclose
+            monkeypatch.setattr(pool, "aclose", hold_close)
         b = await supervisor.ensure_running("b", str(b_dir))
         original_b = b.process
         starts.append(asyncio.create_task(supervisor.ensure_running("c", str(c_dir))))
-        await _wait((a_dir / "stopping").exists)
+        if cancel_during_proxy_close:
+            await asyncio.wait_for(closing.wait(), 3)
+        else:
+            await _wait((a_dir / "stopping").exists)
         starts.append(asyncio.create_task(open_again()))
         await second_entered.wait()
-        (a_dir / "retire").touch()
-        first, second = await asyncio.wait_for(asyncio.gather(*starts), 5)
-        assert first is second and first.state == RUNNING
+        if cancel_during_proxy_close:
+            starts[0].cancel()
+            # Deliver cancellation while A still holds the slot.
+            asyncio.get_running_loop().call_soon(release.set)
+            with pytest.raises(asyncio.CancelledError):
+                await starts[0]
+            second = await asyncio.wait_for(starts[1], 5)
+        else:
+            (a_dir / "retire").touch()
+            first, second = await asyncio.wait_for(asyncio.gather(*starts), 5)
+            assert first is second
+        assert second.state == RUNNING
         assert b.state == RUNNING and b.process is original_b
         assert original_b is not None and original_b.returncode is None
     finally:
+        release.set()
         (a_dir / "retire").touch()
         await supervisor.shutdown()
         await asyncio.gather(*starts, return_exceptions=True)

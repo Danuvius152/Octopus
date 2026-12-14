@@ -2,17 +2,8 @@ import { useEffect } from "react";
 import { IconActivity, IconBolt, IconClock, IconSettings } from "@tabler/icons-react";
 import { useSessionStore } from "../stores/sessionStore";
 import { SidebarSectionHeader } from "./SidebarSectionHeader";
-import { schedules as scheduleList, selectNextScheduleRun } from "../lib/scheduleList";
+import { nextRunLabel, schedules as scheduleList, selectNextScheduleRun } from "../lib/scheduleList";
 import { modelCredentials } from "../lib/modelCredentials";
-
-/** Format the next fire as the design writes it — "next 09:00". Anything
- * further out than today says which day, because "next 09:00" on a Monday
- * schedule read on Friday is a lie. */
-function nextRunLabel(next: Date): string {
-  const time = next.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  const sameDay = next.toDateString() === new Date().toDateString();
-  return sameDay ? `next ${time}` : `next ${next.toLocaleDateString([], { weekday: "short" })} ${time}`;
-}
 
 /** The MANAGE group — the system half of the sidebar.
  *

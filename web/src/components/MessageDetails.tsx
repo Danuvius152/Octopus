@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { IconArrowsMaximize, IconArrowsMinimize } from "@tabler/icons-react";
 import { shallow } from "zustand/shallow";
 import { accountFetch } from "../lib/accountFetch";
+import { acpMessagePartKey, foldAcpMessage } from "../lib/nativeOutput";
 import { sessions } from "../lib/sessionList";
-import type { MessageInput } from "../lib/turnOutcome";
+import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
+import { toolPatchFields } from "../lib/toolPatch";
 import { savedToolRowKey } from "../lib/versionedTool";
-import { useSessionStore, type ToolHistoryReadScope } from "../stores/sessionStore";
+import { useSessionStore, type Message, type ToolHistoryReadScope } from "../stores/sessionStore";
 
 export const SAVED_DETAIL_TIMEOUT_MS = 30_000;
 
@@ -26,9 +28,18 @@ export function parseSavedMessage(value: unknown, seq?: number): MessageInput {
 
 const noSavedReadSubscription = () => () => {};
 
-/** The mounted reader owns response validation, cancellation and scope. */
+type SavedGet = (url: string | undefined) => Promise<unknown>;
+type ReadOptions = { publish?: boolean; enabled?: boolean; restartOnReconnect?: boolean };
+
 export function useSavedRead(sessionId: string, url: string | undefined, parse: (value: unknown) => MessageInput,
-  { publish = false, enabled = true }: { publish?: boolean; enabled?: boolean } = {}) {
+  options: ReadOptions = {}) {
+  const read = useCallback(async (get: SavedGet) => parse(await get(url)), [url, parse]);
+  return useSavedResource(sessionId, read, options);
+}
+
+/** One mounted resource owns all its GETs and publishes only a complete result. */
+function useSavedResource<T>(sessionId: string, resolve: (get: SavedGet) => Promise<T>,
+  { publish = false, enabled = true, restartOnReconnect = false, resourceKey }: ReadOptions & { resourceKey?: string }) {
   // An old subscription can still read during the successor's first commit.
   // Share snapshots only within the same selector.
   const getScope = useMemo(() => {
@@ -53,13 +64,14 @@ export function useSavedRead(sessionId: string, url: string | undefined, parse: 
   // A disconnect and reconnect can leave the same values after a React batch.
   // Record each transition so automatic reads also start in the successor scope.
   const [connectionRevision, setConnectionRevision] = useState(0);
-  const identity = useMemo(() => ({ scope, sessionId, url, parse, connectionRevision }),
-    [scope, sessionId, url, parse, connectionRevision]);
+  const resource = resourceKey ?? resolve;
+  const identity = useMemo(() => ({ scope, sessionId, resource, connectionRevision }),
+    [scope, sessionId, resource, connectionRevision]);
   const read = useRef<{ owner: typeof identity; controller: AbortController;
     observation?: ReturnType<typeof sessions.capture>; scope?: ToolHistoryReadScope } | null>(null);
   const currentIdentity = useRef(identity);
   currentIdentity.current = identity;
-  const [detail, setDetail] = useState<{ owner: typeof identity; body: MessageInput | null; error: string; busy: boolean }>(
+  const [detail, setDetail] = useState<{ owner: typeof identity; body: T | null; error: string; busy: boolean }>(
     { owner: identity, body: null, error: "", busy: false });
   useEffect(() => {
     setDetail((previous) => previous.owner === identity ? previous : { owner: identity, body: null, error: "", busy: false });
@@ -94,28 +106,35 @@ export function useSavedRead(sessionId: string, url: string | undefined, parse: 
     read.current?.controller.abort();
     const controller = new AbortController();
     const context = useSessionStore.getState();
-    const operation = { owner: identity, controller, observation: publish ? sessions.capture(context) : undefined,
+    const operation = { owner: identity, controller, observation: publish || restartOnReconnect ? sessions.capture(context) : undefined,
       scope: publish ? { account: scope.account, window: scope.messageWindow, connected: context.connected, service: context.dispatchGeneration } : undefined };
     read.current = operation;
     // A newly shown control can start reading before its reader's effects run.
     const unsubscribe = publish ? undefined : useSessionStore.subscribe((state) => {
       if (state.accountGeneration !== scope.account || state.messageWindows[sessionId] !== scope.messageWindow) controller.abort();
+      // A manual tool read belongs to its connection only while in flight.
+      // Keep a verified body for the lifetime of this row in the same view.
+      else if (operation.observation && (state.connected !== context.connected || !sessions.current(operation.observation))) {
+        controller.abort();
+        setConnectionRevision(revision => revision + 1);
+      }
     });
     if (unsubscribe) controller.signal.addEventListener("abort", unsubscribe, { once: true });
     const current = () => read.current === operation && canPublish();
     setDetail((previous) => ({ owner: identity, body: previous.owner === identity ? previous.body : null, error: "", busy: true }));
-    let body: MessageInput | null = null;
+    let body: T | null = null;
     let error = "";
     try {
-      if (!context.token || !url) {
-        throw new Error("No complete saved message reference is available.");
-      }
-      const response = await accountFetch(url, { headers: { Authorization: `Bearer ${context.token}` },
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(SAVED_DETAIL_TIMEOUT_MS)]), cache: "no-store" });
-      if (!response.ok) throw new Error(`Could not load full message (HTTP ${response.status}).`);
-      const payload = await response.json();
-      if (!current()) return;
-      body = parse(payload);
+      body = await resolve(async (url) => {
+        if (!context.token || !url) throw new Error("No complete saved message reference is available.");
+        if (!current()) throw new Error("The saved message is no longer current.");
+        const response = await accountFetch(url, { headers: { Authorization: `Bearer ${context.token}` },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(SAVED_DETAIL_TIMEOUT_MS)]), cache: "no-store" });
+        if (!response.ok) throw new Error(`Could not load full message (HTTP ${response.status}).`);
+        const payload: unknown = await response.json();
+        if (!current()) throw new Error("The saved message is no longer current.");
+        return payload;
+      });
     } catch (failure) {
       error = failure instanceof Error ? failure.message : "Could not load full message.";
     } finally {
@@ -126,39 +145,97 @@ export function useSavedRead(sessionId: string, url: string | undefined, parse: 
       if (current()) setDetail((previous) => ({ owner: identity,
         body: body ?? (previous.owner === identity ? previous.body : null), error, busy: false }));
     }
-  }, [currentResource, identity, url, parse, publish, canPublish, scope, sessionId]);
+  }, [currentResource, identity, resolve, publish, canPublish, scope, sessionId, restartOnReconnect]);
   const publicationScope = useCallback((): ToolHistoryReadScope | undefined =>
     canPublish() ? read.current?.scope : undefined, [canPublish]);
   return { body: detail.owner === identity ? detail.body : null,
     error: detail.owner === identity ? detail.error : "", busy: detail.owner === identity && detail.busy, load, publicationScope };
 }
 
+export function messageUrl(sessionId: string, seq?: number, ref?: string | null) {
+  const expected = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${seq}`;
+  return seq !== undefined && Number.isSafeInteger(seq) && seq >= 0 && ref === expected ? `${expected}?view=browser` : undefined;
+}
+
+/** A reference and a richer preview can describe the same whole-row GET. */
+export function useToolRowDetail(sessionId: string, row?: Message) {
+  const key = row && savedToolRowKey(row);
+  const fields = toolPatchFields.filter(field => row?.tool_patch_omitted?.includes(field) ||
+    Object.hasOwn(row?.tool_patch ?? {}, field));
+  return useSavedResource(sessionId, async get => {
+    const url = messageUrl(sessionId, row?.seq, row?.detail_ref);
+    if (!row || !key || !url) throw new Error("No complete saved message reference is available.");
+    const body = normalizeMessage(parseSavedMessage(await get(url), row.seq));
+    if (savedToolRowKey(body) !== key || body.session_id != null && body.session_id !== sessionId ||
+        body.body_state === "preview" || body.detail_ref != null && body.detail_ref !== row.detail_ref ||
+        fields.some(field => !Object.hasOwn(body.tool_patch ?? {}, field))) {
+      throw new Error("The saved message does not match this call.");
+    }
+    return { ...body, detail_ref: row.detail_ref };
+  }, { enabled: !!row, restartOnReconnect: true, resourceKey: JSON.stringify([key, row?.detail_ref, fields]) });
+}
+
 /** Only the mounted message view owns a full saved body. */
 export function useMessageDetail(sessionId: string, detailRef?: string | null, seq?: number,
   { toolKey, enabled = true }: { toolKey?: string; enabled?: boolean } = {}) {
-  const expected = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${seq}`;
   const parse = useCallback((value: unknown) => {
     const body = parseSavedMessage(value, seq);
-    if (toolKey !== undefined && toolKey !== savedToolRowKey(body)) {
+    if (toolKey !== undefined && (toolKey !== savedToolRowKey(body) || body.session_id != null && body.session_id !== sessionId)) {
       throw new Error("The saved message does not match this call.");
     }
     return body;
-  }, [seq, toolKey]);
-  return useSavedRead(sessionId, seq !== undefined && detailRef === expected ? `${expected}?view=browser` : undefined, parse, { enabled });
+  }, [seq, toolKey, sessionId]);
+  return useSavedRead(sessionId, messageUrl(sessionId, seq, detailRef), parse, { enabled });
 }
 
-interface SavedMessageReference {
-  seq?: number | null; body_state?: "inline" | "preview"; detail_ref?: string | null; identity_unavailable?: boolean;
-}
-
-export function MessageDetails<T extends SavedMessageReference>({ sessionId, message, children, expandWithMessage = false, onBody, toolRecord }: {
-  sessionId: string; message: T; expandWithMessage?: boolean; toolRecord?: MessageInput;
+interface MessageDetailsProps {
+  sessionId: string; message: Message; expandWithMessage?: boolean; toolRecord?: MessageInput;
   onBody?: (body: MessageInput | null) => void;
-  children: (message: T | MessageInput, loadDetail?: () => void) => ReactNode;
+  children: (message: MessageInput, loadDetail?: () => void) => ReactNode;
+}
+
+export function MessageDetails(props: MessageDetailsProps) {
+  return props.message.acpMessageParts
+    ? <AcpMessageDetails {...props} parts={props.message.acpMessageParts} />
+    : <SingleMessageDetails {...props} />;
+}
+
+function AcpMessageDetails({ parts, ...props }: MessageDetailsProps & { parts: Message[] }) {
+  const { sessionId, message } = props;
+  const previews = parts.filter((part) => part.body_state === "preview").map((part) => ({
+    seq: part.seq, url: messageUrl(sessionId, part.seq, part.detail_ref), identity: acpMessagePartKey(part),
+  }));
+  // Only the missing bodies own a read. Fold inline appends and participant edits
+  // from the current projection even when they arrived while a GET was pending.
+  const detail = useSavedResource(sessionId, async (get) => {
+    const bodies = new Map<number, Message>();
+    for (const { seq, url, identity } of previews) {
+      if (seq === undefined || !identity) throw new Error("Missing saved session message identity.");
+      const row = parseSavedMessage(await get(url), seq);
+      if (acpMessagePartKey(row) !== identity || !("content" in row) || row.body_state === "preview") {
+        throw new Error("The saved message does not match this session message.");
+      }
+      bodies.set(seq, normalizeMessage(row));
+    }
+    return bodies;
+  }, { enabled: previews.length > 0, resourceKey: JSON.stringify(previews) });
+  const bodies = detail.body;
+  const body = bodies && foldAcpMessage(message, parts.map((part) =>
+    part.seq === undefined ? part : bodies.get(part.seq) ?? part));
+  return <MessageDetailView {...props} detail={{ ...detail, body }} />;
+}
+
+function SingleMessageDetails(props: MessageDetailsProps) {
+  const { sessionId, message, toolRecord } = props;
+  const detail = useMessageDetail(sessionId, message.detail_ref, message.seq ?? undefined,
+    { toolKey: toolRecord && savedToolRowKey(toolRecord), enabled: message.body_state === "preview" });
+  return <MessageDetailView {...props} detail={detail} />;
+}
+
+function MessageDetailView({ message, children, expandWithMessage = false, onBody, detail }: MessageDetailsProps & {
+  detail: Pick<ReturnType<typeof useMessageDetail>, "body" | "busy" | "error" | "load">;
 }) {
   const preview = message.body_state === "preview";
-  const detail = useMessageDetail(sessionId, message.detail_ref, message.seq ?? undefined,
-    { toolKey: toolRecord && savedToolRowKey(toolRecord), enabled: preview });
   const [expanded, setExpanded] = useState(true);
   const displayed = preview && expanded ? detail.body : null;
   useEffect(() => {

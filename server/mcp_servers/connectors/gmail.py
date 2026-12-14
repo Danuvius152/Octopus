@@ -111,7 +111,7 @@ async def _api(
         if error:
             result.error_code = "http"
             return {}, error
-        data, failure = decode_response(r, decode, provider="Gmail")
+        data, failure = decode_response(r, decode, provider="Gmail", write=not retry_safe)
         if failure:
             result.error_code = failure.code
             return {}, request_failure(failure.message, retry_safe=retry_safe, operation=operation, check=check)
@@ -690,7 +690,7 @@ async def create_draft(
         return f"Error: invalid draft headers: {header_error}; no draft was created."
     data, err = await _api(
         "POST", "/users/me/drafts", json={"message": message},
-        decode=lambda value: {"draft_id": object_data(value).get("id"), "to": to, "subject": subject},
+        decode=lambda value: {"draft_id": _receipt_id(object_data(value).get("id")), "to": to, "subject": subject},
         operation=f"create_draft to={to!r} subject={subject!r} in_reply_to_message_id={in_reply_to_message_id!r}",
         check="Check Gmail Drafts for the original recipient, subject and text.",
     )
@@ -699,19 +699,37 @@ async def create_draft(
     return to_text(data)
 
 
+def _receipt_id(value: Any) -> str:
+    identifier = text_data(value)
+    if not identifier.strip() or not identifier.isprintable():
+        raise ResourceDecodeError("expected a nonempty printable Gmail ID")
+    return identifier
+
+
 @mcp.tool(name="send_draft")
 async def send_draft(draft_id: str) -> str:
     """Send a previously-created draft. REQUIRES explicit user confirmation in
     the same turn (ask via mcp__ask__user first) — this delivers email."""
     data, err = await _api(
         "POST", "/users/me/drafts/send", json={"id": draft_id},
-        decode=lambda data: {"sent": True, "message_id": object_data(data).get("id")},
+        decode=lambda data: {"sent": True, "message_id": _receipt_id(object_data(data).get("id"))},
         operation=f"send_draft draft_id={draft_id!r}",
         check="Check Gmail Sent and the original draft; a missing draft alone does not prove delivery.",
     )
     if err:
         return err
     return to_text(data)
+
+
+def _label_receipt(value: Any, message_id: str, label_ids: list[str], *, adding: bool) -> dict:
+    message = object_data(value)
+    if _receipt_id(message.get("id")) != message_id:
+        raise ResourceDecodeError("Gmail returned a different message ID")
+    labels = [_receipt_id(item) for item in array_data(message.get("labelIds"))]
+    applied = set(labels)
+    if any((label_id in applied) != adding for label_id in label_ids):
+        raise ResourceDecodeError("Gmail labels do not confirm the requested change")
+    return {"id": message_id, "labels": labels}
 
 
 @mcp.tool(name="label")
@@ -721,7 +739,7 @@ async def label(message_id: str, label_ids: list[str]) -> str:
         "POST",
         f"/users/me/messages/{message_id}/modify",
         json={"addLabelIds": label_ids},
-        decode=lambda value: {"id": object_data(value).get("id"), "labels": value.get("labelIds", [])},
+        decode=lambda value: _label_receipt(value, message_id, label_ids, adding=True),
         operation=f"label message_id={message_id!r} label_ids={label_ids!r}",
         check=f"Check labels on Gmail message {message_id!r}.",
     )
@@ -737,7 +755,7 @@ async def unlabel(message_id: str, label_ids: list[str]) -> str:
         "POST",
         f"/users/me/messages/{message_id}/modify",
         json={"removeLabelIds": label_ids},
-        decode=lambda value: {"id": object_data(value).get("id"), "labels": value.get("labelIds", [])},
+        decode=lambda value: _label_receipt(value, message_id, label_ids, adding=False),
         operation=f"unlabel message_id={message_id!r} label_ids={label_ids!r}",
         check=f"Check labels on Gmail message {message_id!r}.",
     )

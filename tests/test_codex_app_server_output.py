@@ -24,6 +24,20 @@ from tests.session_runtime import wait_dispatch_idle
 
 native_runtime = native_tests.native_runtime
 
+
+def collaboration(identifier, tool, status, *children, parent=ROOT, turn="turn-1", states=None, sender=None):
+    return {"method": "item/started" if status == "inProgress" else "item/completed",
+        "params": {"threadId": parent, "turnId": turn, "item": {
+            "id": identifier, "type": "collabAgentToolCall", "tool": tool, "status": status,
+            "senderThreadId": sender or parent, "receiverThreadIds": list(children), "agentsStates": states or {}}}}
+
+
+def started_activity(child="child", parent=ROOT, turn="turn-1"):
+    return {"method": "item/completed", "params": {"threadId": parent, "turnId": turn, "item": {
+        "id": "activity", "type": "subAgentActivity", "kind": "started", "agentThreadId": child,
+        "agentPath": "/root/helper"}}}
+
+
 async def test_root_and_child_same_item_survive_storage_and_ws(native_runtime, tmp_path):
     manager, database, session, _, _, events = native_runtime
     receipt = await start_output(native_runtime)
@@ -226,6 +240,212 @@ async def test_same_raw_tool_id_keeps_separate_root_child_provenance(native_runt
     assert rows[0]["runtime_metadata"]["tool_call_id"] == rows[2]["runtime_metadata"]["tool_call_id"]
     assert rows[1]["runtime_metadata"]["tool_call_id"] == rows[3]["runtime_metadata"]["tool_call_id"]
     assert rows[0]["runtime_metadata"]["tool_call_id"] != rows[1]["runtime_metadata"]["tool_call_id"]
+
+
+@pytest.mark.parametrize("order", ["spawn-first", "activity-first", "wait-first"])
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+async def test_wait_evidence_requires_the_original_child_turn(native_runtime, tmp_path, order, status):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+    children = ("child", "unbound", "direct", "end-only", "no-wait")
+    spawn = collaboration("spawn", "spawnAgent", status, *children)
+    wait = collaboration("wait", "wait", "inProgress", *children[:-1])
+    result = collaboration("wait", "wait", "completed", *children,
+        states={child: {"status": "completed"} for child in children})
+    before = {"spawn-first": [spawn, wait, result],
+              "activity-first": [started_activity("unbound"), wait, result, spawn],
+              "wait-first": [wait, result, spawn]}[order]
+    direct = child_end("direct", "third")
+    direct["params"]["turn"]["status"] = "failed"
+    inject(tmp_path, *before, child_start(), item("child", "child-turn", "body", "Child answer"),
+           child_start("direct", "third"), direct, child_end("end-only", "end"), child_start("no-wait", "fourth"),
+           child_start(turn="followup"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    creation, = [row for row in rows if row["type"] == "tool_result" and row["tool_name"] == "spawnAgent"]
+    assert creation["is_error"]
+    call = creation["runtime_metadata"]["tool_call_id"]
+    cards = [row for row in rows if row["type"] == "native_subagent"]
+    assert not any(row["tool_input"]["status"] == "completed" and not row["tool_input"]["native_turn_id"]
+                   for row in cards)
+    latest = {row["tool_input"]["card_id"]: row["tool_input"] for row in cards}
+    assert len(latest) == 6
+    assert {card["native_turn_id"]: card["status"] for card in latest.values()} == {
+        None: "unknown", "child-turn": "completed", "third": "failed",
+        "end": "completed", "fourth": "interrupted", "followup": "interrupted"}
+    assert call and all(card["tool_call_id"] == call for card in latest.values() if card["native_turn_id"] != "followup")
+    assert [event["status"] for event in events if event["type"] == "subagent"
+            and event["native_turn_id"] == "third"] == ["completed", "failed"]
+    anchor = next(row["seq"] for row in cards if row["tool_input"]["task_id"] == "child")
+    detail = await database.read_native_details(session.id, session.user_id, anchor)
+    assert (detail.child.status, detail.child.tool_call_id) == ("completed", call)
+    assert [message.content for message in detail.messages] == ["Child answer"]
+    saved = await get_session(manager, session.id, view="browser", _="")
+    assert {row.tool_input["card_id"]: row.tool_input["status"] for row in saved.messages
+            if row.type == "native_subagent"} == {key: card["status"] for key, card in latest.items()}
+
+
+async def test_user_stop_preserves_earlier_wait_interruption_with_an_unanswered_wait(native_runtime, tmp_path):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+    inject(tmp_path, child_start(), collaboration("first", "wait", "inProgress", "child"),
+           collaboration("second", "wait", "inProgress", "child"),
+           collaboration("first", "wait", "completed", "child", states={"child": {"status": "interrupted"}}))
+    await until(lambda: any(event.get("type") == "tool_result" and
+        (event.get("runtime_metadata") or {}).get("native", {}).get("item_id") == "first" for event in events))
+    await manager.interrupt(session.id)
+    await wait_dispatch_idle(manager, session.id)
+    saved = await get_session(manager, session.id, view="browser", _="")
+    cards = [row for row in saved.messages if row.type == "native_subagent"]
+    assert [row.tool_input["status"] for row in cards] == ["running", "interrupted"]
+    detail = await database.read_native_details(session.id, session.user_id, cards[0].seq)
+    live, = saved.subagents
+    latest = [event for event in events if event.get("type") == "subagent"][-1]
+    for result in (cards[-1].tool_input, latest, detail.child.model_dump(), live.model_dump()):
+        assert result["card_id"] == cards[0].tool_input["card_id"]
+        assert (result["status"], result["stop_reason"]) == ("interrupted", "native_interrupted")
+
+
+async def test_direct_child_completion_supersedes_wait_interruption_in_snapshot_and_detail(native_runtime, tmp_path):
+    manager, database, session, _, _, _ = native_runtime
+    await start_output(native_runtime)
+    inject(tmp_path, child_start(), collaboration("wait", "wait", "inProgress", "child"),
+           collaboration("wait", "wait", "completed", "child", states={"child": {"status": "interrupted"}}),
+           child_end(), collaboration("spawn", "spawnAgent", "completed", "child"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    saved = await get_session(manager, session.id, view="browser", _="")
+    cards = [row for row in saved.messages if row.type == "native_subagent"]
+    assert [row.tool_input["status"] for row in cards] == ["running", "interrupted", "completed", "completed"]
+    detail = await database.read_native_details(session.id, session.user_id, cards[0].seq)
+    live, = saved.subagents
+    for child in (detail.child, live):
+        assert (child.status, child.stop_reason) == ("completed", None)
+        assert child.status_seq == cards[-1].seq
+        assert child.tool_call_id and child.tool_call_id == cards[-1].tool_input["tool_call_id"]
+    assert detail.availability == "not_collected"
+
+
+@pytest.mark.parametrize("empty_openings", [True, False])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_competing_spawn_openings_leave_only_the_shared_receiver_unlinked(native_runtime, tmp_path, reverse, empty_openings):
+    manager, database, session, _, _, _ = native_runtime
+    await start_output(native_runtime)
+    calls = [("one", "child", "unique"), ("two", "child")]
+    inject(tmp_path, child_start(),
+           *(collaboration(name, "spawnAgent", "inProgress", *([] if empty_openings else children)) for name, *children in calls),
+           *(collaboration(name, "spawnAgent", "completed", *children) for name, *children in
+             (reversed(calls) if reverse else calls)), child_end(), child_end("unique"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    receipts = {row["tool_use_id"]: row["runtime_metadata"]["tool_call_id"] for row in rows if row["type"] == "tool_result"}
+    assert len(set(receipts.values())) == 2
+    cards = [row["tool_input"] for row in rows if row["type"] == "native_subagent"]
+    assert all(card["tool_call_id"] is None for card in cards if card["task_id"] == "child")
+    unique = [card for card in cards if card["task_id"] == "unique"]
+    assert unique[-1]["tool_call_id"] == receipts["one"]
+    assert all(card["tool_call_id"] in {None, receipts["one"]} for card in unique)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("second", ["errored", "running", None])
+async def test_unbound_waits_need_unique_matching_creation_evidence(native_runtime, tmp_path, reverse, second):
+    manager, database, session, _, _, _ = native_runtime
+    await start_output(native_runtime)
+    waits = [("one", "completed"), ("two", second)]
+    inject(tmp_path, child_start("middle", "first"),
+           *(collaboration(name, "wait", "inProgress", "child") for name, _ in waits),
+           *(collaboration(name, "wait", "completed", "child", states={"child": {"status": status}} if status else {})
+             for name, status in (reversed(waits) if reverse else waits)),
+           collaboration("other", "wait", "inProgress", "grand"),
+           collaboration("other", "wait", "completed", "grand", states={"grand": {"status": "completed"}}),
+           collaboration("spawn", "spawnAgent", "failed", "child"),
+           collaboration("nested", "spawnAgent", "failed", "grand", parent="middle", turn="first"),
+           child_start(), child_start("grand"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    cards = [row["tool_input"] for row in rows if row["type"] == "native_subagent"]
+    assert {card["task_id"]: card["status"] for card in cards} == {
+        "child": "interrupted" if second == "errored" else "completed", "grand": "interrupted", "middle": "interrupted"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("creation_last", [False, True])
+async def test_overlapping_waits_across_creation_settle_on_the_original_work(native_runtime, tmp_path, reverse, creation_last):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+    children = ("conflict", "direct", "unique", "agree")
+    early = collaboration("early", "wait", "completed", *children,
+        states={child: {"status": "completed"} for child in children})
+    later = collaboration("later", "wait", "completed", *children,
+        states={"conflict": {"status": "errored"}, "direct": {"status": "errored"},
+                "unique": {"status": "running"}, "agree": {"status": "completed"}})
+    creation = collaboration("spawn", "spawnAgent", "failed", *children)
+    turns = [child_start(child) for child in children]
+    opening = collaboration("later", "wait", "inProgress", *children)
+    receipts = [later, early] if reverse else [early, later]
+    next_turn = child_start("unique", "next")
+    frames = ([*turns, opening, next_turn, *receipts, creation] if creation_last
+              else [creation, opening, *turns, next_turn, *receipts])
+    inject(tmp_path, collaboration("early", "wait", "inProgress", *children),
+           *frames, child_end("direct"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    cards = [row for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
+    bound = [row["tool_input"] for row in cards if row["tool_input"]["native_turn_id"]]
+    assert {(card["task_id"], card["native_turn_id"]): card["status"] for card in bound} == {
+        ("conflict", "child-turn"): "interrupted", ("direct", "child-turn"): "completed",
+        ("unique", "child-turn"): "completed", ("unique", "next"): "interrupted", ("agree", "child-turn"): "completed"}
+    assert not any(event["status"] in {"completed", "failed"} for event in events
+                   if event["type"] == "subagent" and event["task_id"] == "conflict")
+    for row in cards[:len(children)]:
+        detail = await database.read_native_details(session.id, session.user_id, row["seq"])
+        assert detail.child.status == ("interrupted" if detail.child.task_id == "conflict" else "completed")
+
+
+async def test_conflicting_creation_does_not_reparent_a_pending_card(native_runtime, tmp_path):
+    manager, database, session, _, _, _ = native_runtime
+    await start_output(native_runtime)
+    spawn = collaboration("original", "spawnAgent", "completed", "child", parent="middle", turn="one")
+    inject(tmp_path, child_start("middle", "one"), started_activity("child", "middle", "one"),
+           collaboration("other", "spawnAgent", "completed", "child"),
+           collaboration("sender", "spawnAgent", "completed", "child", parent="middle", turn="one", sender=ROOT),
+           child_start("middle", "two"),
+           collaboration("later", "spawnAgent", "completed", "child", parent="middle", turn="two"),
+           child_start(), spawn, spawn, child_end(), child_start(turn="next"),
+           collaboration("repeat", "spawnAgent", "completed", "child", parent="middle", turn="one"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    calls = {row["tool_use_id"]: row["runtime_metadata"]["tool_call_id"] for row in rows if row["type"] == "tool_result"
+             and row["tool_name"] == "spawnAgent"}
+    assert len(calls) == 5
+    cards = [row for row in rows if row["type"] == "native_subagent" and row["tool_input"]["task_id"] == "child"]
+    assert all(row["tool_input"]["parent_thread_id"] == "middle" for row in cards)
+    assert all(row["runtime_metadata"]["native"]["parent_thread_id"] == "middle"
+               for row in cards if row["tool_input"]["native_turn_id"])
+    assert {row["tool_input"]["tool_call_id"] for row in cards if row["tool_input"]["native_turn_id"] != "next"} == {
+        None, calls["original"]}
+    assert all(row["tool_input"]["tool_call_id"] is None for row in cards if row["tool_input"]["native_turn_id"] == "next")
+
+
+async def test_late_spawn_links_only_the_original_work_of_each_receiver(native_runtime, tmp_path):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+    spawn = collaboration("spawn", "spawnAgent", "completed", "fast", "slow")
+    inject(tmp_path, child_start("fast", "first"), child_end("fast", "first"), child_start("fast", "second"),
+           spawn, child_start("slow", "only"), child_end("slow", "only"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = await database.load_messages(session.id)
+    result, = [row for row in rows if row["type"] == "tool_result"]
+    call = result["runtime_metadata"]["tool_call_id"]
+    cards = [row["tool_input"] for row in rows if row["type"] == "native_subagent"]
+    first = cards[0]["card_id"]
+    latest = {card["card_id"]: card for card in cards}
+    assert len(latest) == 3
+    assert latest[first]["status"] == "completed" and latest[first]["tool_call_id"] == call
+    by_turn = {card["native_turn_id"]: card for card in latest.values()}
+    assert call and by_turn["only"]["tool_call_id"] == call
+    assert by_turn["second"]["tool_call_id"] is None
+    live = {event["card_id"]: event for event in events if event["type"] == "subagent"}
+    assert live[first]["tool_call_id"] == live[first]["runtime_metadata"]["tool_call_id"] == call
 
 
 async def test_fast_child_completion_then_late_started_patch_has_one_completed_card(native_runtime, tmp_path):

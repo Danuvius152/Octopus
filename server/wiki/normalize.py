@@ -43,6 +43,8 @@ def organize(curation, path, expected_revision, key_note, tags, aliases, relatio
         offset = top_offset(text, parsed=parsed)
         inserts = ""
         if article and offset == parsed.body_start:
+            if text[:offset].endswith("---"):
+                inserts += newline
             inserts += "# " + (fields.get("title") or source["title"]) + newline * 2
         if not existing and key_note:
             inserts += newline + "## Key note" + newline * 2 + key_note.strip().replace("\r\n", "\n").replace("\n", newline) + newline * 2

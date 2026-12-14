@@ -91,7 +91,7 @@ ANTIGRAVITY_CLI = RuntimeProfile(
     retry_unwritten_transient_only=True,
     report_preparation_detail=True,
     inline_large_inputs=True,
-    # The ACP driver derives steering from the release recipe of the live run.
+    # The ACP driver qualifies only the active, negotiated root.
     can_steer=False,
     session_scoped_steering=True,
     can_compact=True,

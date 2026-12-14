@@ -22,7 +22,7 @@ from mcp.shared.session import RequestResponder
 from server import mcp_http
 from server.config import settings
 from server.deps import get_session_manager
-from server.mcp_identity import revoke_run
+from server.mcp_identity import mint, revoke_run
 from server.routers.questions import router
 from tests.callback_api import start_callback_api
 from tests.test_ask_mcp import pending_question
@@ -31,13 +31,16 @@ from tests.test_question_run_scope import begin_run
 from tests.test_question_run_scope import question_runtime as question_runtime
 
 
-@pytest.mark.parametrize("drop_delete", [False, True])
-async def test_agy_ask_post_stream_loss_retires_only_the_original_call(question_runtime, monkeypatch, tmp_path, drop_delete):
+@pytest.mark.parametrize(("drop_delete", "count"), [(False, 1), (True, 1), (False, 2)])
+async def test_agy_ask_post_stream_loss_retires_the_original_relay_calls(
+    question_runtime, monkeypatch, tmp_path, drop_delete, count,
+):
     manager, session, client, _events, _starts = question_runtime
     token, _scope = await begin_run(question_runtime)
-    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
-    arm, cut = asyncio.Event(), asyncio.Event()
+    streaming, cut = asyncio.Event(), asyncio.Event()
     deleted_sessions = []
     lost_delete = asyncio.Event()
     original_send = mcp_http._ScopeMiddleware._log_bad_request
@@ -61,7 +64,7 @@ async def test_agy_ask_post_stream_loss_retires_only_the_original_call(question_
             return forward
         if scope["method"] == "DELETE":
             deleted_sessions.append(headers[b"mcp-session-id"].decode())
-        if scope["method"] != "POST" or not arm.is_set():
+        if scope["method"] != "POST" or streaming.is_set():
             return forward
         ended = False
 
@@ -70,10 +73,13 @@ async def test_agy_ask_post_stream_loss_retires_only_the_original_call(question_
             if ended:
                 return
             await forward(message)
-            if message["type"] == "http.response.start" and any(
+            if scope.get("octopus.ask_response_done") is not None and message["type"] == "http.response.start" and any(
                 key.lower() == b"content-type" and value.startswith(b"text/event-stream")
                 for key, value in message["headers"]
             ):
+                # Initialization notifications may still be in flight.
+                # Cut only the first tool stream after every RPC is waiting.
+                streaming.set()
                 await cut.wait()
                 ended = True
                 # The original question is live when the HTTP peer loses its result stream.
@@ -90,35 +96,53 @@ async def test_agy_ask_post_stream_loss_retires_only_the_original_call(question_
     try:
         async with stdio_client(worker) as (read, write), ClientSession(read, write) as mcp:
             await mcp.initialize()
-            arm.set()
-            rpc_id = mcp._request_id
-            calling = asyncio.create_task(mcp.call_tool("user", {"questions": [{"question": "Which marker?"}]}))
+            owner = manager._session_owners[id(session)]
+            requests = {}
+            calls = {}
             try:
-                original = await pending_question(manager, session)
-                owner = manager._session_owners[id(session)]
-                call, = owner.questions.mcp_calls.values()
-                assert call.identity["rpc_id"] == rpc_id
-                async with asyncio.timeout(2):
-                    while not original.waiters:
-                        await asyncio.sleep(.01)
+                for index in range(count):
+                    rpc = mcp._request_id
+                    requests[rpc] = asyncio.create_task(mcp.call_tool("user", {
+                        "questions": [{"question": f"Which marker for {index}?"}],
+                    }))
+                    async with asyncio.timeout(3):
+                        while True:
+                            call = next((item for item in owner.questions.mcp_calls.values()
+                                         if item.identity["rpc_id"] == rpc), None)
+                            if call and call.pending and call.pending.waiters:
+                                break
+                            await asyncio.sleep(.01)
+                    calls[call.pending.question_id] = call
+                    await asyncio.wait_for(streaming.wait(), 2)
+                assert len(calls) == count and not any(request.done() for request in requests.values())
+                session_id, = {call.identity["mcp_session_id"] for call in calls.values()}
                 cut.set()
                 async with asyncio.timeout(5):
-                    with pytest.raises(McpError, match="Connection closed"):
-                        await calling
-                    await call.consumed.wait()
-                assert deleted_sessions == [call.identity["mcp_session_id"]]
+                    for request in requests.values():
+                        with pytest.raises(McpError, match="Connection closed"):
+                            await request
+                    for call in calls.values():
+                        await call.consumed.wait()
+                assert deleted_sessions == [session_id]
                 assert lost_delete.is_set() == drop_delete
-                assert original.waiters_released.is_set() and not original.waiters
-                assert call.task.done() and call.cleanup_complete and call.id not in owner.questions.mcp_calls
                 assert session._run.backend.is_alive()
                 history = (await client.get(f"/api/sessions/{session.id}")).json()["messages"]
-                asked, = [entry for entry in history if entry["type"] == "question_request"]
-                closed, = [entry for entry in history if entry["type"] == "question_closed"]
-                assert asked["tool_use_id"] == closed["tool_use_id"] == original.question_id
+                for qid, call in calls.items():
+                    assert call.pending.waiters_released.is_set() and not call.pending.waiters
+                    assert call.task.done() and call.cleanup_complete and call.id not in owner.questions.mcp_calls
+                    asked, closed = [entry for entry in history if entry.get("tool_use_id") == qid]
+                    assert (asked["type"], closed["type"]) == ("question_request", "question_closed")
+                    assert asked["tool_input"]["mcp_call"]["rpc_id"] == call.identity["rpc_id"]
+                    assert closed["tool_input"]["reason"] == call.close_reason == "cancelled"
+                    resolution = closed["tool_input"]["question_resolution"]
+                    assert resolution["question_id"] == qid and resolution["disposition"] == "closed"
+                    assert resolution["request_id"] == call.pending.request_id == call.request_id
+                    assert resolution["attempt_id"] == call.pending.attempt_id
             finally:
                 cut.set()
-                calling.cancel()
-                await asyncio.gather(calling, return_exceptions=True)
+                for request in requests.values():
+                    request.cancel()
+                await asyncio.gather(*requests.values(), return_exceptions=True)
                 for pending in manager.get_pending_questions(session.id):
                     await manager.close_pending_question(session.id, pending.question_id)
     finally:
@@ -132,7 +156,8 @@ async def test_ask_post_disconnect_keeps_the_other_rpc_alive(question_runtime, m
     relay = transport != "ordinary"
     manager, session, client, _events, _starts = question_runtime
     token, _scope = await begin_run(question_runtime)
-    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
     disconnected = asyncio.Event()
     resume_handler = asyncio.Event()
@@ -242,7 +267,8 @@ async def test_ask_post_disconnect_keeps_the_other_rpc_alive(question_runtime, m
 async def test_cancelled_mcp_call_closes_its_question_while_original_turn_is_alive(question_runtime, monkeypatch, handoff):
     manager, session, client, events, _starts = question_runtime
     token, scope = await begin_run(question_runtime)
-    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
     owner = manager._session_owners[id(session)]
     entered, release = asyncio.Event(), asyncio.Event()

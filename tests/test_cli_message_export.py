@@ -17,6 +17,52 @@ from tests.accounts import create_account
 from tests.message_export_runtime import export_runtime as export_runtime
 
 
+async def test_handoff_keeps_unpreviewable_sessions_selectable(export_runtime, tmp_path, monkeypatch, capsys):
+    _, _, _, client, args, requests = export_runtime
+    later = '\n{"type":"user","message":{"role":"user","content":"later"}}'
+    (tmp_path / "a-record.jsonl").write_text("[]" + later)
+    (tmp_path / "b-message.jsonl").write_text('{"type":"user","message":null}' + later)
+    (tmp_path / "c-block.jsonl").write_text(
+        '{"type":"user","message":{"content":[{"type":"text","text":42},{"type":"text","text":"later"}]}}'
+    )
+    (tmp_path / "d-utf8.jsonl").write_bytes(b"\xe4\xb8")
+    (tmp_path / "e-json.jsonl").write_text("{" + later)
+    (tmp_path / "f-read.jsonl").mkdir()
+    (tmp_path / "g-assistant.jsonl").write_text('{"type":"assistant","message":[]}' + later)
+    (tmp_path / "h-valid.jsonl").write_text("\n".join(
+        json.dumps({
+            "type": role, "sessionId": "h-valid", "cwd": str(tmp_path),
+            "message": {"role": role, "content": [{"type": "text", "text": text}]},
+        })
+        for role, text in [("assistant", "intro"), ("user", "好" * 101)]
+    ))
+    handoff = build_parser().parse_args([
+        "handoff", "--server", "http://test", f"--token={args.token}", "--project-dir", str(tmp_path),
+    ])
+    choices = iter(["4", "1", "7", "8"])
+    monkeypatch.setattr("builtins.input", lambda _: next(choices))
+
+    # Selecting a broken file still invokes the strict UTF-8 transcript reader.
+    with pytest.raises(UnicodeDecodeError):
+        await asyncio.to_thread(do_handoff, handoff)
+    listing = capsys.readouterr().out
+    broken = ["a-record", "b-message", "c-block", "d-utf8", "e-json", "f-read", "g-assistant"]
+    for index, name in enumerate(broken, 1):
+        assert f"{index}. {name}...  (no preview)" in listing
+    assert f"8. h-valid...  {'好' * 100}\n" in listing
+    # Both the non-object record and the malformed assistant reach the original codec.
+    for _ in range(2):
+        with pytest.raises(AttributeError, match="list.*get"):
+            await asyncio.to_thread(do_handoff, handoff)
+    assert requests == []
+
+    await asyncio.to_thread(do_handoff, handoff)
+    imported_id = capsys.readouterr().out.split("Session imported: ", 1)[1].splitlines()[0]
+    imported = (await client.get(f"/api/sessions/{imported_id}")).json()
+    assert imported["claude_session_id"] == "h-valid"
+    assert [message["content"] for message in imported["messages"]] == ["intro", "好" * 101]
+
+
 @pytest.mark.parametrize("root", ["default", "configured", "override"])
 @pytest.mark.parametrize("cwd_kind", ["special", "long"])
 async def test_pull_and_handoff_share_the_harness_native_directory(export_runtime, tmp_path, monkeypatch, capsys, root, cwd_kind):

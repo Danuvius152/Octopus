@@ -170,6 +170,63 @@ it("keeps same-ID tool attempts and multiple workers independent through refresh
   expect(view.getByRole("button", { name: /Sibling worker/ }).closest(".subagent-card")).toHaveClass("subagent-running");
 });
 
+it("links a fast child in place and keeps its direct terminal across stale snapshots and history pages", () => {
+  const sessionId = "foreground";
+  const scope = { request_id: "request", attempt_id: "attempt" };
+  const root = { ...scope, tool_call_id: "spawn-call", native: { thread_id: "root", turn_id: "root-turn",
+    item_id: "spawn", root_thread_id: "root", root_turn_id: "root-turn" } };
+  const child = { ...scope, native: { ...root.native, thread_id: "child", turn_id: "child-turn", item_id: null } };
+  const card = { type: "subagent", session_id: sessionId, task_id: "child", name: "Fast helper",
+    card_id: JSON.stringify(["request", "attempt", "child", "child-turn"]),
+    native_thread_id: "child", native_turn_id: "child-turn", runtime_metadata: child };
+  handleWsMessage({ ...card, seq: 1, status: "running" });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const button = view.getByRole("button", { name: /Fast helper/ });
+  fireEvent.click(button);
+  const linked = { ...card, tool_call_id: root.tool_call_id, parent_thread_id: "root",
+    runtime_metadata: { ...child, tool_call_id: root.tool_call_id, native: { ...child.native, parent_thread_id: "root" } } };
+  // A session read can see the settlement and then a newer cache before
+  // the corresponding card patch enters this transcript window.
+  act(() => {
+    handleWsMessage({ ...browserSamples.app_server_spawn_result.event, session_id: sessionId, seq: 2, runtime_metadata: root });
+    useSessionStore.getState().setSubagents(sessionId, [{ ...linked, status: "completed",
+      prompt: "", summary: "", description: "", steps: [] }]);
+  });
+  expect(view.getByText("Parent call: returned · Child work: completed")).toBeVisible();
+  act(() => handleWsMessage({ ...linked, seq: 3, status: "completed" }));
+  const before = useSessionStore.getState().subagents[sessionId];
+  expect(Object.values(before)).toHaveLength(1);
+  expect(view.getByText("Parent call: returned · Child work: completed")).toBeVisible();
+  act(() => {
+    handleWsMessage({ ...linked, seq: 4, status: "failed" });
+    useSessionStore.getState().setSubagents(sessionId, Object.values(before), before);
+  });
+  const check = () => {
+    expect(view.container.querySelectorAll(".subagent-card")).toHaveLength(1);
+    expect(view.getByRole("button", { name: /Fast helper/ })).toBe(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(view.getByText("Parent call: returned · Child work: failed")).toBeVisible();
+  };
+  check();
+  const store = useSessionStore.getState();
+  expect(Object.values(store.subagents[sessionId])[0].status).toBe("failed");
+  const saved = store.messages[sessionId].filter((row) => row.seq! > 0);
+  act(() => {
+    store.setSubagents(sessionId, []);
+    applyTranscript(sessionId, { messages: saved.slice(1), oldest_loaded_seq: 2, next_message_seq: 5, has_more_messages: true });
+  });
+  check();
+  act(() => store.prependMessages(sessionId, saved.slice(0, 1), 1, false, {
+    beforeSeq: 2, window: useSessionStore.getState().messageWindows[sessionId] }));
+  check();
+  const rows = useSessionStore.getState().messages[sessionId];
+  expect(nativeOutput.nativeDetailAnchor(rows, nativeOutput.nativeCardState(rows, card.card_id)!)).toBe(1);
+});
+
 it.each(["canonical call", "legacy spawn card"])("keeps an expanded App Server card open through turn binding and refresh (%s)", (mode) => {
   const sessionId = "foreground";
   const call = mode === "canonical call" ? "spawn-call" : null;

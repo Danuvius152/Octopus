@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from server.applications import ApplicationManager
+from server.browser_messages import event_view
 from server.database import Database
 from server.harness.events import HarnessEvent, SubagentUpdate
 from server.models import TurnOutcome
@@ -41,8 +42,25 @@ async def test_python_producers_match_the_browser_samples(tmp_path, request, mon
     session = await manager.create_session(agent["id"], "Contract session", str(tmp_path), backend="codex")
     samples = {}
     release = asyncio.Event()
+    paused_projection = asyncio.Event()
 
     async def capture(event):
+        if event["type"] in {"status", "dispatch_state"}:
+            if event.get("session_id") != session.id or paused_projection.is_set():
+                return
+            frame = event_view(event)
+            view = frame.get("dispatch_state", frame)
+            if view.get("input_action") != "paused" or view.get("active_request_id") is not None:
+                return
+            if frame["type"] == "status" and frame["status"] != "idle":
+                return
+            samples[frame["type"]] = frame
+            if "status" in samples and "dispatch_state" in samples:
+                status = samples["status"]
+                dispatch = samples["dispatch_state"]["dispatch_state"]
+                if status["revision"] == dispatch["revision"]:
+                    paused_projection.set()
+            return
         samples[event["type"]] = event
 
     manager.on_broadcast("ws-contract", capture)
@@ -76,6 +94,14 @@ async def test_python_producers_match_the_browser_samples(tmp_path, request, mon
                                                wiki_mode=None, expected_backend=session.backend)
         await asyncio.wait_for(paused.wait(), 3)
         await manager.await_session_execution(session.id, timeout=3)
+        await asyncio.wait_for(paused_projection.wait(), 3)
+        status = samples["status"]
+        dispatch = samples["dispatch_state"]["dispatch_state"]
+        assert status["generation"] == dispatch["generation"]
+        assert status["revision"] == dispatch["revision"]
+        assert status["input_action"] == dispatch["input_action"] == "paused"
+        assert dispatch["paused"] and not status["can_steer"]
+        assert all("_dispatch_observation" not in samples[key] for key in ("status", "dispatch_state"))
         manager.remove_broadcast("pause-contract-input")
         samples["submission"] = {"type": "submission", **response}
         snapshot = manager.dispatch_snapshot(session.id)

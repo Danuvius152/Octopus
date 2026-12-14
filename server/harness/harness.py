@@ -11,8 +11,10 @@ Callers use the profile's optional transcript codec for native handoff and pull.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
+import secrets
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Hashable
 from dataclasses import dataclass, field
@@ -32,6 +34,7 @@ from .managed_process import (
     ManagedExecutionTimeout,
     ManagedOperation,
     ManagedProcesses,
+    RetirementUnconfirmed,
     execution_budget,
 )
 from .model_settings import (
@@ -79,7 +82,9 @@ class _ModelDiscoveryFlight:
 
 @dataclass
 class _ModelDiscoveryState:
-    generation: object = field(default_factory=object)
+    # Readers join only their authority's current producer. Publication
+    # order, in contrast, belongs to the shared native target.
+    generations: dict[Hashable, object] = field(default_factory=dict)
     published_at: float = float("-inf")
 
 
@@ -111,6 +116,7 @@ class _ExecutionModelState:
 @dataclass
 class _NativeModelState:
     scope: _NativeModelScope
+    directory_revision: str
     current: tuple[float, NativeModelDefaults] | None = None
     execution: _ExecutionModelState | None = None
     # Only cached and in-flight target observations keep confirmations alive.
@@ -125,6 +131,7 @@ class Harness:
         self._processes = ManagedProcesses(profile.backend)
         self._model_settings_cache: dict[_ModelKey, tuple[float, _ModelObservation]] = {}
         self._native_model_defaults: dict[_NativeModelScope, _NativeModelState] = {}
+        self._revision_key = secrets.token_bytes(32)
         # The cache and outstanding producers/evidence own these states. A
         # cache eviction cannot erase an observation an older producer needs.
         self._native_model_states: WeakValueDictionary[_NativeModelScope, _NativeModelState] = WeakValueDictionary()
@@ -160,7 +167,7 @@ class Harness:
         self, credential: HarnessCredential | None = None, *, working_dir: str | None = None,
         model: str | None = None, authorize_spawn: SpawnAuthorizer | None = None, timeout: float = 15.0,
         scope: Hashable | None = None, refresh: bool = False, cached_only: bool = False,
-        native_defaults_only: bool = False, directory_fd: int | None = None,
+        native_defaults_only: bool = False, directory_fd: int | None = None, candidates_only: bool = False,
         flight_authority: Hashable = None,
         track_retirement: Callable[[asyncio.Future[None]], None] | None = None,
         execution_binding: ExecutionBinding | None = None,
@@ -169,9 +176,16 @@ class Harness:
         if discover is None:
             return self.model_settings(credential)
 
+        # The same native probe can serve a preview, a save or a bound cold
+        # resume. Different authorization and refresh keys isolate results,
+        # but cannot supersede missing exit proof for that probe.
+        probe_key = (scope, working_dir, model) if self.backend == "antigravity-cli" else None
+        if not cached_only and not candidates_only:
+            self._processes.require_probe_available(probe_key)
+
         async def collect(before_spawn: Callable[[str], None] | None = None) -> ModelSettings:
             try:
-                with self._processes.admit(timeout) as operation:
+                with self._processes.admit(timeout, probe_key=probe_key) as operation:
                     if track_retirement is not None:
                         track_retirement(operation.retired)
                     probe = self._probe_runner(operation, authorize_spawn, working_dir, credential, before_spawn=before_spawn)
@@ -179,6 +193,10 @@ class Harness:
                         if native_defaults_only:
                             return await discover(credential, working_dir, model, probe, authorize_spawn, defaults_only=True)
                         return await discover(credential, working_dir, model, probe, authorize_spawn)
+            except RetirementUnconfirmed as error:
+                if probe_key is None:
+                    raise
+                raise operation.probe_exit_error() from error
             except ManagedExecutionTimeout as error:
                 raise HarnessOneshotError("timeout", "Model discovery timed out") from error
 
@@ -189,7 +207,7 @@ class Harness:
             )
 
         identity = self.profile.model_discovery_identity
-        if cached_only and (identity is None or scope is None):
+        if (cached_only or candidates_only) and (identity is None or scope is None):
             return self.model_settings(credential)
         if identity is None or scope is None:
             return await collect()
@@ -204,20 +222,52 @@ class Harness:
             native.confirmations[model] = confirmation
         expected = os.fstat(directory_fd) if directory_fd is not None else None
 
-        def verify_revision() -> None:
+        def verify_revision(executable: str | None = None) -> None:
             try:
                 if expected is not None and (working_dir is None or not os.path.samestat(os.stat(working_dir), expected)):
                     raise OSError("Model discovery directory identity changed")
-                if identity(working_dir) != revision:
+                if identity(working_dir) != revision or (
+                    executable is not None and identity(working_dir, executable=executable) != revision
+                ):
                     raise OSError("Runtime settings changed")
             except OSError as error:
-                raise HarnessOneshotError("unavailable", "The runtime settings changed during model discovery. Try again.") from error
+                raise HarnessOneshotError(
+                    "model_scope_changed", "The runtime settings changed during model discovery. Try again.",
+                ) from error
 
         key = (*context, model)
 
         def host_pair_matches(catalog: ModelSettings) -> bool:
             return (catalog.native_evidence is None or native.current is None
                     or catalog.native_evidence.defaults == native.current[1])
+
+        def remaining_ms(expires: float) -> int:
+            return max(0, int((expires - time.monotonic()) * 1000))
+
+        if candidates_only:
+            def visible_names() -> ModelSettings:
+                verify_revision()
+                now = time.monotonic()
+                # Read the latest authoritative directory at publication.
+                # Neither target controls nor a fresh lifetime travel with it.
+                latest = max((
+                    (expires, item) for cached_key, (expires, item) in self._model_settings_cache.items()
+                    if cached_key[:3] == context and expires > now and item.catalog.models_verified is True
+                    and host_pair_matches(item.catalog)
+                ), key=lambda entry: entry[1].launched_at, default=None)
+                names = ModelSettings()
+                names.directory_revision = native.directory_revision
+                if latest is not None:
+                    expires, item = latest
+                    for model_option in item.catalog.models:
+                        names.add_model(ModelOption(model_option.id, model_option.name), visible=True)
+                    names.observed_at = item.launched_at
+                    names.remaining_ms = lambda: remaining_ms(expires)
+                return names
+
+            projection = ModelSettings()
+            projection.current_projection = visible_names
+            return projection
 
         def superseded_refusal(observation: _ModelObservation) -> bool:
             return observation.refused and confirmation is not None and confirmation.launched_at > observation.launched_at
@@ -235,12 +285,6 @@ class Harness:
             result.current_projection = project
             return result
 
-        if refresh:
-            refreshing = self._model_discovery_states.get(key)
-            if refreshing is not None:
-                flight = self._model_discoveries.get((key, (flight_authority, native_defaults_only), refreshing.generation))
-                if flight is None or not flight.refresh or flight.task.done() or flight.task.cancelling():
-                    refreshing.generation = object()
         cached_defaults = native.current if native.scope in self._native_model_defaults else None
         if native_defaults_only and cached_defaults is not None:
             return with_cached_defaults(ModelSettings())
@@ -258,9 +302,7 @@ class Harness:
 
             def capture_probe_launch(executable: str) -> None:
                 nonlocal launched_at, execution
-                verify_revision()
-                if identity(working_dir, executable=executable) != revision:
-                    raise HarnessOneshotError("unavailable", "The runtime settings changed during model discovery. Try again.")
+                verify_revision(executable)
                 if working_dir is not None and (capture := self.profile.capture_execution_binding):
                     try:
                         binding = capture(working_dir, executable)
@@ -278,9 +320,12 @@ class Harness:
                 self._remember_native_model_defaults(native, launched_at, defaults, execution=execution)
                 catalog.native_evidence = self._native_evidence(execution, launched_at, defaults)
             observation = _ModelObservation(catalog, launched_at)
+            catalog.directory_revision = native.directory_revision
 
             def project() -> ModelSettings:
                 verify_revision()
+                if catalog.remaining_ms is not None and not catalog.remaining_ms():
+                    raise HarnessOneshotError("unavailable", "Model verification expired. Check the current settings again.")
                 latest = self._model_settings_cache.get(key)
                 if (catalog.models_verified is True and latest is None
                         or (latest is not None and latest[1].launched_at > observation.launched_at and latest[1].catalog != catalog)
@@ -311,6 +356,9 @@ class Harness:
                 previous = self._model_settings_cache.get(key)
                 if previous is None or observation.launched_at >= previous[1].launched_at:
                     _remember(self._model_settings_cache, key, observation, observed_at=observation.launched_at)
+                    expires = self._model_settings_cache[key][0]
+                    catalog.observed_at = launched_at
+                    catalog.remaining_ms = lambda: remaining_ms(expires)
             return catalog
 
         return await self._model_discovery_flight(
@@ -324,9 +372,11 @@ class Harness:
     ) -> ModelSettings:
         while True:
             active = self._model_discovery_states.get(key) or _ModelDiscoveryState()
-            generation = active.generation
+            generation = active.generations.get(authority)
             flight_key = (key, authority, generation)
             flight = self._model_discoveries.get(flight_key)
+            if refresh and flight is not None and (not flight.refresh or flight.task.done() or flight.task.cancelling()):
+                flight = None
             if flight is None or not flight.task.cancelling():
                 break
             await asyncio.wait((flight.task,))
@@ -341,6 +391,8 @@ class Harness:
             # a caller only detaches that caller from the result.
             held_fd = os.dup(directory_fd) if directory_fd is not None else None
             self._model_discovery_states[key] = active
+            generation = active.generations[authority] = object()
+            flight_key = (key, authority, generation)
             pending = asyncio.create_task(publish(active), name=f"{self.backend}-model-discovery")
             flight = _ModelDiscoveryFlight(pending, refresh=refresh)
             self._model_discoveries[flight_key] = flight
@@ -351,6 +403,8 @@ class Harness:
                 current = self._model_discoveries.get(flight_key)
                 if current is not None and current.task is task:
                     del self._model_discoveries[flight_key]
+                if active.generations.get(authority) is generation:
+                    del active.generations[authority]
                 if not any(other[0] == key for other in self._model_discoveries):
                     self._model_discovery_states.pop(key, None)
                 if not task.cancelled():
@@ -368,7 +422,13 @@ class Harness:
     def _native_model_state(self, scope: _NativeModelScope) -> _NativeModelState:
         state = self._native_model_states.get(scope)
         if state is None:
-            state = _NativeModelState(scope)
+            # A read-only miss can release the weak state before the first
+            # probe. Keep the initial revision stable without retaining misses
+            # or exposing account, directory or environment details.
+            revision = hashlib.blake2b(
+                repr(scope).encode("utf-8", "backslashreplace"), key=self._revision_key, digest_size=12,
+            ).hexdigest()
+            state = _NativeModelState(scope, revision)
             self._native_model_states[scope] = state
         return state
 
@@ -445,6 +505,8 @@ class Harness:
         if previous is not None and started < previous[0]:
             return
         # Revision-scoped evidence stays usable after the picker cache expires.
+        if previous is not None and previous[1] != defaults:
+            state.directory_revision = secrets.token_hex(12)
         state.current = (started, defaults)
         state.execution = execution
         self._native_model_defaults.pop(state.scope, None)
@@ -456,7 +518,7 @@ class Harness:
     def _verify_native_pair(state: _NativeModelState, started: float, defaults: NativeModelDefaults) -> None:
         current = state.current
         if current is not None and current[0] > started and current[1] != defaults:
-            raise HarnessOneshotError("unavailable", "Antigravity's native model defaults changed. Try again.")
+            raise HarnessOneshotError("model_scope_changed", "Antigravity's native model defaults changed. Try again.")
 
     @staticmethod
     def _native_evidence(

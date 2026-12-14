@@ -88,17 +88,19 @@ class Requirement:
     platform_test: str | None = None
 
 
-LOGIN = frozenset({"tests/test_antigravity_login_view.py"})
+AGY_MOUNT = frozenset({"tests/test_antigravity_acp_input.py", "tests/test_antigravity_acp_questions.py",
+                       "tests/test_antigravity_steering.py"})
 FORK = frozenset({"tests/test_fork_helpers.py"})
-PIDFD = LOGIN | {
+PIDFD = {
     "tests/test_agents_api.py", "tests/test_bg_tasks.py", "tests/test_delegation_restart_recording.py",
     "tests/test_delegation_restart_startup.py", "tests/test_harness_core.py", "tests/test_session_owner_failure.py",
     "tests/test_session_owner_review_fixes.py", "tests/test_session_retirement.py",
 }
 REQUIREMENTS = {
-    "mount": Requirement(LOGIN, "bubblewrap with private mount and PID namespaces", mount_available),
+    "mount": Requirement(AGY_MOUNT, "bubblewrap with private mount and PID namespaces", mount_available),
     "pidfd": Requirement(PIDFD, "usable pidfds", pidfd_available),
-    "high-fd": Requirement(LOGIN, "hard descriptor limit of at least 1026", high_fd_available),
+    "high-fd": Requirement(frozenset({"tests/test_antigravity_steering.py"}), "hard descriptor limit of at least 1026",
+                           high_fd_available),
     "tmpfs": Requirement(frozenset({"tests/test_check_runner.py"}), "writable /dev/shm with 128 MiB free", tmpfs_available),
     "reftable": Requirement(FORK, "Git reftable initialization", reftable_available),
     "search-only": Requirement(FORK, "search-only helper directory", lambda: denies(0o111, os.R_OK)),

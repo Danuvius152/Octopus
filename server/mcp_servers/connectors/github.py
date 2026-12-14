@@ -13,6 +13,7 @@ import asyncio
 import base64
 import logging
 import math
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -125,7 +126,7 @@ async def _gh(
         if error:
             result.error_code = "http"
             return {}, error
-        data, failure = decode_response(r, decode, provider="GitHub")
+        data, failure = decode_response(r, decode, provider="GitHub", write=not retry_safe)
         if failure:
             result.error_code = failure.code
             return {}, request_failure(failure.message, retry_safe=retry_safe, operation=operation, check=check)
@@ -298,12 +299,43 @@ async def search_code(query: str, limit: int = 20) -> str:
     return truncate(to_text(data))
 
 
+def _receipt_url(resource: dict, repo: str, number: int, *, comment: bool) -> str:
+    url = text_data(resource.get("html_url"))
+    match = re.fullmatch(
+        r"(?i:https://github\.com)/([\w-]+/[\w.-]+)/(issues|pull)/([1-9][0-9]*)"
+        r"(?:#issuecomment-([1-9][0-9]*))?", url, re.ASCII,
+    )
+    if not match:
+        raise ResourceDecodeError("invalid GitHub issue or comment link")
+    linked_repo, kind, linked_number, anchor = match.groups()
+    if linked_repo.lower() != repo.lower() or linked_number != str(number):
+        raise ResourceDecodeError("expected a GitHub link to the requested repository and number")
+    if comment:
+        if anchor is None:
+            raise ResourceDecodeError("missing GitHub comment anchor")
+        if "id" in resource and (type(resource["id"]) is not int or str(resource["id"]) != anchor):
+            raise ResourceDecodeError("GitHub comment ID does not match the link")
+    elif kind != "issues" or anchor is not None:
+        raise ResourceDecodeError("expected a GitHub link to the created issue")
+    return url
+
+
+def _issue_receipt(value: Any, repo: str) -> dict:
+    issue = object_data(value)
+    number = issue.get("number")
+    if type(number) is not int or number <= 0:
+        raise ResourceDecodeError("expected a positive issue number")
+    url = _receipt_url(issue, repo, number, comment=False)
+    return {"created": True, "number": number, "url": url}
+
+
 @mcp.tool(name="create_issue")
 async def create_issue(repo: str, title: str, body: str = "") -> str:
     """Open a new issue. This WRITES to GitHub — explain what you're filing
     before calling. `repo` is 'owner/name'."""
     data, err = await _gh(
-        "POST", f"/repos/{repo}/issues", decode=lambda value: {"created": True, "number": object_data(value).get("number"), "url": value.get("html_url")}, json={"title": title, "body": body},
+        "POST", f"/repos/{repo}/issues", json={"title": title, "body": body},
+        decode=lambda value: _issue_receipt(value, repo),
         operation=f"create_issue repo={repo!r} title={title!r}",
         check=f"Check issues in https://github.com/{repo}/issues for the original title and body.",
     )
@@ -317,7 +349,8 @@ async def comment(repo: str, number: int, body: str) -> str:
     """Comment on an issue or PR. This WRITES to GitHub. `repo` is
     'owner/name'; `number` is the issue/PR number."""
     data, err = await _gh(
-        "POST", f"/repos/{repo}/issues/{number}/comments", decode=lambda value: {"created": True, "url": object_data(value).get("html_url")}, json={"body": body},
+        "POST", f"/repos/{repo}/issues/{number}/comments", json={"body": body},
+        decode=lambda value: {"created": True, "url": _receipt_url(object_data(value), repo, number, comment=True)},
         operation=f"comment repo={repo!r} number={number} body={body!r}",
         check=f"Check comments on https://github.com/{repo}/issues/{number} for the original text.",
     )

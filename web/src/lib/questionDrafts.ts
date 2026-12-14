@@ -1,6 +1,6 @@
 import { questionDraftKey, useSessionStore, type PendingQuestion } from "../stores/sessionStore";
 import { accountFetch } from "./accountFetch";
-import { classifySubmission, newSubmissionId, readSubmission, type SubmissionReply } from "./submission";
+import { classifySubmission, newSubmissionId, readSubmission, submissionUrl, type SubmissionReply } from "./submission";
 import type { PendingAttachment } from "../hooks/useDraftAttachments";
 import { formContent, type AcpFormAnswer, type AcpFormDraft } from "./acpForms";
 
@@ -146,7 +146,7 @@ export async function confirmQuestionReceipt(key: string, retainInput?: RetainCo
   if (!draft) return;
   if (draft.transmission?.kind === "continuation") {
     const original = draft.transmission;
-    const result = await readSubmission(`/api/sessions/${encodeURIComponent(draft.sessionId)}/submissions/${encodeURIComponent(original.id)}`,
+    const result = await readSubmission(submissionUrl(draft.sessionId, original.id),
       { method: "GET", headers: { Authorization: `Bearer ${state.token}` }, signal: AbortSignal.timeout(10_000) },
       { sessionId: draft.sessionId, clientId: original.id, operation: "message" });
     finishQuestionTransmission(key, original.id, result, retainInput);

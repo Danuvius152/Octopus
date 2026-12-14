@@ -221,8 +221,11 @@ async def read_native_details(
             if native is None or (native.thread_id, native.turn_id) != (thread, patch["native_turn_id"]):
                 raise NativeDetailError("conflicting_native_identity")
             turns.add(patch["native_turn_id"])
+            if "stop_reason" in patch:
+                child_data["stop_reason"] = patch["stop_reason"]
         child_data.update({key: value for key, value in patch.items() if value is not None and value != ""})
         child_data["runtime_metadata"] = observation.runtime_metadata
+        child_data["status_seq"] = observation.seq
     if len(turns) > 1:
         raise NativeDetailError("conflicting_native_identity")
     child = SubagentRun.model_validate(child_data)

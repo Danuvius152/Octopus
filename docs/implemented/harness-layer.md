@@ -325,12 +325,28 @@ effective user, project settings, host settings and login material. Each
 supported configuration file is limited to 1 MiB. A metadata change triggers
 a bounded check of the file. An atomic rewrite can pass with the same path,
 mode, ownership and bytes. Appearance, disappearance or a different executable
-invalidates the prepared input. The [steering recipe](inline-steering.md#current-capability-and-delivery)
-has additional continuity requirements.
+invalidates the prepared input. The [steering contract](inline-steering.md#current-capability-and-delivery)
+also requires continuous observation through the active interval. A Run
+can bind the same observed bytes at multiple aliases. A settings snapshot
+at each endpoint alone cannot rule out an intervening change.
+
+Configuration observation is optional for chat. If the Run cannot prepare
+the observation mount before spawning a helper, it closes steering and
+rechecks launch authority before starting the process. Once a helper exists,
+the Run can retry launch only on `ObservationMountUnavailable` while it can
+still rule out a business write. The observation timeout covers waiting for
+the helper's readiness signal and checking its reported mount. Before a
+second launch, the Run confirms process group retirement, pipe EOF and
+reader exit, closes steering and obtains fresh launch authority.
+
+Both paths rebuild the private ask mount when selected. Its required settings
+checks and original preparation deadline still apply. A failure of those
+checks, an expired deadline, Stop or denied launch authority ends the attempt.
 
 After asynchronous preparation, the Owner holds a SQLite write transaction
 from the account, credential and application checks through the synchronous
-stdin write for every Antigravity prompt, including steering. Only the opening
+stdin write for every Antigravity prompt. Claude and Codex also use this
+guard for steering writes and handoff openings. Only the opening
 checks a pending conversation handoff. The transaction can defer cancellation
 while waiting for SQLite. The Owner checks for that cancellation immediately
 before issuing a private launch permit or writing a business frame, even
@@ -339,7 +355,9 @@ during failure takeover while the original Run is still live.
 The original writer checks the directory, execution binding, current options
 and target at the write boundary. It marks possible delivery and calls stdin
 without yielding between those operations. The transaction ends before drain.
-Cancellation during commit comes after the write. As with a partial write or
+Cancellation during commit comes after the write. If the pipe write
+failed and cancellation arrived during transaction cleanup, cancellation
+propagates with the original failure as its cause. As with a partial write or
 lost settlement, delivery stays uncertain until independent evidence settles
 it. A `pre_send` refusal names the failed check. The Owner offers a safe retry
 only after closing admission and reading durable proof that the original
@@ -604,6 +622,13 @@ even after a request driver ends; cancellation of the waiter leaves resource
 ownership intact. The [execution observation contract](input-reliability.md#原执行的观察)
 defines the receipt's request/attempt/work scope and consumer lifetime.
 
+Claude classifies the original stream-JSON frame before formatting its
+diagnostic. Once bound, the reader rejects frames naming another session
+before they can change the answer, outcome or resume identity. Result UUIDs
+seen before binding still participate in deduplication. Diagnostics combine
+the launch environment and actual MCP values with generic redaction rules,
+check joined fragments again and then limit the exposed text.
+
 Claude uses stream-JSON input. A clean root result lets its driver request that
 the Host retain a compatible, live process. The Owner applies the current
 request's deadline, Stop and configuration decisions. Reuse opens a new input
@@ -737,8 +762,10 @@ AGY 以 `--gemini-dir` 选择原 Run 的私有 Gemini 目录。写时复制挂�
 私有 Gemini 目录的实际 MCP 配置后才启动 ACP。
 准备、复制和启动确认共享 15 秒和原整体期限中先到的边界。私有目录需要能容纳
 所选 AGY 可执行文件的副本，随原 Run 资源收回。
-AGY 在本 Run 的挂载视图读取合并后的 `mcp_config.json`，原有其他
-全局 MCP 条目保留。配置内相对软链接随视图移动，指向原配置内部的绝对链接
+AGY 在本 Run 的挂载视图读取合并后的 `mcp_config.json`，私有副本先移除与本次
+ACP 装配同名的宿主条目，再写入私有 ask。其余全局条目保留，宿主文件不变。
+普通启动和私有启动都检查未合并的配置来源。无法排除挂载名冲突时关闭引导。
+配置内相对软链接随视图移动，指向原配置内部的绝对链接
 映射到私有视图。启动准备逐段检查配置内路径，跟随中间软链接处理 `..`。
 路径首次越出配置目录后，从原宿主位置查找剩余部分，宿主别名仍按访问时的
 目标解析。配置视图中的普通文件写入留在该视图。登录、会话

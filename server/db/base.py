@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import weakref
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -28,6 +29,7 @@ from ..runtime_record_reads import (
 from ..service_health import ServiceHealth
 from .projection import RecordProjection
 from .schema import initialize_main_storage, require_current_main_format
+from .tool_grants import ToolGrant
 from .transaction import Transaction
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,7 @@ class ConfigurationGuard(NamedTuple):
 
     check: Callable[[], None]
     authorize: Callable[[Transaction], Awaitable[None]] | None = None
+    lock_deadline: float | None = None
 
 
 class DatabaseBusy(TimeoutError):
@@ -198,6 +201,7 @@ class DatabaseBase:
         self._closed: bool = False
         self._close_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
+        self.tool_grants: weakref.WeakSet[ToolGrant] = weakref.WeakSet()
         # Agent defaults, live session overrides and request capture share
         # this short boundary across all managers using this database.
         self.configuration_lock = asyncio.Lock()
@@ -208,6 +212,15 @@ class DatabaseBase:
         self._close_hooks: list[Callable[[], Awaitable[object]]] = []
         self._session_delete_hooks: list[Callable[[str], None]] = []
 
+    def owns_connection(self, connection: aiosqlite.Connection) -> bool:
+        return not self._closed and self._conn is connection and self.health.cause is None
+
+    async def permits_tool(self, grant: ToolGrant, namespace: str, installation_id: str | None, tool: str) -> bool:
+        # SQLite can have committed while its acknowledgement is still in
+        # flight. Order entry after publication, without running tools here.
+        async with self._write_lock:
+            return grant.permits(namespace, installation_id, tool)
+
     def drain_blockers(self) -> tuple[str, ...]:
         if self._conn is None or self._write_owner or self._write_lock.locked() or self._agent_memory_lock.locked() or self.configuration_lock.locked():
             return ("writer or exclusive operation",)
@@ -215,7 +228,14 @@ class DatabaseBase:
 
     @asynccontextmanager
     async def configuration_write(self, guard: ConfigurationGuard | None) -> AsyncIterator[Transaction]:
-        async with self.transaction(write=True, before_commit=guard.check if guard else None) as tx:
+        # Bound admission separately. Once COMMIT is queued, keep its acknowledgement
+        # under the database deadline even if the caller's authority has since expired.
+        lock_timeout = None
+        if guard is not None and guard.lock_deadline is not None:
+            lock_timeout = guard.lock_deadline - asyncio.get_running_loop().time()
+            if lock_timeout <= 0:
+                raise DatabaseBusy("The operation deadline passed before database admission")
+        async with self.transaction(write=True, lock_timeout=lock_timeout, before_commit=guard.check if guard else None) as tx:
             if guard is not None and guard.authorize is not None:
                 await guard.authorize(tx)
             yield tx
@@ -272,6 +292,11 @@ class DatabaseBase:
                     self.health.fail(error)
                 try:
                     yield tx
+                    changes = []
+                    if tx.tool_agents or tx.tool_installations or tx.tool_kinds or tx.tool_users:
+                        for grant in tuple(self.tool_grants):
+                            if grant.affected(tx):
+                                changes.append((grant, await grant.read(tx)))
                 except BaseException as error:
                     storage_failure = isinstance(error, (OSError, sqlite3.DatabaseError)) and not isinstance(error, sqlite3.IntegrityError)
                     if storage_failure:
@@ -285,11 +310,18 @@ class DatabaseBase:
                 else:
                     try:
                         await tx.finish()
+                        # Invalidate only outstanding worker handoffs. The writer
+                        # lock keeps rechecks behind either commit or rollback.
+                        for grant, selection in changes:
+                            if selection != grant.current:
+                                grant.invalidate_pending_entries()
                         refusal = await tx.commit(before_commit)
                     except BaseException as failure:
                         self.health.fail(failure)
                     if refusal is not None:
                         raise refusal
+                    for grant, selection in changes:
+                        grant.committed(selection)
                     if tx.cancelled is not None:
                         raise tx.cancelled
         finally:
@@ -463,6 +495,8 @@ class DatabaseBase:
                     return
                 self.health.require_healthy()
                 self._closed = True
+                for grant in tuple(self.tool_grants):
+                    grant.committed(None)
                 try:
                     await self._conn.close()
                 except BaseException as error:

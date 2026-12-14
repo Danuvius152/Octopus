@@ -140,12 +140,15 @@ for code in ("high-fd", "search-only", "no-search"):
     REQUIREMENTS[code] = replace(REQUIREMENTS[code], available=lambda: True)
 """)
     (root / "tests/test_gate.py").write_text("def test_ok(): pass\n")
-    (root / "tests/test_antigravity_login_view.py").write_text("""
+    (root / "tests/test_antigravity_steering.py").write_text("""
 import pytest
 from scripts.pytest_capabilities import require
 @pytest.fixture
 def private_mount(): require("mount")
 def test_mount(private_mount): pass
+""")
+    (root / "tests/test_harness_core.py").write_text("""
+from scripts.pytest_capabilities import require
 def test_pidfd(): require("pidfd")
 """)
     (root / "tests/test_fork_helpers.py").write_text("""
@@ -364,7 +367,7 @@ def test_staged_hit_rechecks_hard_limit_and_restores_only_the_affected_file(pyte
     import resource
 
     root, env = pytest_checkout
-    name = "tests/test_antigravity_login_view.py"
+    name = "tests/test_antigravity_steering.py"
     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     real_limit = hard == resource.RLIM_INFINITY or hard >= 1026
     reduced = tmp_path / "low-limit"

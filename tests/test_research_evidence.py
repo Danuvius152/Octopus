@@ -562,6 +562,39 @@ async def test_counterevidence_sources_conditions_and_failed_votes_survive_synth
     matches_browser_sample(request, "refuted", result.evidence.model_dump())
 
 
+async def test_duplicate_vote_cannot_supply_a_second_support_or_trigger_replacement(tmp_path, request):
+    votes = iter([
+        LeafResult(text='{"refuted": false, "verified": true, "note": "Measured"}'),
+        LeafResult(text='{"refuted": true, "refuted": false, "verified": true}'),
+        LeafResult(text='{"refuted": false, "verified": true}', error="lost response"),
+    ])
+    calls, synthesis = [], []
+
+    async def reason(prompt):
+        if "Decompose" in prompt:
+            calls.append("scope")
+            return LeafResult(text='["performance"]')
+        synthesis.append(prompt)
+        return LeafResult(text="Report")
+
+    async def search(prompt):
+        if "Fact-check" in prompt:
+            calls.append("check")
+            return next(votes)
+        calls.append("search")
+        return LeafResult(text='[{"claim":"Always reliable","url":"https://vendor.test/claim"}]')
+
+    result = await run_research("Reliability?", working_dir=str(tmp_path), search=search, reason=reason,
+                                limits=ResearchLimits(votes_per_claim=3))
+    assert calls == ["scope", "search", "check", "check", "check"] and len(synthesis) == 1
+    assert result.findings[0].verification == "unverified"
+    for text in (synthesis[0], result.report):
+        assert "all 3 scheduled votes" in text and "[unverified] Always reliable" in text
+        assert "Support 1; refute 0; unverified 0; failed 2" in text
+        assert "[failed] Invalid verification output" in text and "[failed] lost response" in text
+    matches_browser_sample(request, "duplicate_vote", result.evidence.model_dump())
+
+
 async def test_empty_searches_parse_failures_and_partial_failures_are_distinct(tmp_path):
     async def reason(prompt):
         return LeafResult(text='["empty", "broken", "usable"]' if "Decompose" in prompt else "report")

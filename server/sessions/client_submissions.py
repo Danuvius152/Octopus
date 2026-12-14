@@ -144,6 +144,10 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
     if terminal is not None and row["delivery_state"] != "unknown" and not unsent:
         state = "done"
     receipt = row["receipt"]
+    if (state == "pending" and receipt and receipt.get("disposition") == "steered"
+            and row["reason_code"] in {"steer_requeued", "steer_pending_limit", "steer_retention_limit"}):
+        # Report dispatch separately from the original build or batch ownership.
+        receipt = {**receipt, "disposition": "accepted"}
     result = {"session_id": session_id, "client_request_id": row["client_id"], "request_id": row["request_id"],
               "operation": row["payload"]["operation"]["kind"] if row["payload"] else "message",
               **(receipt or {"accepted": state in {"pending", "running", "done"}})}
@@ -160,7 +164,9 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
         result["recovery_of_client_id"] = row["recovery_of"]
     if row["recovered_by"]:
         result["recovered_by_client_id"] = row["recovered_by"]
-    if state == "unknown":
+    if state == "unknown" and row.get("quiet_delivery"):
+        result["state"] = "unknown"
+    elif state == "unknown":
         result.update(state="unknown", code="execution_unknown" if row["payload"] else "admission_unknown",
                       message={
                           "service_restart_execution_unknown": "The service restarted after execution may have begun. Review the input and conversation; it will not run again automatically.",
@@ -196,7 +202,7 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
 
 
 async def submission_status(manager: SessionManager, session_id: str, client_id: str) -> dict[str, Any] | None:
-    row = await manager.input_database().get_client_submission(session_id, client_id)
+    row = await manager.input_database().get_client_submission(session_id, client_id, for_display=True)
     return status_from_row(session_id, row) if row is not None else None
 
 
@@ -228,7 +234,7 @@ async def _submit_client_input(manager: SessionManager, session_id: str, client_
         return {**base, "accepted": False, "code": error.code, "message": str(error)}
 
     try:
-        row = await database.get_client_submission(session_id, client_id)
+        row = await database.get_client_submission(session_id, client_id, for_display=True)
         if row is None:
             try:
                 receipt = await admit()
@@ -236,7 +242,7 @@ async def _submit_client_input(manager: SessionManager, session_id: str, client_
                 # The Owner can encounter an original receipt that committed
                 # after our first read. Establish its state before refusing.
                 database.health.require_healthy()
-                row = await database.get_client_submission(session_id, client_id)
+                row = await database.get_client_submission(session_id, client_id, for_display=True)
                 if row is None:
                     refusal = {**base, "accepted": False, "code": getattr(error, "code", "admission_refused"),
                                "message": str(error)}
@@ -246,7 +252,7 @@ async def _submit_client_input(manager: SessionManager, session_id: str, client_
             else:
                 if not receipt.accepted:
                     return {**base, "accepted": False, "disposition": receipt.disposition, "message": closed_message}
-                row = await database.get_client_submission(session_id, client_id)
+                row = await database.get_client_submission(session_id, client_id, for_display=True)
                 assert row is not None
         closed = row["payload"] is None and row["reason_code"] == HANDOFF_ADMISSION_CLOSED
         if not closed and row["payload_sha256"] != digest:

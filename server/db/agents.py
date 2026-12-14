@@ -24,6 +24,7 @@ from ..agent_memory import valid_private_agent_identity
 from ..config import settings
 from .base import ConfigurationGuard, DatabaseBase
 from .schema import _DEFAULT_MCP_SERVERS
+from .tool_grants import ToolGrant
 from .transaction import Transaction
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,20 @@ async def _require_connector_binding_scope(
 
 
 class AgentsMixin(DatabaseBase):
+    async def capture_run_agent(self, tools: ToolGrant) -> dict[str, Any] | None:
+        async with self.transaction(write=False) as tx:
+            agent = None
+            if tools.agent_id is not None:
+                row = await tx.fetch_one(
+                    f"SELECT {self._AGENT_COLS} FROM agents a WHERE a.id=? AND a.user_id IS ? "
+                    "AND a.deletion_pending=0 AND a.archived=0", (tools.agent_id, tools.user_id),
+                )
+                if row is None:
+                    raise ValueError("The original Agent is unavailable")
+                agent = self._row_to_agent(row)
+            await tools.capture(tx, agent)
+            return agent
+
     # --- agent-scoped enablement join -------------------------------------
 
     async def read_owned_agent_connector(
@@ -123,6 +138,7 @@ class AgentsMixin(DatabaseBase):
     ) -> None:
         async with self.transaction(write=True) as tx:
             await _require_connector_binding_scope(tx, agent_id, installation_id, user_id)
+            tx.tool_agents.add(agent_id)
             if enabled:
                 await tx.execute(
                     "INSERT OR IGNORE INTO agent_connectors (agent_id, installation_id) VALUES (?, ?)",
@@ -148,6 +164,7 @@ class AgentsMixin(DatabaseBase):
         """Validate and replace one complete selection in a single commit."""
         target = sorted(set(installation_ids))
         async with self.transaction(write=True) as tx:
+            tx.tool_agents.add(agent_id)
             await _require_connector_agent(tx, agent_id, user_id)
             for iid in target:
                 installation = await tx.fetch_one("SELECT user_id FROM connector_installations WHERE id = ?", (iid,))
@@ -383,6 +400,8 @@ class AgentsMixin(DatabaseBase):
         if "archived" in updates:
             updates["archived"] = int(bool(updates["archived"]))
         async with self.configuration_write(verify_configuration) as tx:
+            if {"mcp_servers", "tool_allow", "tool_deny", "archived"} & updates.keys():
+                tx.tool_agents.add(agent_id)
             if "archived" in updates:
                 await require_agent_not_deleting(tx, agent_id)
             context_fields = ("backend", "model", "credential_id")
@@ -405,6 +424,7 @@ class AgentsMixin(DatabaseBase):
     async def archive_agent(self, agent_id: str) -> None:
         """Soft-delete an agent and cascade-archive its sessions."""
         async with self.transaction(write=True) as tx:
+            tx.tool_agents.add(agent_id)
             await require_agent_not_deleting(tx, agent_id)
             await tx.execute(
                 "UPDATE agents SET archived = 1, updated_at = ? WHERE id = ?",
@@ -418,6 +438,7 @@ class AgentsMixin(DatabaseBase):
     async def unarchive_agent(self, agent_id: str) -> dict[str, Any] | None:
         """Restore and pin the Agent together. Its sessions stay archived."""
         async with self.transaction(write=True) as tx:
+            tx.tool_agents.add(agent_id)
             await require_agent_not_deleting(tx, agent_id)
             await tx.execute(
                 "UPDATE agents SET archived = 0, updated_at = ? WHERE id = ?",
@@ -455,6 +476,7 @@ class AgentsMixin(DatabaseBase):
         """Commit the original account and Agent's private cleanup responsibility."""
         async with self.transaction(write=True) as tx:
             pending = await _require_deletable_agent(tx, agent_id, user_id)
+            tx.tool_agents.add(agent_id)
             if not pending:
                 await tx.execute(
                     "UPDATE agents SET deletion_pending=1, archived=1, updated_at=? WHERE id=?",
@@ -471,3 +493,4 @@ class AgentsMixin(DatabaseBase):
             if not await _require_deletable_agent(tx, agent_id, user_id):
                 raise AgentDeleteRefused("Agent deletion has not acquired cleanup responsibility")
             await tx.execute("DELETE FROM agents WHERE id=?", (agent_id,))
+            tx.tool_agents.add(agent_id)

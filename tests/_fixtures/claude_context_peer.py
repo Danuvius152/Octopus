@@ -77,7 +77,8 @@ while True:
                 "model": model, "slash_commands": plan.get("commands", ["compact"])}
         if plan.get("tag_init"):
             init["user_message_uuids"] = [current["uuid"]]
-        send(init)
+        if not plan.get("skip_init"):
+            send(init)
         if plan.get("hold"):
             continue
         identity = {"session_id": sid, "parent_tool_use_id": None,

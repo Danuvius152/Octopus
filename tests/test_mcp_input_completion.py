@@ -61,7 +61,8 @@ def native_runtime(native_peer, monkeypatch):
 
 async def cancel_original_input(manager, session, token, root, monkeypatch):
     """Use the mounted SDK cancellation boundary, retaining the original Owner."""
-    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
     response_ready, release_response = asyncio.Event(), asyncio.Event()
     post = httpx.AsyncClient.post
@@ -310,7 +311,8 @@ async def test_cancelled_original_input_gap_keeps_raw_records_without_failing_sa
         extra_lease = uuid.uuid4().hex
         register_run(extra_lease, session.id, session.user_id, original_scope.work_id)
         token = mint(session.id, user_id=session.user_id, run_lease_id=extra_lease, work_id=original_scope.work_id)
-    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
     owner = manager._session_owners[id(session)]
     answer_observed = asyncio.Event()
@@ -438,7 +440,8 @@ async def test_stop_keeps_original_app_capacity_until_mcp_waiter_cleanup_is_cons
         extra_lease = uuid.uuid4().hex
         register_run(extra_lease, sid, session.user_id, original_scope.work_id)
         token = mint(sid, user_id=session.user_id, run_lease_id=extra_lease, work_id=original_scope.work_id)
-    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager}, readiness_token=token)
+    api = await start_callback_api(router, overrides={get_session_manager: lambda: manager},
+                                   readiness_token=mint("callback-api-readiness", user_id=session.user_id))
     monkeypatch.setattr(settings, "port", api.port)
     entered, release = asyncio.Event(), asyncio.Event()
     try:

@@ -1,12 +1,14 @@
 """Logical resource results cross real provider wrappers and metrics storage."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from server.mcp_identity import observe_call_effect
 from server.mcp_servers.connectors import _shared, custom, github, gmail
 from server.monitor import Event, query
 from tests.connector_runtime import clock as clock
@@ -37,15 +39,148 @@ async def test_token_failure_then_recovery_counts_both_resource_results(provider
     assert all('"unit": "logical_resource_v1"' in event[2] and event[3] >= 0 for event in events)
 
 
-async def test_committed_post_with_bad_resource_structure_keeps_unknown_effect(provider_transport, metrics):
-    writes = []
-    provider_transport(lambda request: writes.append(request) or httpx.Response(200, json=[]))
-    output = await gmail.send_draft("original-draft")
-    assert len(writes) == 1 and writes[0].method == "POST"
-    assert "outcome_unknown" in output and "original-draft" in output and "Check Gmail Sent" in output
+WRITES = {
+    "create_draft": (gmail, {"to": "reader@example.com"}, "reader@example.com", "Gmail Drafts"),
+    "send_draft": (gmail, {"draft_id": "original-draft"}, "original-draft", "Gmail Sent"),
+    "label": (gmail, {"message_id": "m1", "label_ids": ["A", "B"]}, "m1", "Gmail message 'm1'"),
+    "unlabel": (gmail, {"message_id": "m1", "label_ids": ["A", "B"]}, "m1", "Gmail message 'm1'"),
+    "create_issue": (github, {"repo": "o/n", "title": "New issue"}, "New issue", "https://github.com/o/n/issues"),
+    "comment": (github, {"repo": "o/n", "number": 7, "body": "Reply"}, "number=7", "https://github.com/o/n/issues/7"),
+}
+
+
+async def check_write(provider_transport, metrics, name, response, *, code=None, expected=None, **overrides):
+    namespace, arguments, identity, target = WRITES[name]
+    methods = []
+    provider_transport(lambda request: methods.append(request.method) or response)
+    with observe_call_effect() as effect:
+        result = await namespace.mcp.call_tool(name, arguments | overrides)
+    blocks = result[0] if isinstance(result, tuple) else result
+    output = "".join(block.text for block in blocks)
+    assert methods == ["POST"]
     await metrics.drain()
-    event, = await (await metrics.conn.execute("SELECT ok, error_code FROM events")).fetchall()
-    assert event == (0, "resource_decode")
+    assert await (await metrics.conn.execute("SELECT ok, error_code FROM events")).fetchall() == [
+        (int(code is None), code),
+    ]
+    if code is None:
+        assert effect.outcome is None
+        assert json.loads(output) == expected
+    else:
+        assert effect.outcome == "unknown"
+        assert output.startswith("Error: ")
+        failure = json.loads(output.removeprefix("Error: "))
+        assert failure["outcome"] == "outcome_unknown" and failure["reason"]
+        assert name in failure["operation"] and identity in failure["operation"]
+        assert target in failure["next_step"] and "Do not repeat" in failure["next_step"]
+
+
+@pytest.mark.parametrize("name", WRITES)
+@pytest.mark.parametrize("content,code", [
+    (b"", "resource_decode"), (b"{}", "resource_decode"), (b"[]", "resource_decode"),
+    (b"{", "json_decode"),
+])
+async def test_unreadable_write_receipt(provider_transport, metrics, name, content, code):
+    await check_write(provider_transport, metrics, name, httpx.Response(200, content=content), code=code)
+
+
+@pytest.mark.parametrize("content,code", [
+    pytest.param(b"[" * 100_000, "json_decode", id="excessive-nesting"),
+    (b'{"id":"message","extra":NaN}', "json_decode"),
+    pytest.param(b'{"id":"sent","extra":"\xed\xa0\x80"}', "json_decode", id="invalid-utf8"),
+    (b'{"id":"\\ud800"}', "resource_decode"),
+])
+async def test_unusable_gmail_receipt_text(provider_transport, metrics, content, code):
+    await check_write(provider_transport, metrics, "send_draft", httpx.Response(200, content=content), code=code)
+
+
+@pytest.mark.parametrize("name", WRITES)
+async def test_write_without_authorization_never_reaches_provider(provider_transport, metrics, name):
+    namespace, arguments, _, _ = WRITES[name]
+    calls = []
+    provider_transport(
+        lambda request: calls.append(request) or httpx.Response(200),
+        token_handler=lambda request: httpx.Response(403, json={"detail": {"kind": "permission"}}),
+    )
+    output = await getattr(namespace, name)(**arguments)
+    assert "permission" in output and "outcome_unknown" not in output
+    assert calls == []
+    await metrics.drain()
+    assert await (await metrics.conn.execute("SELECT ok, error_code FROM events")).fetchall() == [(0, "token")]
+
+
+@pytest.mark.parametrize("name", ["create_draft", "send_draft"])
+@pytest.mark.parametrize("body", [{"message": {"id": "nested"}}, {"id": "  "}, {"id": 1}])
+async def test_gmail_requires_top_level_id(provider_transport, metrics, name, body):
+    await check_write(provider_transport, metrics, name, httpx.Response(200, json=body), code="resource_decode")
+
+
+@pytest.mark.parametrize("name", ["label", "unlabel"])
+@pytest.mark.parametrize("body", [
+    {"id": "m1"}, {"id": "m1", "labelIds": "AB"}, {"id": "m1", "labelIds": ["A"]},
+    {"id": "m1", "labelIds": ["A", "B", 3]}, {"id": "m1", "labelIds": [" "]},
+    {"id": "other", "labelIds": ["A", "B"]}, {"id": "other", "labelIds": []},
+])
+async def test_unconfirmed_label_change(provider_transport, metrics, name, body):
+    await check_write(provider_transport, metrics, name, httpx.Response(200, json=body), code="resource_decode")
+
+
+ISSUE = "https://github.com/O/N/issues/7"
+COMMENT = ISSUE + "#issuecomment-42"
+PR_COMMENT = "https://github.com/o/n/pull/7#issuecomment-42"
+
+
+@pytest.mark.parametrize("name,path", [
+    ("create_issue", "issues/7"),
+    ("comment", "issues/7#issuecomment-42"),
+    ("comment", "pull/7#issuecomment-42"),
+])
+async def test_managed_account_write_receipt(provider_transport, metrics, name, path):
+    url = f"https://github.com/mona-cat_octo/demo/{path}"
+    body = {"html_url": url, "number": 7} if name == "create_issue" else {"html_url": url, "id": 42}
+    expected = {"created": True, "url": url}
+    if name == "create_issue":
+        expected["number"] = 7
+    await check_write(provider_transport, metrics, name, httpx.Response(201, json=body),
+                      expected=expected, repo="mona-cat_octo/demo")
+
+
+@pytest.mark.parametrize("body", [
+    {"number": 7}, {"html_url": ISSUE}, {"number": 7, "html_url": 7},
+    {"number": True, "html_url": "https://github.com/o/n/issues/1"},
+    {"number": 0, "html_url": "https://github.com/o/n/issues/0"},
+    {"number": 7.0, "html_url": ISSUE}, {"number": 8, "html_url": ISSUE},
+    {"number": 7, "html_url": "https://github.com/o/other/issues/7"},
+    {"number": 7, "html_url": "https://github.com/o/n/pull/7"},
+    {"number": 7, "html_url": "https://github.com.evil.invalid/o/n/issues/7"},
+])
+async def test_unconfirmed_issue(provider_transport, metrics, body):
+    await check_write(provider_transport, metrics, "create_issue", httpx.Response(201, json=body), code="resource_decode")
+
+
+@pytest.mark.parametrize("body", [
+    {"id": 42}, {"html_url": False}, {"html_url": ISSUE},
+    {"html_url": COMMENT, "id": 41}, {"html_url": COMMENT, "id": 42.0},
+    {"html_url": ISSUE + "#issuecomment-0"}, {"html_url": ISSUE + "#issuecomment-4٢"},
+    {"html_url": ISSUE + "#issuecomment-42/other"}, {"html_url": "https://[invalid"},
+    {"html_url": "https://github.com/o/other/pull/7#issuecomment-42"},
+    {"html_url": "https://github.com/o/n/issues/77#issuecomment-42"},
+    {"html_url": "https://github.com@evil.invalid/o/n/issues/7#issuecomment-42"},
+])
+async def test_unconfirmed_comment(provider_transport, metrics, body):
+    await check_write(provider_transport, metrics, "comment", httpx.Response(201, json=body), code="resource_decode")
+
+
+@pytest.mark.parametrize("name,body,expected", [
+    ("create_draft", {"id": "draft"}, {"draft_id": "draft", "to": "reader@example.com", "subject": ""}),
+    ("send_draft", {"id": "sent-message"}, {"sent": True, "message_id": "sent-message"}),
+    ("label", {"id": "m1", "labelIds": ["B", "C", "A"]}, {"id": "m1", "labels": ["B", "C", "A"]}),
+    ("unlabel", {"id": "m1", "labelIds": []}, {"id": "m1", "labels": []}),
+    ("create_issue", {"number": 7, "html_url": ISSUE}, {"created": True, "number": 7, "url": ISSUE}),
+    ("comment", {"html_url": COMMENT, "id": 42}, {"created": True, "url": COMMENT}),
+    ("comment", {"html_url": PR_COMMENT}, {"created": True, "url": PR_COMMENT}),
+])
+async def test_confirmed_write_receipt(provider_transport, metrics, name, body, expected):
+    await check_write(provider_transport, metrics, name, httpx.Response(200, json=body), expected=expected)
 
 
 @pytest.mark.parametrize("connector_tool,arguments,body", [
@@ -158,9 +293,12 @@ async def test_custom_bad_path_has_no_resource_or_metric(provider_transport, met
     assert await (await metrics.conn.execute("SELECT COUNT(*) FROM events")).fetchone() == (0,)
 
 
-@pytest.mark.parametrize("to,expected", [(None, [(0, "resource_decode")]),
-                                       ("chosen@example.com", [(1, None), (1, None)])])
-async def test_reply_decodes_only_the_recipient_it_needs(provider_transport, metrics, to, expected):
+@pytest.mark.parametrize("to,draft,expected", [
+    (None, None, [(0, "resource_decode")]),
+    ("chosen@example.com", {"id": "draft"}, [(1, None), (1, None)]),
+    ("chosen@example.com", {}, [(1, None), (0, "resource_decode")]),
+])
+async def test_reply_metadata_and_draft_have_separate_outcomes(provider_transport, metrics, to, draft, expected):
     methods = []
     parent = {"id": "original", "threadId": "thread", "payload": {"headers": [
         {"name": "Message-ID", "value": "<parent@example.com>"},
@@ -170,11 +308,12 @@ async def test_reply_decodes_only_the_recipient_it_needs(provider_transport, met
 
     def resource(request):
         methods.append(request.method)
-        return httpx.Response(200, json=parent if request.method == "GET" else {"id": "draft"})
+        return httpx.Response(200, json=parent if request.method == "GET" else draft)
 
     provider_transport(resource)
     output = await gmail.create_draft(to=to, body="Reply", in_reply_to_message_id="original")
-    assert ("Error:" in output) == (to is None)
+    assert ("Error:" in output) == (not draft)
+    assert ("outcome_unknown" in output) == (draft == {})
     assert methods == (["GET"] if to is None else ["GET", "POST"])
     await metrics.drain()
     assert await (await metrics.conn.execute("SELECT ok, error_code FROM events ORDER BY rowid")).fetchall() == expected

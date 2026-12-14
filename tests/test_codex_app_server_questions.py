@@ -723,7 +723,7 @@ async def test_retiring_reader_accepts_another_approval_while_the_first_reply_dr
     assert run.retirement_state == "proven"
 
 
-@pytest.mark.parametrize("child_terminal", ["unfinished", "causes_overflow", "after_overflow"])
+@pytest.mark.parametrize("child_terminal", ["unfinished", "causes_overflow", "after_overflow", "interrupted_before"])
 async def test_output_overflow_retires_before_presentation_and_never_reports_success(native_runtime, tmp_path, monkeypatch, child_terminal):
     import server.harness.run as run_module
     from tests.native_app_server import child_end, child_start, item
@@ -759,6 +759,15 @@ async def test_output_overflow_retires_before_presentation_and_never_reports_suc
         run = session._run.backend
         inject(tmp_path, child_start())
         await until(lambda: any(card.native_thread_id == "child" for card in session._subagents.values()))
+        if child_terminal == "interrupted_before":
+            interrupted = child_end()
+            interrupted["params"]["turn"]["status"] = "interrupted"
+            inject(tmp_path, interrupted)
+            await until(lambda: any(event.get("type") == "subagent" and event.get("status") == "interrupted"
+                                    for event in events))
+            anchor = next(row["seq"] for row in await database.load_messages(session.id) if row["type"] == "native_subagent")
+            before = await database.read_native_details(session.id, session.user_id, anchor)
+            assert before.child.stop_reason == "native_interrupted"
         inject(tmp_path, item("exact-native-thread", "turn-1", "large", "L" * (1024 * 1024 + 1)))
         await asyncio.wait_for(entered.wait(), 3)
         # Fill the Owner's original publication handoff before filling the
@@ -779,7 +788,7 @@ async def test_output_overflow_retires_before_presentation_and_never_reports_suc
         await until(lambda: len(run._event_queue) == 4)
         assert run._stream_failure is None
         tail = [] if child_terminal == "causes_overflow" else [item("exact-native-thread", "turn-1", "item-6", "part-6")]
-        if child_terminal != "unfinished":
+        if child_terminal in {"causes_overflow", "after_overflow"}:
             tail.append(child_end())
         inject(tmp_path, *tail, terminal())
         await until(lambda: run.retirement_state == "proven")
@@ -793,11 +802,17 @@ async def test_output_overflow_retires_before_presentation_and_never_reports_suc
     assert result.outcome.status == "failed"
     rows = [row["content"] for row in await database.load_messages(session.id) if row["type"] == "text" and row["role"] == "assistant"]
     assert rows[1:] == [f"part-{index}" for index in range(len(rows) - 1)]
-    cards = [row["tool_input"] for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
-    expected = "interrupted" if child_terminal == "unfinished" else "completed"
-    assert cards[-1]["status"] == expected
+    cards = [row for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
+    expected = "interrupted" if child_terminal in {"unfinished", "interrupted_before"} else "completed"
+    assert cards[-1]["tool_input"]["status"] == expected
     assert next(iter(session._subagents.values())).status == expected
     assert [event for event in events if event.get("type") == "subagent"][-1]["status"] == expected
+    if child_terminal == "interrupted_before":
+        assert cards[-1]["tool_input"]["stop_reason"] == "native_interrupted"
+        after = await database.read_native_details(session.id, session.user_id, anchor)
+        assert after.anchor_seq == before.anchor_seq == anchor
+        assert after.child.status_seq == cards[-1]["seq"] > before.child.status_seq
+        assert after.child == before.child.model_copy(update={"status_seq": cards[-1]["seq"]})
 
 
 async def test_reused_server_id_on_new_connection_cannot_reopen_old_product_question(native_runtime, tmp_path):
@@ -937,6 +952,60 @@ async def test_rejected_input_commit_owns_writer_during_original_retirement(nati
         return any(evidence["state"] == "rejected" for evidence in saved["execution"]["native_inputs"])
 
     await wait_until(proved_rejection)
+
+
+@pytest.mark.parametrize(("mode_name", "proof"), [
+    ("steer_wait", "accepted"), ("steer_reject", "rejected"), ("steer_lost", "unknown"),
+])
+async def test_steer_drain_disconnect_respects_only_matching_proof(native_runtime, tmp_path, monkeypatch, mode_name, proof):
+    from server.harness.driver import SteerNotAccepted
+    from tests.native_app_server import active_root
+
+    manager, database, session, mode, _, _ = native_runtime
+    mode[0] = mode_name
+    await active_root(native_runtime, tmp_path)
+    run = session._run.backend
+    stdin = run._process.stdin
+    drain, record = stdin.drain, database.record_native_input
+    matched, release, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_matched(session_id, request_id, evidence, **kwargs):
+        if evidence.kind == "steer" and evidence.state in {"accepted", "rejected"}:
+            matched.set()
+            await release.wait()
+        await record(session_id, request_id, evidence, **kwargs)
+
+    async def drain_after_disconnect():
+        await stdin.wait_closed()
+        try:
+            await drain()
+        except ConnectionError:
+            disconnected.set()
+            raise
+
+    monkeypatch.setattr(database, "record_native_input", hold_matched)
+    monkeypatch.setattr(stdin, "drain", drain_after_disconnect)
+    try:
+        receipt = await submit_client_message(manager, session.id, "Follow up", [], "follow", wiki_mode=None)
+        await until(lambda: (tmp_path / "native-steers.jsonl").exists())
+        writer = manager._session_owners[id(session)].runtime.steer.write
+        if proof != "unknown":
+            await asyncio.wait_for(matched.wait(), 3)
+        run.close_stdin()
+        await asyncio.wait_for(disconnected.wait(), 3)
+        if proof != "unknown":
+            assert not writer.done()
+    finally:
+        release.set()
+    if proof == "accepted":
+        dispatch = await asyncio.wait_for(asyncio.shield(writer), 3)
+        assert dispatch.state == "accepted" and dispatch.input_id == receipt["request_id"]
+    else:
+        with pytest.raises(SteerNotAccepted if proof == "rejected" else ConnectionError) as error:
+            await asyncio.wait_for(asyncio.shield(writer), 3)
+        if proof == "rejected":
+            assert error.value.submitted
+    assert len((tmp_path / "native-steers.jsonl").read_text().splitlines()) == 1
 
 
 async def test_correlated_stop_seals_native_answer_while_answer_storage_waits(native_runtime, tmp_path, monkeypatch):

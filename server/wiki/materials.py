@@ -46,9 +46,16 @@ def ownership(regions, encoded_origin):
     return json.dumps([2, regions or "", revision(encoded_origin.encode())])
 
 
-def current_material(db, row, raw, regions):
-    verified = material_proof.reconstruct(origins.get(db, row["id"]), row["id"], raw)
-    return original(raw, regions) if verified is None else verified
+def current_material(db, row, raw, regions, *, verify_history=False):
+    """Only an unclaimed file can use the plain or managed-note fallback."""
+    state = origins.get(db, row["id"])
+    if state is None and verify_history:
+        # Limit historical lookups to actual reuse candidates, not every
+        # unclaimed file during a vault-wide projection rebuild.
+        state, _ = material_proof.historical_preimage(db, row["id"], raw)
+    if state is not None:
+        return material_proof.reconstruct(state, row["id"], raw)
+    return original(raw, regions)
 
 
 def index(db, row, raw):
@@ -62,9 +69,10 @@ def index(db, row, raw):
     origin = db.execute("SELECT state FROM material_origins WHERE doc_id=?", (row["id"],)).fetchone()
     # Compute from the current bytes and proof on every read. Only the write
     # can be omitted; an unchanged revision alone cannot certify the proof.
+    material = current_material(db, row, raw, regions)
     values = (
         row["id"], row["path"], row["revision"],
-        revision(current_material(db, row, raw, regions)),
+        revision(material) if material is not None else "unverified",
         ownership(regions, origin[0] if origin else None),
     )
     previous = db.execute("SELECT doc_id,path,revision,original_hash,ownership FROM raw_materials WHERE doc_id=?",
@@ -109,7 +117,7 @@ def _find_current(store, raw, *, markdown_only):
                 owned = db.execute(
                     "SELECT regions FROM managed_notes WHERE path=?", (path,)
                 ).fetchone()
-                matches = current_material(db, row, live, owned[0] if owned else None) == raw
+                matches = current_material(db, row, live, owned[0] if owned else None, verify_history=True) == raw
         except (FileNotFoundError, WikiError) as exc:
             if isinstance(exc, WikiError) and exc.status not in {404, 413}:
                 raise

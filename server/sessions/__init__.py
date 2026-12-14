@@ -84,7 +84,7 @@ class SessionManager(
 
     async def preview_model_settings(
         self, session: Session, backend: str, mode: Literal["saved", "update", "create"], settings: SessionUpdate,
-        *, bearer: str, refresh: bool,
+        *, bearer: str, refresh: bool, candidates_only: bool = False,
     ) -> ModelSettings:
         async with self.configuration_lock:
             values, sources = await self._read_model_preview(session, backend, mode, settings)
@@ -102,13 +102,19 @@ class SessionManager(
         assert self.db is not None
         catalog = await model_settings_for(
             self.db, backend, None, session.user_id, working_dir=directory, model=values["model"] or "",
-            refresh=refresh, account_bearer=bearer, cached_only=saved,
+            refresh=refresh, account_bearer=bearer, cached_only=saved, candidates_only=candidates_only,
             require_live=ModelAdmission(("Session", id(session)), lambda: self.require_independent_session_admission(session)),
             publish_under=check_configuration,
         )
-        return replace(catalog, effective_configuration=antigravity_configuration_preview(
+        if candidates_only:
+            return catalog
+        preview = replace(catalog, effective_configuration=antigravity_configuration_preview(
             catalog, values, sources, cached_only=saved,
         ))
+        preview.remaining_ms = catalog.remaining_ms
+        preview.observed_at = catalog.observed_at
+        preview.directory_revision = catalog.directory_revision
+        return preview
 
     async def _read_model_preview(
         self, session: Session, backend: str, mode: Literal["saved", "update", "create"], settings: SessionUpdate,

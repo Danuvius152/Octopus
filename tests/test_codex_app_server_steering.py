@@ -20,11 +20,42 @@ from tests.session_runtime import wait_dispatch_idle
 native_runtime = native_tests.native_runtime
 
 
+async def test_agent_prompt_commit_revokes_idle_native_wait(native_runtime, tmp_path):
+    from server.agent_manager import AgentManager
+    from server.sessions.presentation import session_info
+
+    manager, database, session, mode, _, events = native_runtime
+    agents = AgentManager(database)
+    await active_root(native_runtime, tmp_path)
+    update = manager.agent_configuration_committed
+    await agents.update_agent(session.agent_id, name="Renamed", configuration_committed=update)
+    before = manager.dispatch_snapshot(session.id)
+    assert before["input_action"] == "steer"
+    await agents.update_agent(session.agent_id, system_prompt="New directions", configuration_committed=update)
+    await native_tests.until(lambda: any(e.get("input_action") == "configuration_changed"
+                                         for e in events if e["type"] == "status"))
+    after = manager.dispatch_snapshot(session.id)
+    assert after["revision"] > before["revision"]
+    assert after["input_action"] == session_info(session).input_action == "configuration_changed"
+    await native_tests.until(lambda: any(e.get("dispatch_state") == after for e in events))
+    assert any(e["type"] == "status" and e.get("revision") == after["revision"] and not e["can_steer"]
+               for e in events)
+    queued = await submit_client_message(manager, session.id, "Next", [], "next", wiki_mode=None)
+    assert queued["disposition"] == "accepted"
+    mode[0] = "normal"
+    (tmp_path / "native-finish").touch()
+    await wait_dispatch_idle(manager, session.id)
+    assert not (tmp_path / "native-steers.jsonl").exists()
+
+
 async def test_human_input_steers_the_bound_root_during_native_wait(native_runtime, tmp_path):
     manager, database, session, mode, starts, events = native_runtime
     from server.sessions.presentation import session_info
     assert session_info(session).can_steer is True
     first = await active_root(native_runtime, tmp_path)
+    assert session_info(session).input_action == manager.dispatch_snapshot(session.id)["input_action"] == "steer"
+    assert any(event.get("input_action") == "steer" and event.get("can_steer")
+               for event in events if event["type"] == "status")
     submitted = await submit_client_message(manager, session.id, "Use the other file", [], "correction", wiki_mode=None)
     assert submitted["disposition"] == "steered"
 
@@ -147,7 +178,7 @@ async def test_failed_codex_owner_recovers_both_original_receipts(native_runtime
 
     async def hold_commit():
         await commit()
-        if committing_root:
+        if committing_root and database._write_owner is owner.task:
             entered.set()
             await release.wait()
 
@@ -404,7 +435,11 @@ async def test_ninth_input_queues_and_terminal_freezes_writer_before_retirement(
         replies = [await submit_client_message(manager, session.id, "Correction 1", [], "c1", wiki_mode=None)]
         await asyncio.wait_for(writing.wait(), 3)
         for i in range(2, 11):
+            if i == 9:
+                assert manager.dispatch_snapshot(session.id)["input_action"] == "steer_pending_limit"
             replies.append(await submit_client_message(manager, session.id, f"Correction {i}", [], f"c{i}", wiki_mode=None))
+        assert manager.dispatch_snapshot(session.id)["input_action"] == "queued"
+        assert manager.dispatch_snapshot(session.id)["items"][0]["reason_code"] == "steer_pending_limit"
         assert [item["disposition"] for item in replies] == ["steered"] * 8 + ["accepted"] * 2
         assert [item["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]] == [item["request_id"] for item in replies[8:]]
         (tmp_path / "native-finish").touch()
@@ -563,9 +598,70 @@ async def test_stop_late_ack_updates_original_without_replaying(native_runtime, 
     assert len(starts) == (2 if scope_candidate else 1)
 
 
+async def test_stop_during_ticket_steer_keeps_both_unwritten_inputs_paused(native_runtime, tmp_path, monkeypatch):
+    manager, db, session, _, starts, _ = native_runtime
+    root = await native_tests.start_output(native_runtime)
+    await native_tests.until(lambda: session._steer_open)
+    run = session._run
+    await begin_ticket_batch(manager, McpScope(session.id, user_id=session.user_id, wiki_task_id=run.wiki_task_id,
+                                              run_lease_id=run.backend.run_lease_id, work_id=run.work_id))
+    record = db.record_native_input
+    marked = asyncio.Event()
+
+    async def hold_intent(sid, rid, evidence, **kwargs):
+        await record(sid, rid, evidence, **kwargs)
+        if evidence.kind == "steer" and evidence.state == "unknown":
+            marked.set()
+            await asyncio.Future()
+
+    monkeypatch.setattr(db, "record_native_input", hold_intent)
+    first = await submit_client_message(manager, session.id, "B", [], "first", wiki_mode=None)
+    await asyncio.wait_for(marked.wait(), 3)
+    second = await submit_client_message(manager, session.id, "C", [], "second", wiki_mode=None)
+    assert first["disposition"] == second["disposition"] == "steered"
+    await manager.interrupt(session.id)
+    await wait_until(lambda: _is_inactive(manager, session.id))
+    assert await db.ticket_batch_state(session.id, root["request_id"]) == "stopped"
+    snapshot = manager.dispatch_snapshot(session.id)
+    assert snapshot["paused"] and snapshot["input_action"] == "paused"
+    assert [item["request_id"] for item in snapshot["items"]] == [first["request_id"], second["request_id"]]
+    for key in ("first", "second"):
+        assert (await submission_status(manager, session.id, key))["disposition"] == "accepted"
+    assert len(starts) == 1 and not (tmp_path / "native-steers.jsonl").exists()
+
+
+async def _verify_requeued_snapshot(tmp_path, session_id, root_id, successor_id):
+    import shutil
+    import sqlite3
+    from contextlib import closing
+
+    from server.database import Database
+    from server.db.schema import CURRENT_VERSION
+    from server.sessions.client_submissions import status_from_row
+    from server.storage_verification import verify_main
+
+    # Read committed WAL contents on a detached copy, with no live Owner projection.
+    snapshot = tmp_path / "pending.db"
+    with closing(sqlite3.connect(tmp_path / "product.db")) as source, closing(sqlite3.connect(snapshot)) as copy:
+        source.backup(copy)
+        assert verify_main(copy) == CURRENT_VERSION
+    restored = Database(str(shutil.copyfile(snapshot, tmp_path / "restored.db")))
+    await restored.initialize()
+    try:
+        row = await restored.get_submission_for_request(session_id, successor_id)
+        assert row["receipt"]["disposition"] == "steered"
+        assert status_from_row(session_id, row)["disposition"] == "accepted"
+        assert await restored.ticket_batch_state(session_id, root_id) == "registered"
+        await restored.recover_client_submissions(previous_writers_retired=True)
+        recovered = await restored.get_submission_for_request(session_id, successor_id)
+        assert (recovered["execution_state"], recovered["reason_code"]) == ("withdrawn", "service_restart_before_start")
+        assert recovered["native_inputs"] == row["native_inputs"]
+    finally:
+        await restored.close()
+
+
 @pytest.mark.parametrize("stop_at", ["before_claim", "claim_receipt_pending", "preparing", "native"])
 async def test_stop_uses_the_latest_independent_human_request(native_runtime, tmp_path, monkeypatch, stop_at):
-    from server import fork_helpers
     from server.sessions.owner_runtime import OwnerRuntime
 
     manager, database, session, _, _, _ = native_runtime
@@ -581,7 +677,7 @@ async def test_stop_uses_the_latest_independent_human_request(native_runtime, tm
     stopping, release_input = asyncio.Event(), asyncio.Event()
     prepare_steer = OwnerRuntime._prepare_steer
     claim = database.claim_client_submission
-    capture_anchor = fork_helpers.capture_git_anchor
+    directory_roots = OwnerRuntime._request_directory_roots
     stop_batch = database.stop_ticket_batch
     stopped_batches = []
 
@@ -604,7 +700,7 @@ async def test_stop_uses_the_latest_independent_human_request(native_runtime, tm
     async def hold_preparation(*args, **kwargs):
         stopping.set()
         await release_input.wait()
-        return await capture_anchor(*args, **kwargs)
+        return await directory_roots(*args, **kwargs)
 
     async def record_batch_stop(session_id, request_id):
         stopped_batches.append(request_id)
@@ -619,7 +715,7 @@ async def test_stop_uses_the_latest_independent_human_request(native_runtime, tm
         if stop_at in {"before_claim", "claim_receipt_pending"}:
             monkeypatch.setattr(database, "claim_client_submission", hold_claim)
         elif stop_at == "preparing":
-            monkeypatch.setattr(fork_helpers, "capture_git_anchor", hold_preparation)
+            monkeypatch.setattr(OwnerRuntime, "_request_directory_roots", hold_preparation)
         native_tests.inject(tmp_path, native_tests.terminal())
         await native_tests.until(lambda: not session._steer_open)
         release_steer.set()
@@ -637,6 +733,8 @@ async def test_stop_uses_the_latest_independent_human_request(native_runtime, tm
         if stop_at == "before_claim":
             assert (row["execution_state"], row["execution_owner"], row["delivery_state"]) == ("pending", None, "none")
             assert row["receipt"]["disposition"] == "steered"
+            assert (await submission_status(manager, session.id, "successor"))["disposition"] == "accepted"
+            await _verify_requeued_snapshot(tmp_path, session.id, original["request_id"], successor["request_id"])
         else:
             assert row["execution_owner"] == successor["request_id"]
             assert row["receipt"]["disposition"] == "accepted"
@@ -750,6 +848,7 @@ async def test_new_human_root_and_steer_leave_old_backlog_paused(native_runtime,
         return saved["execution"]["delivery_state"] == "confirmed"
 
     await wait_until(active)
+    await native_tests.until(lambda: manager.dispatch_snapshot(session.id)["input_action"] == "steer")
     reply = await submit_client_message(manager, session.id, "Correct the fresh root", [], "fresh-steer", wiki_mode=None)
     assert reply["disposition"] == "steered"
 
@@ -761,6 +860,7 @@ async def test_new_human_root_and_steer_leave_old_backlog_paused(native_runtime,
     await wait_until(lambda: _is_inactive(manager, session.id))
     assert len(starts) == 2
     assert [item["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]] == [old.request_id, background.request_id]
+    assert manager.dispatch_snapshot(session.id)["input_action"] == "paused"
     assert manager.dispatch_snapshot(session.id)["paused"]
     mode[0] = "normal"
     await manager.resume_dispatch(session.id)

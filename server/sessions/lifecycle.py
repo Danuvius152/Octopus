@@ -22,7 +22,9 @@ from ..aio import complete_cleanup
 from ..attachments import AttachmentRecord, save_upload
 from ..config import settings
 from ..conversation_handoff import (
+    ConversationHandoffAuthorityChanged,
     ConversationHandoffNotRetired,
+    HandoffVerification,
     build_handoff_draft,
     require_handoff_source,
 )
@@ -580,11 +582,16 @@ class LifecycleMixin(SessionManagerBase):
     ) -> Session:
         db = self.input_database()
         async def read_candidate() -> tuple[Session, dict[str, Any] | None]:
-            candidate, agent = await self._new_session_candidate(
-                agent_id, name or None, working_dir, credential_id, origin, backend,
-                parent_session_id, delegation_request, app_id, model=model,
-                reasoning_effort=reasoning_effort, service_tier=service_tier,
-            )
+            try:
+                candidate, agent = await self._new_session_candidate(
+                    agent_id, name or None, working_dir, credential_id, origin, backend,
+                    parent_session_id, delegation_request, app_id, model=model,
+                    reasoning_effort=reasoning_effort, service_tier=service_tier,
+                )
+            except WorkspaceError as error:
+                if handoff_source is not None:
+                    raise ConversationHandoffAuthorityChanged() from error
+                raise
             if defaults_source is not None:
                 if candidate.backend != "antigravity-cli":
                     raise SessionConfigurationError("Select Agent defaults or host defaults for Antigravity.")
@@ -611,6 +618,9 @@ class LifecycleMixin(SessionManagerBase):
             check_active()
             candidate, agent = await read_candidate()
             if explicit_controls or candidate.backend == "antigravity-cli":
+                if handoff_source is not None:
+                    async with db.transaction(write=False) as tx:
+                        await require_handoff_source(tx, handoff_source, candidate.user_id, candidate.working_dir)
                 snapshot = configuration_snapshot(candidate, agent)
                 try:
                     verify_evidence = await validate_session_settings(
@@ -631,6 +641,7 @@ class LifecycleMixin(SessionManagerBase):
             return session, agent
 
         async def create() -> Session:
+            reviewed = handoff_source
             if handoff_source is not None:
                 from .agy_history import verify_reserved_acp_history
 
@@ -652,28 +663,30 @@ class LifecycleMixin(SessionManagerBase):
                         pass  # The draft still reports saved uncertainty while the source is busy.
                     else:
                         try:
+                            verification = HandoffVerification(snapshot_source, destination.user_id)
                             async with db.transaction(write=False) as tx:
-                                await require_handoff_source(tx, handoff_source, destination.user_id, destination.working_dir)
+                                await verification.recheck(tx)
                             await verify_reserved_acp_history(
-                                self, owner, source_configuration, snapshot_source.through_seq, root=snapshot_source.native_id,
+                                self, owner, source_configuration, snapshot_source.through_seq, handoff=verification,
                             )
+                            reviewed = verification.snapshot.source
                         except ForkError as error:
                             raise ConversationHandoffNotRetired() from error
                         finally:
                             await self._release_session_reservation(owner, ReserveFork(False))
             async with db.configuration_lock:
                 session, agent = await checked_candidate()
-                if handoff_source is not None:
+                if reviewed is not None:
                     async with db.transaction(write=False) as tx:
-                        source = await require_handoff_source(tx, handoff_source, session.user_id, session.working_dir)
+                        source = await require_handoff_source(tx, reviewed, session.user_id, session.working_dir)
                         draft = await build_handoff_draft(tx, self, source)
                     session.fork_metadata = json.dumps({
-                        "prefilled_prompt": draft.prompt, "handoff_source": handoff_source.model_dump(),
+                        "prefilled_prompt": draft.prompt, "handoff_source": reviewed.model_dump(),
                         **({"acp_history_unverified": draft.acp_history_unverified}
                            if draft.acp_history_unverified is not None else {}),
                     })
                 return await self._finalize_session_creation(
-                    session, agent, persist=True, verify_evidence=verify_evidence, handoff_source=handoff_source,
+                    session, agent, persist=True, verify_evidence=verify_evidence, handoff_source=reviewed,
                 )
 
         return await self._run_agent_operation(agent_id, create)

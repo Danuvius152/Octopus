@@ -68,9 +68,9 @@ test("shared chat text survives refresh, while clearing, sending, deletion and s
 
 test("refresh after unknown compact never restores its command or replays its POST, even after storage refusal", async ({ page, request }) => {
   let posts = 0;
-  await page.route("**/api/sessions/*/submissions**", route => {
+  await page.route("**/api/sessions/*/submission**", route => {
     if (route.request().method() === "POST") { posts++; return route.abort("failed"); }
-    if (/\/submissions\/[^/]+$/.test(route.request().url())) return route.fulfill({ status: 404, body: "Missing" });
+    if (new URL(route.request().url()).searchParams.has("client_id")) return route.fulfill({ status: 404, body: "Missing" });
     return route.continue();
   });
   const response = await request.post(`${API}/sessions`, { headers, data: {

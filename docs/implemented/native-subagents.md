@@ -146,7 +146,12 @@ call ID. The work card has its own identity and keeps it when the provider
 identifies the child turn. The child's bound thread and turn select collected
 text and details. A failed or interrupted spawn leaves an unbound receiver
 unconfirmed through retirement. An independently observed child turn can
-still bind the card and supply its own state.
+still bind the card and supply its own state. When child events arrive first,
+only a unique first work match can acquire the parent call ID later. A
+subsequent turn on the same thread gets its own identity. An early wait
+remains on the original work through failed or interrupted creation and
+can merge with the observed turn. Parent tool settlement, child outcome,
+detail coverage and evidence of parent consumption remain independent.
 
 In ordinary Antigravity CLI sessions, an ACP sub-agent invocation without a
 bound child has a saved `native_subagent` observation. The card uses the

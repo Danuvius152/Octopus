@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Literal
 from .crypto import is_sha256_hexdigest
 
 if TYPE_CHECKING:
+    from .db.tool_grants import ToolGrant
     from .models import ToolReceipt
 
 # Set per request by the ASGI middleware below and read by the tool bodies.
@@ -64,20 +65,22 @@ class McpCallEffect:
 
     outcome: Literal["rejected", "unknown"] | None = None
     entered_tool: bool = False
+    authorization: McpInputAuthorization | None = None
 
 
 @dataclass
 class _PendingInputAuthorization:
     settled: asyncio.Future[None]
     calls: int = 0
+    for_rejection: bool = False
 
 
 _call_effect: ContextVar[McpCallEffect | None] = ContextVar("octopus_mcp_call_effect", default=None)
 
 
 @contextmanager
-def observe_call_effect() -> Iterator[McpCallEffect]:
-    effect = McpCallEffect()
+def observe_call_effect(authorization: McpInputAuthorization | None = None) -> Iterator[McpCallEffect]:
+    effect = McpCallEffect(authorization=authorization)
     token = _call_effect.set(effect)
     try:
         yield effect
@@ -91,10 +94,52 @@ def note_call_effect(outcome: Literal["rejected", "unknown"]) -> None:
         effect.outcome = outcome
 
 
-def note_tool_entry() -> None:
+async def _permitted_lease(scope: McpScope, namespace: str, path: str, name: str) -> _RunLease | None:
+    lease_id = scope.run_lease_id
+    if lease_id is None or (lease := _run_leases.get(lease_id)) is None or not lease.owns(scope):
+        return None
+    tools = lease.tools
+    if tools is not None:
+        if (path, scope.installation_id) not in lease.input_routes:
+            return None
+        if not await tools.db.permits_tool(tools, namespace, scope.installation_id, name):
+            if tools.denied_at_capture(namespace, scope.installation_id, name):
+                raise PermissionError("This tool is no longer available to the original input.")
+            return None
+    if _run_leases.get(lease_id) is not lease or not work_is_open(scope.work_id):
+        return None
+    return lease
+
+
+async def prepare_tool_entry(namespace: str, path: str, name: str) -> Callable[[], bool]:
+    """Check on the owning loop. The actual caller accepts the decision at entry."""
     effect = _call_effect.get()
-    if effect is not None:
-        effect.entered_tool = True
+    scope = current_scope()
+    lease = None
+    if scope is not None and scope.run_lease_id is not None:
+        lease = await _permitted_lease(scope, namespace, path, name)
+        if lease is None:
+            raise PermissionError("This tool is no longer available to the original input.")
+    tools = lease.tools if lease is not None else None
+    changed = tools.entry_changed if tools is not None else None
+
+    def enter() -> bool:
+        if lease is not None:
+            assert scope is not None and scope.run_lease_id is not None
+            gate = lease.input_gate
+            if (_run_leases.get(scope.run_lease_id) is not lease or not work_is_open(scope.work_id)
+                    or tools is not None and not tools.writer_current
+                    or gate is not None and (effect is None or not gate.still_permits(effect.authorization))):
+                raise PermissionError("This tool is no longer available to the original input.")
+        # This is the worker's admission point. A conflicting change forces a
+        # fresh check before SQLite can commit, even if it ultimately rolls back.
+        if changed is not None and changed.is_set():
+            return False
+        if effect is not None:
+            effect.entered_tool = True
+        return True
+
+    return enter
 
 
 class McpInputGate:
@@ -106,6 +151,7 @@ class McpInputGate:
         self._inputs: dict[bytes, McpInputAuthorization] = {}
         self._observed: set[str] = set()
         self._authorizing: dict[str, _PendingInputAuthorization] = {}
+        self._interrupted: set[str] = set()
         self._observations: dict[str, Callable[[], None]] = {}
         self.sealed = False
         self._opening_id: str | None = None
@@ -123,7 +169,8 @@ class McpInputGate:
         key = self._challenge_key(challenge)
         return key is not None and key in self._inputs
 
-    async def permits(self, scope: McpScope, challenge: object) -> McpInputAuthorization | None:
+    async def permits(self, scope: McpScope, challenge: object, namespace: str, path: str,
+                      name: str) -> McpInputAuthorization | None:
         key = self._challenge_key(challenge)
         if key is None:
             return None
@@ -136,22 +183,35 @@ class McpInputGate:
             pending = self._authorizing[input_id] = _PendingInputAuthorization(asyncio.get_running_loop().create_future())
         if pending is not None:
             pending.calls += 1
+        settled = False
         try:
             await self.authorize()
-            if (self.sealed or not scope_is_live(scope) or mcp_input_gate(scope) is not self
+            lease = await _permitted_lease(scope, namespace, path, name)
+            if (self.sealed or lease is None or lease.input_gate is not self
                     or self._inputs.get(key) is not input_auth):
                 return None
             self._observed.add(input_id)
+            settled = True
             self._unsettled_calls += 1
             if notify := self._observations.pop(input_id, None):
                 notify()
             return input_auth
-        except (RuntimeError, ValueError, PermissionError):
+        except PermissionError:
+            settled = True
+            return None
+        except (RuntimeError, ValueError):
             return None
         finally:
             if pending is not None:
+                # Lost authority, timeouts and cancellation cannot establish a denial.
+                if not settled:
+                    self._interrupted.add(input_id)
                 pending.calls -= 1
-                if not pending.settled.done() and (not pending.calls or self.input_seen(input_id)):
+                # Only a refusal waiter can finish on the first interruption.
+                # Ordinary prompt replies can still gain acceptance evidence.
+                if not pending.settled.done() and (
+                    not pending.calls or self.input_seen(input_id) or pending.for_rejection and not settled
+                ):
                     self._authorizing.pop(input_id)
                     pending.settled.set_result(None)
 
@@ -164,6 +224,9 @@ class McpInputGate:
             challenge = self.binding.challenge
         self._inputs[hashlib.sha256(challenge.encode()).digest()] = McpInputAuthorization(owner, attempt, input_id, purpose)
 
+    def still_permits(self, authorization: McpInputAuthorization | None) -> bool:
+        return any(value is authorization for value in tuple(self._inputs.values())) and not self.sealed
+
     @property
     def opening_input_seen(self) -> bool:
         return self._opening_id is not None and self.input_seen(self._opening_id)
@@ -175,22 +238,36 @@ class McpInputGate:
     def input_seen_in_run(self) -> bool:
         return bool(self._observed)
 
-    def pending_authorization(self, input_id: str) -> asyncio.Future[None] | None:
+    def _refusal_contested(self, input_id: str) -> bool:
+        return input_id in self._interrupted or self.input_seen(input_id)
+
+    def pending_authorization(self, input_id: str, *, for_rejection: bool = False) -> asyncio.Future[None] | None:
+        if for_rejection and self._refusal_contested(input_id):
+            return None
         pending = self._authorizing.get(input_id)
-        return pending.settled if pending is not None else None
+        if pending is None:
+            return None
+        pending.for_rejection = for_rejection
+        return pending.settled
 
     def when_input_observed(self, input_id: str, notify: Callable[[], None]) -> None:
         if not self.sealed:
             self._observations[input_id] = notify
 
-    def reject_input(self, input_id: str) -> None:
+    def try_reject_input(self, input_id: str) -> bool:
+        """Exclude only an uncontested dispatch, revoking its token in the same turn."""
+        if input_id in self._authorizing or self._refusal_contested(input_id):
+            return False
         self._inputs = {key: grant for key, grant in self._inputs.items() if grant.input_id != input_id}
         self._observations.pop(input_id, None)
+        return True
 
     def seal(self) -> None:
         self.sealed = True
         self._inputs.clear()
         self._observations.clear()
+        # A buffered response may arrive after the waiters have been released.
+        self._interrupted.update(self._authorizing)
         for pending in self._authorizing.values():
             pending.settled.set_result(None)
         self._authorizing.clear()
@@ -226,6 +303,7 @@ class _RunLease:
     work_id: str | None
     input_gate: McpInputGate | None
     input_routes: frozenset[tuple[str, str | None]]
+    tools: ToolGrant | None
 
     def owns(self, scope: McpScope) -> bool:
         return (self.session_id, self.user_id, self.work_id) == (scope.session_id, scope.user_id, scope.work_id)
@@ -252,9 +330,10 @@ def close_work(work_id: str) -> None:
 
 def register_run(run_lease_id: str, session_id: str, user_id: str | None, work_id: str | None, *,
                  input_gate: McpInputGate | None = None,
+                 tools: ToolGrant | None = None,
                  input_routes: frozenset[tuple[str, str | None]] = frozenset()) -> None:
     if work_is_open(work_id):
-        _run_leases[run_lease_id] = _RunLease(session_id, user_id, work_id, input_gate, input_routes)
+        _run_leases[run_lease_id] = _RunLease(session_id, user_id, work_id, input_gate, input_routes, tools)
 
 
 def revoke_run(run_lease_id: str | None) -> None:
@@ -318,7 +397,7 @@ async def scope_rejection_reason(
         if mcp_path is not None:
             if transport_only != (lease.input_gate is not None):
                 return "wrong_credential_purpose"
-            if transport_only and (mcp_path, scope.installation_id) not in lease.input_routes:
+            if (transport_only or lease.tools is not None) and (mcp_path, scope.installation_id) not in lease.input_routes:
                 return "unselected_mcp_route"
     if not await owner_is_available(scope.user_id):
         return "owner_unavailable"

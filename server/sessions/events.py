@@ -76,6 +76,7 @@ class EventsMixin(SessionManagerBase):
         if event.type == "subagent" and event.subagent is not None and event.subagent.card_id:
             from dataclasses import asdict
             details = asdict(event.subagent)
+            details.pop("status_seq", None)  # The saved row already owns its sequence.
             details.pop("summary", None)
             details.pop("prompt", None)
             details.pop("runtime_metadata", None)  # The typed message field owns this source.

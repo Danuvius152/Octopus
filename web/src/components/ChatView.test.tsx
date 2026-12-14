@@ -13,7 +13,7 @@ import { antigravityCatalogFixture } from "../test-support/backendCatalog";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { applySessionSnapshot } from "../lib/hydrateSession";
 
-const commandCases = commandCasesData as { message: string; mode: "read" | "maintain" | null }[];
+const commandCases = commandCasesData as { message: string; mode: "auto" | "maintain" | null }[];
 
 const session = {
   id: "wiki-session", name: "Wiki chat", working_dir: "/tmp",
@@ -338,11 +338,13 @@ it("does not restore schedules deleted during a slash-command creation", async (
     serverRows = [];
     await act(async () => { schedules.changed(); });
     await waitFor(() => expect(useSessionStore.getState().schedules).toEqual([]));
-    const created = { ...old, id: "new", name: "Reminder", recurrence_label: "Tomorrow" };
+    const created = { ...old, id: "new", name: "Reminder", origin_session_id: session.id,
+      timezone: "Asia/Taipei", recurrence_label: "Once on 2030-01-02 at 02:00:00+08:00" };
     serverRows = [created];
     await act(async () => { finish(Response.json(created)); });
     await waitFor(() => expect(useSessionStore.getState().schedules.map((row) => row.id)).toEqual(["new"]));
-    expect(useSessionStore.getState().messages[session.id].some((message) => String(message.content).includes('Scheduled "Reminder"'))).toBe(true);
+    expect(useSessionStore.getState().messages[session.id].some((message) =>
+      String(message.content).includes('Scheduled "Reminder" — Once on 2030-01-02 at 02:00:00+08:00 (Asia/Taipei). This conversation'))).toBe(true);
     const call = fetch.mock.calls.find(([url]) => url.endsWith("/from_text"))!;
     expect(call[0]).toContain("/api/agents/owner/");
     expect(JSON.parse(String(call[1]?.body))).toMatchObject({ session_id: session.id, text: "tomorrow remind me", timezone: expect.any(String) });
@@ -533,7 +535,7 @@ it("retains a service-not-ready draft for explicit retry without treating it as 
 it("retains an unconfirmed draft after a missing receipt and confirms the original identity without resending", async () => {
   useSessionStore.setState({ token: "confirmation-account" });
   let reads = 0;
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submissions/uncertain-client`;
+  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
   const request = vi.fn(async (url: string) => {
     if (url === statusUrl) {
       reads += 1;
@@ -575,7 +577,7 @@ it("keeps an unknown execution through a failed status read and restores only a 
   useSessionStore.setState({ token: "confirmation-account" });
   useSessionStore.setState({ sessions: [session] });
   let reads = 0;
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submissions/uncertain-client`;
+  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
   const request = vi.fn(async (url: string) => {
     if (url === statusUrl) {
       reads += 1;
@@ -621,7 +623,7 @@ it("keeps an unknown execution through a failed status read and restores only a 
 
 it("can read admission status while the WebSocket is disconnected", async () => {
   useSessionStore.setState({ token: "confirmation-account" });
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submissions/uncertain-client`;
+  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
   const request = vi.fn(async (url: string) => {
     if (url === statusUrl) return Response.json({ session_id: session.id, client_request_id: "uncertain-client", request_id: "original-request",
       accepted: true, operation: "message", execution: { state: "done", state_version: 2, execution_owner_request_id: "original-request",
@@ -653,7 +655,7 @@ it("can read admission status while the WebSocket is disconnected", async () => 
 
 it("keeps a withdrawn receipt read-only when the server does not allow input recovery", async () => {
   useSessionStore.setState({ token: "confirmation-account" });
-  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submissions/uncertain-client`;
+  const statusUrl = `${window.location.origin}/api/sessions/${session.id}/submission?client_id=uncertain-client`;
   const request = vi.fn(async (url: string) => {
     if (url === statusUrl) return Response.json({ session_id: session.id, client_request_id: "uncertain-client", request_id: "original-request",
       accepted: true, operation: "message", message: "This historical receipt is read-only",
@@ -684,6 +686,45 @@ it("keeps a withdrawn receipt read-only when the server does not allow input rec
 });
 
 describe("shared Wiki without a composer switch", () => {
+  it("follows the latest dispatch decision and only overlays draft restrictions", () => {
+    const { input } = setup();
+    const snapshot = { generation: "service", revision: 4, active_request_id: "original",
+      active_operation: "message", items: [], paused: true, input_action: "steer" } as const;
+    act(() => {
+      useSessionStore.setState({ sessions: [{ ...session, status: "running", can_steer: false }] });
+      handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: { ...snapshot, items: [] } });
+    });
+    const readStart = useSessionStore.getState();
+    expect(input).toHaveAttribute("placeholder", expect.stringMatching(/running turn/i));
+    expect(screen.queryByText(/Your next message takes priority/)).toBeNull();
+    fireEvent.change(input, { target: { value: "/MODEL settings" } });
+    expect(screen.getByRole("button", { name: "Open model settings" })).toHaveAttribute("title", "Open model settings");
+    for (const { message, mode } of commandCases) {
+      fireEvent.change(input, { target: { value: message } });
+      expect(screen.getByRole("button", { name: mode === "maintain" ? "Queue message" : "Send to running turn" })).toBeVisible();
+    }
+    for (const [revision, input_action, reason] of [
+      [5, "steer_pending_limit", /eight/i], [6, "steer_retention_limit", /256/],
+    ] as const) {
+      act(() => handleWsMessage({ type: "dispatch_state", session_id: session.id,
+        dispatch_state: { ...snapshot, items: [], revision, input_action } }));
+      expect(screen.getByRole("button", { name: "Queue message" })).toHaveAttribute("title", expect.stringMatching(reason));
+    }
+    act(() => {
+      handleWsMessage({ type: "status", session_id: session.id, status: "running",
+        generation: "service", revision: 4, can_steer: true, input_action: "steer" });
+      applySessionSnapshot(session.id, { status: "running", messages: [], dispatch_state: snapshot,
+        active_attempt: { request_id: "original", attempt_id: "first-attempt" } }, readStart);
+    });
+    expect(screen.getByRole("button", { name: "Queue message" }).title).toMatch(/256/);
+    act(() => handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: {
+      ...snapshot, revision: 7, input_action: "queued", active_request_id: null, active_operation: null,
+      items: [{ request_id: "earlier", operation: "message", source: "human", summary: "Earlier", priority: true }],
+    } }));
+    expect(screen.queryByText(/Your next message takes priority/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Queue message" }).title).toMatch(/behind earlier work/);
+  });
+
   it("shows why a steering input was queued under its original request", () => {
     setup();
     act(() => useSessionStore.setState({
@@ -756,7 +797,7 @@ describe("shared Wiki without a composer switch", () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       requests.push({ url, init });
       if (init?.method === "POST") throw new Error("Receipt lost");
-      return Response.json({ accepted: true, session_id: session.id, client_request_id: url.split("/").at(-1), operation: "compact", request_id: "original" });
+      return Response.json({ accepted: true, session_id: session.id, client_request_id: new URL(url).searchParams.get("client_id"), operation: "compact", request_id: "original" });
     }));
     try {
       const { input, send, sendMessage } = setup();
@@ -765,7 +806,7 @@ describe("shared Wiki without a composer switch", () => {
       await waitFor(() => expect(input).toHaveValue(""));
       expect(sendMessage).not.toHaveBeenCalled();
       expect(requests.map(({ init }) => init?.method)).toEqual(["POST", "GET"]);
-      expect(requests[1].url).toBe(requests[0].url + "/" + JSON.parse(requests[0].init?.body as string).client_request_id);
+      expect(requests[1].url).toBe(`${window.location.origin}/api/sessions/${session.id}/submission?client_id=` + JSON.parse(requests[0].init?.body as string).client_request_id);
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -779,7 +820,7 @@ describe("shared Wiki without a composer switch", () => {
       return Response.json({
         accepted: true, operation: "compact", request_id: "persisted-request",
         session_id: posting || confirmed ? session.id : "some-other-session",
-        client_request_id: posting ? "some-other-client" : url.split("/").at(-1),
+        client_request_id: posting ? "some-other-client" : new URL(url).searchParams.get("client_id"),
         execution: { state: "pending", state_version: 1, delivery_state: "none",
           execution_owner_request_id: "persisted-request", recoverable_input: false },
       });
@@ -791,7 +832,7 @@ describe("shared Wiki without a composer switch", () => {
       const confirm = await screen.findByRole("button", { name: "Retry admission confirmation" });
       expect(input).toHaveValue("/compact");
       const original = JSON.parse(requests[0].init?.body as string).client_request_id;
-      expect(requests[1].url).toBe(requests[0].url + "/" + original);
+      expect(requests[1].url).toBe(`${window.location.origin}/api/sessions/${session.id}/submission?client_id=` + original);
       confirmed = true;
       fireEvent.click(confirm);
       await waitFor(() => expect(input).toHaveValue(""));
@@ -811,7 +852,7 @@ describe("shared Wiki without a composer switch", () => {
         throw new Error("Receipt lost");
       }
       return phase === "get" ? await new Promise<Response>(() => {}) : Response.json({ accepted: true, session_id: session.id,
-        client_request_id: url.split("/").at(-1), operation: "compact" });
+        client_request_id: new URL(url).searchParams.get("client_id"), operation: "compact" });
     }));
     try {
       const { input, send, sendMessage } = setup();
@@ -820,7 +861,7 @@ describe("shared Wiki without a composer switch", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(30_001); });
       expect(requests.map(({ init }) => init?.method)).toEqual(["POST", "GET"]);
       const original = JSON.parse(requests[0].init?.body as string).client_request_id;
-      expect(requests[1].url).toBe(requests[0].url + "/" + original);
+      expect(requests[1].url).toBe(`${window.location.origin}/api/sessions/${session.id}/submission?client_id=` + original);
       expect(sendMessage).not.toHaveBeenCalled();
       if (phase === "get") {
         expect(input).toHaveValue("/compact");
@@ -870,7 +911,7 @@ describe("shared Wiki without a composer switch", () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       requests.push({ url, init });
       if (init?.method === "POST") throw new Error("Receipt lost");
-      return confirmed ? Response.json({ accepted: true, session_id: session.id, client_request_id: url.split("/").at(-1),
+      return confirmed ? Response.json({ accepted: true, session_id: session.id, client_request_id: new URL(url).searchParams.get("client_id"),
         operation: "compact", request_id: "original" }) : new Response("Missing", { status: 404 });
     }));
     try {
@@ -1178,9 +1219,9 @@ it("restores a server-saved input without sending, then explicitly sends a new r
   useSessionStore.setState({ sessions: [session] });
   const execution = { state: "withdrawn", state_version: 2, execution_owner_request_id: "old-request", recoverable_input: true };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url.endsWith("/submissions")) return Response.json({ items: [{ client_request_id: "old-client", request_id: "old-request", execution,
+    if (url.endsWith("/submissions")) return Response.json({ items: [{ client_request_id: "old-client", request_id: "old-request", operation: "message", execution,
       preview: "Recover this input", attachment_count: 0 }], next_cursor: null });
-    if (url.endsWith("/submissions/old-client")) return Response.json({ session_id: session.id, client_request_id: "old-client", request_id: "old-request",
+    if (url.endsWith("/submission?client_id=old-client")) return Response.json({ session_id: session.id, client_request_id: "old-client", request_id: "old-request", operation: "message",
       accepted: true, execution, input: { kind: "message", content: "Recover this input", attachment_ids: [], attachments: [] } });
     return Response.json([]);
   }));
@@ -1201,10 +1242,10 @@ it("retires saved-input previews and reads when another session is selected", as
   const otherPage = deferred<Response>();
   const execution = { state: "withdrawn", state_version: 2, execution_owner_request_id: "old-request", recoverable_input: true };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url.endsWith("/submissions/old-client")) return detail.promise;
+    if (url.endsWith("/submission?client_id=old-client")) return detail.promise;
     if (url.endsWith(`/${other.id}/submissions`)) return otherPage.promise;
     if (url.endsWith("/submissions")) return Response.json({ items: [{ client_request_id: "old-client",
-      request_id: "old-request", execution, preview: "Original saved input", attachment_count: 0 }] });
+      request_id: "old-request", operation: "message", execution, preview: "Original saved input", attachment_count: 0 }] });
     return Response.json([]);
   }));
   try {
@@ -1232,7 +1273,7 @@ it.each(["unmount", "account", "session"])("retires pending saved-input response
     preview: "Original saved input", attachment_count: 0 };
   let originalReads = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-    if (!url.includes("/submissions")) return Response.json([]);
+    if (!url.includes("/submission")) return Response.json([]);
     const token = new Headers(init?.headers).get("Authorization");
     if (token === "Bearer next-account" || url.includes(`/${other.id}/submissions`)) {
       return Response.json({ items: [{ ...original, preview: "Current saved input" }] });
@@ -1283,9 +1324,9 @@ it("retires a saved-input restore after editing the draft and clearing it again"
   const detail = deferred<Response>();
   const execution = { state: "withdrawn", state_version: 2, execution_owner_request_id: "old-request", recoverable_input: true };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url.endsWith("/submissions/old-client")) return detail.promise;
+    if (url.endsWith("/submission?client_id=old-client")) return detail.promise;
     if (url.endsWith("/submissions")) return Response.json({ items: [{ client_request_id: "old-client",
-      request_id: "old-request", execution, preview: "Original saved input", attachment_count: 0 }] });
+      request_id: "old-request", operation: "message", execution, preview: "Original saved input", attachment_count: 0 }] });
     return Response.json([]);
   }));
   try {
@@ -1294,7 +1335,7 @@ it("retires a saved-input restore after editing the draft and clearing it again"
     fireEvent.change(input, { target: { value: "New draft" } });
     fireEvent.change(input, { target: { value: "" } });
     await act(async () => detail.resolve(Response.json({ session_id: session.id, client_request_id: "old-client",
-      request_id: "old-request", execution, input: { kind: "message", content: "Original saved input",
+      request_id: "old-request", operation: "message", execution, input: { kind: "message", content: "Original saved input",
         attachment_ids: [], attachments: [] } })));
     expect(input).toHaveValue("");
     expect(screen.getByText(/conversation or draft changed/)).toBeVisible();

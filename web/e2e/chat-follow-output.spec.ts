@@ -3153,7 +3153,51 @@ test("scrolling inside tool output preserves main chat following", async ({ page
   await expect.poll(gap).toBeLessThanOrEqual(2);
 });
 
-for (const delivery of ["live patch", "delayed context"] as const) {
+test("saved ACP edit reads only its change and keeps manual expansion out of Jump to latest", async ({ page }) => {
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "edit", record: {
+    version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root" },
+  } };
+  const common = { runtime_metadata, tool_use_id: "edit", tool: "edit_file" };
+  const path = "/api/sessions/follow-output/messages/";
+  const reads: string[] = [];
+  const { scroller, send } = await openChat(page, 40, [], { beforeSelect: async () => {
+    await mockChatHttp(page, url => url.pathname.startsWith(path), async route => {
+      const url = new URL(route.request().url());
+      reads.push(url.pathname + url.search);
+      if (url.pathname !== path + "44") return route.fulfill({ status: 404 });
+      const prefix = "start\n".repeat(8000);
+      await route.fulfill({ json: { ...common, type: "tool_patch", role: "tool", seq: 44,
+        content: { mode: "update", raw_output: {}, content: [
+          { type: "diff", path: "/saved.ts", oldText: prefix + "before", newText: prefix + "after" },
+        ] } } });
+    });
+  } });
+  await expect(scroller.getByText("Saved row 40", { exact: true })).toBeVisible();
+  send({ type: "tool_result", seq: 41, output: "Reading\n".repeat(100) });
+  await scroller.locator(".msg-tool-result .tool-header").click();
+  await expect(scroller.locator(".tool-detail")).toBeVisible();
+  const parked = await scroller.evaluate(element => element.scrollTop);
+  send({ ...common, type: "tool_use", seq: 42, input: {} });
+  send({ ...common, type: "tool_patch", seq: 43, body_state: "preview", detail_ref: path + "43",
+    tool_patch_omitted: ["raw_input"], content: { mode: "update" } });
+  send({ ...common, type: "tool_patch", seq: 44, body_state: "preview", detail_ref: path + "44",
+    tool_patch_omitted: ["content"], content: { mode: "update", raw_output: {} } });
+  send({ ...common, type: "tool_result", seq: 45, output: "", is_error: false,
+    tool_input: { acp_output: "raw_output", _acp: { status: "completed" } } });
+  const header = scroller.locator(".msg-tool-result .tool-header").nth(1);
+  await expect(header).toBeAttached();
+  const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+  await observeScrollPosition(scroller, parked);
+  await expect(jump).toHaveCount(0);
+  expect(reads).toEqual([]);
+  await header.evaluate(element => (element as HTMLButtonElement).click());
+  await expect(scroller.getByText("+ after", { exact: true })).toBeAttached();
+  await observeScrollPosition(scroller, parked);
+  await expect(jump).toHaveCount(0);
+  expect(reads).toEqual([path + "44?view=browser"]);
+});
+
+for (const delivery of ["live patch", "delayed context", "after empty success", "already expanded", "empty stdout"] as const) {
 test(`saved ACP tool output outside an expanded reading view offers Jump to latest (${delivery})`, async ({ page }) => {
   const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
     version: 1 as const, source: { kind: "acp" as const, session_id: "root", root_session_id: "root" },
@@ -3182,7 +3226,31 @@ test(`saved ACP tool output outside an expanded reading view offers Jump to late
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   await expect(jump).toHaveCount(0);
   try {
-    if (delivery === "live patch") {
+    if (delivery === "already expanded") {
+      send({ ...opening, tool: "update_steps", input: {} });
+      send({ ...settled, seq: 43, output: "", tool_input: { acp_output: "content" } });
+      const card = scroller.locator(".msg-tool-result").nth(1);
+      // Activate without bringing the offscreen result into the reading viewport.
+      await card.locator(".tool-header").evaluate(element => (element as HTMLButtonElement).click());
+      await expect(card.locator(".tool-detail")).toHaveText("Tool did not report output.");
+      await observeScrollPosition(scroller, parked);
+      await expect(jump).toHaveCount(0);
+      send({ ...patch, seq: 44 });
+      await expect(card.locator(".tool-detail")).toHaveText("A saved ACP tool result");
+    } else if (delivery === "after empty success") {
+      send({ ...opening, tool: "update_steps", input: {} });
+      send({ ...settled, seq: 43, output: "", is_error: false,
+        tool_input: { acp_output: "content", _acp: { status: "completed" } } });
+      await expect(scroller.getByRole("button", { name: /update_steps.*Completed/ })).toBeAttached();
+      await observeScrollPosition(scroller, parked);
+      await expect(jump).toHaveCount(0);
+      send({ ...patch, seq: 44 });
+    } else if (delivery === "empty stdout") {
+      send({ ...opening, tool: "run_command", input: {} });
+      send({ ...patch, content: { mode: "update", raw_output: { output: "" },
+        content: [{ type: "text", text: "A saved ACP tool result" }] } });
+      send({ ...settled, output: settled.content });
+    } else if (delivery === "live patch") {
       send({ ...opening, tool: opening.tool_name });
       send(patch);
       send({ ...settled, output: settled.content });
@@ -3198,9 +3266,91 @@ test(`saved ACP tool output outside an expanded reading view offers Jump to late
     await observeScrollPosition(scroller, parked);
     await jump.click();
     await expect(scroller.getByText("A saved ACP tool result")).toBeInViewport();
+    await expect(jump).toHaveCount(0);
   } finally {
     releaseContext();
   }
+});
+}
+
+for (const scenario of ["only the placeholder", "stdout", "new text after a local read", "identical text after a local read"] as const) {
+test(`saved ACP expanded command measures output when ${scenario} crosses the edge`, async ({ page }) => {
+  const { scroller, send } = await openChat(page);
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "call", record: {
+    version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root" },
+  } };
+  const call = { tool_use_id: "call", runtime_metadata, tool: "run_command" };
+  send({ ...call, type: "tool_use", seq: 41, input: {} });
+  // Pause before settlement, keeping the update history above the result closed.
+  const invocation = scroller.getByRole("button", { name: /run_command/ });
+  await invocation.click();
+  await invocation.click();
+  const manual = scenario.endsWith("local read");
+  const path = "/api/sessions/follow-output/messages/42";
+  const stdout = "Saved stdout";
+  let reads = 0;
+  if (manual) {
+    await mockChatGet(page, path + "?view=browser", async route => {
+      reads++;
+      await route.fulfill({ json: { ...call, type: "tool_patch", role: "tool", seq: 42,
+        content: { mode: "update", raw_output: { output: stdout } } } });
+    });
+    send({ ...call, type: "tool_patch", seq: 42, body_state: "preview", detail_ref: path,
+      tool_patch_omitted: ["raw_output"], content: { mode: "update" } });
+  }
+  send({ ...call, type: "tool_result", seq: manual ? 43 : 42, output: "", tool_input: { acp_output: "raw_output" } });
+  const card = scroller.locator(".msg-tool-result");
+  await card.locator(".tool-header").click();
+  const detail = card.locator(".tool-detail");
+  await expect(detail).toHaveText(manual ? stdout : "Tool did not report output.");
+  await observeFrames(scroller);
+  const parked = await scroller.evaluate(element => {
+    const body = element.querySelector(".msg-tool-result .tool-detail")!;
+    element.scrollTop += body.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom - 3;
+    return element.scrollTop;
+  });
+  await observeScrollPosition(scroller, parked);
+  const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+  await expect(jump).toHaveCount(0);
+  if (manual) {
+    const content = [{ type: "text", text: scenario.startsWith("identical") ? stdout : "New text" }];
+    const patch = { ...call, type: "tool_patch", seq: 44, content: { mode: "update", content } };
+    send(patch);
+    await expect(detail).toHaveText(stdout + "\n\n" + content[0].text);
+    await observeScrollPosition(scroller, parked);
+    const outside = await detail.evaluate(body => {
+      const range = document.createRange();
+      range.selectNodeContents(body);
+      const boxes = Array.from(range.getClientRects()).filter(box => box.width);
+      const edge = body.closest(".chat-messages")!.getBoundingClientRect().bottom;
+      return { first: boxes[0].bottom > edge, last: boxes.at(-1)!.top > edge };
+    });
+    expect(outside).toEqual({ first: false, last: true });
+    await expect(jump).toBeVisible();
+    await jump.click();
+    await expect(jump).toHaveCount(0);
+    send(patch);
+    await observeFrames(scroller);
+    await expect(jump).toHaveCount(0);
+    expect(reads).toBe(1);
+    return;
+  }
+  const overflow = scenario === "stdout";
+  const output = overflow ? "Saved stdout\nSecond line\nThird line" : stdout;
+  send({ ...call, type: "tool_patch", seq: 43, body_state: "preview", tool_patch_omitted: ["content"],
+    detail_ref: "/api/sessions/follow-output/messages/43", content: { mode: "update", raw_output: { output } } });
+  await expect(detail).toContainText("available in the saved update");
+  await observeScrollPosition(scroller, parked);
+  const geometry = await detail.evaluate((body, output) => {
+    const range = document.createRange();
+    const first = document.createTreeWalker(body, NodeFilter.SHOW_TEXT).nextNode()!;
+    range.setStart(first, 0);
+    range.setEnd(first, output.length);
+    const edge = body.closest(".chat-messages")!.getBoundingClientRect().bottom;
+    return { stdoutOutside: range.getBoundingClientRect().bottom > edge, detailOutside: body.getBoundingClientRect().bottom > edge };
+  }, output);
+  expect(geometry).toEqual({ stdoutOutside: overflow, detailOutside: true });
+  await expect(jump).toHaveCount(overflow ? 1 : 0);
 });
 }
 
@@ -3415,7 +3565,9 @@ test("collapsing a tool clamps the viewport without restoring following", async 
   await header.click();
   await expect(result.locator(".tool-detail")).toHaveCount(0);
   await expect.poll(height).toBeLessThan(expandedHeight);
-  const collapsedTop = await scroller.evaluate((element) => element.scrollTop);
+  // A delayed list compensation can otherwise become the observed baseline.
+  const collapsedTop = Math.min(expandedTop, await scroller.evaluate(element => element.scrollHeight - element.clientHeight));
+  await observeScrollPosition(scroller, collapsedTop);
   send({ type: "assistant_delta", content: output("Output after collapse") });
   await expect(scroller.getByTestId("streaming-text")).toContainText("Output after collapse line 12");
   await observeScrollPosition(scroller, collapsedTop);

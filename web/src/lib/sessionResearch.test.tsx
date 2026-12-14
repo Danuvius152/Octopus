@@ -34,7 +34,7 @@ function submitResearch(generation: string | null = "service") {
       onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
   </VirtuosoMockContext.Provider>);
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "/research Existing research" } });
-  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start research" }));
   return view;
 }
 

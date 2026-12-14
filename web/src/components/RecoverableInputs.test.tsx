@@ -50,9 +50,9 @@ it.each(["empty", "pending", "unknown"])("clears a %s notice once the server con
   expect(screen.queryByRole("button", { name: "Restore to input" })).toBeNull();
 });
 
-it.each(["unknown", "rejected"])("refreshes active ACP steering when it settles as %s", async (terminal) => {
+it.each(["unknown", "rejected", "covered"])("refreshes active ACP steering when it settles as %s", async (terminal) => {
   let running = true;
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: [{ ...item, execution: {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: !running && terminal === "covered" ? [] : [{ ...item, execution: {
     ...execution,
     state: running ? "running" : terminal === "rejected" ? "withdrawn" : "unknown",
     recoverable_input: !running && terminal === "rejected",
@@ -67,7 +67,10 @@ it.each(["unknown", "rejected"])("refreshes active ACP steering when it settles 
   act(() => handleWsMessage({ type: "dispatch_state", session_id: "s", dispatch_state: {
     generation: "acp-steer-terminal", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [],
   } }));
-  if (terminal === "rejected") {
+  if (terminal === "covered") {
+    await waitFor(() => expect(screen.queryByText("Added to active turn · acceptance pending")).toBeNull());
+    expect(screen.queryByText("Execution result unknown")).toBeNull();
+  } else if (terminal === "rejected") {
     await screen.findByText("Not executed · input saved");
     expect(screen.getByRole("button", { name: "Restore to input" })).toBeTruthy();
   } else {
@@ -80,7 +83,7 @@ beforeEach(() => useSessionStore.setState({ token: "recovery-test", activeSessio
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 function mockFetch(detail = saved) {
-  const fetch = vi.fn(async (url: string) => Response.json(url.endsWith("/original") ? detail : { items: [item], next_cursor: null }));
+  const fetch = vi.fn(async (url: string) => Response.json(url.endsWith("/submission?client_id=original") ? detail : { items: [item], next_cursor: null }));
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
@@ -112,7 +115,7 @@ it("reviews the unknown reason and original attachment evidence without restorin
     input: { ...saved.input!, attachment_ids: ["file"], attachments: [{
       id: "file", filename: "Original evidence.txt", size: 17, mime_type: "text/plain", sha256: "original-digest",
     }] } };
-  const fetch = vi.fn(async (url: string, _init?: RequestInit) => Response.json(url.endsWith("/original") ? detail
+  const fetch = vi.fn(async (url: string, _init?: RequestInit) => Response.json(url.endsWith("/submission?client_id=original") ? detail
     : { items: [{ ...item, execution: detail.execution, attachment_count: 1 }] }));
   vi.stubGlobal("fetch", fetch);
   const restore = vi.fn();
@@ -131,7 +134,7 @@ it("keeps complete input when an attachment fails and clears a Dismiss failure o
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "DELETE") return new Response(null, { status: 503 });
     if (url.includes("/attachments/")) return new Response("Changed", { status: 409 });
-    if (url.endsWith("/original")) return Response.json(detail);
+    if (url.endsWith("/submission?client_id=original")) return Response.json(detail);
     return Response.json({ items: ++listReads === 1 ? [{ ...item, attachment_count: 1 }] : [] });
   }));
   const restore = vi.fn();
@@ -149,16 +152,34 @@ it("keeps complete input when an attachment fails and clears a Dismiss failure o
   await waitFor(() => expect(screen.queryByRole("region", { name: "Saved inputs" })).toBeNull());
 });
 
-it("restores the complete saved text and original attachment", async () => {
+it.each([{ session_id: "other" }, { client_request_id: "other" }, { request_id: "other" }, { operation: "compact" }])(
+  "rejects mismatched saved input %o before displaying it or fetching files", async (mismatch) => {
+    const fetch = vi.fn(async (url: string) => Response.json(url.endsWith("/submissions") ? { items: [item] }
+      : { ...saved, ...mismatch, input: { kind: "message", content: "Unrelated", attachments: [{ id: "file" }] } }));
+    vi.stubGlobal("fetch", fetch);
+    const restore = vi.fn();
+    render(<RecoverableInputs sessionId="s" connected disabled={false} onRestore={restore} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Restore to input" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("does not match");
+    expect(screen.queryByText("Unrelated")).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(restore).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["中/%2F+?&=/recovery", "__proto__", "constructor"])("restores the complete saved text and original attachment for %s", async (id) => {
   const data = "saved file bytes";
   const attachment = { id: "file", filename: "original.txt", size: data.length, mime_type: "text/plain", sha256: "digest" };
-  const detail = { ...saved, input: { ...saved.input!, attachment_ids: [attachment.id], attachments: [attachment] } };
+  const detail = { ...saved, client_request_id: id, input: { ...saved.input!, attachment_ids: [attachment.id], attachments: [attachment] } };
   const attachmentResponse = new Response(data);
   vi.spyOn(attachmentResponse, "blob").mockResolvedValue(new Blob([data], { type: "text/plain" }));
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url.endsWith("/original/attachments/file")) return attachmentResponse;
-    if (url.endsWith("/original")) return Response.json(detail);
-    return Response.json({ items: [{ ...item, attachment_count: 1 }] });
+    const { pathname, searchParams } = new URL(url);
+    if (pathname.endsWith("/submissions")) return Response.json({ items: [{ ...item, client_request_id: id, attachment_count: 1 }] });
+    if (searchParams.get("client_id") !== id) return new Response(null, { status: 404 });
+    if (pathname.endsWith("/submission/attachments/file")) return attachmentResponse;
+    if (pathname.endsWith("/submission")) return Response.json(detail);
+    return new Response(null, { status: 404 });
   }));
   const restore = vi.fn<(status: ClientSubmissionStatus, files: File[]) => void>();
   render(<RecoverableInputs sessionId="s" connected disabled={false} onRestore={restore} />);
@@ -179,7 +200,7 @@ it("restores the complete saved text and original attachment", async () => {
 
 it("does not replace a draft edited while saved input is downloading", async () => {
   let resolve!: (response: Response) => void;
-  vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/original") ? new Promise<Response>((finish) => { resolve = finish; })
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/submission?client_id=original") ? new Promise<Response>((finish) => { resolve = finish; })
     : Promise.resolve(Response.json({ items: [item] }))));
   const oldRestore = vi.fn();
   const { rerender } = render(<RecoverableInputs sessionId="s" connected disabled={false} onRestore={oldRestore} />);
@@ -277,7 +298,7 @@ it.each([
   fireEvent.click(loadMore);
   expect(pages).toBe(1);
   fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
-  expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/original/recovery"), expect.objectContaining({ method: "DELETE" }));
+  expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/submission/recovery?client_id=original"), expect.objectContaining({ method: "DELETE" }));
   expect(screen.getByText("Saved original")).toBeVisible();
   await act(async () => dismissal.resolve(new Response(null, { status: 204 })));
   expect(screen.queryByText("Saved original")).toBeNull();
@@ -368,7 +389,7 @@ it.each(["before", "after"])("keeps a paginated notice when a refresh completes 
 it("clears a Review failure after a successful list refresh", async () => {
   let reads = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url.endsWith("/original")) return new Response(null, { status: 404 });
+    if (url.endsWith("/submission?client_id=original")) return new Response(null, { status: 404 });
     return Response.json({ items: ++reads === 1 ? [item] : [] });
   }));
   render(<RecoverableInputs sessionId="s" connected disabled={false} onRestore={vi.fn()} />);

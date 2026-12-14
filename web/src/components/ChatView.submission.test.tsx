@@ -54,7 +54,7 @@ it("does not replace a newer command error with an older operation's late respon
     ? replies[posts++].promise : Response.json({ items: [] })));
   for (let index = 0; index < 2; index++) {
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "/reset" } });
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reset session" })));
   }
   await act(async () => replies[1].resolve(Response.json({ detail: "New reset refusal" }, { status: 409 })));
   expect(screen.getByText(/New reset refusal/)).toBeInTheDocument();
@@ -83,8 +83,8 @@ async function prepare(operation: Operation, reply: SubmissionReply, via: "direc
         ...receipt, request_id: settled.requestId ?? "original-request", operation: "compact", execution: settled.execution,
       } : receipt);
     }
-    if (String(url).includes("/submissions/")) return options.confirmation ?? Response.json({ ...reply,
-      session_id: session.id, client_request_id: String(url).split("/").at(-1), request_id: "original-request",
+    if (String(url).includes("/submission?client_id=")) return options.confirmation ?? Response.json({ ...reply,
+      session_id: session.id, client_request_id: new URL(String(url)).searchParams.get("client_id"), request_id: "original-request",
       operation: operation === "compact" ? "compact" : "message" });
     return Response.json({ items: [], next_cursor: null });
   });
@@ -164,7 +164,7 @@ it.each((["direct", "GET"] as const).flatMap(via =>
   expect(screen.getByRole("textbox")).toHaveValue("Original message");
   expect(screen.queryByText(/Re-attach 1 file/)).toBeNull();
   expect(sendMessage).toHaveBeenCalledOnce();
-  expect(requests.filter(request => request.url.includes("/submissions/"))).toHaveLength(via === "GET" ? 1 : 0);
+  expect(requests.filter(request => request.url.includes("/submission?client_id="))).toHaveLength(via === "GET" ? 1 : 0);
 });
 
 it.each((["message", "continuation"] as const).flatMap(operation =>
@@ -194,7 +194,7 @@ it.each((["message", "continuation"] as const).flatMap(operation =>
   expect(screen.queryByText(/Re-attach 1 file/)).toBeNull();
   expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
   expect(sendMessage).toHaveBeenCalledOnce();
-  expect(requests.filter(request => request.url.includes("/submissions/"))).toHaveLength(via === "GET" ? 1 : 0);
+  expect(requests.filter(request => request.url.includes("/submission?client_id="))).toHaveLength(via === "GET" ? 1 : 0);
 });
 
 it.each(["edit", "shared edit", "select file", "switch session", "switch account", "unmount"] as const)(
@@ -243,7 +243,7 @@ it.each(["edit", "shared edit", "select file", "switch session", "switch account
     expect(screen.queryByRole("button", { name: "Remove evidence.txt" })).toBeNull();
     if (change === "select file") expect(screen.getByRole("button", { name: "Remove later.txt" })).toBeInTheDocument();
     expect(sendMessage).toHaveBeenCalledOnce();
-    expect(requests.filter(request => request.url.includes("/submissions/"))).toHaveLength(1);
+    expect(requests.filter(request => request.url.includes("/submission?client_id="))).toHaveLength(1);
   },
 );
 
@@ -270,7 +270,7 @@ it("keeps continuation text, Files and request ID through a wrong-operation GET"
   const id = sendMessage.mock.calls[0][4];
   const defaultFetch = fetch.getMockImplementation()!;
   let operation = "compact";
-  fetch.mockImplementation(async (url, init) => String(url).endsWith(`/submissions/${id}`) ?
+  fetch.mockImplementation(async (url, init) => String(url).endsWith(`/submission?client_id=${id}`) ?
     Response.json({ session_id: session.id, client_request_id: id, accepted: true, operation, request_id: "confirmed-request",
       execution: { state: "pending", state_version: 1, execution_owner_request_id: "confirmed-request", delivery_state: "none", recoverable_input: false } }) :
     defaultFetch(url, init));
@@ -294,7 +294,7 @@ it("keeps continuation text, Files and request ID through a wrong-operation GET"
   expect(uploads).toHaveLength(2);
   expect(await uploadedText(uploads[1].init!.body)).toBe("evidence");
   expect(sendMessage).toHaveBeenCalledTimes(1);
-  expect(fetch.mock.calls.filter(([url]) => String(url).endsWith(`/submissions/${id}`))).toHaveLength(2);
+  expect(fetch.mock.calls.filter(([url]) => String(url).endsWith(`/submission?client_id=${id}`))).toHaveLength(2);
 });
 
 it.each<Operation>(["message", "compact", "continuation"])("keeps accepted + unknown %s receipts for original-ID confirmation", async (operation) => {
@@ -309,6 +309,16 @@ it.each<Operation>(["message", "compact", "continuation"])("keeps accepted + unk
     expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
   }
   expect(operation === "compact" ? requests.filter(({ init }) => init?.method === "POST") : sendMessage.mock.calls).toHaveLength(1);
+});
+
+it("keeps the original draft when a covered ACP group omits its delivery notice", async () => {
+  const { sendMessage } = await prepare("message", { accepted: true, state: "unknown",
+    execution: { state: "unknown", state_version: 1, execution_owner_request_id: "original-request",
+      delivery_state: "unknown", recoverable_input: false } }, "GET");
+  expect(await screen.findByRole("button", { name: "Retry admission confirmation" })).toBeEnabled();
+  expect(screen.getByText("Original message")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
+  expect(sendMessage).toHaveBeenCalledTimes(1);
 });
 
 it("keeps an explicitly refused compact command as an unsent shared draft across remount", async () => {
@@ -354,8 +364,8 @@ it.each((["message", "compact", "continuation"] as const).flatMap((operation) =>
   await act(async () => fireEvent.click(screen.getByRole("button", {
     name: operation === "continuation" ? "Check original receipt" : "Retry admission confirmation",
   })));
-  expect(requests.filter(({ url }) => url.includes("/submissions/"))).toHaveLength(via === "GET" ? 2 : 1);
-  expect(requests.filter(({ url }) => url.includes("/submissions/")).every(({ url }) => url.endsWith(`/${id}`))).toBe(true);
+  expect(requests.filter(({ url }) => url.includes("/submission?client_id="))).toHaveLength(via === "GET" ? 2 : 1);
+  expect(requests.filter(({ url }) => url.includes("/submission?client_id=")).every(({ url }) => url.endsWith(`?client_id=${id}`))).toBe(true);
   expect(screen.getByRole("textbox")).toHaveValue("My later draft");
   if (operation !== "compact") {
     expect(sendMessage).toHaveBeenCalledOnce();
@@ -389,7 +399,7 @@ it.each((["message", "continuation"] as const).flatMap((operation) =>
 it.each<Operation>(["message", "compact", "continuation"])("ignores a late confirmation from the previous account for %s", async (operation) => {
   await prepare(operation, { accepted: false, state: "unknown", clientRequestId: "original-client" });
   const receipt = deferred<Response>();
-  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => String(url).includes("/submissions/")
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => String(url).includes("/submission?client_id=")
     ? receipt.promise : Response.json({ items: [] })));
   await act(async () => fireEvent.click(screen.getByRole("button", {
     name: operation === "continuation" ? "Check original receipt" : "Retry admission confirmation",

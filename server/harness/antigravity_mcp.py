@@ -18,10 +18,15 @@ from ._agy_mcp_config import (
     LAUNCH_MOUNTED,
     LAUNCH_PERMIT,
     LAUNCH_READY,
+    LAUNCH_VERIFIED,
     MIGRATION_REQUIRED,
     config_revision,
 )
-from .antigravity_execution import executable_changed
+from .antigravity_execution import (
+    AcpExecutionObservation,
+    ObservationMountUnavailable,
+    executable_changed,
+)
 from .events import HarnessDeadlineExceeded, HarnessPreparationError
 from .managed_process import ManagedExecutionTimeout, ManagedProcesses
 from .profile import (
@@ -48,13 +53,16 @@ def _write_private_json(path: Path, value: dict) -> None:
 
 
 class AntigravityAskSettings:
-    def __init__(self, wrapper: str, entry: McpServerEntry, timeout: int) -> None:
+    def __init__(self, wrapper: str, entry: McpServerEntry, timeout: int, *,
+                 acp_keys: frozenset[str] = frozenset()) -> None:
         self._wrapper = wrapper
+        self._acp_keys = acp_keys
         self.entry = entry
         self._timeout = timeout
         self._prepared: tuple[Path, dict] | None = None
         self._prepare_by: float | None = None
         self._directory: tempfile.TemporaryDirectory[str] | None = None
+        self.observation: AcpExecutionObservation | None = None
 
     @classmethod
     def for_turn(cls, wrapper: str | None, context: TurnContext) -> AntigravityAskSettings | None:
@@ -70,7 +78,9 @@ class AntigravityAskSettings:
             remaining = max(0, math.ceil(context.turn_deadline - time.monotonic()))
             limits.append(remaining + MCP_ANSWER_GRACE_SECONDS)
         timeout = max(_NATIVE_CONNECTION_TIMEOUT, min(limits)) if limits else -1
-        return cls(wrapper, entry, timeout)
+        return cls(wrapper, entry, timeout, acp_keys=frozenset(
+            server.key for server in context.mcp_servers if server is not entry
+        ))
 
     @property
     def materialized(self) -> bool:
@@ -115,7 +125,11 @@ class AntigravityAskSettings:
         try:
             if self._prepared is None or self._prepare_by is None:
                 raise ValueError("the Antigravity MCP settings were not prepared")
-            native_dir, config = self._prepared
+            native_dir, original = self._prepared
+            config = {**original, "mcpServers": dict(original.get("mcpServers", {}))}
+            # A fallback launch must preserve the same namespace ownership.
+            for key in self._acp_keys:
+                config["mcpServers"].pop(key, None)
             work = Path(working_dir).resolve()
             self._directory = tempfile.TemporaryDirectory(prefix="octopus-agy-mcp-")
             private_root = Path(self._directory.name)
@@ -124,7 +138,8 @@ class AntigravityAskSettings:
             app_data = os.path.relpath(Path.home() / ".gemini/antigravity-cli", gemini_dir)
             guard = private_root / "guard.json"
             _write_private_json(guard, {
-                "directory": str(native_dir), "cwd": str(work), "revision": config_revision(config),
+                "observe": self.observation is not None,
+                "directory": str(native_dir), "cwd": str(work), "revision": config_revision(original),
                 "deadline": self._prepare_by, "executable": executable.path,
                 "executable_revision": executable.revision,
             })
@@ -142,7 +157,7 @@ class AntigravityAskSettings:
                          "args": [str(Path(__file__).with_name("_agy_ask_stdio.py")), str(bridge_config)]}
             else:
                 entry = {"serverUrl": self.entry.url, "headers": {"Authorization": f"Bearer {self.entry.credential}"}}
-            config.setdefault("mcpServers", {})[self.entry.key] = dict(entry, timeoutSeconds=self._timeout)
+            config["mcpServers"][self.entry.key] = dict(entry, timeoutSeconds=self._timeout)
             _write_private_json(overlay / "mcp_config.json", config)
         except (OSError, ValueError) as exc:
             self.close()
@@ -152,6 +167,10 @@ class AntigravityAskSettings:
                 wrapper, "--dev-bind", "/", "/", "--overlay-src", str(native_dir),
                 "--overlay-src", str(overlay), "--tmp-overlay", str(gemini_dir / "config"),
                 "--", executable.path, *argv[1:], "--gemini-dir", str(gemini_dir), "--app-data-dir", app_data]
+
+    def observe_mount(self, argv: list[str]) -> list[str]:
+        assert self._directory is not None and self._prepared is not None and self.observation is not None
+        return self.observation.mount(argv, private=(Path(self._directory.name), self._prepared[0]))
 
     async def confirm_launch(self, process: asyncio.subprocess.Process,
                              admit: Callable[[Callable[[], None]], Awaitable[None]]) -> None:
@@ -174,6 +193,8 @@ class AntigravityAskSettings:
 
                 await admit(write_permit)
                 mounted = await process.stdout.readline()
+                if not mounted and self.observation is not None and self.observation.copies:
+                    raise ObservationMountUnavailable
                 if mounted == EXECUTABLE_CHANGED:
                     raise executable_changed(before_mount=True)
                 if mounted == MIGRATION_REQUIRED:
@@ -183,12 +204,20 @@ class AntigravityAskSettings:
                         "Antigravity could not verify its private MCP settings in the launch mount.",
                         error_code=_UNAVAILABLE,
                     )
+                if self.observation is not None:
+                    await self.observation.confirm_launch(process, admit)
+                    if await process.stdout.readline() != LAUNCH_VERIFIED:
+                        raise executable_changed(before_mount=True)
         except TimeoutError as error:
             raise HarnessPreparationError("Antigravity MCP launch verification timed out.", error_code=_UNAVAILABLE) from error
+
+    def discard_mount(self) -> None:
+        self.observation = None
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
 
     def close(self) -> None:
         self._prepared = None
         self._prepare_by = None
-        if self._directory is not None:
-            self._directory.cleanup()
-            self._directory = None
+        self.discard_mount()

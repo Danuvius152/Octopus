@@ -54,6 +54,10 @@ and Claude print processes, including configured binaries and supported
 interpreter/script entry points. It checks command positions and resolved entry
 paths; a matching name or path in an unrelated argument is insufficient.
 Sampling does not acquire process-lifecycle responsibility.
+A wait timeout leaves the original collection in flight. The next sampling
+cycle consumes its result or exception once before starting another collection.
+A collector timeout itself counts as a failure. Shutdown stops new sampling,
+observes late exceptions and suppresses publication after stop.
 
 An engine PSS observation is unavailable if any included process is unreadable.
 `available=false` in sample labels encodes that observation with a placeholder

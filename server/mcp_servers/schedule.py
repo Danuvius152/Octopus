@@ -92,22 +92,25 @@ def _error(resp: httpx.Response, what: str) -> str:
     return f"Error ({resp.status_code}) trying to {what}: {detail}"
 
 
-def _describe(row: dict[str, Any]) -> str:
+def _describe(row: dict[str, Any], session_id: str) -> str:
     """One line per schedule: id, name, when, state, next fire, where it runs."""
     bits = [f"[{row.get('id')}] {row.get('name') or 'Scheduled task'}"]
     label = (row.get("recurrence_label") or "").strip()
-    if row.get("cron"):
-        label = f"{label} ({row['cron']}"
-        label += f", {row['timezone']})" if row.get("timezone") else ")"
+    if row.get("cron") or row.get("run_at"):
+        zone = row.get("timezone") or "UTC"
+        cron = row.get("cron")
+        details = f"{cron}, {zone}" if cron and label != f"Cron {cron}" else zone
+        label = f"{label} ({details})"
     bits.append(label or "—")
     bits.append("active" if row.get("enabled") else "paused")
     if row.get("next_run_at"):
         bits.append(f"next {row['next_run_at']}")
-    bits.append(
-        "fires into this conversation"
-        if row.get("origin_session_id")
-        else "fires in its own session"
-    )
+    origin = row.get("origin_session_id")
+    if origin:
+        target = "this conversation" if origin == session_id else f"another conversation ({origin})"
+        bits.append(f"fires into {target} when live, otherwise in its own session")
+    else:
+        bits.append("fires in its own session")
     return " · ".join(bits)
 
 
@@ -198,9 +201,9 @@ def create_schedule(
         return _error(r, "create that schedule")
 
     row = r.json()
-    when = row.get("next_run_at") or row.get("run_at") or "—"
+    when = row.get("next_run_at") or "unconfirmed"
     return (
-        f"Scheduled. {_describe(row)}\n"
+        f"Scheduled. {_describe(row, sid)}\n"
         f"First run: {when}. Change it with "
         f"mcp__schedule__update(schedule_id=\"{row.get('id')}\", …) or remove "
         f"it with mcp__schedule__delete."
@@ -236,7 +239,7 @@ def list_schedules() -> str:
     rows = r.json()
     if not rows:
         return "No schedules set up for this agent yet."
-    lines = "\n".join(f"- {_describe(row)}" for row in rows)
+    lines = "\n".join(f"- {_describe(row, sid)}" for row in rows)
     return f"{len(rows)} schedule{'' if len(rows) == 1 else 's'} for this agent:\n{lines}"
 
 
@@ -258,7 +261,8 @@ def update_schedule(
     Pass only what changes. A recurrence argument REPLACES whatever the
     schedule had (an interval becomes a cron, and so on) — pass at most one of
     `cron` / `interval_seconds` / `run_at`. `timezone` on its own re-reads the
-    existing cron in the new zone.
+    existing cron in the new zone. For a one-time run it changes only the
+    displayed time. Supply a new `run_at` to move that run.
 
     `enabled=False` pauses without deleting: the schedule stays in the list
     and stops firing. That is usually what "stop doing X for now" means —
@@ -316,7 +320,7 @@ def update_schedule(
         return f"Error: failed to reach Octopus to update the schedule: {e}"
     if r.status_code != 200:
         return _error(r, f"update schedule {schedule_id}")
-    return f"Updated. {_describe(r.json())}"
+    return f"Updated. {_describe(r.json(), sid)}"
 
 
 @mcp.tool(name="delete")

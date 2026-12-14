@@ -361,7 +361,6 @@ async def create_agent_schedule_from_text(
         interval_seconds=parsed.interval_seconds,
         cron=parsed.cron,
         tz=parsed.timezone,
-        recurrence_label=parsed.recurrence_label,
         origin_session_id=req.session_id,
         run_at=parsed.run_at,
         knowledge_context=derive(edit, parsed.prompt, selected=req.wiki_mode).execution,

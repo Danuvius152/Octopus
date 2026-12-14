@@ -15,6 +15,7 @@ from pathlib import Path
 LAUNCH_READY = b"ready\n"
 LAUNCH_PERMIT = b"1"
 LAUNCH_MOUNTED = b"mounted\n"
+LAUNCH_VERIFIED = b"verified\n"
 EXECUTABLE_CHANGED = b"executable-changed\n"
 MIGRATION_REQUIRED = b"native-config-migration-required\n"
 _LINUX_SYMLINK_LIMIT = 40
@@ -182,13 +183,12 @@ def _mount_if_current(guard_path: str, mount: list[str]) -> None:
     executable = Path(guard["executable"])
     private_root = Path(guard_path).parent
     gemini = private_root / "gemini"
-    # AGY reads customization files, installation identity and legacy state
-    # beside config. Its current writable state is selected by app-data-dir.
     host_gemini = Path.home() / ".gemini"
-    for name in ("AGENTS.md", "GEMINI.md", "plugins", "skills", "antigravity-ide", "antigravity"):
-        source = host_gemini / name
-        if source.exists():
-            (gemini / name).symlink_to(source)
+    # Only config belongs to the overlay. --app-data-dir still selects
+    # the original state even if steering observation is unavailable.
+    for source in host_gemini.iterdir():
+        if source.name != "config":
+            (gemini / source.name).symlink_to(source)
     _rebase_config_links(Path(native_dir), host_gemini / "config", gemini / "config", private_root / "overlay")
     snapshot = private_root / "agy-executable"
     snapshot_revision = _snapshot_executable(executable, tuple(guard["executable_revision"]), snapshot)
@@ -201,12 +201,24 @@ def _mount_if_current(guard_path: str, mount: list[str]) -> None:
     if os.read(0, 1) != LAUNCH_PERMIT or time.monotonic() >= guard["deadline"]:
         raise SystemExit(1)
     _require_snapshot(snapshot, snapshot_revision)
-    mounted = [*mount[:command], "--ro-bind", str(snapshot), str(executable), "--",
+    if guard.get("observe"):
+        snapshot_fd = os.open(snapshot, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        os.set_inheritable(snapshot_fd, True)
+        bind = ["--perms", "500", "--ro-bind-data", str(snapshot_fd)]
+    else:
+        bind = ["--ro-bind", str(snapshot)]
+    mounted = [*mount[:command], *bind, str(executable), "--",
                sys.executable, "-I", __file__, "--mounted", guard_path, json.dumps(snapshot_revision), *mount[command + 1:]]
     # The mount supervisor can outlive preparation. The Run bounds mount
     # confirmation, and the verification child uses the same cutoff.
     signal.setitimer(signal.ITIMER_REAL, 0)
     os.execv(mounted[0], mounted)
+
+
+def _await_exec_permit() -> None:
+    os.write(1, f"{os.getpid()}\n".encode())
+    if os.read(0, 1) != LAUNCH_PERMIT:
+        raise SystemExit(1)
 
 
 def _start_in_mount(guard_path: str, snapshot_revision: tuple[int, ...], command: list[str]) -> None:
@@ -220,7 +232,25 @@ def _start_in_mount(guard_path: str, snapshot_revision: tuple[int, ...], command
     if command[0] != guard["executable"]:
         os.write(1, EXECUTABLE_CHANGED)
         raise SystemExit(1)
-    _require_snapshot(Path(command[0]), snapshot_revision)
+    program = Path(command[0])
+    snapshot = private_root / "agy-executable"
+    if guard.get("observe"):
+        # A read-only bind of the original snapshot retains a writable
+        # host alias. Verify the unlinked mount before releasing the helper.
+        _require_snapshot(snapshot, snapshot_revision)
+        info = program.stat()
+        if (info.st_nlink or not os.statvfs(program).f_flag & os.ST_RDONLY
+                or info.st_size != snapshot_revision[2]):
+            os.write(1, EXECUTABLE_CHANGED)
+            raise SystemExit(1)
+        with snapshot.open("rb") as original, program.open("rb") as mounted:
+            while chunk := original.read(1024 * 1024):
+                if mounted.read(len(chunk)) != chunk:
+                    os.write(1, EXECUTABLE_CHANGED)
+                    raise SystemExit(1)
+        _require_snapshot(snapshot, snapshot_revision)
+    else:
+        _require_snapshot(program, snapshot_revision)
     native_config = private_root / "gemini/config"
     _require_migrated(native_config)
     private_config = private_root / "overlay" / _MCP_CONFIG_NAME
@@ -232,6 +262,13 @@ def _start_in_mount(guard_path: str, snapshot_revision: tuple[int, ...], command
     if time.monotonic() >= guard["deadline"]:
         raise ValueError("the mount preparation deadline passed")
     os.write(1, LAUNCH_MOUNTED)
+    if guard.get("observe"):
+        _await_exec_permit()
+        _require_snapshot(snapshot, snapshot_revision)
+        _require_snapshot(program, file_revision(info))
+        if time.monotonic() >= guard["deadline"]:
+            raise SystemExit(1)
+        os.write(1, LAUNCH_VERIFIED)
     signal.setitimer(signal.ITIMER_REAL, 0)
     os.execv(command[0], command)
 
@@ -240,6 +277,9 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 1:
             print(json.dumps(inspect_config()))
+        elif sys.argv[1] == "--observed":
+            _await_exec_permit()
+            os.execv(sys.argv[2], sys.argv[2:])
         elif sys.argv[1] == "--mounted":
             _start_in_mount(sys.argv[2], tuple(json.loads(sys.argv[3])), sys.argv[4:])
         else:

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -46,6 +47,32 @@ def catalog_reply(method, identifier, result):
     sys.stdout.buffer.flush()
 
 
+def history_reply(identifier, config, blocks, frames, size):
+    def chunk(kind, content):
+        return json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": SESSION, "update": {"sessionUpdate": kind, "content": content},
+        }}).encode()
+
+    prefix = [chunk("user_message_chunk", block) for block in blocks]
+    reply = chunk("agent_message_chunk", {"type": "text", "text": "History reply"})
+    result = json.dumps({"jsonrpc": "2.0", "id": identifier, "fixture": "history-load-end",
+                         "result": {"sessionId": SESSION, "configOptions": config}}).encode()
+    count = frames - len(prefix) - 1
+    width, extra = (divmod(size - frames - sum(map(len, prefix)) - len(result), count)
+                    if size else (len(reply), 0))
+    assert width >= len(reply)
+    for block in prefix:
+        sys.stdout.buffer.write(block + b"\n")
+    for i in range(count):
+        sys.stdout.buffer.write(reply.ljust(width + int(i < extra)) + b"\n")
+    tail = json.dumps({"jsonrpc": "2.0", "method": "session/update", "fixture": "fixture/history-tail",
+                       "params": {"sessionId": SESSION, "update": {
+                           "sessionUpdate": "usage_update", "used": 100, "size": 4096,
+                       }}}).encode()
+    sys.stdout.buffer.write(result + b"\n" + tail + b"\n")
+    sys.stdout.buffer.flush()
+
+
 def update(update_type, **fields):
     session_update(SESSION, update_type, **fields)
 
@@ -82,6 +109,42 @@ def drift_before_prompt(config):
             update("config_option_update", configOptions=config)
             return
         time.sleep(.01)
+
+
+def private_ask(entry, calls, prefix="ask"):
+    questions = {"questions": [{"question": "Fixture answer?"}]}
+    if "command" not in entry:
+        tools_http(entry, calls, tool="user", tool_args=questions, wrapped=True, call_prefix=prefix)
+        return
+    with subprocess.Popen([entry["command"], *entry["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as relay:
+        def request(method, params, rpc=None):
+            frame = {"jsonrpc": "2.0", "method": method, "params": params}
+            if rpc is not None:
+                frame["id"] = rpc
+            print(json.dumps(frame), file=relay.stdin, flush=True)
+            if rpc is not None:
+                reply = json.loads(relay.stdout.readline())
+                assert reply["id"] == rpc
+                return reply["result"]
+
+        request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                               "clientInfo": {"name": "agy-fixture", "version": "1"}}, 1)
+        request("notifications/initialized", {})
+        definition, = request("tools/list", {}, 2)["tools"]
+        assert definition["name"] == "user" and INPUT_FIELD in definition["inputSchema"]["required"]
+        for rpc, (label, token) in enumerate(calls, start=3):
+            arguments = dict(questions)
+            if token is not None:
+                arguments[INPUT_FIELD] = token
+            update("tool_call", toolCallId=f"{prefix}-{rpc}", name="call_mcp_tool", kind="other", status="in_progress",
+                   rawInput={"ServerName": "ask", "ToolName": "user", "Arguments": arguments})
+            result = request("tools/call", {"name": "user", "arguments": arguments}, rpc)
+            trace(mcp=label, accepted=not result.get("isError", False))
+            update("tool_call_update", toolCallId=f"{prefix}-{rpc}", status="completed",
+                   rawOutput=result["content"][0]["text"])
+        relay.stdin.close()
+        assert relay.wait(timeout=4) == 0
 
 
 def tools_http(entry, calls, *, tool="run", tool_args=None, wrapped=False, observe=True, late_name=False,
@@ -414,6 +477,27 @@ def serve(*, offline_ui=False):
                       client_info=params["clientInfo"], protocol_version=params["protocolVersion"])
                 if not params["clientCapabilities"]:
                     capabilities = json.loads(probe_capabilities.read_text())
+            if (ROOT / "extended-controls").exists():
+                capabilities["additionalFeature"] = {"version": 2}
+                config.extend([
+                    {"id": "show_details", "type": "boolean", "currentValue": False},
+                    {"id": "mode", "type": "select", "currentValue": "normal",
+                     "options": [{"value": "normal", "name": "Normal"}]},
+                ])
+            if (ROOT / "conflicting-mode").exists():
+                config.append({"id": "mode", "currentValue": 42})
+            missing = ROOT / "missing-chat-capability"
+            if missing.exists() and compaction:
+                field = missing.read_text()
+                if field == "resume":
+                    del session_capabilities["resume"]
+                elif field == "http":
+                    capabilities["mcpCapabilities"] = {}
+                elif field == "append":
+                    capabilities["_meta"] = {}
+                elif field == "protocol":
+                    catalog_reply(method, identifier, {"protocolVersion": 2, "agentCapabilities": capabilities})
+                    continue
             version_file = ROOT / "fixture-agent-version"
             version = version_file.read_text() if version_file.exists() else "1.5.28"
             catalog_reply(method, identifier, {"protocolVersion": 1, "agentCapabilities": capabilities,
@@ -425,15 +509,17 @@ def serve(*, offline_ui=False):
                 trace(waiting_for_new_session=True)
                 wait_for_file("release-new-session", lambda: None)
             native_mcp_path = os.getenv("OCTOPUS_TEST_AGY_PRIVATE_MCP")
+            if native_paths and not native_mcp_path:
+                native_mcp_path = str(Path(gemini) / "config/mcp_config.json")
             if native_mcp_path:
                 native = json.loads(Path(native_mcp_path).read_text())["mcpServers"]
                 ask = native["ask"]
                 trace(private_mcp_path=native_mcp_path, native_mcp_names=sorted(native),
                       acp_mcp_names=[entry["name"] for entry in entries], native_ask_timeout=ask["timeoutSeconds"])
-                entries = [*entries, {
+                entries = [*entries, ({"name": "ask", **ask} if "command" in ask else {
                     "type": "http", "name": "ask", "url": ask["serverUrl"],
                     "headers": [{"name": name, "value": value} for name, value in ask["headers"].items()],
-                }]
+                })]
             trace(session_cwd=params["cwd"], process_cwd=os.getcwd(),
                   eager_mcp=params.get("_meta", {}).get("antigravity", {}).get("eagerMcpServers"))
             if (length := ROOT / "root-session-length").exists():
@@ -599,6 +685,9 @@ def serve(*, offline_ui=False):
                     ])
                 catalog_reply(method, identifier, {**session, "configOptions": config,
                               "_meta": {"antigravity": {"tier": {"id": "fixture-plan", "name": "Fixture subscription"}}}})
+                if method == "session/resume" and (ROOT / "drift-on-resume").exists():
+                    update("config_option_update", configOptions=[{**model, "currentValue": "fixture-alt"}, thought])
+                    update("config_option_update", configOptions=config)
                 if method == "session/resume" and (ROOT / "compaction-resume-gap").exists():
                     update("compaction_summary_chunk", compactionId="resume-gap",
                            content={"type": "text", "text": "synthetic-resume-gap-witness"})
@@ -937,13 +1026,24 @@ def serve(*, offline_ui=False):
                 active = None
                 continue
             elif (prompt == "fixture steering" or prompt.startswith("fixture steering ")
-                  or prompt.endswith(("\n\nfixture steering ticket-supplement", "\nfixture steering group-answer-after-tool",
+                  or prompt.endswith(("\nfixture steering reservation", "\nfixture steering reservation\n</continue-from-here>",
+                                      "\n\nfixture steering ticket-supplement", "\nfixture steering group-answer-after-tool",
+                                      "\nfixture steering tail-rejected",
                                       "\nfixture steering marked group-answer-proof-failed",
                                       "\nfixture steering group-answer-proof-failed",
                                       "\nfixture steering group-answer-unrecorded-opening",
+                                      "\nfixture steering group-install", "\nfixture steering group-install\n</continue-from-here>",
                                       "\nfixture steering marked group-install", "\nfixture steering marked group-install\n</continue-from-here>"))):
                 steering_root = identifier
                 steering_mode = prompt.rsplit("fixture steering", 1)[1].removesuffix("\n</continue-from-here>").strip()
+                if steering_mode == "private-ask":
+                    assert params["sessionId"] == SESSION
+                    namespace = {entry["name"]: entry for entry in entries}
+                    token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                    calls = [("missing", None), ("invalid", "0" * 48), ("original", token)]
+                    question = threading.Thread(target=private_ask, args=(namespace["ask"], calls), daemon=True)
+                    question.start()
+                    continue
                 if steering_mode in {"ticket-limit", "ticket-handoff"}:
                     token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                     ticket_token = token
@@ -993,6 +1093,12 @@ def serve(*, offline_ui=False):
                 if steering_mode == "reservation":
                     def send_steering_config():
                         case = (ROOT / "release-steering-config").read_text()
+                        if case == "extension":
+                            update("config_option_update", configOptions=[
+                                *config, {"id": "show_details", "type": "boolean", "currentValue": True},
+                            ])
+                        if case == "removed-choice":
+                            update("config_option_update", configOptions=[{**model, "options": model["options"][1:]}, thought])
                         if case in {"changed", "aba"}:
                             update("config_option_update", configOptions=[{**model, "currentValue": "fixture-alt"}, thought])
                         if case in {"echo", "aba"}:
@@ -1011,6 +1117,32 @@ def serve(*, offline_ui=False):
                 continue
             elif steering_root is not None:
                 steers.append(identifier)
+                if steering_mode == "private-ask":
+                    assert params["sessionId"] == SESSION
+                    correction = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                    if prompt == "Reject":
+                        send(id=identifier, error={"code": -32601, "message": "Method not found"})
+                        wait_for_file("input-revoked", lambda: None)
+                        assert (ROOT / "input-revoked").exists()
+                        private_ask(namespace["ask"], [("revoked", correction)], prefix="late")
+                        tools_http(namespace["bg"], [("still active", token)], tool="list", tool_args={})
+                        text("Original still running.")
+                        active, steering_root = steering_root, None
+                        continue
+                    send(id=steering_root, result={"stopReason": "end_turn"})
+                    steering_root = None
+                    text("Correction received.")
+                    if prompt == "Disconnect":
+                        return
+                    if prompt == "Stop":
+                        continue
+                    question.join(timeout=8)
+                    assert not question.is_alive() and prompt == "List jobs"
+                    tools_http(namespace["bg"], [("after answer", correction)], tool="list", tool_args={})
+                    text("Jobs checked.")
+                    send(id=identifier, result={"stopReason": "end_turn"})
+                    active = None
+                    continue
                 if steering_mode == "reservation" and (ROOT / "expect-steering-config").exists():
                     token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                     bg = next(entry for entry in entries if entry["name"] == "bg")
@@ -1048,6 +1180,9 @@ def serve(*, offline_ui=False):
                         update("subagent_update", sessionId="worker", state={"state": "idle", "stopReason": "end_turn"})
                         text("Cancelled tail auth", session="worker")
                     for steer in steers:
+                        if (ROOT / "reject-install-member").exists():
+                            send(id=steer, error={"code": -32601, "message": "Method not found"})
+                            continue
                         send(id=steer, result={"stopReason": "cancelled" if (ROOT / "native-steer-cancelled").exists()
                                               else "end_turn"})
                     steering_root = active = None
@@ -1151,23 +1286,87 @@ def serve(*, offline_ui=False):
                         send(id=steers[0], result={"stopReason": "end_turn"})
                         steering_root = None
                         active = None
-                elif steering_mode in {"tail-authorization", "tail-authorization-refusal",
-                                       "tail-authorization-rejected", "tail-authorization-eof"}:
+                elif steering_mode == "tail-authorization-disconnect":
+                    wait_for_file("release-steer-response", lambda rpc=identifier: send(
+                        id=rpc, error={"code": -32601, "message": "Method not found"},
+                    ))
+                    send(id=steering_root, result={"stopReason": "end_turn"})
+                    wait_for_file("exit-peer", lambda: None)
+                    return
+                elif steering_mode in {"registered-refused", "registered-close", "registered-unclean"}:
+                    send(id=identifier, error={"code": -32601, "message": "Method not found"})
+                    wait_for_file("release-second-response", lambda: None)
+                    if steering_mode == "registered-refused":
+                        send(id=identifier, result={"stopReason": "end_turn"})
+                    text("After refusal")
+                    send(id=steering_root, result={"stopReason": "end_turn"})
+                    if steering_mode == "registered-unclean":
+                        sys.stdout.buffer.write(b'{"jsonrpc":')
+                        sys.stdout.buffer.flush()
+                        return
+                    steering_root = active = None
+                elif steering_mode.startswith("registered-"):
+                    token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
+                    bg = next(entry for entry in entries if entry["name"] == "bg")
+                    if steering_mode == "registered-observed":
+                        tools_http(bg, [("before response", token)], tool="list", tool_args={}, observe=False)
+                    send(id=identifier, result={"stopReason": "end_turn"})
+                    wait_for_file("release-second-response", lambda: None)
+                    if steering_mode == "registered-duplicate":
+                        send(id=identifier, result={"stopReason": "end_turn"})
+                    else:
+                        if steering_mode == "registered-saturated":
+                            for _ in range(8):
+                                send(id=identifier, result={"stopReason": "cancelled"})
+                        send(id=identifier, error={"code": -32601, "message": "Method not found"})
+                    text("After second response")
+                    wait_for_file("release-root-response", lambda: None)
+                    if steering_mode == "registered-late-tool":
+                        tools_http(bg, [("after conflict", token)], tool="list", tool_args={}, observe=False)
+                    send(id=steering_root, result={"stopReason": "end_turn"})
+                    steering_root = active = None
+                elif steering_mode in {"tail-duplicate", "tail-conflict", "tail-conflict-first"}:
+                    wait_for_file("release-steer-response", lambda: None)
+                    if steering_mode == "tail-conflict-first":
+                        send(id=identifier, result={"stopReason": "end_turn"})
+                    send(id=identifier, error={"code": -32601, "message": "Method not found"})
+                    if steering_mode == "tail-duplicate":
+                        send(id=identifier, error={"code": -32601, "message": "Method not found"})
+                    elif steering_mode == "tail-conflict":
+                        send(id=identifier, result={"stopReason": "end_turn"})
+                    text("After both responses")
+                    wait_for_file("release-root-response", lambda: None)
+                    send(id=steering_root, result={"stopReason": "end_turn"})
+                    steering_root = active = None
+                elif steering_mode in {"tail-authorization", "tail-authorization-refusal", "tail-authorization-error",
+                                       "tail-authorization-rejected", "tail-authorization-eof", "tail-authorization-conflict"}:
                     def finish_authorization_race(rpc=identifier, root=steering_root, mode=steering_mode):
-                        if mode in {"tail-authorization-rejected", "tail-authorization-eof"}:
+                        if mode == "tail-authorization-error":
+                            send(id=rpc, error={"code": -32603, "message": "Internal error"})
+                        elif mode in {"tail-authorization-rejected", "tail-authorization-eof"}:
                             send(id=rpc, error={"code": -32601, "message": "Method not found"})
                         else:
                             send(id=rpc, result={"stopReason": "refusal" if mode.endswith("-refusal") else "end_turn"})
+                        if mode == "tail-authorization-conflict":
+                            wait_for_file("release-second-response", lambda: None)
+                            send(id=rpc, error={"code": -32601, "message": "Method not found"})
+                        if mode == "tail-authorization-eof" and (ROOT / "conflict-before-opening").exists():
+                            wait_for_file("release-conflict", lambda: send(id=rpc, result={"stopReason": "end_turn"}))
+                            return
                         wait_for_file("release-root-response", lambda: send(id=root, result={"stopReason": "end_turn"}))
+                        if mode == "tail-authorization-eof" and (ROOT / "hold-conflict").exists():
+                            wait_for_file("release-conflict", lambda: send(id=rpc, result={"stopReason": "end_turn"}))
 
                     threading.Thread(target=wait_for_file, args=("release-steer-response", finish_authorization_race),
                                      daemon=True).start()
-                elif steering_mode in {"tail-error", "tail-rejected", "tail-rejected-empty",
+                elif steering_mode in {"tail-error", "tail-rejected", "tail-rejected-empty", "tail-invalid-before-error",
                                        "tail-rejected-refusal", "tail-rejected-max_tokens"}:
                     reason = steering_mode.rsplit("-", 1)[-1]
                     send(id=steering_root, result={"stopReason": reason if reason in {"refusal", "max_tokens"} else "end_turn"})
                     if steering_mode.startswith("tail-rejected"):
                         text(" Unattributed text after A.")
+                    if steering_mode == "tail-invalid-before-error":
+                        send(id=identifier, result={"stopReason": "invalid"})
                     send(id=identifier, error={
                         "code": -32603 if steering_mode == "tail-error" else -32601,
                         "message": "Internal error" if steering_mode == "tail-error" else "Method not found",
@@ -1204,8 +1403,6 @@ def serve(*, offline_ui=False):
                         for fragment in ("Original segment. ", "Tail segment."):
                             update("agent_message_chunk", messageId="shared-answer",
                                    content={"type": "text", "text": fragment})
-                        if (ROOT / "change-qualified-launch-before-tail").exists():
-                            (ROOT / "qualified-launch-changed").touch()
                         send(id=identifier, result={"stopReason": "end_turn"})
                         steering_root = active = None
                 elif steering_mode.startswith("group-answer-"):
@@ -1221,9 +1418,24 @@ def serve(*, offline_ui=False):
                         token = re.search(r"octopus_input_token=([0-9a-f]+)", params["prompt"][1]["text"])[1]
                         bg = next(entry for entry in entries if entry["name"] == "bg")
                         tools_http(bg, [(f"observe steer {len(steers)}", token)], tool="list", tool_args={}, observe=False)
+                    if steering_mode == "group-answer-eof-after-cancel":
+                        if len(steers) < 3:
+                            continue
+                        send(id=steering_root, result={"stopReason": "end_turn"})
+                        text("Final answer.")
+                        send(id=steers[1], result={"stopReason": "cancelled"})
+                        return
                     if len(steers) < 2:
                         continue
                     first, last = steers
+                    if steering_mode == "group-answer-text":
+                        assert not entries
+                        send(id=steering_root, result={"stopReason": "end_turn"})
+                        text("Complete text reply.")
+                        send(id=last, result={"stopReason": "end_turn"})
+                        send(id=first, result={"stopReason": "end_turn"})
+                        steering_root = active = None
+                        continue
                     if steering_mode == "group-answer-config-aba":
                         update("config_option_update", configOptions=[{**model, "currentValue": "fixture-alt"}, thought])
                         update("config_option_update", configOptions=config)
@@ -1780,12 +1992,6 @@ def serve(*, offline_ui=False):
                 continue
             elif prompt == "fixture wait for resume assessment stop":
                 text("Waiting for Stop")
-                continue
-            elif prompt == "fixture hold opening for queued input":
-                text("Opening remains active")
-                threading.Thread(target=release_steering, args=(lambda rpc=identifier: send(
-                    id=rpc, result={"stopReason": "end_turn"},
-                ),), daemon=True).start()
                 continue
             elif prompt.startswith("fixture invalid stop reason "):
                 reason = json.loads(prompt.removeprefix("fixture invalid stop reason "))
@@ -2949,6 +3155,14 @@ def serve(*, offline_ui=False):
             assert params["sessionId"] == SESSION
             if (ROOT / "history-load-eof").exists():
                 sys.exit(0)
+            if (ROOT / "history-load-children").exists():
+                for child in ("old-one", "old-two", "old-three"):
+                    update("subagent_update", sessionId=child, state={"state": "running"})
+                continue
+            if (damaged := ROOT / "history-load-damaged").exists():
+                sys.stdout.buffer.write(damaged.read_bytes())
+                sys.stdout.buffer.flush()
+                sys.exit(0)
             if (ROOT / "hold-load-response").exists():
                 continue
             if (ROOT / "refuse-load").exists():
@@ -2958,6 +3172,10 @@ def serve(*, offline_ui=False):
             if first_prompt is None and persisted.exists():
                 first_prompt, *install_members = json.loads(persisted.read_text())
             assert first_prompt is not None
+            history_wire = ROOT / "history-wire.json"
+            if history_wire.exists():
+                history_reply(identifier, config, first_prompt, **json.loads(history_wire.read_text()))
+                continue
             scenario_file = ROOT / "replay-scenario"
             scenario = scenario_file.read_text() if scenario_file.exists() else ""
             blocks = first_prompt
@@ -3020,7 +3238,7 @@ def serve(*, offline_ui=False):
                 print(private, file=sys.stderr, flush=True)
                 send(id=identifier, error={"code": -32002, "message": private, "data": install_members})
                 continue
-            if group_case != "probe5c":
+            if group_case not in {"probe5c", "compacted-opening-only"}:
                 members = install_members * 2 if group_case == "duplicate-replay" else install_members
                 if group_case == "reverse-members-compacted":
                     members = list(reversed(members))
@@ -3050,7 +3268,7 @@ def serve(*, offline_ui=False):
             if group_case == "reverse":
                 for block in first_prompt:
                     update("user_message_chunk", content=block)
-            if group_case in {"compacted", "reverse-members-compacted"}:
+            if group_case in {"compacted", "compacted-opening-only", "reverse-members-compacted"}:
                 update("compaction_update", compactionId="fixture-covered-history", status="completed")
             private_compaction = compaction and (ROOT / "private-compaction-replay").exists()
             if private_compaction:
@@ -3104,6 +3322,32 @@ def serve(*, offline_ui=False):
                     session_update("loaded-leaf", "agent_message_chunk",
                                    content={"type": "text", "text": body})
         elif method == "session/close":
+            if steering_mode == "tail-rejected" and (retire := ROOT / "force-peer-exit").exists():
+                mode = retire.read_text()
+                if mode == "kill":
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                if mode in {"handled", "eof-before-term"}:
+                    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+                if mode == "eof-before-term":
+                    os.close(sys.stdout.fileno())
+                if mode == "confirmed":
+                    send(id=identifier, result={})
+                trace(held_close=mode)
+                if mode in {"residual", "inherited-stdout"}:
+                    worker = subprocess.Popen([sys.executable, sys.argv[0], "--worker"],
+                                              stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                              stdout=None if mode == "inherited-stdout" else subprocess.DEVNULL)
+                    trace(worker=worker.pid)
+                    return
+                if mode == "abnormal":
+                    sys.exit(1)
+                threading.Event().wait()
+            if steering_mode == "registered-close":
+                send(id=steers[-1], result={"stopReason": "end_turn"})
+            if (ROOT / "history-close-partial").exists():
+                sys.stdout.buffer.write(b'{"jsonrpc":')
+                sys.stdout.buffer.flush()
+                sys.exit(0)
             if close_tails:
                 close_tails = False
                 send(id="unrelated-close", result={})

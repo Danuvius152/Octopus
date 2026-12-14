@@ -608,6 +608,11 @@ class ConnectorManager:
                 # Providers may omit the refresh token when the old one stands.
                 if new_ts.refresh_token is None:
                     new_ts.refresh_token = ts.refresh_token
+                # An omitted scope preserves the original grant. Commit a
+                # provider's explicit scopes with the rotated token.
+                scope_update = {"scopes": new_ts.scopes} if new_ts.scopes else {}
+                if not new_ts.scopes:
+                    new_ts.scopes = list(inst["scopes"])
                 ts = new_ts
                 secrets.extend(value for value in (ts.access_token, ts.refresh_token) if value)
                 blob = encrypt(_serialize_token_set(ts), secret_key)
@@ -617,6 +622,7 @@ class ConnectorManager:
                     token_expires_at=_expires_iso(ts.expires_at_epoch),
                     needs_reconnect=False,
                     last_refresh_error_code=None,
+                    **scope_update,
                 )
 
             return {

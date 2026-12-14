@@ -2,11 +2,14 @@
 
 import asyncio
 import os
+import threading
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
 from server.config import settings
 from server.database import Database
+from server.main import app
 from server.wiki.registry import WikiRegistry
 from server.wiki.store import WikiError
 from tests.accounts import create_account
@@ -107,6 +110,47 @@ def test_unsupported_symlink_does_not_block_queries_for_real_articles(registered
     service = registry.store(owner)
     assert service.search("原文")["items"][0]["path"] == "note.md"
     assert service.search("库外私有资料")["items"] == []
+
+
+async def test_idle_poll_waiting_for_observer_keeps_requests_and_cancellation_live(registered, monkeypatch):
+    registry, _, owner = registered
+    store = registry.store(owner)
+    store.read("note.md")
+    assert store.is_idle_clean()
+
+    loop = asyncio.get_running_loop()
+    held, polling = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    has_pending_work = store.events.has_pending_work
+
+    def hold_observer():
+        with store.events._lock:
+            loop.call_soon_threadsafe(held.set)
+            return release.wait(5)  # Watchdog also works if the event loop stalls.
+
+    def observe_poll():
+        loop.call_soon_threadsafe(polling.set)
+        return has_pending_work()
+
+    monkeypatch.setattr(store.events, "has_pending_work", observe_poll)
+    holder = asyncio.create_task(asyncio.to_thread(hold_observer))
+    try:
+        await asyncio.wait_for(held.wait(), 3)
+        registry.start_reconciler()
+        await asyncio.wait_for(polling.wait(), 10)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/health")).json() == {"status": "ok"}
+        waiter = asyncio.create_task(asyncio.Event().wait())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    finally:
+        release.set()
+        released_by_test = await holder
+        await registry.stop()
+    assert released_by_test, "Observer lock timed out before the request and cancellation completed"
+    assert registry.idle
 
 
 async def test_background_updates_the_index_and_restart_preserves_identity(registered):

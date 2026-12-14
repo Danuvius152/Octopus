@@ -9,14 +9,46 @@ stated outright and validated rather than parsed out of English.
 
 from datetime import UTC
 
+import httpx
 import pytest
 
 from server.routers import schedules as schedules_mod
 from server.session_manager import session_manager
 from tests.fake_run import capture_model_runs
+from tests.schedule_support import call_tool, schedule_job
 from tests.schedule_support import client as client
 from tests.schedule_support import create_session as _session
-from tests.schedule_support import schedule_job
+
+
+async def test_tools_describe_the_saved_destination_relative_to_each_caller(client, monkeypatch):
+    first, second = await _session(client), await _session(client)
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://test")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", first)
+    body = {"prompt": "check", "run_at": "2030-01-01T18:00Z", "timezone": "Asia/Taipei"}
+    created = await client.post(f"/api/sessions/{first}/schedules", json=body)
+    assert created.status_code == 201
+    identifier = created.json()["id"]
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: created)
+    confirmation = call_tool("create_schedule", **body)
+    assert "fires into this conversation" in confirmation
+    assert "2030-01-02 at 02:00:00+08:00" in confirmation and "Asia/Taipei" in confirmation
+
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", second)
+    url = f"/api/sessions/{second}/schedules"
+    separate = await client.post(url, json={"prompt": "poll", "interval_seconds": 600, "in_session": False})
+    assert separate.status_code == 201
+    listed = await client.get(url)
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: listed)
+    summary = call_tool("list_schedules")
+    assert f"another conversation ({first})" in summary and "fires in its own session" in summary
+    assert "this conversation" not in summary
+    changed = await client.patch(f"{url}/{identifier}", json={"enabled": False})
+    assert changed.json()["origin_session_id"] == first
+    monkeypatch.setattr(httpx, "patch", lambda *a, **kw: changed)
+    update = call_tool("update_schedule", schedule_id=identifier, enabled=False)
+    assert f"another conversation ({first})" in update and "this conversation" not in update
+    assert "2030-01-02 at 02:00:00+08:00" in update
 
 
 async def _other_agents_schedule(client) -> str:

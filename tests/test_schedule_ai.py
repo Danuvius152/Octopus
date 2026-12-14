@@ -57,9 +57,12 @@ def test_derive_name():
 
 
 def test_recurrence_label_for_fallbacks():
-    assert recurrence_label_for({"recurrence_label": "Every day at 9 AM"}) == "Every day at 9 AM"
+    assert recurrence_label_for({"interval_seconds": 600, "recurrence_label": "Midnight"}) == "Every 10m"
     assert recurrence_label_for({"interval_seconds": 2700, "cron": None}) == "Every 45m"
-    assert recurrence_label_for({"cron": "0 9 * * *"}).startswith("Cron")
+    assert recurrence_label_for({"cron": "0 9 * * *", "recurrence_label": "Noon"}) == "Every day at 09:00"
+    assert recurrence_label_for({"cron": "0 9 * * 1,,3"}) == "Cron 0 9 * * 1,,3"
+    assert recurrence_label_for({"run_at": "bad-time", "recurrence_label": "Noon"}) == "Once at bad-time"
+    assert recurrence_label_for({"run_at": "2030-01-01T18:00Z", "timezone": "Bad/Zone"}) == "Once at 2030-01-01T18:00Z"
     assert recurrence_label_for({}) == "—"
 
 
@@ -133,14 +136,14 @@ def test_validate_cron():
             "name": "Gmail",
             "prompt": "summarize unread email",
             "recurrence": {"kind": "cron", "cron": "0 9 * * *"},
-            "recurrence_label": "Every day at 9:00 AM",
+            "recurrence_label": "Only Sundays at noon",
         },
         default_tz="America/Los_Angeles",
         original_text="x",
     )
     assert p.cron == "0 9 * * *"
     assert p.timezone == "America/Los_Angeles"
-    assert p.recurrence_label == "Every day at 9:00 AM"
+    assert p.recurrence_label == "Every day at 09:00"
     assert p.interval_seconds is None
     assert p.run_at is None
 
@@ -162,7 +165,7 @@ def test_validate_once_naive_datetime():
     assert "15:00:00" in p.run_at
     assert p.interval_seconds is None
     assert p.cron is None
-    assert p.recurrence_label == "Once on June 15 at 3:00 PM"
+    assert p.recurrence_label == "Once on 2030-06-15 at 15:00:00-04:00"
 
 
 def test_validate_once_aware_datetime():
@@ -179,7 +182,7 @@ def test_validate_once_aware_datetime():
     assert p.run_at is not None
     assert "2030-07-04" in p.run_at
     assert "10:00:00" in p.run_at
-    assert p.recurrence_label == "Once at 2030-07-04T10:00:00+05:30"
+    assert p.recurrence_label == "Once on 2030-07-04 at 04:30:00+00:00"
 
 
 def test_validate_once_missing_run_at_raises():

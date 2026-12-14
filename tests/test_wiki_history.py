@@ -12,7 +12,7 @@ import pytest
 
 from server.config import settings
 from server.database import Database
-from server.wiki import origins
+from server.wiki import origins, source_bindings
 from server.wiki.app_bridge import begin
 from server.wiki.history import WikiHistory, atomic
 from server.wiki.registry import registry
@@ -455,11 +455,21 @@ async def test_sapphire_rename_delete_restore_preserve_identity_and_owned_additi
     )
     replacement_id = history.store.read("renamed.md")["id"]
     assert replacement_id != original["id"]
+    with history.store.connect() as db:
+        replacement_sources = source_bindings.current(db, replacement_id)
+        changes = list(db.execute("SELECT id FROM changes ORDER BY rowid"))
+        retained = db.execute("SELECT * FROM app_trash WHERE trash_id=?", (tid,)).fetchone()
     failed_restore = await begin(
         row, "POST", "restore", {"vault": "obv"}, json.dumps({"id": tid}).encode()
     )
     await failed_restore.finish()  # app rejects because destination exists
     assert history.store.read("renamed.md")["revision"] == other["revision"]
+    assert history.store.read("renamed.md")["id"] == replacement_id
+    assert not (history.state / "external-change.json").exists()
+    with history.store.connect() as db:
+        assert source_bindings.current(db, replacement_id) == replacement_sources
+        assert list(db.execute("SELECT id FROM changes ORDER BY rowid")) == changes
+        assert db.execute("SELECT * FROM app_trash WHERE trash_id=?", (tid,)).fetchone() == retained
     history.store.path("renamed.md").unlink()
     history.store.refresh()
     restore = await begin(row, "POST", "restore", {"vault": "obv"}, json.dumps({"id": tid}).encode())

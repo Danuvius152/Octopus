@@ -1,6 +1,7 @@
 """Claude failures through the original request, browser socket and saved history."""
 
 import asyncio
+import json
 import sys
 from dataclasses import replace
 
@@ -8,28 +9,55 @@ import pytest
 
 from server.config import settings
 from server.harness import HarnessRun, get_harness
+from server.harness.profile import McpServerEntry
 from server.users import UserManager
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.native_app_server import until
+from tests.session_runtime import wait_dispatch_idle
 from tests.test_session_manager import _bind_credential
 from tests.test_session_manager import manager as manager
-from tests.websocket_client import connection, receipt_frame
+from tests.websocket_client import connection, frame, receipt_frame
 
 
-async def failed_turn(claude_runtime, tmp_path, payload):
+def mcp_token(sent):
+    argv = sent["argv"]
+    servers = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]
+    header = next(iter(servers.values()))["headers"]["Authorization"]
+    assert header.startswith("Bearer ")
+    return header.removeprefix("Bearer ")
+
+
+async def through_result(outgoing):
+    live = []
+    while not live or live[-1]["type"] != "result":
+        live.append(await frame(outgoing))
+    return live
+
+
+async def failed_turn(claude_runtime, tmp_path, payload, *, forbidden=()):
     manager, db, session, _, _ = claude_runtime
     (tmp_path / "claude-plan.json").write_text('{"hold": true}')
     bearer = await UserManager(db).issue_token(session.user_id)
     async with connection(manager, bearer) as browser:
         receipt = await manager.start_message(session.id, "Explain the failure")
-        current = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
+        sent, = await inputs(tmp_path, 1)
+        current = sent["input"]["uuid"]
+        token = mcp_token(sent)
+        if callable(payload):
+            payload = payload(token)
         if "type" not in payload:
             payload = {"type": "result", "subtype": "error_during_execution", "is_error": True, **payload}
         inject(tmp_path, {"session_id": SID, "user_message_uuid": current, **payload})
         completion = await asyncio.wait_for(receipt.wait(), 4)
-        terminal = await receipt_frame(browser[1], "result")
-    saved, = [row for row in await db.load_messages(session.id) if row["type"] == "result"]
+        live = await through_result(browser[1])
+        terminal = live[-1]
+    rows = await db.load_messages(session.id)
+    for record in (completion, live, rows):
+        assert token not in str(record) and token[-20:] not in str(record)
+        for value in forbidden:
+            assert value not in str(record)
+    saved, = [row for row in rows if row["type"] == "result"]
     assert completion.recording_state == "committed"
     assert completion.input_request_id == completion.request_id == terminal["request_id"] == receipt.request_id
     assert terminal["session_id"] == session.id
@@ -55,6 +83,70 @@ async def test_current_failure_reports_readable_errors_in_order(claude_runtime, 
     assert outcome.message == "First cause\nSecond cause"
 
 
+async def test_failure_masks_assembled_mcp_and_inherited_auth(claude_runtime, tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "local-auth-value")
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Authorization: bearer private-header-value\n"
+                       "X-Access-Token: opaque-gateway-value\nX-Secret: private-route\nX-Region: east")
+    harness = get_harness("claude-code")
+    render = harness.profile.build_turn_argv
+
+    def with_connectors(context):
+        context.mcp_servers.extend([
+            McpServerEntry(key="second", url="http://localhost/mcp", credential="second-installation"),
+            McpServerEntry(key="local", command="local", env={"API_KEY": "stdio-value", "REGION": "east"}),
+        ])
+        return render(context)
+
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, build_turn_argv=with_connectors))
+    outcome = await failed_turn(claude_runtime, tmp_path, lambda token: {
+        "errors": [f"Access denied {token}", f"Authorization: Bearer {token}", "Account local-auth-value",
+                   "east second-installation stdio-value private-header-value", "opaque-gateway-value private-route"],
+    })
+    assert outcome.message == ("Access denied [redacted]\nAuthorization: Bearer [redacted]\nAccount [redacted]"
+                               "\neast [redacted] [redacted] [redacted]\n[redacted] [redacted]")
+
+
+async def test_inherited_short_value_cannot_disable_field_masking(claude_runtime, tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Secret: token")
+    outcome = await failed_turn(claude_runtime, tmp_path, {
+        "errors": ["Denied access_token=legacy-private-value", "Retry refresh_token=", "second-private-value",
+                   "Region east"],
+    }, forbidden=("legacy-private-value", "second-private-value"))
+    assert outcome.message == ("Denied access_[redacted]=[redacted]\n"
+                               "Retry refresh_[redacted]=\n[redacted]\nRegion east")
+
+
+async def test_split_mcp_token_is_masked_before_generic_rules_and_truncation(claude_runtime, tmp_path):
+    def failure(token):
+        return {"errors": [f"Denied {token[:24]}", token[24:60], token[60:] + " for this account",
+                           "x" * 1930 + " Bearer " + token[:48], "\x01" + token[48:]]}
+
+    outcome = await failed_turn(claude_runtime, tmp_path, failure)
+    assert outcome.message == "Denied [redacted] for this account\n" + "x" * 1930 + " Bearer [redacted]"
+
+
+async def test_mcp_fallback_is_masked_before_truncation(claude_runtime, tmp_path):
+    outcome = await failed_turn(claude_runtime, tmp_path, lambda token: {
+        "errors": [None], "result": "x" * 1990 + token + "tail",
+    })
+    assert outcome.message == "x" * 1990 + "[redacted]…"
+
+
+@pytest.mark.parametrize("include_session", [False, True], ids=["implicit", "explicit"])
+async def test_unlabelled_legacy_result_keeps_the_bound_history(claude_runtime, tmp_path, include_session):
+    manager, db, session, _, _ = claude_runtime
+    (tmp_path / "claude-plan.json").write_text('{"hold": true}')
+    receipt = await manager.start_message(session.id, "Legacy producer")
+    await inputs(tmp_path, 1)
+    await until(lambda: session.claude_session_id == SID)
+    inject(tmp_path, {"type": "system", "subtype": "init", "session_id": "other"},
+           {"type": "result", "is_error": True, "errors": ["Original failure"],
+            **({"session_id": SID} if include_session else {})})
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == "failed" and outcome.message == "Original failure"
+    assert session.claude_session_id == await db.get_session_resume_id(session.id) == SID
+
+
 @pytest.mark.parametrize(("payload", "expected"), [
     ({"errors": ["\x00 ", {}, 9, None], "result": " Invalid region\x07 "}, "Invalid region"),
     ({"errors": "wrong shape", "result": "No capacity"}, "No capacity"),
@@ -76,6 +168,89 @@ async def bind_credential(claude_runtime, secret):
     return credential
 
 
+@pytest.mark.parametrize("bind_with_init", [False, True], ids=["result", "init"])
+async def test_anonymous_result_stays_consumed_after_first_history_binding(claude_runtime, tmp_path, bind_with_init):
+    manager, db, session, _, _ = claude_runtime
+    (tmp_path / "claude-plan.json").write_text('{"hold": true, "skip_init": true}')
+    anonymous = {"type": "result", "uuid": "original", "is_error": False}
+    first = await manager.start_message(session.id, "Anonymous opening")
+    await inputs(tmp_path, 1)
+    inject(tmp_path, anonymous)
+    assert (await asyncio.wait_for(first.wait(), 4)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert await db.get_session_resume_id(session.id) is None
+
+    second = await manager.start_message(session.id, "Establish history")
+    await inputs(tmp_path, 2)
+    if bind_with_init:
+        inject(tmp_path, {"type": "system", "subtype": "init", "session_id": SID})
+    inject(tmp_path, {"type": "result", "session_id": SID, "uuid": "second", "is_error": False})
+    assert (await asyncio.wait_for(second.wait(), 4)).outcome.status == "success"
+    await wait_dispatch_idle(manager, session.id)
+    assert await db.get_session_resume_id(session.id) == SID
+
+    third = await manager.start_message(session.id, "Current request")
+    sent = await inputs(tmp_path, 3)
+    assert len({record["pid"] for record in sent}) == 1
+    current = {"session_id": SID, "user_message_uuid": sent[-1]["input"]["uuid"]}
+    inject(tmp_path, anonymous,
+           {**current, "type": "assistant", "message": {"id": "current",
+               "content": [{"type": "text", "text": "Third reply"}]}},
+           {**current, "type": "result", "subtype": "success", "is_error": False, "result": "Third reply"})
+    assert (await asyncio.wait_for(third.wait(), 4)).outcome.status == "success"
+    assert (await db.read_session_result(session.id, third.request_id)).reply_text() == "Third reply"
+
+
+@pytest.mark.parametrize("result_only", [False, True], ids=["init", "held-without-init"])
+async def test_foreign_frames_cannot_end_or_redirect_the_first_tagged_answer(claude_runtime, tmp_path, result_only):
+    manager, db, session, _, events = claude_runtime
+    credential = await bind_credential(claude_runtime, "valid-account")
+    plan = tmp_path / "claude-plan.json"
+    plan.write_text(json.dumps({"hold": True, "skip_init": result_only}))
+    if result_only:
+        first = await manager.start_message(session.id, "Start without init")
+        await inputs(tmp_path, 1)
+        inject(tmp_path, {"type": "result", "session_id": SID, "is_error": False})
+        assert (await asyncio.wait_for(first.wait(), 4)).outcome.status == "success"
+        await wait_dispatch_idle(manager, session.id)
+    receipt = await manager.start_message(session.id, "Use the bound history")
+    sent = await inputs(tmp_path, 2 if result_only else 1)
+    assert sent[0]["pid"] == sent[-1]["pid"]
+    current = sent[-1]["input"]["uuid"]
+    await until(lambda: session.claude_session_id == SID)
+    foreign = "foreign-history"
+    inject(tmp_path,
+        {"type": "result", "session_id": foreign, "is_error": True, "errors": ["foreign failure"]},
+        {"type": "system", "subtype": "api_retry", "session_id": foreign, "error_status": 401},
+        {"type": "system", "subtype": "init", "session_id": foreign},
+        {"type": "assistant", "session_id": foreign,
+         "message": {"id": "other", "content": [{"type": "text", "text": "foreign answer"}]}},
+        {"type": "assistant", "session_id": SID, "user_message_uuid": current,
+         "message": {"id": "answer", "content": [{"type": "text", "text": "Still running"}]}})
+    await until(lambda: receipt.completion or any(e.get("content") == "Still running" for e in events))
+    assert receipt.completion is None
+    assert await db.get_session_resume_id(session.id) == SID
+    inject(tmp_path, {"type": "result", "session_id": SID, "user_message_uuid": current,
+                      "subtype": "success", "is_error": False, "result": "Still running"})
+    outcome = (await asyncio.wait_for(receipt.wait(), 4)).outcome
+    assert outcome.status == "success" and not any(outcome.recovery.values())
+    assert not (await db.get_credential(credential))["needs_reconnect"]
+    assert (await db.read_session_result(session.id, receipt.request_id)).reply_text() == "Still running"
+    for records in (events, await db.load_messages(session.id)):
+        assert "foreign" not in str(records)
+        assert sum(r["type"] == "result" for r in records) == len(sent)
+    await wait_dispatch_idle(manager, session.id)
+    await manager.stop_all_held_processes()
+    # A matching opening UUID cannot override the history supplied to --resume.
+    plan.write_text(json.dumps({"init_session_id": foreign, "tag_init": True, "hold": True}))
+    resumed = await manager.start_message(session.id, "Continue")
+    argv = (await inputs(tmp_path, len(sent) + 1))[-1]["argv"]
+    assert argv[argv.index("--resume") + 1] == SID
+    inject(tmp_path, {"type": "result", "is_error": False})
+    assert (await asyncio.wait_for(resumed.wait(), 4)).outcome.status == "success"
+    assert session.claude_session_id == await db.get_session_resume_id(session.id) == SID
+
+
 async def test_masks_original_values_before_cleaning_and_limiting(claude_runtime, tmp_path, monkeypatch):
     secret = "provider-literal-without-key-prefix"
     await bind_credential(claude_runtime, secret)
@@ -95,6 +270,26 @@ async def test_cleaned_and_joined_diagnostics_mask_secrets_before_truncation(cla
         "errors": ["Denied service-\x01credential", "x" * 1960 + "joined-provider", "value-over-the-limit", "end"],
     })
     assert outcome.message == "Denied [redacted]\n" + "x" * 1960 + "[redacted]\nend"
+
+
+async def test_multiline_credential_split_away_from_its_newline(claude_runtime, tmp_path, monkeypatch):
+    await bind_credential(claude_runtime, "joined-provider\nvalue-over-the-limit")
+    # Masking this shorter credential first must not strand the longer one's tail.
+    monkeypatch.setattr(settings, "auth_token", "provider")
+    outcome = await failed_turn(claude_runtime, tmp_path, {
+        "errors": ["Denied joined-", "provider\nvalue-over-the-limit in region",
+                   "joined-", "provider", "value-over-the-limit",
+                   "x" * 1951 + "joined-", "provider\nvalue-over-the-limit", "end"],
+    })
+    assert "joined-" not in outcome.message and "value-over" not in outcome.message
+    assert outcome.message == "Denied [redacted] in region\n[redacted]\n" + "x" * 1951 + "[redacted]…"
+
+
+async def test_raw_bearer_separator_is_recognized_before_display_cleanup(claude_runtime, tmp_path):
+    outcome = await failed_turn(claude_runtime, tmp_path, lambda token: {
+        "errors": ["Denied Bearer\rlegacy-private-value", f"Bearer {token[:48]}\x01{token[48:]}", "Public detail"],
+    })
+    assert outcome.message == "Denied Bearer [redacted]\nBearer [redacted]\nPublic detail"
 
 
 async def test_stale_history_keeps_raw_classification_private(claude_runtime, tmp_path, monkeypatch):
@@ -146,23 +341,28 @@ async def test_retry_shows_safe_attempt_diagnostic_then_one_success(claude_runti
     monkeypatch.setattr(settings, "auth_token", "literal-retry-value")
     plan = tmp_path / "claude-plan.json"
     plan.write_text('{"hold": true}')
-    receipt = await manager.start_message(session.id, "Resume this turn")
-    current = (await inputs(tmp_path, 1))[0]["input"]["uuid"]
-    # The peer records stdin before reading the plan and sending init.
-    await until(lambda: session.claude_session_id == SID)
-    plan.unlink()
-    inject(tmp_path, {"type": "result", "subtype": "error_during_execution", "is_error": True,
-                      "session_id": SID, "user_message_uuid": current,
-                      "errors": [f"Try later {settings.auth_token}"], "result": "API Error: 503"})
-    completion = await asyncio.wait_for(receipt.wait(), 4)
+    bearer = await UserManager(db).issue_token(session.user_id)
+    async with connection(manager, bearer) as browser:
+        receipt = await manager.start_message(session.id, "Resume this turn")
+        sent, = await inputs(tmp_path, 1)
+        token = mcp_token(sent)
+        # The peer records stdin before reading the plan and sending init.
+        await until(lambda: session.claude_session_id == SID)
+        plan.unlink()
+        inject(tmp_path, {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                          "session_id": SID, "user_message_uuid": sent["input"]["uuid"],
+                          "errors": [f"Try later {settings.auth_token} {token}"], "result": "API Error: 503"})
+        completion = await asyncio.wait_for(receipt.wait(), 4)
+        live = await through_result(browser[1])
     assert completion.outcome.status == "success" and completion.outcome.message is None
     assert completion.outcome.recovery["transient"] == 1
     rows = await db.load_messages(session.id)
-    for records in (events, rows):
+    for records in (events, live, rows):
+        assert token not in str(records)
         diagnostic, = [r["content"] for r in records
                        if r["type"] == "recovery" and r["content"]["code"] == "attempt_failed"]
         assert diagnostic["request_id"] == receipt.request_id
-        assert diagnostic["message"] == "Try later [redacted]"
+        assert diagnostic["message"] == "Try later [redacted] [redacted]"
         assert sum(r.get("content") == "Native answer" for r in records) == 1
     assert (await db.read_session_result(session.id, receipt.request_id)).reply_text() == "Native answer"
 
@@ -172,14 +372,14 @@ async def test_auth_retry_without_result_keeps_only_the_safe_error(claude_runtim
     secret = "literal-login-value "
     monkeypatch.setattr(settings, "auth_token", "401")
     credential = await bind_credential(claude_runtime, secret)
-    outcome = await failed_turn(claude_runtime, tmp_path, {
-        "type": "system", "subtype": "api_retry", "error_status": 401, "error": f"Rejected {secret}",
+    outcome = await failed_turn(claude_runtime, tmp_path, lambda token: {
+        "type": "system", "subtype": "api_retry", "error_status": 401, "error": f"Rejected {secret} {token}",
     })
     assert outcome.code == "auth_expired"
     assert (await db.get_credential(credential))["needs_reconnect"]
     for records in (events, await db.load_messages(session.id)):
         diagnostic, = [r["content"]["message"] for r in records if r["type"] == "recovery"]
-        assert "Rejected [redacted]" in diagnostic and secret not in diagnostic
+        assert "Rejected [redacted] [redacted]" in diagnostic and secret not in diagnostic
         assert outcome.message.endswith("\n" + diagnostic)
     assert secret.strip() not in outcome.message and "api_retry" not in outcome.message
 

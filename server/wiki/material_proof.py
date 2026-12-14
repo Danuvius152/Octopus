@@ -212,6 +212,18 @@ class Trace:
     def metadata(self, patched):
         """Metadata patching may replace a prefix, never guess a body diff."""
         before, after = self.raw, patched.encode()
+        # A body edit or summary insertion must not hide an unclosed header
+        # or promote original prose into replaceable metadata.
+        original = format.editable_frontmatter(self.before.decode())
+        current = format.editable_frontmatter(before.decode())
+        prefix = original[0] if original else ""
+        candidate = current[0] if current else ""
+        # Adding the first body line after a delimiter at EOF terminates
+        # that delimiter, without moving any original bytes into the header.
+        if prefix.endswith("---"):
+            candidate = candidate.rstrip("\r\n")
+        if prefix != candidate:
+            raise WikiError("Body edit changed the frontmatter boundary at line 1", 422)
         if before == after:
             return
         first, last = prefix_size(before), prefix_size(after)

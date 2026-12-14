@@ -55,6 +55,11 @@ SCOPE_GUARDS = (
 UNSCOPED_BY_DESIGN: dict[tuple[str, str], str] = {
     ("GET", "/health"): "liveness; says nothing about anybody's data",
     ("GET", "/ready"): "installation readiness; exposes no account data",
+    **{
+        (method, "/api/sessions/{session_id}/submissions/{tail:submission_tail}"):
+            "reject_ambiguous_submission_path always returns 404 without looking up a session or submission"
+        for method in ("GET", "POST", "DELETE")
+    },
     ("GET", "/api/backends"): (
         "which harnesses this box has installed — a property of the install"
     ),

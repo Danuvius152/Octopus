@@ -18,3 +18,14 @@ export function isImeComposing(e: {
 }): boolean {
   return e.isComposing === true || e.keyCode === 229;
 }
+
+// Commands handled by the browser before ordinary turn submission.
+export function composerCommand(trimmed: string) {
+  if (/^\/model(?:\s|$)/i.test(trimmed)) return "/model";
+  if (/^\/showme(?:\s|$)/i.test(trimmed)) return "/showme";
+  const lower = trimmed.toLowerCase();
+  if (lower === "/reset" || lower === "/archive" || lower === "/rewind") return lower;
+  return (["/fork", "/schedule", "/research"] as const).find(
+    (name) => lower === name || lower.startsWith(name + " "),
+  );
+}

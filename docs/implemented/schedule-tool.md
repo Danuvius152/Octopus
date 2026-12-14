@@ -35,6 +35,10 @@ An explicit zone must be a valid IANA name; invalid explicit input is refused.
 When omitted, `local_timezone()` checks `TZ`, `/etc/timezone`, `/etc/localtime`,
 then UTC. See [`schedule_ai.py`](../../server/schedule_ai.py).
 
+A display-zone change alone preserves a one-time schedule's stored value,
+absolute instant and delivery identity. An existing offset-free value reads
+as UTC. A newly supplied time follows the admission rules below.
+
 **One-time admission.** A new `run_at` must be strictly later than the server's
 current time plus five seconds. An offset-bearing datetime keeps its offset;
 a naive datetime uses the schedule's zone. Browser `now` only helps the model
@@ -62,6 +66,12 @@ The five fields are minute, hour, day of month (DOM), month and day of week
 and ranges that wrap around the seven-day week. A standalone DOW `?` is a
 wildcard alias; `?` is not accepted in the other fields. Minute, hour, DOM and
 month keep the existing APScheduler `CronTrigger` vocabulary.
+
+Empty weekday list entries and missing step bases fail validation, including
+during model generation and trigger registration. An invalid update leaves
+the existing schedule intact. Registration isolates a bad definition from
+the other schedules. Descriptions use the effective recurrence and fall
+back to the entire expression when a shorter label would omit dates.
 
 Ordinary numeric ranges whose written start is no greater than their end expand
 in 0…7 and apply the step before Sunday aliases merge. Wrapping ranges and ranges
@@ -152,6 +162,10 @@ controls; a general prompt/recurrence editor remains a
 
 <a id="5-where-a-fire-lands"></a>
 ## Where a fire lands
+
+Tool results describe the destination relative to the calling session.
+Another conversation belonging to the same agent remains a different
+origin. Display text cannot redirect a fire.
 
 `in_session` (default true) sets `origin_session_id` to the conversation the
 agent set the schedule up in, so each fire appends there and the user sees

@@ -20,6 +20,13 @@ const creation = { type: "session_created", session_id: "new-child", session: {
   ...producers.session_unarchived.session, id: "new-child", origin: "delegation", parent_session_id: "parent",
 } };
 
+it("restores older sessions while rejecting unrecognized input actions", () => {
+  const event = structuredClone(producers.session_unarchived);
+  Reflect.deleteProperty(event.session, "input_action");
+  expect(decodeWsEvent(event).kind).toBe("event");
+  expect(decodeWsEvent({ ...event, session: { ...event.session, input_action: "untrusted" } }).kind).toBe("invalid");
+});
+
 it("adds an announced session once and preserves newer status and archive facts", () => {
   handleWsMessage(creation);
   expect(useSessionStore.getState().sessions).toEqual([creation.session]);

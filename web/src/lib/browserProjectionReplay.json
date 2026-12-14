@@ -270,6 +270,7 @@
           "tool_call_id": null
         },
         "status": "completed",
+        "status_seq": 0,
         "steps": [],
         "stop_reason": null,
         "summary": "",
@@ -483,6 +484,7 @@
           "tool_call_id": null
         },
         "status": "completed",
+        "status_seq": 0,
         "steps": [],
         "stop_reason": null,
         "summary": "",
@@ -639,6 +641,7 @@
           "tool_call_id": null
         },
         "status": "completed",
+        "status_seq": 0,
         "steps": [],
         "stop_reason": null,
         "summary": "",
@@ -1217,5 +1220,406 @@
       "type": "notice"
     },
     "prefix": []
+  },
+  "unnamed_acp_edit": {
+    "child": {
+      "full": {
+        "attachments": [],
+        "content": {
+          "content": [
+            {
+              "newText": "after",
+              "oldText": "before",
+              "path": "/saved.ts",
+              "type": "diff"
+            }
+          ],
+          "mode": "update"
+        },
+        "role": "tool",
+        "runtime_metadata": {
+          "attempt_id": "a",
+          "record": {
+            "source": {
+              "kind": "acp",
+              "root_session_id": "root",
+              "session_id": "child"
+            },
+            "version": 1,
+            "work": {
+              "card_id": "helper"
+            }
+          },
+          "request_id": "r",
+          "tool_call_id": "call"
+        },
+        "seq": 3,
+        "tool_input": {
+          "_acp": {
+            "ambiguous_paths": false,
+            "kind": "edit",
+            "version": 1
+          }
+        },
+        "tool_name": "ACP tool",
+        "tool_use_id": "edit",
+        "type": "tool_patch"
+      },
+      "page": {
+        "anchor_seq": 0,
+        "availability": "available",
+        "child": {
+          "card_id": "helper",
+          "description": "",
+          "display_truncated": false,
+          "name": "",
+          "prompt": "",
+          "runtime_metadata": {
+            "attempt_id": "a",
+            "record": {
+              "source": {
+                "kind": "acp",
+                "root_session_id": "root",
+                "session_id": "child"
+              },
+              "version": 1,
+              "work": {
+                "card_id": "helper"
+              }
+            },
+            "request_id": "r"
+          },
+          "status": "running",
+          "steps": [],
+          "summary": "",
+          "task_id": "helper"
+        },
+        "has_more": false,
+        "messages": [
+          {
+            "attachments": [],
+            "body_state": "inline",
+            "identity_unavailable": false,
+            "role": "assistant",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "child"
+                },
+                "version": 1,
+                "work": {
+                  "card_id": "helper"
+                }
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 1,
+            "tool_input": {
+              "_acp": {
+                "ambiguous_paths": false,
+                "kind": "edit",
+                "version": 1
+              }
+            },
+            "tool_name": "ACP tool",
+            "tool_use_id": "edit",
+            "type": "tool_use"
+          },
+          {
+            "attachments": [],
+            "body_state": "preview",
+            "content": {
+              "mode": "update"
+            },
+            "detail_ref": "/api/sessions/s/messages/2",
+            "identity_unavailable": false,
+            "role": "tool",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "child"
+                },
+                "version": 1,
+                "work": {
+                  "card_id": "helper"
+                }
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 2,
+            "tool_name": "ACP tool",
+            "tool_patch_omitted": [
+              "raw_input"
+            ],
+            "tool_use_id": "edit",
+            "type": "tool_patch"
+          },
+          {
+            "attachments": [],
+            "body_state": "preview",
+            "content": {
+              "mode": "update"
+            },
+            "detail_ref": "/api/sessions/s/messages/3",
+            "identity_unavailable": false,
+            "role": "tool",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "child"
+                },
+                "version": 1,
+                "work": {
+                  "card_id": "helper"
+                }
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 3,
+            "tool_input": {
+              "_acp": {
+                "ambiguous_paths": false,
+                "kind": "edit",
+                "version": 1
+              }
+            },
+            "tool_name": "ACP tool",
+            "tool_patch_omitted": [
+              "content"
+            ],
+            "tool_use_id": "edit",
+            "type": "tool_patch"
+          },
+          {
+            "attachments": [],
+            "body_state": "inline",
+            "content": "",
+            "identity_unavailable": false,
+            "is_error": false,
+            "role": "tool",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "child"
+                },
+                "version": 1,
+                "work": {
+                  "card_id": "helper"
+                }
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 4,
+            "tool_input": {
+              "_acp": {
+                "ambiguous_paths": false,
+                "kind": "edit",
+                "status": "completed",
+                "version": 1
+              },
+              "acp_output": "content"
+            },
+            "tool_name": "ACP tool",
+            "tool_use_id": "edit",
+            "type": "tool_result"
+          }
+        ],
+        "next_after_seq": 4
+      }
+    },
+    "root": {
+      "full": {
+        "attachments": [],
+        "content": {
+          "content": [
+            {
+              "newText": "after",
+              "oldText": "before",
+              "path": "/saved.ts",
+              "type": "diff"
+            }
+          ],
+          "mode": "update"
+        },
+        "role": "tool",
+        "runtime_metadata": {
+          "attempt_id": "a",
+          "record": {
+            "source": {
+              "kind": "acp",
+              "root_session_id": "root",
+              "session_id": "root"
+            },
+            "version": 1
+          },
+          "request_id": "r",
+          "tool_call_id": "call"
+        },
+        "seq": 3,
+        "tool_input": {
+          "_acp": {
+            "ambiguous_paths": false,
+            "kind": "edit",
+            "version": 1
+          }
+        },
+        "tool_name": "ACP tool",
+        "tool_use_id": "edit",
+        "type": "tool_patch"
+      },
+      "page": {
+        "has_more_messages": false,
+        "messages": [
+          {
+            "attachments": [],
+            "body_state": "inline",
+            "identity_unavailable": false,
+            "role": "assistant",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "root"
+                },
+                "version": 1
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 1,
+            "tool_input": {
+              "_acp": {
+                "ambiguous_paths": false,
+                "kind": "edit",
+                "version": 1
+              }
+            },
+            "tool_name": "ACP tool",
+            "tool_use_id": "edit",
+            "type": "tool_use"
+          },
+          {
+            "attachments": [],
+            "body_state": "preview",
+            "content": {
+              "mode": "update"
+            },
+            "detail_ref": "/api/sessions/s/messages/2",
+            "identity_unavailable": false,
+            "role": "tool",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "root"
+                },
+                "version": 1
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 2,
+            "tool_name": "ACP tool",
+            "tool_patch_omitted": [
+              "raw_input"
+            ],
+            "tool_use_id": "edit",
+            "type": "tool_patch"
+          },
+          {
+            "attachments": [],
+            "body_state": "preview",
+            "content": {
+              "mode": "update"
+            },
+            "detail_ref": "/api/sessions/s/messages/3",
+            "identity_unavailable": false,
+            "role": "tool",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "root"
+                },
+                "version": 1
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 3,
+            "tool_input": {
+              "_acp": {
+                "ambiguous_paths": false,
+                "kind": "edit",
+                "version": 1
+              }
+            },
+            "tool_name": "ACP tool",
+            "tool_patch_omitted": [
+              "content"
+            ],
+            "tool_use_id": "edit",
+            "type": "tool_patch"
+          },
+          {
+            "attachments": [],
+            "body_state": "inline",
+            "content": "",
+            "identity_unavailable": false,
+            "is_error": false,
+            "role": "tool",
+            "runtime_metadata": {
+              "attempt_id": "a",
+              "record": {
+                "source": {
+                  "kind": "acp",
+                  "root_session_id": "root",
+                  "session_id": "root"
+                },
+                "version": 1
+              },
+              "request_id": "r",
+              "tool_call_id": "call"
+            },
+            "seq": 4,
+            "tool_input": {
+              "_acp": {
+                "ambiguous_paths": false,
+                "kind": "edit",
+                "status": "completed",
+                "version": 1
+              },
+              "acp_output": "content"
+            },
+            "tool_name": "ACP tool",
+            "tool_use_id": "edit",
+            "type": "tool_result"
+          }
+        ],
+        "oldest_loaded_seq": 1
+      }
+    }
   }
 }

@@ -20,10 +20,11 @@ from server.harness import antigravity_acp
 from server.harness.antigravity_resume import AcpResumeInputProof
 from server.harness.run import HarnessRun
 from server.mcp_servers.connectors import _shared as connector_resources
+from server.portability import export_account, import_account
 from server.routers import delegations
 from server.runtime_record_reads import RuntimeRecordError, inspect_runtime_terminal
 from server.sessions import SessionManager
-from server.storage_verification import verify_main
+from server.storage_verification import verify_main, verify_storage
 from server.submission_models import AcpNativeInputEvidence
 from tests.agy_acp_support import (
     BACKEND,
@@ -38,16 +39,16 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
-from tests.agy_acp_support import concurrent_acp_profile as concurrent_acp_profile
 
 
+@pytest.mark.parametrize("acp_installation", ["portable"], indirect=True)
 @pytest.mark.parametrize("original", [
     "covered", "config-aba", "config-duplicate", "protocol-gap", "middle-error", "missing-coverage", "missing-member-contract",
     "missing-exit", "missing-group-and-exit", "missing-submissions", "protocol-gap-missing-submissions",
     "duplicate-contract", "duplicate-opening",
 ])
 async def test_cold_resume_uses_the_original_steer_contract(
-    acp_installation, concurrent_acp_profile, monkeypatch, _hermetic_execution_boundary, original,
+    acp_installation, monkeypatch, _hermetic_execution_boundary, original,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -66,7 +67,7 @@ async def test_cold_resume_uses_the_original_steer_contract(
         row, = [row for row in await db.load_messages(sid) if row["type"] == "result"]
         group = row["tool_input"]["acp_input_group"]
         assert (group["agent_name"], group["agent_version"]) == ("controlled-agy", "1.5.28")
-        assert group["contract"] == {"protocol": "acp-v1", "recipe": "controlled-peer-v1"}
+        assert group["contract"] == {"protocol": "acp-v1", "recipe": "agy-negotiated-v1"}
         assert group["coverage"] == ("covered" if mode in {"after-tool", "config-echo"} else "invalidated")
         if original == "protocol-gap":
             assert "acp_input_group" not in (frames[-1].get("tool_input") or {})
@@ -157,9 +158,18 @@ async def test_cold_resume_uses_the_original_steer_contract(
             await tx.execute(sql, params)
 
     if original == "covered":
+        # Recreate the previous writer's identifier on the original group and
+        # its receipts before opening a different, compatible executable.
+        prior = "agy-1.5.29-linux-x86_64-bg-new"
+        async with db.transaction(write=True) as tx:
+            await tx.execute("UPDATE messages SET tool_input=json_set(tool_input,'$.acp_input_group.contract.recipe',?) "
+                             "WHERE session_id=? AND terminal_request_id=?", (prior, sid, request))
+            await tx.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,'$[0].steer_contract.recipe',?) "
+                             "WHERE session_id=? AND client_id IN ('original','middle','tail')", (prior, sid))
         source = work.parent / "agy"
-        alternate = work.parent / "unqualified-agy"
-        alternate.write_bytes(source.read_bytes())
+        alternate = work.parent / "compatible-agy"
+        alternate.write_bytes(source.read_bytes() + b"\n# new executable\n")
+        (work / "extended-controls").touch()
         alternate.chmod(0o700)
         _hermetic_execution_boundary.allow_fake_executable(alternate)
         monkeypatch.setattr(settings, "antigravity_cli_binary", str(alternate))
@@ -203,29 +213,101 @@ async def test_cold_resume_uses_the_original_steer_contract(
         assert calls[-3:] == [("old missing token", False), ("old token", False), ("current tool", original == "covered")]
         if original == "covered":
             async with connect(address) as socket:
-                await _send(socket, sid, "hold", "fixture hold opening for queued input")
+                await _send(socket, sid, "hold", "fixture steering group-answer-live-handoff")
                 await _events(socket, lambda event: event["type"] == "assistant_delta")
-                try:
-                    queued = await managers[0].start_message(sid, "Ordinary queued input", client_request_id="queue", steerable=True)
-                    assert queued.disposition == "accepted"
-                    assert not any(frame.get("prompt") == "Ordinary queued input" for frame in _wire(work))
-                finally:
-                    (work / "release-steering").touch()
-                assert (await asyncio.wait_for(queued.wait(), 8)).outcome.status == "success"
-                hold, followup = [frame for frame in _wire(work) if frame.get("prompt") in {
-                    "fixture hold opening for queued input", "Ordinary queued input",
-                }]
-                assert hold["pid"] != followup["pid"]
+                await _steer(managers[0], sid, "extra", "First resumed correction")
+                await _steer(managers[0], sid, "last", "Second resumed correction")
+                terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
+                assert terminal["content"]["status"] == "success"
+                turns = [frame for frame in _wire(work) if "prompt" in frame][-3:]
+                assert len({frame["pid"] for frame in turns}) == 1
+                assert [frame["prompt"] for frame in turns] == [
+                    "fixture steering group-answer-live-handoff", "First resumed correction", "Second resumed correction",
+                ]
+            mixed = await client.get(f"/api/sessions/{sid}/message-export")
+            assert mixed.is_success, mixed.text
+            transcript = mixed.json()["messages"]
+            imported = await client.post("/api/sessions/import", json={**import_fields, "messages": transcript})
+            assert imported.is_success, imported.text
+            duplicate = await client.post(f"/api/sessions/{sid}/duplicate", json={})
+            assert duplicate.is_success, duplicate.text
+            for copy_id in (sid, imported.json()["id"], duplicate.json()["id"]):
+                saved_rows = await db.load_messages(copy_id)
+                groups = [message["tool_input"]["acp_input_group"] for message in saved_rows
+                          if "acp_input_group" in (message["tool_input"] or {})]
+                assert [g["contract"]["recipe"] for g in groups] == [prior, "agy-negotiated-v1"]
+                assert all(g["coverage"] == "covered" for g in groups)
+                assert (await db.read_session_result(copy_id, request)).missing is None
+                draft = await client.get(f"/api/sessions/{copy_id}/handoff-draft")
+                assert draft.is_success, draft.text
         elif original == "config-aba":
             assert frames[-1]["content"]["status"] == "success"
             resumed = await db.get_client_submission(sid, "next")
             opening, = resumed["native_inputs"]
-            assert opening["steer_contract"] == group["contract"]
+            # The original recipe remains historical evidence. Restricted
+            # resume closes the new connection's input gate before dispatch.
+            assert opening.get("steer_contract") is None
+            original_input, = (await db.get_client_submission(sid, "original"))["native_inputs"]
+            assert original_input["steer_contract"] == group["contract"]
+            assert all(not frame.get("can_steer") for frame in frames)
+
+    if original == "covered":
+        await _check_mixed_history_restore(acp_installation, sid, (request, terminal["request_id"]))
+
+
+async def _check_mixed_history_restore(installation, sid, requests):
+    boot, db, work, agent_id = installation
+    config = settings.model_copy()
+    backup = work.parent / "mixed-history.sqlite"
+    with closing(sqlite3.connect(config.db_path)) as source, closing(sqlite3.connect(backup)) as target:
+        source.backup(target)
+        target.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,"
+                       "'$[0].steer_contract.recipe','agy-negotiated-v1') WHERE session_id=? AND client_id='middle'",
+                       (sid,))
+        with pytest.raises(RuntimeError, match="invalid ACP"):
+            verify_main(target)
+        target.rollback()
+
+    restored_path = work.parent / "restored.sqlite"
+    with closing(sqlite3.connect(backup)) as source, closing(sqlite3.connect(restored_path)) as target:
+        source.backup(target)
+    restored_config = config.model_copy(update={"db_path": str(restored_path)})
+    assert verify_storage(restored_config)["main_format_version"] == CURRENT_VERSION
+    restored = Database(str(restored_path))
+    await restored.initialize()
+    try:
+        async with boot(database=restored) as (_, address):
+            assert await restored.load_messages(sid) == await db.load_messages(sid)
+            for request in requests:
+                answer = await db.read_session_result(sid, request)
+                assert answer.missing is None
+                assert await restored.read_session_result(sid, request) == answer
+            for key in ("original", "middle", "tail", "hold", "extra", "last"):
+                assert await restored.get_client_submission(sid, key) == await db.get_client_submission(sid, key)
+            assert (await restored.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is None
+            before = len(_wire(work))
+            result = (await _turn(address, sid, "restored", "Continue the restored history"))[-1]
+            assert result["content"]["status"] == "success"
+            assert [(f["method"], f["session"]) for f in _wire(work)[before:]
+                    if f.get("method") in {"session/new", "session/resume"}] == [("session/resume", NATIVE_SESSION)]
+    finally:
+        await restored.close()
+
+    archive = work.parent / "account.zip"
+    owner = (await db.get_agent(agent_id))["user_id"]
+    export_account(config, owner, archive, home=work.parent)
+    moved = import_account(archive, home=work.parent / "import")
+    with closing(sqlite3.connect(moved.db_path)) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+        assert reader.execute("SELECT backend FROM agents WHERE id=?", (agent_id,)).fetchone() == (BACKEND,)
+        for table in ("sessions", "messages", "client_submissions", "message_runtime_relations",
+                      "message_relation_command_events"):
+            assert reader.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("settings_scope", ["session", "inherited-agent", "overridden-agent"])
 async def test_committed_settings_invalidate_the_original_steer_after_its_reservation(
-    acp_installation, concurrent_acp_profile, monkeypatch, settings_scope,
+    acp_installation, monkeypatch, settings_scope,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -464,7 +546,9 @@ async def _assert_resume_mcp_restricted(address, sid, work):
     return notice
 
 
-async def test_resume_reports_incomplete_read_audit_separately_from_unknown_effects(acp_installation, monkeypatch):
+async def test_resume_reports_incomplete_read_audit_separately_from_unknown_effects(
+    acp_installation, monkeypatch,
+):
     from contextlib import asynccontextmanager
 
     from server.db.transaction import OptionalReadBudgetExceeded, Transaction
@@ -482,8 +566,15 @@ async def test_resume_reports_incomplete_read_audit_separately_from_unknown_effe
         yield expired
 
     monkeypatch.setattr(Transaction, "optional_read", exhausted_budget)
-    async with boot() as (client, address):
+    from server import monitor
+    samples = []
+    monkeypatch.setattr(monitor, "record", samples.append)
+    managers = []
+    async with boot(managers.append) as (client, address):
         notice = await _assert_resume_mcp_restricted(address, sid, work)
+        await managers[0].await_session_execution(sid)
+        metric, = [event for event in samples if event.kind == "antigravity_attempt"]
+        assert metric.detail["steering_qualification"] == "restricted"
         diagnostic = notice["content"]
         assert diagnostic["read_budget_exceeded"] is True
         assert diagnostic["risk"] is None
@@ -598,7 +689,7 @@ async def test_acp_timed_out_opening_audits_its_original_cancellation(acp_instal
 
 @pytest.mark.parametrize("accepted_opening", [False, True])
 async def test_acp_cancelled_timeout_with_a_written_rejected_steer_stays_restricted(
-    acp_installation, concurrent_acp_profile, monkeypatch, accepted_opening,
+    acp_installation, monkeypatch, accepted_opening,
 ):
     boot, db, work, agent_id = acp_installation
     managers = []
@@ -759,9 +850,13 @@ async def test_cold_resume_reads_clean_openings_within_its_budget(acp_installati
                         session_id,client_id,payload_sha256,request_id,receipt,payload,
                         execution_state,execution_owner,delivery_state,native_inputs
                     )
-                    SELECT session_id,'fixture-'||n,payload_sha256,'fixture-'||n,receipt,payload,
+                    -- These synthetic historical exits predate the per-input
+                    -- installation record and negotiated steering contract.
+                    SELECT session_id,'fixture-'||n,payload_sha256,'fixture-'||n,receipt,
+                        json_remove(payload,'$.acp_history_installation'),
                         execution_state,'fixture-'||n,delivery_state,
-                        json_set(native_inputs,'$[0].input_id','fixture-'||n,'$[0].attempt_id','attempt-'||n,
+                        json_set(json_remove(native_inputs,'$[0].steer_contract'),
+                                 '$[0].input_id','fixture-'||n,'$[0].attempt_id','attempt-'||n,
                                  '$[0].rpc_id','rpc-'||n,'$[0].connection_generation','connection-'||n)
                     FROM client_submissions CROSS JOIN numbers WHERE session_id=? AND request_id=?
                 """, (count, sid, request))

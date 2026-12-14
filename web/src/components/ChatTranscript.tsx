@@ -304,6 +304,7 @@ interface ViewportScope {
 interface ReadingHandoff {
   view: ChatViewportView;
   anchor: ReadingAnchor | null;
+  clampedTop?: number;
   physical?: { viewport: HTMLElement; top: number; restored?: true };
   scrollbarPosition?: { viewport: HTMLElement; top: number };
 }
@@ -1334,7 +1335,21 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
   const onItemsRendered = useCallback(() => {
     positionMeasuredOutput();
     measurePausedOutput();
-  }, [positionMeasuredOutput, measurePausedOutput]);
+    const viewport = scroller.current;
+    const handoff = readingHandoff.current;
+    if (!viewport || !handoff || following.current || position.current || viewportInputHeld() ||
+        document.hidden || !currentViewportView(handoff.view)) return;
+    // A shrinking row can clamp the browser first. Virtuoso may then
+    // compensate the same shrink as upward scrolling in this size update.
+    const { top, maximum } = sampleScroll(viewport);
+    if (!top || maximum - top > 1 || (handoff.clampedTop !== top && lastScroll.current.top <= maximum)) return;
+    queueMicrotask(() => {
+      if (readingHandoff.current !== handoff || scroller.current !== viewport || !currentViewportView(handoff.view) ||
+          document.hidden || viewportInputHeld() || following.current || position.current) return;
+      const after = sampleScroll(viewport);
+      if (after.top < top && after.maximum === maximum) restorePhysicalReading(handoff.view, viewport, top);
+    });
+  }, [positionMeasuredOutput, measurePausedOutput, viewportInputHeld, currentViewportView, restorePhysicalReading]);
   useEffect(() => {
     const changed = () => {
       const viewport = scroller.current;
@@ -1965,6 +1980,10 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           if (!row) return;
           renderedMessages.set(row, msg);
           alignCommittedReadingRow(row);
+          // The virtual list can commit an equal-height replacement after
+          // the projection effect, without triggering a resize.
+          const settlement = msg.tool_output_message?.seq;
+          if (settlement !== undefined && pausedOutput.current?.saved.has(settlement)) measurePausedOutput();
           if (msg === projectedMessages.current.at(-1) && position.current?.kind === "initial") positionMeasuredOutput();
         }}>
           {body}
@@ -1972,7 +1991,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         </div>
       );
     },
-    [renderMessageBody, pendingQuestions, activeSessionId, alignCommittedReadingRow, positionMeasuredOutput]
+    [renderMessageBody, pendingQuestions, activeSessionId, alignCommittedReadingRow, positionMeasuredOutput, measurePausedOutput]
   );
 
   // While a turn runs: the text the model is producing right now, or the
@@ -2229,7 +2248,8 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
             reportPagingPosition(viewport);
             if (!following.current) {
               const anchor = captureReadingAnchor(viewport);
-              readingHandoff.current = { view, anchor };
+              const clampedTop = bottom && lastScroll.current.top > sample.maximum ? top : undefined;
+              readingHandoff.current = { view, anchor, clampedTop };
             }
           }
           lastScroll.current = sample;

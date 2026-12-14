@@ -1,6 +1,7 @@
 """Historical source facts survive graph loss, path reuse and exact-side recovery."""
 
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -9,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from server.wiki import format, source_bindings
 from server.wiki import history as history_module
-from server.wiki import source_bindings
 from server.wiki.history import WikiHistory
 from server.wiki.store import WikiError, WikiStore
 
@@ -55,6 +56,389 @@ def dependency(store, doc="consumer.md"):
 def reopen(store):
     store.close()
     return WikiStore(store.root, store.state, store.vault_id, health=store.health)
+
+
+@pytest.fixture
+def v12_header(monkeypatch):
+    """Write real plans with the exact pre-upgrade delimiter grammar."""
+    with monkeypatch.context() as old:
+        old.setattr(format, "VERSION", "okf-parser-v12")
+        old.setattr(format, "_FRONT", re.compile(r"\A\ufeff?---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.S))
+        yield old
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("declaration", [b"sources: [{resource: a.md}]", b"x_wiki: {representation_of: a.md}"])
+def test_restore_v12_empty_header_keeps_old_observation_out_of_current_sources(history, v12_header, side, declaration):
+    path = "consumer.md"
+    raw = b"---\n---\n" + declaration + b"\n---\n# Original\n"
+    history.write("a.md", b"# Evidence", None, "human", "Target")
+    first = history.write(path, raw, None, "human", "Original")
+    doc = history.store.read(path)["id"]
+    second = history.write(path, b"# Replacement", first["revision"], "human", "Edit")
+    change_id = (first if side == "after" else second)["change_id"]
+    with history.store.connect() as db:
+        saved = source_bindings.change_plan(db, change_id, side)
+        assert saved["confirmed"] and len(saved["entries"]) == 1
+        binding = db.execute("SELECT * FROM source_bindings WHERE id=?", (saved["entries"][0]["binding_id"],)).fetchone()
+    v12_header.undo()
+    store = reopen(history.store)
+    try:
+        WikiHistory(store).restore(change_id, second["revision"], side, "human")
+        assert store.path(path).read_bytes() == raw
+        assert not store.read(doc)["metadata"].get("source_refs")
+        assert head(store, doc)["entries"] == []
+        with store.connect() as db:
+            assert source_bindings.change_plan(db, change_id, side) == source_bindings.observation(db, saved["id"]) == saved
+            assert db.execute("SELECT * FROM source_bindings WHERE id=?", (binding["id"],)).fetchone() == binding
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("damage", ["revision", "owner", "entry", "binding", "removed"])
+def test_v12_empty_header_does_not_excuse_damaged_restore_evidence(history, v12_header, damage, retained):
+    if retained:
+        original, _ = retained_version(history)
+    else:
+        raw = b"---\n---\nsources: [{resource: a.md}]\n---\n# Original"
+        original = history.write("consumer.md", raw, None, "human", "Original")
+    changed = history.write("consumer.md", b"# Edited", original["revision"], "human", "Edit")
+    v12_header.undo()
+    with history.store.connect() as db:
+        saved = source_bindings.change_plan(db, changed["change_id"], "before")
+        if damage == "binding":
+            db.execute("DELETE FROM source_bindings WHERE id=?", (saved["entries"][0]["binding_id"],))
+        elif damage == "entry":
+            saved["entries"][0]["source"]["resource"] = "other.md"
+        elif damage == "removed":
+            saved["entries"] = []
+        else:
+            saved["source_doc" if damage == "owner" else "revision"] = "wrong"
+        db.execute("UPDATE change_source_bindings SET before_plan=? WHERE change_id=?",
+                   (source_bindings.encoded(saved), changed["change_id"]))
+    with pytest.raises(WikiError) as rejected:
+        history.restore(changed["change_id"], changed["revision"], "before", "human")
+    assert rejected.value.status == 503
+    assert history.store.path("consumer.md").read_bytes() == b"# Edited"
+
+
+PORTABLE_PROSE = b'---\n---\n<!-- octopus-wiki {"sources":[{"resource":"a.md"}]} -->\n---\n# Body'
+
+
+def test_v12_yaml_error_does_not_import_current_sources_into_restored_observation(history, v12_header):
+    history.write("a.md", b"# Current target", None, "human", "Target")
+    first = history.write("consumer.md", PORTABLE_PROSE, None, "human", "Original")
+    consumer = history.store.read("consumer.md")
+    assert consumer["metadata"]["frontmatter_error"]
+    old = head(history.store, consumer["id"])
+    assert old["entries"] == []
+    second = history.write("consumer.md", b"---\nsources: [{resource: a.md}]\n---\n# Edited",
+                           first["revision"], "human", "Declare a source")
+    assert dependency(history.store)["doc"] == history.store.read("a.md")["id"]
+    v12_header.undo()
+    history.restore(first["change_id"], second["revision"], "after", "human")
+    assert history.store.path("consumer.md").read_bytes() == PORTABLE_PROSE
+    assert dependency(history.store)["status"] == "unknown"
+    with history.store.connect() as db:
+        assert source_bindings.observation(db, old["id"]) == old
+
+
+RETAINED_PROSE = b"---\n---\nOrdinary prose\n---\n# Body"
+
+
+def retained_version(history, *, filesystem=False, original=None, raw=RETAINED_PROSE):
+    path = "consumer.md"
+    history.write("a.md", b"# Evidence", None, "human", "Target")
+    first = history.write(path, original or source(), None, "human", "Declare source")
+    previous = head(history.store, history.store.read(path)["id"])
+    if filesystem:
+        history.store.path(path).write_bytes(raw)
+        history.store.refresh()
+        change = history.store.read(path)
+    else:
+        change = history.write(path, raw, first["revision"], "human", "Old parser error")
+    note = history.store.read(path)
+    assert note["metadata"]["frontmatter_retained_from"] == {"doc": note["id"], "revision": first["revision"]}
+    saved = head(history.store, note["id"])
+    assert saved["confirmed"] and saved["revision"] == change["revision"]
+    assert previous["entries"][0]["binding_id"] in {item["binding_id"] for item in saved["entries"]}
+    return change, saved
+
+
+@pytest.mark.parametrize(("side", "filesystem"), [("before", False), ("after", False), ("before", True)])
+def test_v12_retained_sources_stay_historical_on_either_restore_side(history, v12_header, side, filesystem):
+    change, saved = retained_version(history, filesystem=filesystem)
+    edit = history.write("consumer.md", source("other.md"), change["revision"], "human", "Edit")
+    selected = change if side == "after" else edit
+    v12_header.undo()
+    history.restore(selected["change_id"], edit["revision"], side, "human")
+    assert history.store.path("consumer.md").read_bytes() == RETAINED_PROSE
+    assert not history.store.read("consumer.md")["metadata"].get("source_refs")
+    assert head(history.store, saved["source_doc"])["entries"] == []
+    with history.store.connect() as db:
+        assert source_bindings.observation(db, saved["id"]) == saved
+        historical = source_bindings.change_plan(db, selected["change_id"], side)
+        assert historical["entries"][0]["binding_id"] == saved["entries"][0]["binding_id"]
+
+
+@pytest.mark.parametrize("external", [False, True], ids=["restore", "save"])
+@pytest.mark.parametrize(("header", "portable", "expected"), [
+    ("sources: [{resource: a.md}]", '{"x_wiki":{"representation_of":"b.md"}}', ["a.md", "b.md"]),
+    ("x_wiki: {representation_of: a.md}", '{"sources":[{"resource":"b.md"}]}', ["b.md", "a.md"]),
+    ("sources: [{resource: a.md, id: one}, {resource: a.md, id: two}]", "", ["a.md", "a.md"]),
+    ("sources: [{resource: a.md}]\nx_wiki: {profile: article-v1}",
+     '{"x_wiki":{"representation_of":"b.md"}}', ["a.md"]),
+    ("sources: []\nx_wiki: {representation_of: a.md}", '{"sources":[{"resource":"b.md"}]}', ["a.md"]),
+], ids=["retained-sources", "retained-representation", "duplicate-selector", "profile", "empty-list"])
+def test_v12_replays_retained_fields_and_binding_choices(history, v12_header, external, header, portable, expected):
+    path = "consumer.md"
+    history.write("b.md", b"# Other evidence", None, "human", "Target")
+    original = f"---\n{header}\n---\n# Previous".encode()
+    raw = RETAINED_PROSE + (f"\n\n<!-- octopus-wiki {portable} -->".encode() if portable else b"")
+    _, saved = retained_version(history, filesystem=True, original=original, raw=raw)
+    assert [item["source"]["resource"] for item in saved["entries"]] == expected
+    assert all(item["policy"] == "bound" for item in saved["entries"])
+    if not portable:
+        assert [item["label"] for item in saved["entries"]] == ["one", "two"]
+        assert len({item["binding_id"] for item in saved["entries"]}) == 1
+    replacement = b"# Replacement"
+    if external:
+        journal = pending_external_save(history, replacement)
+    else:
+        edit = history.write(path, replacement, saved["revision"], "human", "Edit")
+    v12_header.undo()
+    if not external:
+        history.restore(edit["change_id"], edit["revision"], "before", "human")
+    history.store.close()
+    for _ in range(2):
+        store = WikiStore(history.store.root, history.store.state, history.store.vault_id)
+        try:
+            assert store.path(path).read_bytes() == (replacement if external else raw)
+            assert store.read(path)["id"] == saved["source_doc"]
+            with store.connect() as db:
+                assert source_bindings.observation(db, saved["id"]) == saved
+                active = source_bindings.current(db, saved["source_doc"])
+                if external:
+                    assert not journal.exists() and active["entries"] == []
+                    changes = db.execute("SELECT id FROM changes WHERE reason='save'").fetchall()
+                    assert len(changes) == 1
+                    active = source_bindings.change_plan(db, changes[0][0], "before")
+                assert [(item["source"]["resource"], item["policy"]) for item in active["entries"]] == (
+                    [("b.md", "unknown")] if portable else [])
+        finally:
+            store.close()
+
+
+def test_v12_retention_checks_both_bindings_even_when_only_the_first_was_reused(history, v12_header):
+    original = b"---\nsources: [{resource: a.md, id: one}, {resource: a.md, id: two}]\n---\n# Original"
+    change, saved = retained_version(history, filesystem=True, original=original)
+    edit = history.write("consumer.md", b"# Edited", change["revision"], "human", "Edit")
+    v12_header.undo()
+    with history.store.connect() as db:
+        reused = saved["entries"][0]["binding_id"]
+        assert saved["entries"][1]["binding_id"] == reused
+        deleted = db.execute("DELETE FROM source_bindings WHERE source_doc=? AND id<>?", (saved["source_doc"], reused))
+        assert deleted.rowcount == 1
+    with pytest.raises(WikiError) as rejected:
+        history.restore(edit["change_id"], edit["revision"], "before", "human")
+    assert rejected.value.status == 503
+    assert history.store.path("consumer.md").read_bytes() == b"# Edited"
+
+
+def test_later_matching_binding_cannot_prove_v12_retention(history, v12_header):
+    path = "consumer.md"
+    history.write("a.md", b"# Evidence", None, "human", "Target")
+    first = history.write(path, RETAINED_PROSE, None, "human", "Original")
+    doc = history.store.read(path)["id"]
+    # Simulate an inconsistent historical selection with a genuine observation
+    # and binding, but no preceding revision that declared the source.
+    with history.store.connect() as db:
+        items = source_bindings.entries({"sources": [{"resource": "a.md"}]})
+        draft = source_bindings.plan(db, doc, path, first["revision"], items, "capture:" + uuid.uuid4().hex)
+        saved = source_bindings.seal(db, draft)
+        db.execute("UPDATE change_source_bindings SET after_plan=? WHERE change_id=?",
+                   (source_bindings.encoded(saved), first["change_id"]))
+    raw = b"---\nsources: [{resource: a.md}]\n---\n# Later"
+    edit = history.write(path, raw, first["revision"], "human", "Declare source later")
+    assert head(history.store, doc)["entries"][0]["binding_id"] == saved["entries"][0]["binding_id"]
+    v12_header.undo()
+    with pytest.raises(WikiError) as rejected:
+        history.restore(first["change_id"], edit["revision"], "after", "human")
+    assert rejected.value.status == 503
+    assert history.store.path(path).read_bytes() == raw
+
+
+def pending_external_save(history, raw, path="consumer.md"):
+    journal = history.state / "external-change.json"
+    with history.locked():
+        history_module.atomic(journal, json.dumps({
+            "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+            "before": history.capture_external([path]), "paths": [path], "actor": "app:sapphire", "reason": "save",
+        }).encode())
+        history.store.path(path).write_bytes(raw)
+    return journal
+
+
+def rename_consumer(history, target):
+    paths = ["consumer.md", target]
+    with history.locked():
+        journal = history.state / "external-change.json"
+        history_module.atomic(journal, json.dumps({
+            "version": 2, "source_binding_protocol": 1, "id": uuid.uuid4().hex,
+            "before": history.capture_external(paths), "paths": paths, "actor": "app:sapphire", "reason": "rename",
+        }).encode())
+        history.store.path(paths[0]).rename(history.store.path(target))
+        history.recover()
+    assert not journal.exists()
+
+
+@pytest.mark.parametrize("target", ["0.md", "z.md"])
+@pytest.mark.parametrize("external", [False, True], ids=["restore", "save"])
+def test_v12_retention_survives_rename_in_either_path_order(history, v12_header, target, external):
+    if external:
+        history.write("a.md", b"# Evidence", None, "human", "Target")
+        first = history.write("consumer.md", source(), None, "human", "Declare source")
+        doc = history.store.read("consumer.md")["id"]
+        prior = head(history.store, doc)
+        rename_consumer(history, target)
+        history.store.path(target).write_bytes(RETAINED_PROSE)
+        history.store.refresh()
+        assert history.store.read(target)["metadata"]["frontmatter_retained_from"] == {
+            "doc": doc, "revision": first["revision"]}
+        saved = head(history.store, doc)
+        assert saved["entries"][0]["binding_id"] == prior["entries"][0]["binding_id"]
+        journal = pending_external_save(history, source(), target)
+    else:
+        change, saved = retained_version(history)
+        doc = saved["source_doc"]
+        rename_consumer(history, target)
+        edit = history.write(target, source(), change["revision"], "human", "Edit")
+    v12_header.undo()
+    if not external:
+        history.restore(edit["change_id"], edit["revision"], "before", "human")
+    history.store.close()
+    for _ in range(2):
+        store = WikiStore(history.store.root, history.store.state, history.store.vault_id)
+        try:
+            assert store.path(target).read_bytes() == (source() if external else RETAINED_PROSE)
+            assert store.read(target)["id"] == doc
+            with store.connect() as db:
+                assert source_bindings.observation(db, saved["id"]) == saved
+                if external:
+                    assert not journal.exists()
+                    changes = db.execute("SELECT id FROM changes WHERE reason='save'").fetchall()
+                    assert len(changes) == 1
+                    assert source_bindings.change_plan(db, changes[0][0], "before")["entries"] == []
+                else:
+                    assert source_bindings.current(db, doc)["entries"] == []
+        finally:
+            store.close()
+
+
+@pytest.mark.parametrize("damage", ["owner", "digest", "plan", "malformed"])
+def test_v12_retention_requires_an_intact_rename_destination(history, v12_header, damage):
+    change, _ = retained_version(history)
+    rename_consumer(history, "z.md")
+    edit = history.write("z.md", source(), change["revision"], "human", "Edit")
+    v12_header.undo()
+    with history.store.connect() as db:
+        move = db.execute("SELECT id FROM changes WHERE path='z.md' AND reason='rename'").fetchone()[0]
+        if damage == "owner":
+            db.execute("UPDATE change_retention SET document_id='other' WHERE change_id=?", (move,))
+        elif damage == "digest":
+            db.execute("UPDATE changes SET after_hash=? WHERE id=?", (edit["revision"], move))
+        elif damage == "malformed":
+            db.execute("UPDATE change_source_bindings SET after_plan='{' WHERE change_id=?", (move,))
+        else:
+            db.execute("UPDATE change_source_bindings SET after_plan=before_plan WHERE change_id=?", (move,))
+    with pytest.raises(WikiError) as rejected:
+        history.restore(edit["change_id"], edit["revision"], "before", "human")
+    assert rejected.value.status == 503
+    assert history.store.path("z.md").read_bytes() == source()
+
+
+def test_v12_retention_cannot_cross_a_real_deletion(history, v12_header):
+    path = "consumer.md"
+    history.write("a.md", b"# Evidence", None, "human", "Target")
+    first = history.write(path, source(), None, "human", "Declare source")
+    doc = history.store.read(path)["id"]
+    prior = head(history.store, doc)
+    history.write(path, None, first["revision"], "human", "Delete")
+    assert head(history.store, doc)["revision"] is None
+    with history.locked():
+        created = history.write_locked(path, RETAINED_PROSE, None, "human", "Recreate", restore_document_id=doc)
+    assert history.store.read(path)["id"] == doc
+    assert head(history.store, doc)["entries"] == []
+    # A valid binding from the same identity predates the deletion. It
+    # cannot substantiate a claim of retention on the recreated side.
+    with history.store.connect() as db:
+        draft = source_bindings.plan(db, doc, path, created["revision"], prior["entries"],
+                                     "capture:" + uuid.uuid4().hex, prior=prior)
+        saved = source_bindings.seal(db, draft)
+        db.execute("UPDATE change_source_bindings SET after_plan=? WHERE change_id=?",
+                   (source_bindings.encoded(saved), created["change_id"]))
+    edit = history.write(path, source(), created["revision"], "human", "Edit")
+    v12_header.undo()
+    with pytest.raises(WikiError) as rejected:
+        history.restore(created["change_id"], edit["revision"], "after", "human")
+    assert rejected.value.status == 503
+    assert history.store.path(path).read_bytes() == source()
+
+
+@pytest.mark.parametrize("interrupted_sync", [False, True])
+def test_external_save_with_v12_retained_sources_settles_once(history, v12_header, interrupted_sync):
+    if interrupted_sync:
+        history.write("a.md", b"# Evidence", None, "human", "Target")
+        history.write("consumer.md", source(), None, "human", "Declare source")
+        raw = RETAINED_PROSE
+        journal = pending_external_save(history, raw)
+        sync = history.store.synchronize
+
+        def interrupt(*args, **kwargs):
+            sync(*args, **kwargs)
+            if kwargs.get("source_plans"):
+                raise RuntimeError("after sync")
+
+        v12_header.setattr(history.store, "synchronize", interrupt)
+        with pytest.raises(RuntimeError, match="after sync"):
+            history.recover()
+        intent = json.loads(journal.read_text())
+        prior = intent["before"]["consumer.md"]["source_plan"]
+        saved = head(history.store, prior["source_doc"])
+        assert saved["context"] == intent["source_policies"]["consumer.md"]["context"]
+        assert saved["entries"][0]["binding_id"] == prior["entries"][0]["binding_id"]
+    else:
+        _, saved = retained_version(history)
+        raw = b"# Replacement"
+        journal = pending_external_save(history, raw)
+        assert json.loads(journal.read_text())["before"]["consumer.md"]["source_plan"] == saved
+    v12_header.undo()
+    history.store.close()
+    for _ in range(2):
+        store = WikiStore(history.store.root, history.store.state, history.store.vault_id)
+        try:
+            assert not journal.exists()
+            assert store.path("consumer.md").read_bytes() == raw
+            assert store.read("consumer.md")["id"] == saved["source_doc"]
+            assert head(store, saved["source_doc"])["entries"] == []
+            with store.connect() as db:
+                assert source_bindings.observation(db, saved["id"]) == saved
+                changes = db.execute("SELECT id FROM changes WHERE reason='save'").fetchall()
+                assert len(changes) == 1
+                side = "after" if interrupted_sync else "before"
+                assert source_bindings.change_plan(db, changes[0][0], side)["entries"] == []
+        finally:
+            store.close()
+
+
+def test_restore_after_identical_save_accepts_the_existing_observation(history):
+    raw = source()
+    first = history.write("consumer.md", raw, None, "human", "Original")
+    same = history.write("consumer.md", raw, first["revision"], "human", "Save unchanged")
+    changed = history.write("consumer.md", b"# Edited", same["revision"], "human", "Edit")
+    history.restore(same["change_id"], changed["revision"], "after", "human")
+    assert history.store.path("consumer.md").read_bytes() == raw
 
 
 def test_bound_source_survives_complete_derived_graph_loss_and_reopen(history):
@@ -294,9 +678,7 @@ def test_publication_rejects_missing_source_authority_without_recreating_it(hist
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='wiki_edges'").fetchone() is None
 
 
-@pytest.mark.parametrize("missing_source_plan", [False, True])
-def test_trash_restore_preserves_exact_captured_source_or_durable_unknown(history, tmp_path, missing_source_plan):
-    a, consumer, raw, _ = setup_replacement(history)
+def pending_trash_restore(history, tmp_path, missing_source_plan=False):
     archive = tmp_path / "trash" / "saved"
     archive.mkdir(parents=True)
     (archive / "info.json").write_text(json.dumps({"path": "consumer.md"}))
@@ -323,6 +705,62 @@ def test_trash_restore_preserves_exact_captured_source_or_durable_unknown(histor
             "restored": restored, "trash_id": "saved",
         }).encode())
         (archive / "file").rename(history.store.path("consumer.md"))
+    return journal
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("raw", [
+    b"---\r\n---\r\nsources: [{resource: a.md}]\r\n---\r\n# Original", PORTABLE_PROSE,
+])
+def test_cold_recovery_of_v12_trash_keeps_empty_header_and_does_not_rebind_prose(
+    history, tmp_path, v12_header, committed, raw,
+):
+    history.write("a.md", b"# Evidence", None, "human", "Target")
+    history.write("consumer.md", raw, None, "human", "Original")
+    doc = history.store.read("consumer.md")["id"]
+    journal = pending_trash_restore(history, tmp_path)
+    saved = json.loads(json.loads(journal.read_text())["restored"]["source_plan"])
+    assert saved["source_doc"] == doc and len(saved["entries"]) == (0 if raw == PORTABLE_PROSE else 1)
+    if committed:
+        sync = history.store.synchronize
+
+        def crash_after_index(*args, **kwargs):
+            sync(*args, **kwargs)
+            if kwargs.get("source_plans"):
+                raise RuntimeError("interrupted before trash identity reattachment")
+
+        v12_header.setattr(history.store, "synchronize", crash_after_index)
+        with pytest.raises(RuntimeError, match="before trash identity"):
+            history.recover()
+        context = json.loads(journal.read_text())["source_policies"]["consumer.md"]["context"]
+        with history.store.connect() as db:
+            provisional = db.execute("SELECT id FROM document_identities WHERE path='consumer.md'").fetchone()[0]
+            prior = source_bindings.current(db, provisional)
+            assert provisional != doc and prior["context"] == context
+    v12_header.undo()
+    store = reopen(history.store)
+    try:
+        assert not journal.exists()
+        WikiHistory(store).recover()
+        assert store.path("consumer.md").read_bytes() == raw
+        assert store.read("consumer.md")["id"] == doc
+        if raw == PORTABLE_PROSE:
+            assert dependency(store)["status"] == "unknown"
+        else:
+            assert head(store, doc)["entries"] == []
+        with store.connect() as db:
+            assert source_bindings.observation(db, saved["id"]) == saved
+            if committed:
+                assert source_bindings.observation(db, prior["id"]) == prior
+            assert db.execute("SELECT count(*) FROM changes WHERE reason='trash/restore'").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("missing_source_plan", [False, True])
+def test_trash_restore_preserves_exact_captured_source_or_durable_unknown(history, tmp_path, missing_source_plan):
+    a, consumer, raw, _ = setup_replacement(history)
+    journal = pending_trash_restore(history, tmp_path, missing_source_plan)
     history.recover()
     assert not journal.exists()
     assert history.store.path("consumer.md").read_bytes() == raw

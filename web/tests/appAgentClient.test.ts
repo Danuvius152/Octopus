@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, it, vi } from "vitest";
+import { deferred } from "../src/test-support/deferred";
 
 const baseUrl = "http://localhost/apps/example/agent/";
 const receipt = { code: "response_wait_timeout", conversation_id: "conversation", request_id: "original-request",
@@ -78,6 +79,25 @@ it("closes a chunked SSE observation before querying the same request once", asy
   expect(fetch.mock.calls[1][0].toString()).toBe("http://localhost" + receipt.status_url);
 });
 
+it("retains the timeout receipt when reader cleanup and the status GET reject with an opaque reason", async () => {
+  const reason = Object.freeze(new Proxy(new DOMException("Stopped", "AbortError"), {}));
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(frame(firstFrame) + frame({ type: "error", ...receipt })));
+    },
+    cancel() { throw reason; },
+  });
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(stream))
+    .mockRejectedValueOnce(reason);
+  const sdk = await client(fetch);
+  await expect(sdk.chat({})).resolves.toMatchObject({
+    ...receipt, reader_error: expect.any(String), observation_error: expect.any(String),
+  });
+  expect(stream.locked).toBe(false);
+  expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "GET"]);
+});
+
 it.each(["network", "unknown", "invalid-reference", "identity-mismatch"])(
   "keeps the original response receipt when its status read is %s", async (failure) => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(Response.json({ detail: receipt }, { status: 504 }));
@@ -93,13 +113,15 @@ it.each(["network", "unknown", "invalid-reference", "identity-mismatch"])(
     expect(fetch.mock.calls.map(([, options]) => options?.method)).toEqual(["POST", "GET"]);
   });
 
-it.each([
+const conflictingUrls = [
   `https://another-origin.example${receipt.status_url}`,
   `/octopus${receipt.status_url.replace("/example/", "/another-app/")}`,
   `/octopus${receipt.status_url.replace("/conversations/conversation/", "/conversations/another-conversation/")}`,
   `/octopus${receipt.status_url.replace("/original-request", "/another-request")}`,
   `/octopus${receipt.status_url}?unexpected=1`,
-])("rejects a conflicting recovery URL before querying status (%s)", async (status_url) => {
+];
+
+it.each(conflictingUrls)("rejects a conflicting recovery URL before querying status (%s)", async (status_url) => {
   const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(Response.json({
     detail: { ...receipt, status_url },
   }, { status: 504 }));
@@ -167,15 +189,46 @@ it.each([
   expect(fetch.mock.calls.map(([, options]) => options?.method)).toEqual(["POST"]);
 });
 
-it("keeps a complete response-header identity if the first frame is invalid but has no conflicting field", async () => {
+it.each([
+  { request_id: "not/a/request" },
+  { status_url: receipt.status_url },
+])("keeps a complete response-header identity if the first frame is invalid but has no conflicting field (%j)", async (fields) => {
   const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(
-    frame({ ...firstFrame, request_id: "not/a/request" }), { headers: identityHeaders },
+    frame({ type: "conversation", conversation_id: identity.conversation_id, ...fields }), { headers: identityHeaders },
   ));
   const sdk = await client(fetch);
   await expect(sdk.chat({ message: "Perform once" })).rejects.toHaveProperty("receipt", {
     ...identity, operation_terminal: false,
   });
   expect(fetch.mock.calls.map(([, options]) => options?.method)).toEqual(["POST"]);
+});
+
+const requestHeader = { "X-Octopus-Request-Id": identity.request_id };
+it.each([
+  ...[...conflictingUrls, "", [receipt.status_url]].map(status_url => ({ type: "conversation", headers: identityHeaders, status_url })),
+  ...conflictingUrls.map(status_url => ({ type: "conversation", headers: requestHeader, status_url })),
+  { type: "delta", headers: requestHeader, status_url: receipt.status_url.replace("/original-request", "/other") },
+])("rejects an invalid recovery URL before delivering an incomplete event (%j)", async ({ type, headers, status_url }) => {
+  const event = { type, conversation_id: identity.conversation_id, status_url };
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(frame(event), { headers }));
+  const sdk = await client(fetch), onEvent = vi.fn();
+  const error = await sdk.chat({}, { onEvent }).catch((e: unknown) => e);
+  expect(error.code).toBe("sse_protocol_error");
+  expect(error.receipt).toEqual({ operation_terminal: false });
+  expect(onEvent).not.toHaveBeenCalled();
+  await expect(sdk.status(error.receipt)).rejects.toThrow(/identity is unavailable/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([undefined, receipt.status_url])("does not assemble partial identities or trust a matching URL (%s)", async (status_url) => {
+  const event = { type: "conversation", conversation_id: identity.conversation_id, status_url };
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(frame(event), { headers: requestHeader }));
+  const sdk = await client(fetch);
+  const error = await sdk.chat({}).catch((e: unknown) => e);
+  expect(error).not.toHaveProperty("code");
+  expect(error.receipt).toEqual({ operation_terminal: false });
+  await expect(sdk.status(error.receipt)).rejects.toThrow(/identity is unavailable/);
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 it.each([
@@ -189,6 +242,92 @@ it.each([
   expect(error).toHaveProperty("code", "sse_protocol_error");
   expect(error).toHaveProperty("receipt", { operation_terminal: false });
   expect(fetch.mock.calls.map(([, options]) => options?.method)).toEqual(["POST"]);
+});
+
+it.each([
+  ["shared", "writable"], ["shared", "frozen"],
+  ["shared", "opaque"],
+  ["separate", "writable"], ["separate", "frozen"],
+])("isolates cancelled streams with %s signals and %s reasons", async (signals, reasons) => {
+  const first = new AbortController();
+  const second = signals === "shared" ? first : new AbortController();
+  const other = { conversation_id: "other", request_id: "second-request" };
+  const response = (ids: typeof identity, signal: AbortSignal) => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(frame({ type: "conversation", ...ids })));
+      signal.addEventListener("abort", () => controller.error(signal.reason));
+    },
+  }));
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockImplementationOnce(async (_, init) => response(identity, init!.signal!))
+    .mockImplementationOnce(async (_, init) => response(other, init!.signal!))
+    .mockResolvedValueOnce(Response.json(identity))
+    .mockResolvedValueOnce(Response.json(other));
+  const sdk = await client(fetch);
+  const readyA = deferred<void>(), readyB = deferred<void>(), releaseB = deferred<void>();
+  const a = sdk.chat({}, { signal: first.signal, onEvent: () => readyA.resolve() }).catch((e: unknown) => e);
+  const b = sdk.chat({}, { signal: second.signal, onEvent: () => {
+    readyB.resolve();
+    return releaseB.promise;
+  } }).catch((e: unknown) => e);
+  await Promise.all([readyA.promise, readyB.promise]);
+  const stopped = new DOMException("Stopped", "AbortError");
+  const reason = reasons === "opaque" ? Object.freeze(new Proxy(stopped, {})) : stopped;
+  if (reasons === "frozen") Object.freeze(reason);
+  first.abort(reason);
+  if (second !== first) second.abort(reason);
+  const errorA = await a;
+  expect(errorA.receipt).toEqual({ ...identity, operation_terminal: false });
+  releaseB.resolve();
+  const errorB = await b;
+  expect(errorA.receipt).toEqual({ ...identity, operation_terminal: false });
+  expect(errorB.receipt).toEqual({ ...other, operation_terminal: false });
+  expect(errorA).not.toBe(errorB);
+  for (const error of [errorA, errorB]) {
+    expect(error.cause).toBe(reason);
+    if (reasons !== "opaque") expect(error.name).toBe("AbortError");
+  }
+  expect(reason).not.toHaveProperty("receipt");
+  await sdk.status(errorA.receipt);
+  await sdk.status(errorB.receipt);
+  expect(fetch.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+    [baseUrl + "chat", "POST"], [baseUrl + "chat", "POST"],
+    ["http://localhost" + receipt.status_url, "GET"],
+    [baseUrl + "conversations/other/requests/second-request", "GET"],
+  ]);
+});
+
+it("keeps the stream receipt if the callback throws an error with an unreadable message", async () => {
+  const cause = Object.defineProperty(new Error(), "message", { get() { throw new Error("Unavailable"); } });
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(frame(firstFrame)));
+  const sdk = await client(fetch);
+  const failure = await sdk.chat({}, { onEvent: () => { throw cause; } }).catch((e: unknown) => e);
+  expect(failure.receipt).toEqual({ ...identity, operation_terminal: false });
+  expect(failure.cause).toBe(cause);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a pre-header abort unknown when the same reason interrupted an identified stream", async () => {
+  const abort = new AbortController();
+  const reason = Object.assign(new Error("Stopped"), { code: "sse_protocol_error" });
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(frame(firstFrame)))
+    .mockImplementationOnce(async (_, init) => { throw init!.signal!.reason; })
+    .mockResolvedValueOnce(Response.json(identity));
+  const sdk = await client(fetch);
+  const first = await sdk.chat({}, { signal: abort.signal, onEvent: () => {
+    abort.abort(reason);
+    abort.signal.throwIfAborted();
+  } }).catch((e: unknown) => e);
+  const second = await sdk.chat({}, { signal: abort.signal }).catch((e: unknown) => e);
+  expect(first.receipt).toEqual({ ...identity, operation_terminal: false });
+  expect(second.receipt).toEqual({ operation_terminal: false });
+  expect(second.cause).toBe(reason);
+  expect(second).not.toHaveProperty("code");
+  expect(reason).not.toHaveProperty("receipt");
+  await expect(sdk.status(second.receipt)).rejects.toThrow(/identity is unavailable/);
+  await expect(sdk.status(first.receipt)).resolves.toEqual(identity);
+  expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST", "GET"]);
 });
 
 it.each(["network-error", "abort", "frozen-abort"])("keeps the original request and exception after a stream %s", async (failure) => {
@@ -210,8 +349,10 @@ it.each(["network-error", "abort", "frozen-abort"])("keeps the original request 
   const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(stream));
   const sdk = await client(fetch);
   const error = await sdk.chat({ message: "Perform once" }, aborted ? { signal: abort.signal } : {}).catch((error: unknown) => error);
-  if (failure === "frozen-abort") expect(error).toHaveProperty("cause", original);
-  else expect(error).toBe(original);
+  expect(error).not.toBe(original);
+  expect(error.cause).toBe(original);
+  expect(error).toMatchObject({ name: original.name, message: original.message });
+  expect(original).not.toHaveProperty("receipt");
   expect(error).toMatchObject({ receipt: { conversation_id: "conversation", request_id: "original-request", operation_terminal: false } });
   expect(stream.locked).toBe(false);
   expect(fetch).toHaveBeenCalledTimes(1);

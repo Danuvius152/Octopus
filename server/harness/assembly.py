@@ -87,6 +87,10 @@ _BUILTIN_MODULES = {
 }
 
 
+def available_builtins(profile: RuntimeProfile) -> frozenset[str]:
+    return frozenset(name for name in _BUILTIN_MODULES if name != "research" or profile.web is not None)
+
+
 def build_callback_env(session_id: str | None) -> dict[str, str]:
     """The env our bg/ask MCP servers use to call back into FastAPI."""
     from ..config import settings as _settings  # local import: avoid cycle at load
@@ -199,7 +203,7 @@ def _http_entries(
     share a mount URL. The bearer identifies the installation for each call.
     """
     from ..config import settings as _settings
-    from ..mcp_http import mount_path
+    from ..mcp_http import connector_namespace, mount_path
     from ..mcp_identity import mint
 
     base = f"http://127.0.0.1:{_settings.port}"
@@ -233,7 +237,7 @@ def _http_entries(
         entries.append(
             entry(
                 connector.mcp_key(installation),
-                _connector_namespace(connector),
+                connector_namespace(getattr(connector, "kind", "") or ""),
                 _installation_id(installation),
             )
         )
@@ -257,13 +261,6 @@ def _installation_id(installation: Any) -> str | None:
         raw = installation.get("id")
         return str(raw) if raw else None
     return None
-
-
-def _connector_namespace(connector: Any) -> str:
-    """Which mount serves this connector. Built-ins have their own module;
-    every user-defined kind is served by the generic one."""
-    kind = getattr(connector, "kind", "") or ""
-    return kind if kind in ("github", "gmail") else "custom"
 
 
 def render_memory_blurb(memory_dir: str) -> str:

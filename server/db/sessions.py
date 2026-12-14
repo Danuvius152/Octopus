@@ -43,6 +43,7 @@ from ..runtime_record_reads import (
     AcpExitOpeningMissing,
     AcpGroupEvidence,
     AcpGroupObservations,
+    AcpGroupScope,
     RuntimeFact,
     RuntimeHistory,
     RuntimeRecordError,
@@ -53,6 +54,7 @@ from ..runtime_record_reads import (
     acp_group_input_issue,
     acp_group_message_evidence_query,
     acp_group_source,
+    acp_history_group_claims,
     acp_invocation_tools_query,
     acp_resume_audit_query,
     acp_resume_exits_query,
@@ -88,12 +90,14 @@ from ..runtime_record_reads import (
     unbound_invocation_scope,
     validate_acp_exit_group,
     validate_acp_history_observation,
-    validate_acp_input_group,
+    validate_acp_input_group_members,
+    validate_acp_input_group_opening,
     validate_acp_resume_exit_terminal,
     validate_native_response_terminal,
 )
 from ..runtime_records import (
     AcpInputGroup,
+    AcpRecordSource,
     AcpResumeExit,
     VersionedFinalAnswerRef,
     has_versioned_record,
@@ -338,6 +342,8 @@ def _typed_import_tool_input(message: MessageContent, backend: str) -> dict[str,
         has_versioned_record("result", content, metadata) or claims_acp_group_record("result", message.terminal_request_id, inputs)
     ):
         terminal = inspect_runtime_terminal(message.model_dump(), backend)
+        if terminal.acp_opening_only is not None:
+            return {**(inputs or {}), "imported_acp_input_group": True}
         if terminal.acp_answer_group is not None or acp_group_failure(terminal):
             return {**(inputs or {}), "imported_acp_answer_group": True}
     if content.get("operation") != "compact" and content.get("compact") is None:
@@ -456,7 +462,7 @@ def _validate_runtime_transcript(messages: Iterable[dict[str, Any]], backend: st
                 if terminal.invalid_reference:
                     raise RuntimeRecordError()
                 validate_acp_resume_exit_terminal(row, backend, parsed=terminal)
-                if terminal.acp_group_owner_session_id is not None:
+                if terminal.needs_acp_input_check:
                     group_terminals.append(terminal)
                 observations.add_source(terminal.fact.seq, terminal.fact.metadata, terminal=True)
                 history.add(terminal.fact)
@@ -471,7 +477,11 @@ def _validate_runtime_transcript(messages: Iterable[dict[str, Any]], backend: st
     history.check(history.facts.values())
     for terminal in group_terminals:
         links = observations.opening_links(terminal)
-        if not observations.matches_source(terminal.fact) or not observations.matches_links(terminal.fact, links):
+        if terminal.acp_steer_writes is None and not terminal.requires_acp_opening:
+            if links:
+                raise RuntimeRecordError("invalid_acp_group_member")
+            continue
+        if not observations.matches_source(terminal) or not observations.matches_links(terminal.fact, links):
             raise RuntimeRecordError("invalid_acp_group_opening_source")
         if not matches_acp_group_links(terminal, links):
             raise RuntimeRecordError("invalid_acp_group_member")
@@ -532,25 +542,38 @@ async def _previous_delegation_receipts(
 
 async def _read_acp_resume_exits(
     tx: Transaction, session_id: str, native_id: str, expired: Callable[[], int],
+    *, evidence: AcpGroupEvidence | None = None, history_report: AcpHistoryReport | None = None,
+    selected: tuple[str, str] | None = None,
 ) -> dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None, AcpInputGroup | None]] | ResumeAssessment:
     """Read each current terminal and its original group once, even with missing inputs."""
-    exits = await tx.execute(*acp_resume_exits_query(session_id, native_id))
+    exits = await tx.execute(*acp_resume_exits_query(session_id, native_id, selected=selected))
+    checks: list[tuple[AcpGroupScope, VersionedTerminal | None]] = []
     terminals: dict[str, tuple[dict[str, Any] | None, AcpResumeExit | None, AcpInputGroup | None]] = {}
     try:
         while batch := await exits.fetchmany(64):
-            for within_budget, opening, steers, *saved_terminal in batch:
+            for within_budget, execution_owner, opening, steers, *saved_terminal in batch:
                 if not within_budget or expired():
                     raise OptionalReadBudgetExceeded()
                 terminal = None
                 group = None
+                roster = None
+                parsed = None
                 try:
                     terminal = runtime_fact_row(saved_terminal)
-                    exit = validate_acp_resume_exit_terminal(terminal, "antigravity-cli")
+                    parsed = (inspect_runtime_terminal(terminal, "antigravity-cli")
+                              if has_versioned_record(terminal["type"], terminal["content"], terminal["runtime_metadata"])
+                              else None)
                     group = read_acp_input_group(terminal, "antigravity-cli")
                     if group is not None:
                         if (group.owner_session_id, group.root_session_id) != (session_id, native_id):
                             raise RuntimeRecordError()
-                        validate_acp_input_group(group, exit, terminal, opening, steers)
+                        validate_acp_input_group_opening(group, terminal, opening, execution_owner=execution_owner)
+                        # Once the opening is proved, a failed member or exit
+                        # check still leaves a roster for the handoff report.
+                        roster = AcpGroupScope.from_input_group(terminal, group)
+                    exit = validate_acp_resume_exit_terminal(terminal, "antigravity-cli", parsed=parsed)
+                    if group is not None:
+                        validate_acp_input_group_members(group, exit, terminal, opening, steers)
                     elif exit is not None:
                         validate_acp_exit_group(exit, terminal, session_id, opening, steers)
                 except AcpExitOpeningMissing:
@@ -558,17 +581,67 @@ async def _read_acp_resume_exits(
                     return ResumeAssessment(native_id, "input_unconfirmed", terminal["terminal_request_id"],
                                             terminal["tool_input"]["attempt_context"]["attempt_id"], ("input_delivery",))
                 except (ValueError, TypeError, RecursionError):
+                    if roster is not None and history_report is not None:
+                        history_report.add_unverified_group(session_id, roster)
                     exit = group = None
+                # A group can be replayed without an exit or a final answer.
+                # The input roster still requires its original message links.
+                if parsed is not None and parsed.acp_steer_writes:
+                    checks.append((AcpGroupScope.from_terminal(parsed), parsed))
+                elif roster is not None and group is not None:
+                    checks.append((roster, None))
                 terminals[saved_terminal[-1]] = terminal, exit, group
     finally:
         await exits.close()
+    # Receipt order alone cannot rule out a message bound to a different
+    # opening. Use the same prefix for resume, history and notice projection.
+    if checks:
+        try:
+            if evidence is None:
+                scopes = [scope for scope, _ in checks]
+                evidence = await bounded_acp_group_evidence(tx, session_id, max(s.seq for s in scopes), scopes=scopes)
+            for scope, answer in checks:
+                if expired():
+                    raise OptionalReadBudgetExceeded()
+                _, _, original = terminals[scope.request]
+                issue = acp_group_input_issue(answer, session_id, evidence) if answer is not None else None
+                if issue is None and original is not None:
+                    issue = evidence.original_group_issue(scope)
+                if issue == "member" and history_report is not None:
+                    # The opening is proved, but no member of this group may
+                    # supply installation evidence. Report the uncertainty
+                    # without conflating a known conflict with a partial read.
+                    history_report.add_unverified_group(session_id, scope)
+                    terminals[scope.request] = None, None, None
+                elif issue is not None:
+                    return ResumeAssessment(native_id, "input_unconfirmed", scope.request, scope.attempt, ("input_delivery",))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return ResumeAssessment(native_id, "input_unconfirmed", missing_evidence=("input_delivery",))
     return terminals
+
+
+async def retained_history_roots(tx: Transaction, session_id: str, through_seq: int) -> list[str]:
+    """Only retained original inputs may select a root for verification."""
+    rows = await tx.fetch_all(
+        "SELECT json_extract(t.tool_input,'$.acp_input_group.root_session_id') AS root "
+        "FROM messages u JOIN client_submissions i ON i.session_id=u.session_id AND i.request_id="
+        "CASE WHEN json_valid(u.tool_input) THEN CASE WHEN json_type(u.tool_input,'$.copied_input') IS NULL "
+        "THEN json_extract(u.tool_input,'$.request_context.request_id') END END "
+        "JOIN messages t ON t.session_id=i.session_id AND t.terminal_request_id=i.execution_owner "
+        "WHERE u.session_id=? AND u.role='user' AND u.type='text' AND u.seq<=? AND "
+        "CASE WHEN json_valid(t.tool_input) THEN "
+        "json_type(t.tool_input,'$.acp_input_group.root_session_id')='text' END "
+        "GROUP BY root ORDER BY max(u.seq) DESC", (session_id, through_seq),
+    )
+    return [row[0] for row in rows]
 
 
 async def _read_acp_history_members(
     tx: Transaction, session_id: str, root: str, after_seq: int | None, expired: Callable[[], int],
+    *, history_report: AcpHistoryReport | None = None, selected_attempt: tuple[str, str] | None = None,
 ) -> dict[str, AcpHistoryMember] | None:
-    terminals = await _read_acp_resume_exits(tx, session_id, root, expired)
+    terminals = await _read_acp_resume_exits(tx, session_id, root, expired, history_report=history_report,
+                                            selected=selected_attempt)
     if isinstance(terminals, ResumeAssessment):
         return None
     selected = {input_id: (terminal, group) for owner, (terminal, _, group) in terminals.items()
@@ -576,13 +649,22 @@ async def _read_acp_history_members(
                 for input_id in (owner, *group.steer_writes)}
     if not selected:
         return {}
+    bindings = (session_id, json.dumps(list(selected)))
+    if selected_attempt is not None:
+        size, = await tx.fetch_one(
+            "SELECT total(length(CAST(payload AS BLOB))) FROM client_submissions "
+            "WHERE session_id=? AND request_id IN (SELECT value FROM json_each(?))", bindings,
+        )
+        if size > 1024 * 1024:
+            raise OptionalReadBudgetExceeded()
     rows = await tx.fetch_all(
         "SELECT i.request_id,i.execution_owner,i.payload,i.native_inputs,EXISTS("
         "SELECT 1 FROM messages m WHERE m.session_id=i.session_id AND m.role='user' AND m.type='text' "
         "AND m.seq<=? AND CASE WHEN json_valid(m.tool_input) "
-        "THEN json_extract(m.tool_input,'$.request_context.request_id')=i.request_id END) "
+        "THEN json_extract(m.tool_input,'$.request_context.request_id')=i.request_id "
+        "AND json_type(m.tool_input,'$.copied_input') IS NULL END) "
         "FROM client_submissions i WHERE i.session_id=? AND i.request_id IN (SELECT value FROM json_each(?))",
-        (after_seq, session_id, json.dumps(list(selected))),
+        (after_seq, *bindings),
     )
     members: dict[str, AcpHistoryMember] = {}
     for input_id, owner, payload, raw_native, retained in rows:
@@ -596,7 +678,7 @@ async def _read_acp_history_members(
             continue
         item, installation = evidence
         members[input_id] = AcpHistoryMember(
-            owner, installation, bool(retained) or after_seq is None, item.stop_reason is not None,
+            owner, item.attempt_id, installation, bool(retained) or after_seq is None, item.stop_reason is not None,
         )
     return members
 
@@ -625,35 +707,60 @@ async def _project_acp_history(
     tx: Transaction, session_id: str, inputs: dict[int, dict[str, Any]], *, backend: str, through_id: int | None = None,
 ) -> dict[int, dict[str, Any]]:
     requests = {fields["request_context"]["request_id"]: seq for seq, fields in inputs.items()
-                if isinstance(fields.get("request_context"), dict)
+                if ("copied_input" not in fields or (isinstance(fields["copied_input"], dict)
+                    and fields["copied_input"].get("source_session_id") == session_id))
+                and validate_acp_history_observation(fields, backend) is None and isinstance(fields.get("request_context"), dict)
                 and isinstance(fields["request_context"].get("request_id"), str)}
     if not requests:
         return {}
-    originals = await tx.fetch_all(
+    originals = {row[0]: row[1:] for row in await tx.fetch_all(
         "SELECT request_id,execution_owner,payload,native_inputs FROM client_submissions WHERE session_id=? "
-        "AND request_id IN (SELECT value FROM json_each(?)) AND execution_owner IS NOT NULL",
+        "AND request_id IN (SELECT value FROM json_each(?))",
         (session_id, json.dumps(list(requests))),
-    )
-    if not originals:
-        return {}
+    )}
+    # Locate the same roster on a single correction page as in a full copy.
+    # These claims can retain a warning, never confirm installation.
+    claims = {}
+    for key, message_seq in requests.items():
+        owner, _, native = originals.get(key, (None, None, None))
+        claims[key] = acp_history_group_claims(key, message_seq, inputs[message_seq], owner, native)
+    owners = {request for routes in claims.values() for request, _ in routes}
     terminals = (runtime_fact_row(row) for row in await tx.fetch_all(
         f"SELECT {FACT_COLUMNS} FROM messages m WHERE m.session_id=? AND m.terminal_request_id IN (SELECT value FROM json_each(?)) "
         "AND (? IS NULL OR m.id<=?) "
         "AND CASE WHEN json_valid(m.tool_input) THEN json_type(m.tool_input,'$.acp_input_group')='object' END",
-        (session_id, json.dumps(list({row[1] for row in originals})), through_id, through_id),
+        (session_id, json.dumps(sorted(owners)), through_id, through_id),
     ))
     groups = {terminal["terminal_request_id"]: (terminal, group) for terminal in terminals
               if (group := read_acp_input_group(terminal, backend)) is not None and group.owner_session_id == session_id}
+    if not groups:
+        return {}
+    scopes = [AcpGroupScope.from_input_group(*pair) for pair in groups.values()]
+    # Use the same source prefix as strict history reads. The size of an
+    # export page must not change another group's installation state.
+    index = AcpGroupEvidence(*await _read_acp_group_evidence(tx, session_id, scopes, through_id))
+    verified = {owner for owner, pair in groups.items() if index.can_project_installation(*pair)}
     projected = {}
-    for input_id, owner, payload, native in originals:
-        if owner not in groups:
-            continue
+    for scope in scopes:
+        owner = scope.request
         terminal, group = groups[owner]
-        if (evidence := _original_group_history_input(input_id, owner, terminal, group, payload, native)) is not None:
-            item, installation = evidence
-            seq = requests[input_id]
+        for input_id in (owner, *group.steer_writes):
+            seq = requests.get(input_id)
+            if seq is None or seq >= scope.seq:
+                continue
+            if (owner, None) not in claims[input_id] and (owner, scope.attempt) not in claims[input_id]:
+                continue
+            original = originals.get(input_id)
+            # Retain the roster's warning even if a damaged receipt cannot
+            # prove the member's installation or its current ledger owner.
+            installation = None
+            if owner in verified and original is not None and original[0] == owner:
+                evidence = _original_group_history_input(input_id, owner, terminal, group, original[1], original[2])
+                if evidence is None:
+                    continue
+                _, installation = evidence
             observation = AcpHistoryObservation(
-                version=1, source_session_id=session_id, request_id=input_id, attempt_id=item.attempt_id,
+                version=1, source_session_id=session_id, request_id=input_id, attempt_id=scope.attempt,
                 state=installation.state if installation is not None else "unknown",
             )
             projected[seq] = inputs[seq] | {"acp_history_observation": observation.model_dump()}
@@ -662,8 +769,10 @@ async def _project_acp_history(
 
 async def _assess_resume_snapshot(
     tx: Transaction, session_id: str, native_id: str, proof: ResumeInputProof, expired: Callable[[], int],
+    *, delivery_notices: dict[str, tuple[dict[str, Any], AcpInputGroup]] | None = None,
+    evidence: AcpGroupEvidence | None = None,
 ) -> ResumeAssessment:
-    terminals = await _read_acp_resume_exits(tx, session_id, native_id, expired)
+    terminals = await _read_acp_resume_exits(tx, session_id, native_id, expired, evidence=evidence)
     if isinstance(terminals, ResumeAssessment):
         return terminals
     invalid_exit = next((request for request, (_, exit, _) in terminals.items() if exit is None), None)
@@ -704,6 +813,11 @@ async def _assess_resume_snapshot(
                         raise OptionalReadBudgetExceeded()
                 elif candidate.risk is not None:
                     return candidate
+                elif (delivery_notices is not None and group is not None and terminal is not None
+                      and input_fact.state == "unknown" and input_fact.stop_reason == "end_turn"
+                      and delivery == "unknown" and not installation):
+                    # Provisional until the whole history, including legacy effects, has passed.
+                    delivery_notices[request] = terminal, group
     finally:
         await entries.close()
     if expired():
@@ -736,12 +850,161 @@ async def _assess_resume_snapshot(
     return ResumeAssessment(native_id)
 
 
+async def bounded_acp_group_evidence(
+    tx: Transaction, session_id: str, through_seq: int, *, scopes: list[AcpGroupScope] | None = None,
+) -> AcpGroupEvidence:
+    """Scope selection and resume to original groups and competing claims. Notices need the whole prefix."""
+    if scopes is None:
+        messages, bindings = acp_group_message_evidence_query(session_id, through_seq)
+        receipts = ACP_GROUP_SUBMISSIONS_SQL
+        params: tuple[str, ...] = (session_id,)
+    else:
+        messages, bindings, receipts, params = _acp_group_queries(session_id, scopes)
+    # Preflight the exact projections in this transaction. A truncated
+    # index could hide a conflicting opening or a second member claim.
+    count, size = await tx.fetch_one(
+        f"WITH evidence(seq,metadata,fields,terminal) AS ({messages}) "
+        "SELECT count(*),total(coalesce(length(CAST(metadata AS BLOB)),0)"
+        "+coalesce(length(CAST(fields AS BLOB)),0)+coalesce(length(CAST(terminal AS BLOB)),0)) FROM evidence",
+        bindings,
+    )
+    inputs, input_size = await tx.fetch_one(
+        f"WITH receipts(request,owner,raw) AS ({receipts}) "
+        "SELECT count(*),total(length(CAST(request AS BLOB))+coalesce(length(CAST(owner AS BLOB)),0)"
+        "+coalesce(length(CAST(raw AS BLOB)),0)) FROM receipts", params,
+    )
+    if count + inputs > 4096 or size + input_size > 1024 * 1024:
+        raise OptionalReadBudgetExceeded()
+    try:
+        return AcpGroupEvidence(await tx.fetch_all(messages, bindings), await tx.fetch_all(receipts, params))
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise RuntimeRecordError() from None
+
+
+async def acp_quiet_deliveries(tx: Transaction, session_id: str) -> set[tuple[str, str]]:
+    try:
+        async with tx.optional_read(0.75) as expired:
+            return await read_quiet_deliveries(tx, session_id, expired)
+    except OptionalReadBudgetExceeded:
+        return set()
+
+
+async def read_quiet_deliveries(
+    tx: Transaction, session_id: str, expired: Callable[[], int], *, evidence: AcpGroupEvidence | None = None,
+) -> set[tuple[str, str]]:
+    """Project only the delivery notice within the caller's optional read budget."""
+    from ..harness.antigravity_resume import AcpResumeInputProof
+
+    candidates: dict[str, tuple[dict[str, Any], AcpInputGroup]] = {}
+    try:
+        row = await tx.fetch_one(
+            "SELECT claude_session_id FROM sessions WHERE id=? AND backend='antigravity-cli' "
+            "AND EXISTS(SELECT 1 FROM client_submissions i WHERE i.session_id=sessions.id "
+            "AND i.execution_state='unknown' AND i.reason_code='input_acceptance_unknown')", (session_id,),
+        )
+        if not row or not row[0]:
+            return set()
+        assessment = await _assess_resume_snapshot(
+            tx, session_id, row[0], AcpResumeInputProof(), expired, delivery_notices=candidates, evidence=evidence,
+        )
+        if assessment.risk or assessment.read_budget_exceeded or not candidates:
+            return set()
+        terminals = {record["seq"]: record for record, _ in candidates.values()}
+        valid = set()
+        remaining = 1024 * 1024
+        for seq, record in terminals.items():
+            if expired():
+                raise OptionalReadBudgetExceeded()
+            parsed = inspect_runtime_terminal(record, "antigravity-cli")
+            answer = parsed.fact.answer
+            if parsed.acp_answer_group is None or parsed.invalid_reference or answer is None:
+                continue
+            query, params = answer_bodies_query(session_id, answer.message_seqs)
+            size, = await tx.fetch_one(
+                "SELECT total(coalesce(length(CAST(content AS BLOB)),0)+coalesce(length(CAST(tool_input AS BLOB)),0)"
+                f"+coalesce(length(CAST(runtime_metadata AS BLOB)),0)) FROM ({query})", params,
+            )
+            remaining -= int(size)
+            if remaining < 0:
+                return set()
+            bodies = await tx.fetch_all(query, params)
+            if committed_versioned_result(parsed.outcome.request_id, parsed, None, bodies).missing is None:
+                valid.add(seq)
+        quiet = set()
+        # A receiving handoff can finish successfully even if the optional
+        # history probe stopped. Its member still needs its own installation.
+        query = (
+            "SELECT i.request_id,i.execution_owner,i.payload,i.native_inputs,"
+            "json_extract(o.payload,'$.source')='handoff' "
+            "FROM client_submissions i JOIN client_submissions o ON o.session_id=i.session_id "
+            "AND o.request_id=i.execution_owner WHERE i.session_id=? AND i.execution_state='unknown' "
+            "AND i.reason_code='input_acceptance_unknown' AND i.request_id IN (SELECT value FROM json_each(?))"
+        )
+        bindings = (session_id, json.dumps(list(candidates)))
+        payload_size, = await tx.fetch_one(
+            f"SELECT total(length(CAST(payload AS BLOB))) FROM ({query})", bindings,
+        )
+        if payload_size > remaining or expired():
+            return set()
+        for request, owner, payload, native, requires_history in await tx.fetch_all(query, bindings):
+            if expired():
+                raise OptionalReadBudgetExceeded()
+            record, group = candidates[request]
+            if record["seq"] not in valid or record["terminal_request_id"] != owner:
+                continue
+            try:
+                original = _original_group_history_input(request, owner, record, group, payload, native)
+            except ValueError:
+                continue
+            if original is None:
+                continue
+            item, installation = original
+            if not requires_history or installation is not None and installation.state == "confirmed":
+                quiet.add((request, item.attempt_id))
+        return quiet
+    except (OptionalReadBudgetExceeded, ValueError, TypeError, KeyError, RecursionError):
+        return set()
+
+
+def _acp_group_queries(
+    session_id: str, scopes: list[AcpGroupScope], through_id: int | None = None,
+) -> tuple[str, dict[str, Any], str, tuple[str, ...]]:
+    # Filter on independent identity claims, including duplicate JSON keys.
+    # Requiring a well-formed binding here would hide the conflicting rows
+    # that the prefix verifier is responsible for rejecting.
+    owners = {s.request for s in scopes}
+    ids = owners | {key for s in scopes for key in s.writes or {}}
+    rpcs = {s.rpc for s in scopes if s.rpc is not None}
+    messages, bindings = acp_group_message_evidence_query(session_id, max(s.seq for s in scopes), through_id)
+    bindings["identities"] = json.dumps(sorted(ids | rpcs))
+    messages = f"""
+        WITH prefix(seq,metadata,fields,terminal) AS ({messages}),
+             identities AS MATERIALIZED (SELECT value FROM json_each(:identities))
+        SELECT * FROM prefix
+        WHERE CASE WHEN metadata IS NOT NULL THEN CASE WHEN json_valid(metadata) THEN EXISTS (
+            SELECT 1 FROM json_tree(metadata) WHERE key IN ('request_id','input_group_id') AND atom IN identities
+        ) ELSE 1 END END
+        OR CASE WHEN fields IS NOT NULL THEN CASE WHEN json_valid(fields) THEN EXISTS (
+            SELECT 1 FROM json_tree(fields)
+            WHERE key IN ('request_id','input_id','input_group_id','owner_request_id','execution_owner') AND atom IN identities
+        ) ELSE 1 END END ORDER BY seq
+    """
+    receipts = ACP_GROUP_SUBMISSIONS_SQL + """
+        AND (request_id IN (SELECT value FROM json_each(?)) OR execution_owner IN (SELECT value FROM json_each(?))
+             OR (native_inputs<>'[]' AND EXISTS (
+                 SELECT 1 FROM json_tree(native_inputs)
+                 WHERE key='owner_request_id' AND atom IN (SELECT value FROM json_each(?))
+             )))
+    """
+    requests = json.dumps(sorted(owners))
+    return messages, bindings, receipts, (session_id, json.dumps(sorted(ids)), requests, requests)
+
+
 async def _read_acp_group_evidence(
-    tx: Transaction, session_id: str, terminal_seq: int, through_id: int | None = None,
+    tx: Transaction, session_id: str, scopes: list[AcpGroupScope], through_id: int | None = None,
 ) -> tuple[list[Any], list[Any]]:
-    messages = await tx.fetch_all(*acp_group_message_evidence_query(session_id, terminal_seq, through_id))
-    submissions = await tx.fetch_all(ACP_GROUP_SUBMISSIONS_SQL, (session_id,))
-    return messages, submissions
+    messages, bindings, receipts, params = _acp_group_queries(session_id, scopes, through_id)
+    return await tx.fetch_all(messages, bindings), await tx.fetch_all(receipts, params)
 
 
 async def _read_history_rows(
@@ -750,6 +1013,7 @@ async def _read_history_rows(
     tool_context: SavedToolContext | None = None,
     context_before_seq: int | None = None,
     acp_invocations: set[int] | None = None,
+    unavailable_replies: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     await require_message_relations(tx)
     try:
@@ -786,25 +1050,42 @@ async def _read_history_rows(
     if versioned:
         history = RuntimeHistory()
         page: list[RuntimeFact] = []
-        group_terminals: list[VersionedTerminal] = []
+        group_terminals: list[tuple[VersionedTerminal, dict[str, Any], int]] = []
+        display = tool_context is not None or unavailable_replies is not None
         for message in versioned:
             if message["type"] != "result":
                 page.append(inspect_runtime_fact(message, backend))
                 continue
             terminal = inspect_runtime_terminal(message, backend)
-            if terminal.invalid_reference:
+            if terminal.invalid_reference and not (display and terminal.acp_steer_writes):
                 raise RuntimeRecordError()
-            if terminal.acp_group_owner_session_id is not None:
-                group_terminals.append(terminal)
+            if terminal.needs_acp_input_check:
+                group_terminals.append((terminal, message, len(page)))
             page.append(terminal.fact)
         if group_terminals:
-            raw_evidence = await _read_acp_group_evidence(tx, session_id, max(t.fact.seq for t in group_terminals), through_id)
+            scopes = [AcpGroupScope.from_terminal(t) for t, _, _ in group_terminals]
+            raw_evidence = await _read_acp_group_evidence(tx, session_id, scopes, through_id)
             try:
                 evidence = AcpGroupEvidence(*raw_evidence)
-                for terminal in group_terminals:
+                for terminal, message, slot in group_terminals:
                     issue = acp_group_input_issue(terminal, session_id, evidence)
-                    if issue is not None:
-                        raise RuntimeRecordError("input_unconfirmed" if issue == "opening" else "answer_reference_invalid")
+                    if issue == "opening":
+                        raise RuntimeRecordError("input_unconfirmed")
+                    if issue is None and not terminal.invalid_reference:
+                        continue
+                    if not display or terminal.outcome.status != "success":
+                        raise RuntimeRecordError("answer_reference_invalid")
+                    # The verified opening still owns its outcome. Keep the
+                    # transcript, but never select this group's text as a reply.
+                    page[slot] = replace(terminal.fact, answer=None)
+                    if unavailable_replies is not None:
+                        unavailable_replies.add(terminal.outcome.request_id)
+                    message["content"] = {
+                        **message["content"], "final_answer": None, "recording_integrity": "incomplete",
+                        "recording_issues": {**terminal.outcome.recording_issues, "native_input_group_incomplete": 1},
+                    }
+                    message["tool_input"] = {key: value for key, value in message["tool_input"].items()
+                                             if key not in {"acp_answer_group", "acp_resume_exit"}}
             except RuntimeRecordError:
                 raise
             except (ValueError, TypeError, KeyError, RecursionError):
@@ -903,6 +1184,70 @@ async def _read_tool_context(
         context[key] = [history_message(message) for message in loaded]
 
 
+class AcpHistoryReport:
+    """Keep installation observations scoped until projecting the public list of IDs."""
+
+    def __init__(self) -> None:
+        self.states: dict[tuple[str, str, str, str], str] = {}
+        self.limited = False
+
+    def add(self, session: str, owner: str, attempt: str, member: str, state: str) -> None:
+        key = (session, owner, attempt, member)
+        if self.states.setdefault(key, state) != state:
+            self.states[key] = "conflict"
+
+    def add_unverified_group(self, session: str, scope: AcpGroupScope) -> None:
+        for member in (scope.request, *(scope.writes or {})):
+            self.add(session, scope.request, scope.attempt, member, "unknown")
+
+    def add_members(self, session: str, members: dict[str, AcpHistoryMember]) -> None:
+        for input_id, member in members.items():
+            if member.retained:
+                self.add(session, member.owner, member.attempt_id, input_id,
+                         member.installation.state if member.installation else "unknown")
+
+    def add_saved(self, seq: int, raw: str | bytes) -> None:
+        observation = decode_acp_history_observation(raw)
+        if observation is None:
+            return
+        fields = decode_acp_group_user_input(raw.decode(json.detect_encoding(raw)) if isinstance(raw, bytes) else raw)
+        member = observation.request_id
+        attempt = observation.attempt_id
+        origin = observation.source_session_id
+        link = acp_steer_link(seq, fields)
+        owner = member
+        consistent = True
+        if link is not None:
+            consistent = (link.member_id_valid and link.input_ids == {member} and link.attempts == {attempt}
+                          and len(link.requests) == 1 and member not in link.requests and "" not in link.requests)
+            if consistent:
+                owner = next(iter(link.requests))
+        # Typed imports retain the observation and group link without execution credentials.
+        if "copied_input" in fields:
+            copy = fields["copied_input"]
+            context = fields.get("request_context")
+            consistent = (consistent and isinstance(context, dict) and context.get("request_id") == member
+                          and isinstance(copy, dict) and copy.get("source_session_id") == origin
+                          and copy.get("request_id") == member and copy.get("execution_owner") == owner)
+            if consistent:
+                try:
+                    inputs = [decode_native_input(entry) for entry in copy["native_inputs"]]
+                    matches = [item for item in inputs if item.attempt_id == attempt and item.input_id == member]
+                    consistent = (len(matches) == 1 and isinstance(matches[0], AcpNativeInputEvidence)
+                                  and (matches[0].owner_request_id or member) == owner
+                                  and matches[0].kind == ("start" if owner == member else "steer")
+                                  and matches[0].state in {"accepted", "unknown"})
+                except (KeyError, TypeError, ValueError):
+                    consistent = False
+        self.add(origin, owner, attempt, member, observation.state if consistent else "conflict")
+
+    @property
+    def unverified(self) -> list[str] | None:
+        if not self.states:
+            return None
+        return sorted({key[3] for key, state in self.states.items() if state != "confirmed"})
+
+
 @dataclass(frozen=True)
 class ForkMessageSnapshot:
     """The exact copied-input projection to validate and subsequently install.
@@ -922,10 +1267,11 @@ class ForkMessageSnapshot:
 
     @property
     def acp_history_unverified(self) -> list[str] | None:
-        observations = [observation for row in self.rows
-                        if row[1:3] == ("user", "text") and row[5] is not None
-                        and (observation := decode_acp_history_observation(row[5])) is not None]
-        return sorted({observation.request_id for observation in observations if observation.state == "unknown"}) if observations else None
+        report = AcpHistoryReport()
+        for row in self.rows:
+            if row[1:3] == ("user", "text") and row[5] is not None:
+                report.add_saved(row[0], row[5])
+        return report.unverified
 
     def validate(self, backend: str) -> None:
         def relevant_rows() -> Iterable[dict[str, Any]]:
@@ -980,7 +1326,9 @@ async def _fork_message_snapshot(tx: Transaction, parent_id: str, after_seq: int
         "ELSE m.runtime_metadata END,m.git_ignored_baseline,m.terminal_request_id,"
         "m.type='result' AND i.request_id IS NOT NULL,m.tool_input FROM messages m "
         "LEFT JOIN client_submissions i ON i.session_id=m.session_id AND i.request_id=CASE "
-        "WHEN m.role='user' AND m.type='text' THEN json_extract(m.tool_input,'$.request_context.request_id') "
+        "WHEN m.role='user' AND m.type='text' AND json_type(m.tool_input,'$.copied_input') IS NULL "
+        "AND json_extract(m.tool_input,'$.acp_history_observation.kind') IS NOT 'antigravity_history_installation' "
+        "THEN json_extract(m.tool_input,'$.request_context.request_id') "
         "WHEN m.role='system' AND m.type='result' THEN m.terminal_request_id END "
         "AND (m.type='text' OR json_extract(i.payload,'$.operation.kind')='compact') "
         "LEFT JOIN messages t ON t.session_id=m.session_id AND t.type='result' "
@@ -1082,6 +1430,26 @@ async def insert_session(tx: Transaction, record: dict[str, Any]) -> None:
         f"INSERT INTO sessions ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
         tuple(record.get(column, "agent") if column == "defaults_source" else record.get(column) for column in columns),
     )
+
+
+async def can_follow_carrier(
+    tx: Transaction, session_id: str, request: str, owner: str, delivery: str, *, acp: bool, native_inputs: str | None,
+) -> bool:
+    """Only a confirmed inline input may use the carrier result. ACP group members own no result."""
+    if delivery != "confirmed":
+        return False
+    if not acp:
+        return True
+    if native_inputs is not None and blocks_acp_steer_result(native_inputs, request, owner):
+        return False
+    return await tx.fetch_one("""
+        SELECT 1 FROM messages WHERE session_id=? AND role='user' AND type='text'
+        AND CASE WHEN json_valid(tool_input) THEN
+            json_extract(tool_input,'$.request_context.request_id')=?
+            AND (json_type(tool_input,'$.native_steer_group')='object'
+                 OR json_type(tool_input,'$.native_steer')='true') END
+        LIMIT 1
+    """, (session_id, request)) is None
 
 
 class SessionsMixin(DatabaseBase):
@@ -1443,17 +1811,7 @@ class SessionsMixin(DatabaseBase):
         """Find carrier roots for actual original user messages retained at the cut."""
         try:
             async with self.transaction(write=False) as tx, tx.optional_read(0.2):
-                rows = await tx.fetch_all(
-                    "SELECT json_extract(t.tool_input,'$.acp_input_group.root_session_id') AS root "
-                    "FROM messages u JOIN client_submissions i ON i.session_id=u.session_id AND i.request_id="
-                    "CASE WHEN json_valid(u.tool_input) THEN json_extract(u.tool_input,'$.request_context.request_id') END "
-                    "JOIN messages t ON t.session_id=i.session_id AND t.terminal_request_id=i.execution_owner "
-                    "WHERE u.session_id=? AND u.role='user' AND u.type='text' AND u.seq<=? AND "
-                    "CASE WHEN json_valid(t.tool_input) THEN "
-                    "json_type(t.tool_input,'$.acp_input_group.root_session_id')='text' END "
-                    "GROUP BY root ORDER BY max(u.seq) DESC", (session_id, through_seq),
-                )
-                return [row[0] for row in rows]
+                return await retained_history_roots(tx, session_id, through_seq)
         except OptionalReadBudgetExceeded:
             return []
 
@@ -2133,18 +2491,8 @@ class SessionsMixin(DatabaseBase):
         if original is not None:
             owner, delivery, native_inputs = original
             if owner not in (None, input_request_id):
-                if delivery != "confirmed":
-                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
-                if native_inputs is not None and blocks_acp_steer_result(native_inputs, input_request_id, owner):
-                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
-                if acp and await tx.fetch_one("""
-                    SELECT 1 FROM messages WHERE session_id=? AND role='user' AND type='text'
-                    AND CASE WHEN json_valid(tool_input) THEN
-                        json_extract(tool_input,'$.request_context.request_id')=?
-                        AND (json_type(tool_input,'$.native_steer_group')='object'
-                             OR json_type(tool_input,'$.native_steer')='true') END
-                    LIMIT 1
-                """, (session_id, input_request_id)) is not None:
+                if not await can_follow_carrier(tx, session_id, input_request_id, owner, delivery,
+                                                acp=acp, native_inputs=native_inputs):
                     return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
             delivery_unknown = delivery == "unknown"
             request_id = owner or input_request_id
@@ -2166,9 +2514,17 @@ class SessionsMixin(DatabaseBase):
         try:
             terminal = read_saved_terminal(head.row, head.backend)
             if isinstance(terminal, VersionedTerminal):
-                if acp_group_source(terminal.fact.record.source) and input_request_id != request_id:
+                source = terminal.fact.record.source
+                if acp_group_source(source) and input_request_id != request_id:
                     return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
-                if not head.delivery_unknown or terminal.acp_answer_group is not None or acp_group_failure(terminal):
+                if terminal.requires_acp_opening and terminal.acp_group_owner_session_id is None:
+                    # Missing native coordinates invalidate the saved reference before owner matching.
+                    if isinstance(source, AcpRecordSource) and (
+                        source.connection_generation is None or source.input_group_id is None
+                    ):
+                        return SessionResult(input_request_id, request_id, missing="answer_reference_invalid")
+                    return SessionResult(input_request_id, request_id, missing="input_unconfirmed")
+                if not head.delivery_unknown or terminal.requires_acp_opening:
                     return terminal
             elif not head.delivery_unknown:
                 return legacy_terminal_result(input_request_id, request_id, terminal)
@@ -2184,9 +2540,7 @@ class SessionsMixin(DatabaseBase):
             return head
         request_id, raw = head.request_id, head.row
         terminal = await asyncio.to_thread(self._decode_result_head, input_request_id, head)
-        scoped_group = isinstance(terminal, VersionedTerminal) and (
-            terminal.acp_answer_group is not None or acp_group_failure(terminal)
-        )
+        scoped_group = isinstance(terminal, VersionedTerminal) and terminal.needs_acp_input_check
         seqs: list[int] | None
         if isinstance(terminal, VersionedTerminal):
             answer = terminal.fact.answer
@@ -2209,7 +2563,7 @@ class SessionsMixin(DatabaseBase):
                 return SessionResult(input_request_id, request_id, missing="terminal_changed")
             rows = (await tx.fetch_all(*query) if query is not None
                     else await self._request_message_rows(tx, session_id, request_id, include_terminal=False))
-            group_evidence = (await _read_acp_group_evidence(tx, session_id, terminal.fact.seq)
+            group_evidence = (await _read_acp_group_evidence(tx, session_id, [AcpGroupScope.from_terminal(terminal)])
                               if isinstance(terminal, VersionedTerminal) and scoped_group else None)
         if isinstance(terminal, VersionedTerminal):
             if group_evidence is not None:
@@ -2245,6 +2599,7 @@ class SessionsMixin(DatabaseBase):
         tool_context: SavedToolContext | None = None,
         acp_invocations: set[int] | None = None,
         require_unique_sequences: bool = False,
+        unavailable_replies: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Messages for a session, oldest first by default.
 
@@ -2276,7 +2631,8 @@ class SessionsMixin(DatabaseBase):
             if newest_first:
                 rows.reverse()  # fetched newest-first for the LIMIT; hand back in order
             return await _read_history_rows(tx, session_id, rows, include_terminal_identity=include_terminal_identity,
-                                            tool_context=tool_context, acp_invocations=acp_invocations)
+                                            tool_context=tool_context, acp_invocations=acp_invocations,
+                                            unavailable_replies=unavailable_replies)
 
     async def read_message_export(
         self, session_id: str, user_id: str | None, *,

@@ -164,6 +164,7 @@ async def test_one_shot_waits_for_archive_rebinding_and_can_admit_before_notific
             assert (await db.get_session_binding(target))["archived"]
         assert (await asyncio.wait_for(receipt.wait(), 3)).outcome.status == "success"
         assert [run.session_id for run in runs] == [target]
+        assert f"conversation {successor_id if rebound else old.id} when live" in runs[0].prompt
         assert schedule_job(runner, "periodic-rebind") is periodic_job
         assert periodic_job.next_run_time == periodic_next
         periodic = await db.get_schedule_definition("periodic-rebind")
@@ -465,7 +466,10 @@ async def test_date_admission_rechecks_the_definition_after_target_preparation(s
         assert accepted.accepted and target == (replacement.id if changed == "origin_session_id" else original.id)
         assert (await asyncio.wait_for(accepted.wait(), 3)).outcome.status == "success"
         assert len(runs) == 1
-        if changed in {"name", "recurrence_label", "prompt"}:
+        if changed == "recurrence_label":
+            assert value not in runs[0].prompt
+            assert "Once on 2020-01-01 at 01:00:00+00:00" in runs[0].prompt
+        if changed in {"name", "prompt"}:
             assert value in runs[0].prompt
         assert await db.get_schedule_definition("prepared") is None
     finally:

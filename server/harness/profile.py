@@ -122,6 +122,13 @@ class TurnContext:
     operation: Literal["message", "compact"] = "message"
     turn_deadline: float | None = None  # original Owner's absolute monotonic cap
 
+    def mcp_diagnostic_secrets(self) -> tuple[str, ...]:
+        return tuple(filter(None, (
+            *(entry.credential for entry in self.mcp_servers),
+            *(value for entry in self.mcp_servers for name, value in entry.env.items()
+              if any(word in name.upper() for word in ("TOKEN", "SECRET", "PASSWORD", "API_KEY"))),
+        )))
+
 
 @dataclass(frozen=True)
 class OneShotContext:
@@ -195,7 +202,6 @@ class ExecutionBinding:
     identity: Hashable
     verify: Callable[[str, str], None]
     executable: PreparedExecutable
-    host_login_digest: bytes | None = field(default=None, repr=False)
 
 
 @dataclass

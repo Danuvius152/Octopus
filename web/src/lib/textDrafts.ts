@@ -2,7 +2,9 @@ import { createStore } from "zustand/vanilla";
 import { useSessionStore } from "../stores/sessionStore";
 
 type Kind = "application" | "chat";
-type OpeningReceipt = { sessionId: string; clientId: string; text: string; fileIds: string[]; originalDraft: boolean };
+export type OpeningReceipt = { sessionId: string; clientId: string; text: string; fileIds: string[]; originalDraft: boolean };
+type OpeningId = Pick<OpeningReceipt, "sessionId" | "clientId">;
+export const openingId = ({ sessionId, clientId }: OpeningId) => JSON.stringify([sessionId, clientId]);
 const records = new Map<string, TextDraft>();
 const prefix = "octopus.text-draft.v1:";
 const saveFailure = "Text draft could not be saved in this tab. Keep a copy before refreshing.";
@@ -12,8 +14,14 @@ const user = () => {
   return state.token ? state.identity?.user_id : null;
 };
 const storageKey = (owner: string, key: string) => prefix + JSON.stringify([owner, ...JSON.parse(key)]);
+function saveOpenings(key: string, receipts: OpeningReceipt[]) {
+  if (receipts.length) sessionStorage.setItem(key, JSON.stringify(receipts));
+  else sessionStorage.removeItem(key);
+}
 const editedOpenings = (receipts: Record<string, OpeningReceipt>) =>
-  Object.fromEntries(Object.entries(receipts).map(([id, receipt]) => [id, { ...receipt, originalDraft: false }]));
+  Object.values(receipts).some(receipt => receipt.originalDraft)
+    ? Object.fromEntries(Object.entries(receipts).map(([id, receipt]) => [id, { ...receipt, originalDraft: false }]))
+    : receipts;
 
 /** Clear all retired account entries, including Apps never opened this load. */
 function clearAccounts(except?: string) {
@@ -31,6 +39,9 @@ export class TextDraft {
     openingReceipts: {} as Record<string, OpeningReceipt> }));
   private readonly key: string;
   private recoverable = true;
+  // File edits and file-only submissions can precede /identity without
+  // changing the text version. A restored receipt cannot own those Files.
+  private attachmentsEdited = false;
   constructor(key: string) { this.key = key; }
   current() { return records.get(this.key) === this; }
   edit(text: string) {
@@ -41,23 +52,29 @@ export class TextDraft {
     this.save();
   }
   openingAttachmentsEdited() {
-    if (!this.current() || !Object.values(this.store.getState().openingReceipts).some(receipt => receipt.originalDraft)) return;
+    if (!this.current()) return;
+    this.attachmentsEdited = true;
+    if (!Object.values(this.store.getState().openingReceipts).some(receipt => receipt.originalDraft)) return;
     this.store.setState(state => ({ openingReceipts: editedOpenings(state.openingReceipts) }));
     this.save();
   }
   rememberOpening(receipt: OpeningReceipt) {
     if (!this.current()) return;
-    this.store.setState(state => ({ openingReceipts: { ...state.openingReceipts, [receipt.sessionId]: receipt } }));
+    this.store.setState(state => ({ openingReceipts: { ...editedOpenings(state.openingReceipts), [openingId(receipt)]: receipt } }));
     this.save();
   }
-  settleOpening(receipt: Pick<OpeningReceipt, "sessionId" | "clientId">, admitted: boolean): boolean {
+  settleOpening(receipt: OpeningId, admitted: boolean): boolean {
     const state = this.store.getState();
-    const original = state.openingReceipts[receipt.sessionId];
-    if (!this.current() || original?.clientId !== receipt.clientId) return false;
+    const id = openingId(receipt);
+    const original = state.openingReceipts[id];
+    if (!this.current() || !original) return false;
     const openingReceipts = { ...state.openingReceipts };
-    delete openingReceipts[receipt.sessionId];
-    const consume = admitted && original.originalDraft && state.text === original.text;
-    this.store.setState(consume ? { text: "", version: state.version + 1, openingReceipts: editedOpenings(openingReceipts) }
+    delete openingReceipts[id];
+    const consume = admitted && original.originalDraft && (!original.text || state.text === original.text);
+    // A file-only submission may settle before or after unrelated saved
+    // text arrives. It never consumes a text version in either order.
+    this.store.setState(consume && original.text
+      ? { text: "", version: state.version + 1, openingReceipts }
       : { openingReceipts });
     this.save();
     return consume;
@@ -65,15 +82,46 @@ export class TextDraft {
   private openingKey(owner: string) {
     return storageKey(owner, JSON.stringify(["opening-receipts", ...JSON.parse(this.key)]));
   }
+  forgetSession(sessionId: string, wasActive: boolean) {
+    if (!this.current()) return;
+    const state = this.store.getState();
+    const retained = Object.fromEntries(Object.entries(state.openingReceipts)
+      .filter(([, receipt]) => receipt.sessionId !== sessionId));
+    if (wasActive) {
+      this.recoverable = true;
+      this.store.setState({ text: "", version: state.version + 1, openingReceipts: editedOpenings(retained) });
+    } else this.store.setState({ openingReceipts: retained });
+    if (user()) { this.save(); return; }
+    // Like App deletion, confirmation can precede /identity and even the
+    // first mount. Filter in place without restoring any account's content.
+    try {
+      for (const key of Object.keys(sessionStorage)) {
+        if (!key.startsWith(prefix)) continue;
+        const [owner] = JSON.parse(key.slice(prefix.length));
+        if (wasActive && key === storageKey(owner, this.key)) sessionStorage.removeItem(key);
+        if (key === this.openingKey(owner)) {
+          const saved: OpeningReceipt[] = JSON.parse(sessionStorage.getItem(key) ?? "[]");
+          const others = saved.filter(receipt => receipt.sessionId !== sessionId);
+          saveOpenings(key, wasActive ? others.map(receipt => ({ ...receipt, originalDraft: false })) : others);
+        }
+      }
+    } catch { this.store.setState({ saveError: saveFailure }); }
+  }
   restore() {
     const owner = user();
     if (!owner || !this.current()) return;
-    if (this.store.getState().version) { this.save(); return; }
     try {
-      const text = sessionStorage.getItem(storageKey(owner, this.key)) ?? "";
+      const state = this.store.getState();
+      const text = state.version ? state.text : sessionStorage.getItem(storageKey(owner, this.key)) ?? "";
       const saved: OpeningReceipt[] = JSON.parse(sessionStorage.getItem(this.openingKey(owner)) ?? "[]");
-      this.store.setState({ text, openingReceipts: Object.fromEntries(saved.map(receipt => [receipt.sessionId, receipt])),
-        saveError: cleanupError });
+      const restored = Object.fromEntries(saved.map(receipt => [openingId(receipt), receipt]));
+      const openingReceipts = { ...restored, ...state.openingReceipts };
+      // A legacy snapshot can contain several claims on the same composer.
+      // Preserve each lookup, but never let an ambiguous claim clear an edit.
+      const ambiguous = Object.values(openingReceipts).filter(receipt => receipt.originalDraft).length > 1;
+      this.store.setState({ text, openingReceipts: ambiguous || state.version || this.attachmentsEdited
+        ? { ...editedOpenings(restored), ...state.openingReceipts } : openingReceipts, saveError: cleanupError });
+      if (state.version || saved.length || Object.keys(state.openingReceipts).length) this.save();
     } catch { this.store.setState({ saveError: saveFailure }); }
   }
   private save() {
@@ -83,9 +131,7 @@ export class TextDraft {
       const key = storageKey(owner, this.key), { text, openingReceipts } = this.store.getState();
       if (this.recoverable && text) sessionStorage.setItem(key, text);
       else sessionStorage.removeItem(key);
-      const receipts = Object.values(openingReceipts);
-      if (receipts.length) sessionStorage.setItem(this.openingKey(owner), JSON.stringify(receipts));
-      else sessionStorage.removeItem(this.openingKey(owner));
+      saveOpenings(this.openingKey(owner), Object.values(openingReceipts));
       this.store.setState({ saveError: cleanupError });
     } catch { this.store.setState({ saveError: saveFailure }); }
   }

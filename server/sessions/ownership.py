@@ -233,6 +233,7 @@ class OwnershipMixin(SessionManagerBase):
         else:
             assert not command.reserve
             session._forking = False
+            session._fork_history_source = None
         # Failure admission stays closed; releasing the original claim does
         # not create a writer or discard any unconfirmed resource.
 

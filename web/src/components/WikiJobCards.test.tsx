@@ -3,36 +3,48 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { WikiJobCards } from "./WikiJobCards";
 import { useSessionStore } from "../stores/sessionStore";
 import { wikiJob } from "../lib/wikiJobs.fixture";
+import { deferred } from "../test-support/deferred";
 
 beforeEach(() => {
+  useSessionStore.setState(useSessionStore.getInitialState(), true);
   useSessionStore.setState({ token: "token-a", wikiJobs: {}, wikiJobDirty: {}, wikiJobReadErrors: {}, dispatchGeneration: "service-a", connected: true });
   vi.stubGlobal("fetch", vi.fn(async () => new Response("[]")));
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-it("keeps an accepted cancellation and saved data when confirmation fails, and only retries GET", async () => {
+it.each(["before", "after"])("keeps cancellation accepted if the first GET finishes %s the POST and confirmation fails", async (timing) => {
   const card = wikiJob();
   let controlled = false;
   let recovered = false;
   const posts: RequestInit[] = [];
+  const initial = deferred<Response>();
+  let reads = 0;
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
     if (init?.method === "POST") { controlled = true; posts.push(init); return Response.json({}); }
+    reads++;
+    if (reads === 1) return initial.promise;
     if (controlled && !recovered) return Response.json({ detail: "confirmation offline" }, { status: 503 });
     return Response.json([recovered ? { ...card, state_version: 2, status: "cancelled" } : card]);
   }));
   useSessionStore.getState().mergeWikiJobs("original", [card]);
   render(<WikiJobCards sessionId="original" />);
-  await act(async () => {});
+  if (timing === "before") await act(async () => initial.resolve(Response.json([card])));
   fireEvent.click(screen.getByRole("button", { name: "Cancel maintenance" }));
   await screen.findByText("Cancellation request accepted for attempt 1.");
+  if (timing === "after") await act(async () => initial.resolve(Response.json([card])));
   expect(await screen.findByText(/State refresh failed:.*503/)).toBeTruthy();
   expect(screen.getByText(card.scope)).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
+  const cancel = screen.getByRole("button", { name: "Cancel maintenance" });
+  await act(async () => { fireEvent.click(cancel); });
+  expect(cancel).toBeDisabled();
+  expect(reads).toBe(2);
   recovered = true;
   fireEvent.click(screen.getByRole("button", { name: "Refresh task state" }));
   await screen.findByText("Wiki maintenance · Cancelled");
   expect(screen.getByText("Cancellation request accepted for attempt 1.")).toBeTruthy();
   expect(screen.queryByText(/State refresh failed/)).toBeNull();
+  expect(reads).toBe(3);
   expect(posts).toHaveLength(1);
 });
 
@@ -64,14 +76,19 @@ it.each([403, 409])("retains the original HTTP %s control error when GET also fa
 it("preserves accepted verification and existing detail evidence when its card refresh fails", async () => {
   const card = wikiJob({ status: "completed_with_attention" });
   let controlled = false;
+  let recovered = false;
+  let details = 0;
   let posts = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST") { controlled = true; posts++; return Response.json({}); }
-    if (url.includes("/details")) return Response.json({ job_id: card.job_id, vault_id: card.vault_id,
-      state_version: 1, attempt: 1, current_attempt: 1, attempts: [1], status: card.status,
-      settlement_phase: "none", error: "Original retained evidence", items: [], outputs: [], next_offset: null,
-      actions: { verify: true, retry: false, readmit: false, blocked_reason: null } });
-    return controlled ? Response.json({}, { status: 503 }) : Response.json([card]);
+    if (url.includes("/details")) {
+      details++;
+      return Response.json({ job_id: card.job_id, vault_id: card.vault_id,
+        state_version: 1, attempt: 1, current_attempt: 1, attempts: [1], status: card.status,
+        settlement_phase: "none", error: "Original retained evidence", items: [], outputs: [], next_offset: null,
+        actions: { verify: true, retry: false, readmit: false, blocked_reason: null } });
+    }
+    return controlled && !recovered ? Response.json({}, { status: 503 }) : Response.json([card]);
   }));
   useSessionStore.getState().mergeWikiJobs("original", [card]);
   render(<WikiJobCards sessionId="original" />);
@@ -82,6 +99,13 @@ it("preserves accepted verification and existing detail evidence when its card r
   await screen.findByText("Verification request accepted for attempt 1.");
   await screen.findByText(/State refresh failed:.*503/);
   expect(screen.getByText("Original retained evidence")).toBeTruthy();
+  await act(async () => { fireEvent.click(verify); });
+  expect([posts, details]).toEqual([1, 1]);
+  expect(verify).toBeDisabled();
+  recovered = true;
+  fireEvent.click(screen.getByText("Refresh task state"));
+  await waitFor(() => expect(verify).toBeEnabled());
+  expect(details).toBe(2);
   expect(posts).toBe(1);
 });
 
@@ -163,7 +187,9 @@ it("cancels the displayed task and refreshes its persistent result without a mes
   const post = fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
   expect(post).toHaveLength(1);
   expect(post[0][0]).toContain("/api/wiki/jobs/job-1/cancel");
-  expect(JSON.parse(post[0][1]!.body as string)).toEqual({ expected_attempt: 1, expected_vault_id: "vault-1" });
+  expect(JSON.parse(post[0][1]!.body as string)).toEqual({
+    expected_attempt: 1, expected_vault_id: "vault-1", operation_id: expect.stringMatching(/^[a-f\d-]{36}$/),
+  });
 });
 
 it("reconciles a retained task missed while disconnected even after it leaves the first page", async () => {

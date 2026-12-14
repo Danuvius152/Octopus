@@ -12,24 +12,13 @@ from .events import HarnessEvent, NativeFramePosition, NativeQuestionRef
 if TYPE_CHECKING:
     import asyncio
 
-    from .antigravity_execution import AcpConfigObservation
     from .model_settings import NativeModelDefaults, NativeModelEvidence
-    from .profile import ParseOutput, PreparedExecutable
+    from .profile import ParseOutput
 
 
 @dataclass(frozen=True, eq=False)
 class HostConnection:
     run_lease_id: str
-
-
-@dataclass(frozen=True)
-class DirectAcpLaunch:
-    pid: int
-    arguments: tuple[str, ...]
-    home: str
-    auto_updates_disabled: bool
-    config_observation: AcpConfigObservation | None = None
-    verify_login_view: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -53,6 +42,7 @@ class NativeRequest:
     origin: str | None = None
     fingerprint: str | None = None
     params_digest: str | None = None
+    abort_observation: Callable[[], None] | None = field(default=None, kw_only=True, repr=False)
     _reply_offered: bool = field(default=False, init=False)
     _may_have_written: bool = field(default=False, init=False)
     _resolved: bool = field(default=False, init=False)
@@ -119,6 +109,9 @@ class DriverHost(Protocol):
 
     @property
     def retirement_phases(self) -> list[dict[str, Any]]: ...
+
+    @property
+    def process_exit_code(self) -> int | None: ...
 
     @property
     def input_may_have_run(self) -> bool: ...
@@ -214,11 +207,7 @@ class DriverHost(Protocol):
 
     def verify_execution_binding(self, working_dir: str) -> Hashable | None: ...
 
-    @property
-    def prepared_executable(self) -> PreparedExecutable | None: ...
-
-    @property
-    def direct_acp_launch(self) -> DirectAcpLaunch | None: ...
+    def acp_configuration_current(self) -> bool: ...
 
     @property
     def mcp_input_available(self) -> bool: ...
@@ -230,11 +219,11 @@ class DriverHost(Protocol):
 
     def mcp_input_observed(self, input_id: str) -> bool: ...
 
-    def pending_mcp_input_authorization(self, input_id: str) -> asyncio.Future[None] | None: ...
+    def pending_mcp_input_authorization(self, input_id: str, *, for_rejection: bool = False) -> asyncio.Future[None] | None: ...
 
     def when_mcp_input_observed(self, input_id: str, notify: Callable[[], None]) -> None: ...
 
-    def reject_mcp_input(self, input_id: str) -> None: ...
+    def try_reject_mcp_input(self, input_id: str) -> bool: ...
 
     def redact_mcp_input_challenge(self, challenge: str) -> None: ...
 
@@ -264,7 +253,8 @@ class DriverHost(Protocol):
     @property
     def output_overflow_after_matched_terminal(self) -> bool: ...
 
-    def note_protocol_issue(self, kind: str, line: str, *, error: Exception | None = None) -> None: ...
+    def note_protocol_issue(self, kind: str, line: str, *, error: Exception | None = None,
+                            context: dict[str, Any] | None = None) -> None: ...
 
     def fail_stream(self, code: str, detail: str, *, context: dict[str, Any] | None = None) -> None: ...
 
