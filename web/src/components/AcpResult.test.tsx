@@ -4,6 +4,7 @@ import { nativeChatMessages } from "../lib/nativeOutput";
 import { applyTranscript } from "../lib/transcript";
 import { normalizeMessage, type MessageInput } from "../lib/turnOutcome";
 import { useSessionStore } from "../stores/sessionStore";
+import { deferred } from "../test-support/deferred";
 import { MessageBubble } from "./MessageBubble";
 import { chatProjectionIndex, matchTranscriptTransfers, recordTranscriptOutput, type PendingTranscriptOutput } from "./chatOutputVisibility";
 
@@ -210,8 +211,8 @@ it("folds only a verified empty success into the call, preserving state, progres
 });
 
 it("waits for the verified opening, rejects another call's update and retries the same row", async () => {
-  let release!: (response: Response) => void;
-  const fetch = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+  const { promise, resolve: release } = deferred<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(promise)
     .mockResolvedValueOnce(Response.json({ ...update(3, { content: [diff] }),
       runtime_metadata: { ...runtime_metadata, attempt_id: "wrong" } }))
     .mockResolvedValueOnce(Response.json(update(3, { content: [diff] })));
@@ -228,8 +229,8 @@ it("waits for the verified opening, rejects another call's update and retries th
 });
 
 it.each(["replace", "clear", "window", "account", "reconnect"])("retires an obsolete change read on %s", async (event) => {
-  let release!: (response: Response) => void;
-  const fetch = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+  const { promise, resolve: release } = deferred<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(promise)
     .mockResolvedValue(Response.json(update(3, { content: [{ ...diff, newText: "successor" }] })));
   vi.stubGlobal("fetch", fetch);
   const view = render(bubble(rows));
@@ -295,8 +296,8 @@ it.each(["change", "exit", "independent text"])("rechecks queued output at the o
 });
 
 it("discards an omitted name read superseded by a connector before fetching the current change", async () => {
-  let release!: (response: Response) => void;
-  const fetch = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+  const { promise, resolve: release } = deferred<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(promise)
     .mockResolvedValueOnce(Response.json(update(3, { content: [diff] })));
   vi.stubGlobal("fetch", fetch);
   const page: MessageInput = { ...result, tool_name: "mcp__service__fixture_edit",
@@ -345,9 +346,9 @@ it.each(["completed", "in flight"])("keeps one change read (%s) when paging turn
       tool_patch_omitted: ["name", "content"], detail_ref: ref }] };
   expect(applyTranscript("s", { messages: [settlement], next_message_seq: 4, oldest_loaded_seq: 3,
     has_more_messages: true })).toBe(true);
-  let release!: (response: Response) => void;
-  const fetch = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
-    .mockImplementation(() => new Promise(() => {}));
+  const { promise, resolve: release } = deferred<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(promise)
+    .mockImplementation(() => deferred<Response>().promise);
   const complete = () => act(async () => release(Response.json(update(2, { name, content: [diff] }))));
   vi.stubGlobal("fetch", fetch);
   const { messageWindows, prependMessages } = useSessionStore.getState();
