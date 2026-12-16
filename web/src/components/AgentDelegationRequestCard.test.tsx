@@ -1,8 +1,10 @@
 /** Readable delegation cards associate only with their canonical call and round receipt. */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { Profiler } from "react";
 
 import { AgentDelegationRequestCard } from "./AgentDelegationRequestCard";
+import { DelegationRounds } from "./DelegationRounds";
 import { MessageBubble } from "./MessageBubble";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { refreshDelegations } from "../lib/delegationReads";
@@ -30,10 +32,146 @@ const card = (message = toolUse(), agentName = "Vera", files?: string[]) => <Age
   sessionId="parent" message={message} agentName={agentName} request="review the readme" files={files} />;
 
 beforeEach(() => {
-  useSessionStore.setState({ token: "token", sessions: [], delegations: {}, messages: {}, activeAgentId: null, activeSessionId: null });
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "token" }, true);
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([delegation()]))));
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("opens the server window without a transcript and keeps exact history outside it", async () => {
+  const earlier = delegation({ work_id: "earlier", state: "completed" });
+  const later = delegation({ work_id: "later", state: "completed" });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json([later, earlier]))
+    .mockResolvedValueOnce(Response.json({ ...earlier, work_id: "history" })));
+  render(<DelegationRounds sessionId="parent" />);
+  expect(fetch).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
+  await act(async () => { await refreshDelegations("parent", { ...earlier, work_id: "history" }).done; });
+  expect(useSessionStore.getState().delegations.parent).toHaveLength(3);
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Work later.*Work earlier/);
+  expect(screen.getByRole("dialog")).not.toHaveTextContent("history");
+});
+
+it.each(["before", "after"])("confirms the window once when WS ends the last round %s the first list arrives", async (timing) => {
+  vi.useFakeTimers();
+  const recent = Array.from({ length: 25 }, (_, i) => delegation({ work_id: String(i), state: "completed" }));
+  const initial = [...recent, delegation()];
+  let release!: (response: Response) => void;
+  let rows = initial;
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json(rows))
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; })));
+  render(<DelegationRounds sessionId="parent" />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  if (timing === "after") {
+    await act(async () => release(Response.json(initial)));
+    expect(screen.getByTitle("Cancel delegation")).toBeTruthy();
+  }
+  const before = vi.mocked(fetch).mock.calls.length;
+  rows = recent;
+  const event = { type: "delegation_delivery", session_id: "parent",
+    delegation: delegation({ state: "completed", terminal_disposition: "accepted" }) };
+  await act(async () => handleWsMessage(event));
+  if (timing === "before") await act(async () => release(Response.json(initial)));
+  expect(screen.getAllByText("completed")).toHaveLength(25);
+  expect(screen.queryByText(/Work round-current/)).toBeNull();
+  await act(async () => { handleWsMessage(event); await vi.advanceTimersByTimeAsync(10000); });
+  expect(fetch).toHaveBeenCalledTimes(before + 1);
+});
+
+it.each(["hydration first", "window first", "within limit"])("reopens during independent hydration after a delivery (%s)", async (order) => {
+  vi.useFakeTimers();
+  const overfull = order !== "within limit";
+  useSessionStore.setState({ dispatchGeneration: "service" });
+  const recent = Array.from({ length: overfull ? 25 : 24 }, (_, i) => delegation({ work_id: String(i), state: "completed" }));
+  const initial = [...recent, delegation()];
+  useSessionStore.getState().setDelegations("parent", initial);
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json(initial)));
+  render(<DelegationRounds sessionId="parent" />);
+  const open = () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" }));
+  await act(async () => { open(); });
+  expect(screen.getByTitle("Cancel delegation")).toBeTruthy();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Close" })));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  const reads: { reply: (response: Response) => void; signal: AbortSignal }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/delegations")) return new Promise<Response>((reply) => reads.push({ reply, signal: init.signal! }));
+    if (url.includes("?view=browser")) return Response.json({ id: "parent", messages: [], active_attempt: null,
+      dispatch_state: { generation: "service", revision: 1, paused: false, active_request_id: null, active_operation: null, items: [] } });
+    return Response.json([]);
+  }));
+  const hydration = observeSession("parent");
+  try {
+    await act(async () => { await expect(hydration.done).resolves.toMatchObject({ id: "parent" }); });
+    const event = { type: "delegation_delivery", session_id: "parent", delegation: delegation({ state: "completed" }) };
+    await act(async () => handleWsMessage(event));
+    expect(reads).toHaveLength(1);
+    await act(async () => { open(); });
+    expect(reads).toHaveLength(overfull ? 2 : 1);
+    if (order === "window first") await act(async () => reads[1].reply(Response.json(recent)));
+    expect(reads[0].signal.aborted).toBe(false);
+    await act(async () => reads[0].reply(Response.json(initial)));
+    if (order === "hydration first") await act(async () => reads[1].reply(Response.json(recent)));
+    expect(screen.getAllByText("completed")).toHaveLength(25);
+    expect(screen.queryByTitle("Cancel delegation")).toBeNull();
+    await act(async () => { handleWsMessage(event); await vi.advanceTimersByTimeAsync(10000); });
+    expect(reads).toHaveLength(overfull ? 2 : 1);
+  } finally { hydration.cancel(); }
+});
+
+it.each([1, 2])("rechecks a newly finished continuation when the confirmation drops %i older rounds", async (dropped) => {
+  vi.useFakeTimers();
+  const recent = Array.from({ length: 25 }, (_, i) => delegation({ work_id: `recent-${i}`, state: "completed" }));
+  const old = [delegation({ work_id: "first" }), delegation({
+    delegation_id: "another", sub_session_id: "another", work_id: "second",
+  })].slice(0, dropped);
+  const next = delegation({ work_id: "continuation" });
+  const finish = (row: Delegation) => handleWsMessage({ type: "delegation_delivery", session_id: "parent",
+    delegation: { ...row, state: "completed", terminal_disposition: "accepted" } });
+  const replies: ((response: Response) => void)[] = [];
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  render(<DelegationRounds sessionId="parent" />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
+  await act(async () => old.forEach(finish));
+  await act(async () => replies[0](Response.json([...recent, ...old])));
+  expect(replies).toHaveLength(2);
+  // The next work finishes after the server sampled it, before it becomes a window member.
+  await act(async () => finish(next));
+  expect(replies).toHaveLength(2);
+  await act(async () => replies[1](Response.json([next, ...recent])));
+  expect(replies).toHaveLength(3);
+  expect(screen.queryByTitle("Cancel delegation")).toBeNull();
+  await act(async () => replies[2](Response.json([{ ...next, state: "completed" }, ...recent.slice(0, 24)])));
+  expect(screen.getAllByText("completed")).toHaveLength(25);
+  expect(screen.getByText(/Work continuation/)).toBeTruthy();
+  expect(screen.queryByText(/Work recent-24/)).toBeNull();
+  await act(async () => { finish(next); await vi.advanceTimersByTimeAsync(10000); });
+  expect(replies).toHaveLength(3);
+});
+
+it.each(["failed", "stale"])("allows manual retry after a %s confirmation without polling", async (outcome) => {
+  vi.useFakeTimers();
+  const recent = Array.from({ length: 25 }, (_, i) => delegation({ work_id: String(i), state: "completed" }));
+  const initial = [...recent, delegation()];
+  let release!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+    .mockResolvedValueOnce(outcome === "failed" ? new Response(null, { status: 503 }) : Response.json(initial))
+    .mockResolvedValueOnce(Response.json(recent)));
+  render(<DelegationRounds sessionId="parent" />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
+  const event = { type: "delegation_delivery", session_id: "parent", delegation: delegation({ state: "completed" }) };
+  await act(async () => handleWsMessage(event));
+  await act(async () => release(Response.json(initial)));
+  if (outcome === "failed") expect(screen.getByRole("alert")).toHaveTextContent("Could not confirm the current list");
+  expect(screen.getByText(/Work round-current/)).toBeTruthy();
+  expect(screen.queryByTitle("Cancel delegation")).toBeNull();
+  await act(async () => { handleWsMessage(event); await vi.advanceTimersByTimeAsync(10000); });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh rounds" })));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getAllByText("completed")).toHaveLength(25);
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
 
 it.each([false, true])("shares transport across two cards without borrowing failed hydration (held detail=%s)", async (held) => {
   vi.useFakeTimers();
@@ -79,7 +217,7 @@ it("issues confirmation after an unknown cancel while the older ordinary GET is 
   expect(screen.getByRole("alert")).toHaveTextContent("unconfirmed");
   await act(async () => fireEvent.click(screen.getByText("Refresh status")));
   expect(events).toEqual(["GET", "POST", "GET"]);
-  await act(async () => replies[1](Response.json([delegation({ state: "cancelled" })])));
+  await act(async () => replies[1](Response.json(delegation({ state: "cancelled" }))));
   await act(async () => replies[0](Response.json([delegation()])));
   expect(screen.getByText("cancelled")).toBeTruthy();
   expect(events.filter((method) => method === "POST")).toHaveLength(1);
@@ -98,11 +236,12 @@ it.each([false, true])("does not confirm a later receipt's absence with an older
   view.rerender(<>{card()}{card(toolUse("new-call"))}</>);
   expect(replies).toHaveLength(1);
   await act(async () => replies[0](Response.json([])));
-  // The original missing work is finished. Only the newly joined receipt can
-  // keep this coordinator observing until a request started after it joined.
-  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  // The older collection can only trigger an exact lookup for the original reader.
   expect(replies).toHaveLength(2);
-  await act(async () => replies[1](Response.json([delegation({ work_id: "new-work", state: "completed" })])));
+  await act(async () => replies[1](new Response(null, { status: 404 })));
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(replies).toHaveLength(3);
+  await act(async () => replies[2](Response.json([delegation({ work_id: "new-work", state: "completed" })])));
   expect(screen.getByText("completed")).toBeTruthy();
   expect(screen.getByText("status unavailable")).toBeTruthy();
 });
@@ -115,15 +254,16 @@ it("ends only the missing exact-work demand while the other work continues refre
   const other = delegation({ work_id: "other-work", target_agent_name: "Weber" });
   const view = render(<>{card()}{card(toolUse("other-call"), "Weber")}</>);
   await act(async () => replies[0](Response.json([other])));
+  await act(async () => replies[1](new Response(null, { status: 404 })));
   expect(screen.getByText("status unavailable")).toBeTruthy();
   expect(screen.getByText("running")).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-  expect(replies).toHaveLength(2);
-  await act(async () => replies[1](Response.json([other, delegation({ work_id: "new-round" })])));
+  expect(replies).toHaveLength(3);
+  await act(async () => replies[2](Response.json([other, delegation({ work_id: "new-round" })])));
   expect(screen.getByText("status unavailable")).toBeTruthy();
   view.rerender(card());
   await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
-  expect(replies).toHaveLength(2);
+  expect(replies).toHaveLength(3);
 });
 
 it("keeps one failure budget across cards, pauses after three failures and offers a fresh explicit read", async () => {
@@ -133,7 +273,7 @@ it("keeps one failure budget across cards, pauses after three failures and offer
     calls++;
     if (calls < 3) return Response.json({ detail: "Offline" }, { status: 503 });
     if (calls === 3) return Response.json({ invalid: "collection" });
-    return Response.json([delegation({ state: "completed" }), delegation({ work_id: "other-work", state: "completed" })]);
+    return Response.json(delegation({ state: "completed" }));
   }));
   useSessionStore.getState().setMessages("parent", [toolUse(), result(), toolUse("other-call"), result("other-call", "other-work")]);
   useSessionStore.getState().setDelegations("parent", [delegation(), delegation({ work_id: "other-work" })]);
@@ -152,7 +292,8 @@ it("keeps one failure budget across cards, pauses after three failures and offer
   expect(calls).toBe(3);
   await act(async () => fireEvent.click(screen.getAllByText("Refresh status")[0]));
   expect(calls).toBe(4);
-  expect(screen.getAllByText("completed")).toHaveLength(3);
+  expect(screen.getAllByText("completed")).toHaveLength(2);
+  expect(screen.getByRole("alert")).toHaveTextContent("could not be confirmed");
 });
 
 it("shows a later exhausted observation even after a successful explicit refresh of running work", async () => {
@@ -160,7 +301,8 @@ it("shows a later exhausted observation even after a successful explicit refresh
   let gets = 0;
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
     if (init?.method === "POST") return Response.json({});
-    return ++gets <= 2 ? Response.json([delegation()]) : Response.json({}, { status: 503 });
+    if (++gets === 1) return Response.json([delegation()]);
+    return gets === 2 ? Response.json(delegation()) : Response.json({}, { status: 503 });
   }));
   useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
   useSessionStore.getState().setDelegations("parent", [delegation()]);
@@ -186,7 +328,7 @@ it.each(["completed", "cancelled"] as const)("clears an exhausted observation wa
   await act(async () => handleWsMessage({ type: "delegation_delivery", session_id: "parent", delegation: delegation({ state }) }));
   expect(screen.getByText(state)).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.queryByText("Refresh status")).toBeNull();
+  expect(screen.getByText("Refresh status")).toBeTruthy();
 });
 
 it("shows a failed exact-round cancel while retaining the original running work", async () => {
@@ -198,6 +340,21 @@ it("shows a failed exact-round cancel while retaining the original running work"
   fireEvent.click(screen.getByTitle("Cancel delegation"));
   expect(await screen.findByRole("alert")).toHaveTextContent("Round control unavailable");
   expect(useSessionStore.getState().delegations.parent[0]).toMatchObject({ state: "running", work_id: "round-current" });
+});
+
+it("can cancel the original active round after 25 newer completions", async () => {
+  const recent = Array.from({ length: 25 }, (_, i) => delegation({ work_id: String(i), state: "completed" }));
+  const rows = [...recent, delegation({ phase: "waiting_answer" })];
+  vi.stubGlobal("fetch", vi.fn(async (_url, init?: RequestInit) =>
+    init?.method === "POST" ? Response.json({}) : Response.json(rows)));
+  useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
+  render(card());
+  expect(await screen.findByText("Waiting for an answer")).toBeTruthy();
+  expect(useSessionStore.getState().delegations.parent).toHaveLength(26);
+  await act(async () => fireEvent.click(screen.getByTitle("Cancel delegation")));
+  expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("/child/cancel"), expect.objectContaining({
+    method: "POST", body: JSON.stringify({ reason: "cancelled from UI", work_id: "round-current" }),
+  }));
 });
 
 it("shows a running exact round and sends its captured work on cancellation", async () => {
@@ -323,6 +480,17 @@ it("waits for a receipt without borrowing a name/request match or claiming runni
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it.each([{ delegation_id: null }, { work_id: "" }])("rejects incomplete delegation identities %o", (missing) => {
+  const identity = metadata();
+  const receipt = { ...identity.receipt!, ...missing };
+  useSessionStore.getState().setMessages("parent", [toolUse(), { ...result(), runtime_metadata: { ...identity, receipt } }]);
+  useSessionStore.getState().setDelegations("parent", [delegation()]);
+  render(card());
+  expect(screen.getByText("receipt unavailable")).toBeTruthy();
+  expect(screen.queryByTitle("Cancel delegation")).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it("keeps a failed call readable without trusting its receipt", () => {
   useSessionStore.getState().setMessages("parent", [toolUse(), { ...result(), is_error: true, content: "Delegation refused" }]);
   useSessionStore.getState().setDelegations("parent", [delegation()]);
@@ -333,6 +501,8 @@ it("keeps a failed call readable without trusting its receipt", () => {
 
 it("reports unavailable exact-round state and stops polling a missing round", async () => {
   vi.useFakeTimers();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/delegations")
+    ? Response.json([delegation()]) : new Response(null, { status: 404 })));
   useSessionStore.getState().setMessages("parent", [toolUse("call-old"), result("call-old", "round-no-longer-retained")]);
   useSessionStore.getState().setDelegations("parent", [delegation()]);
   render(card(toolUse("call-old")));
@@ -341,7 +511,44 @@ it("reports unavailable exact-round state and stops polling a missing round", as
   expect(screen.queryByTitle("Cancel delegation")).toBeNull();
   await act(async () => { await Promise.resolve(); await Promise.resolve(); });
   await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(screen.getByText(/round-no-longer-retained/)).toHaveTextContent("Accepted");
+  expect(screen.getByText("Refresh status")).toBeTruthy();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(delegation({ work_id: "round-no-longer-retained", state: "completed" })));
+  await act(async () => fireEvent.click(screen.getByText("Refresh status")));
+  expect(screen.getByText("completed")).toBeTruthy();
+  expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("/child/rounds/round-no-longer-retained"), expect.anything());
+});
+
+it("withdraws an exact read when leaving the parent page", async () => {
+  const responses: ((response: Response) => void)[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/delegations")
+    ? Response.json([]) : new Promise<Response>((resolve) => responses.push(resolve))));
+  useSessionStore.setState({ activeSessionId: "parent" });
+  useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
+  await act(async () => { render(card()); });
+  expect(responses).toHaveLength(1);
+  act(() => useSessionStore.setState({ activeSessionId: "elsewhere" }));
+  await act(async () => responses[0](Response.json(delegation({ state: "completed" }))));
+  expect(screen.queryByText("completed")).toBeNull();
+  expect(useSessionStore.getState().delegations.parent).toEqual([]);
+});
+
+it("renders the target phase without rerendering for unrelated transcript output", async () => {
+  const rendered = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+  const store = useSessionStore.getState();
+  const messages = [toolUse(), result()];
+  store.setMessages("parent", messages);
+  store.setDelegations("parent", [delegation({ phase: "queued_quota" })]);
+  render(<Profiler id="round" onRender={rendered}>{card()}</Profiler>);
+  expect(screen.getByText("Waiting for an execution slot")).toBeTruthy();
+  rendered.mockClear();
+  act(() => store.setMessages("parent", [...messages, { role: "assistant", type: "text", content: "other" }]));
+  expect(rendered).not.toHaveBeenCalled();
+  act(() => store.setDelegations("parent", [delegation({ phase: "executing" })]));
+  expect(screen.getByText("Executing")).toBeTruthy();
+  expect(rendered).toHaveBeenCalledTimes(1);
 });
 
 it("opens the receipt's child and keeps the task brief and files readable", async () => {

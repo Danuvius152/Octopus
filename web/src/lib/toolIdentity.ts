@@ -34,11 +34,14 @@ export function readRuntimeMetadata(value: unknown): RuntimeMetadata | undefined
     ? data : undefined;
 }
 
-function usableReceipt(receipt: ToolReceipt | null | undefined): ToolReceipt | undefined {
-  if (receipt?.kind === "bg" && typeof receipt.task_id === "string" && receipt.task_id) return receipt;
-  if (receipt?.kind === "delegation" && typeof receipt.delegation_id === "string" && receipt.delegation_id &&
-      typeof receipt.work_id === "string" && receipt.work_id) return receipt;
-  return undefined;
+type UsableReceipt =
+  | { kind: "bg"; task_id: string }
+  | { kind: "delegation"; delegation_id: string; work_id: string };
+
+function isUsableReceipt(receipt: ToolReceipt | null | undefined): receipt is UsableReceipt {
+  if (receipt?.kind === "bg") return typeof receipt.task_id === "string" && receipt.task_id.length > 0;
+  return receipt?.kind === "delegation" && typeof receipt.delegation_id === "string" && receipt.delegation_id.length > 0 &&
+    typeof receipt.work_id === "string" && receipt.work_id.length > 0;
 }
 
 function legacyToolKey(identity: RuntimeMetadata): string {
@@ -73,11 +76,12 @@ export function projectToolCall(message: Message, messages: Message[] | undefine
     ? (origin && settled?.type === "tool_result" && validVersionedTool(settled) &&
         versionedToolOrigin(settled.runtime_metadata) === origin ? settled : undefined)
     : identity?.tool_call_id && messages ? toolResults(messages).get(legacyToolKey(identity)) : undefined;
+  const receipt = result?.runtime_metadata?.receipt ?? (!versioned ? identity?.receipt : undefined);
   return {
     toolCallId: identity?.tool_call_id,
     result,
     failed: Boolean(result?.is_error),
-    receipt: result?.is_error ? undefined : usableReceipt(result?.runtime_metadata?.receipt ?? (!versioned ? identity?.receipt : undefined)),
+    receipt: !result?.is_error && isUsableReceipt(receipt) ? receipt : undefined,
   };
 }
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -74,6 +74,9 @@ class AcpChild:
     can_cancel: bool = False
     foreground_revision: int = 0
     work_segment: int = 0
+    dispatch_call: str | None = None
+    dispatch_id: str | None = None
+    dispatch_conflict: bool = False
     last_progress_at: float = 0
     announced: bool = True
     presented: bool = False
@@ -160,6 +163,10 @@ class AcpChild:
                                 status=status, stop_reason=stop_reason,
                                 name=self.title if labels else _DEFAULT_TITLE if anchor else "",
                                 description=self.description if labels else ""))
+        if self.dispatch_id:
+            event.tool_input = {"acp_dispatch_call": self.dispatch_id}
+            if event_payload_size(event) > WORK_STATE_EVENT_BYTES:
+                event.tool_input = None
         if not labels and event_payload_size(event) > WORK_STATE_EVENT_BYTES:
             # An extension's opaque state can consume the remaining capacity.
             # Keep the original card/source and the known disposition.
@@ -179,7 +186,9 @@ class AcpChild:
 class AcpChildren:
     def __init__(self) -> None:
         self.nodes: dict[str, AcpChild] = {}
-        self._observed = 0
+        # Only the latest work controls the session. Older cards still own
+        # their pending streams, dependent patches and closing observations.
+        self.works: dict[str, AcpChild] = {}
         self._detail_bytes = 0
         self._detail_count = 0
 
@@ -264,6 +273,9 @@ class AcpChildren:
         return child if child is not None and child.announced else None
 
     def reset_binding(self) -> None:
+        for work in self.works.values():
+            work.announced = False
+            work.presented = False
         for child in self.nodes.values():
             child.announced = False
             child.presented = False
@@ -300,7 +312,8 @@ class AcpChildren:
         return resolved_paths
 
     def announce(self, root_id: str, parent_id: str, update: dict[str, Any], mask: Callable[[str], str], *,
-                 original_directory: str | None, historical: bool = False, accept_labels: bool = True) -> AcpChild | None:
+                 original_directory: str | None, historical: bool = False,
+                 truncated_cards: Collection[str | None] = ()) -> AcpChild | None:
         identifier = update.get("sessionId")
         if not isinstance(identifier, str) or not identifier or len(identifier) > _CHILD_ID_LIMIT:
             raise AcpProtocolError("ACP child announcement lacks a bounded session identity")
@@ -310,28 +323,37 @@ class AcpChildren:
         if parent is None and parent_id != root_id:
             return None
         child = self.nodes.get(identifier)
-        if child is None:
-            if len(self.nodes) >= _CHILD_CONTROL_LIMIT:
+        if child is not None and child.parent_id != parent_id:
+            raise AcpProtocolError("ACP child announcement changes its original parent")
+        state_value = object_fields(update.get("state")).get("state")
+        next_work = (child is not None and not historical and child.confirmed_foreground == "idle"
+                     and isinstance(state_value, str) and state_value in _ACTIVE_STATES)
+        if child is None or next_work:
+            if child is None and len(self.nodes) >= _CHILD_CONTROL_LIMIT:
                 raise AcpChildCapacityExceeded("ACP child registry exceeded its control capacity")
+            prior = child
             child = AcpChild(identifier, parent_id, None)
-            if (self._observed < WORK_OBSERVATION_LIMIT and mask(identifier) == identifier
+            if prior is not None:
+                child.title, child.description = prior.title, prior.description
+                child.cwd, child.additional, child.can_cancel = prior.cwd, prior.additional, prior.can_cancel
+                child.foreground_revision, child.work_segment = prior.foreground_revision, prior.work_segment
+            if (len(self.works) < WORK_OBSERVATION_LIMIT and mask(identifier) == identifier
                     and (parent is None or parent.work is not None)):
                 child.work = NativeWorkRef(card_id=secrets.token_hex(16), parent_card_id=parent.work.card_id if parent and parent.work else None)
                 if child.fits_card(root_id):
-                    self._observed += 1
+                    self.works[child.work.card_id] = child
                 else:
                     child.work = None
             self.nodes[identifier] = child
-        elif child.parent_id != parent_id:
-            raise AcpProtocolError("ACP child announcement changes its original parent")
         child.announced = True
         if historical:
             return child
 
-        if accept_labels and child.accepts_details and "title" in update:
+        accept_labels = child.accepts_details and child.work is not None and child.work.card_id not in truncated_cards
+        if accept_labels and "title" in update:
             title = update["title"]
             child.title = (mask(title)[:_LABEL_LIMIT] if isinstance(title, str) else "") or _DEFAULT_TITLE
-        if accept_labels and child.accepts_details and "description" in update:
+        if accept_labels and "description" in update:
             description = update["description"]
             child.description = mask(description)[:_LABEL_LIMIT] if isinstance(description, str) else ""
         if "state" in update:

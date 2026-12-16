@@ -363,6 +363,374 @@ async def test_acp_child_reported_paths_cannot_extend_the_authorized_root(acp_in
                    if row["type"] == "native_subagent")
 
 
+@pytest.mark.parametrize("declared", [True, False])
+async def test_acp_invocation_survives_without_an_announcement(acp_installation, monkeypatch, declared):
+    if declared:
+        monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "unannounced", "fixture unannounced invocation")
+        assert frames[-1]["content"]["status"] == "success"
+        tool, = [event for event in frames if event["type"] == "tool_use" and event["tool"] == "invoke_subagent"]
+        cards = [event for event in frames if event["type"] == "subagent"]
+        assert [card["status"] for card in cards] == ["running", "unknown"]
+        assert {card["tool_use_id"] for card in cards} == {tool["tool_use_id"]}
+        assert {card["card_id"] for card in cards} == {tool["runtime_metadata"]["tool_call_id"]}
+        assert all(card["name"] == "Alpha Reader" and card["acp_type"] == "research"
+                   and card["description"].startswith("Read `/workspace/agy-probe/alpha.txt`") for card in cards)
+        response = await client.get(f"/api/sessions/{sid}", params={"view": "browser"})
+        assert response.status_code == 200, response.text
+        saved = [row for row in response.json()["messages"] if row["type"] == "native_subagent"]
+        assert len(saved) == 2 and all(row["acp_subagent_invocation"] for row in saved)
+        assert saved[-1]["tool_input"]["description"] == cards[0]["description"]
+        snapshot, = response.json()["subagents"]
+        assert snapshot["steps"] == []
+
+
+async def test_invocation_resume_and_private_load_preserve_original_attempt(acp_installation, monkeypatch):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, db, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        first = await _turn(address, sid, "first", "fixture unannounced invocation")
+        assert first[-1]["content"]["status"] == "success"
+        initial = next(event for event in first if event.get("acp_subagent_invocation"))
+        resumed = await _turn(address, sid, "resume", "fixture resumed invocation")
+        assert resumed[-1]["content"]["status"] == "success", resumed[-1]
+        cards = [event for event in resumed if event.get("acp_subagent_invocation")]
+        assert [(card["name"], card["status"]) for card in cards] == [
+            ("Gamma Reader", "running"), ("Gamma Reader", "unknown"),
+            ("Cancelled Reader", "running"), ("Cancelled Reader", "cancelled")]
+        assert cards[1]["acp_type"] == "research" and cards[1]["description"] == "Read gamma.txt"
+        assert cards[-1]["description"] == "Check notes"
+        (work / "invocation-load").touch()
+        fork = await _rewind_at_latest_user(client, db, sid)
+        frames = await _turn(address, fork, "replace", "fixture matched close plain")
+        assert frames[-1]["content"]["status"] == "success", frames[-1]
+        methods = [row.get("method") for row in _wire(work)]
+        assert "session/resume" in methods and "session/load" in methods
+        assert not any(event.get("acp_subagent_invocation") for event in frames)
+    async with boot() as (client, _):
+        for session in (sid, fork):
+            response = await client.get(f"/api/sessions/{session}", params={"view": "browser"})
+            assert response.status_code == 200, response.text
+            saved = [row for row in response.json()["messages"] if row.get("acp_subagent_invocation")]
+            assert len(saved) == (6 if session == sid else 2)
+            assert all(row["runtime_metadata"] == initial["runtime_metadata"] for row in saved[:2])
+            assert saved[1]["tool_input"]["acp_type"] == "research"
+            if session == sid:
+                assert saved[-1]["tool_input"]["status"] == "cancelled"
+
+
+def test_acp_child_partial_updates_clear_only_explicit_fields_and_replace_capabilities(monkeypatch):
+    monkeypatch.setattr(AntigravityDriver, "child_cancel_enabled", True)
+    _, driver, update = _child_driver()
+
+    def announce(**fields):
+        return [event.subagent for event in update("root", "subagent_update", sessionId="child", **fields).events
+                if event.subagent]
+
+    first, = announce(title="Reader", description="Review", state={"state": "running"}, capabilities={"cancel": {}})
+    assert driver.child_cancel_target("child") is not None
+    renamed, = announce(title="Editor")
+    assert (renamed.name, renamed.description, renamed.status) == ("Editor", "Review", "running")
+    assert driver.child_cancel_target("child") is not None
+    cleared = announce(description=None, state=None, capabilities={"other": {}})
+    assert cleared[-1].description == "" and cleared[-1].name == "Editor"
+    assert all(card.status == "unknown" and card.card_id == first.card_id for card in cleared)
+    assert driver.child_cancel_target("child") is None
+    restored = announce(title=None, state={"state": "running"}, capabilities={"cancel": {}})
+    assert restored[-1].name == "ACP child session" and restored[-1].card_id == first.card_id
+    assert driver.child_cancel_target("child") is not None
+    announce(capabilities=None)
+    assert driver.child_cancel_target("child") is None
+
+
+@pytest.mark.parametrize("resumed,terminal_only", [(True, False), (True, True), (False, False)])
+async def test_acp_reader_uses_original_pascal_case_fields_on_a_status_patch(resumed, terminal_only):
+    # Reduced group_b_subagents_cap_resume and steer_session_load, AGY 1.5.31.
+    run, driver, update = _child_driver(resumed=resumed)
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    _write_prompt(run, driver)
+    try:
+        fields = {"Role": "Gamma Reader", "TypeName": "research", "Prompt": "Read gamma.txt"}
+        call = "call_17359404049298633361"
+        frame = update("root", "tool_call", toolCallId=call, name="invoke_subagent",
+                       status="completed" if terminal_only else "in_progress", rawInput=fields)
+        events = list(frame.events)
+        if not terminal_only:
+            events.extend(update("root", "tool_call_update", toolCallId=call, status="completed").events)
+        cards = [event.subagent for event in events if event.subagent]
+        assert [card.status for card in cards] == (["unknown"] if terminal_only else ["running", "unknown"])
+        assert len({card.card_id for card in cards}) == 1
+        assert all((card.name, card.description) == ("Gamma Reader", "Read gamma.txt") for card in cards)
+        assert all(card.tool_use_id.endswith(call) and not card.summary for card in cards)
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+async def test_acp_dispatch_requires_explicit_work_and_parent_reference(acp_installation, monkeypatch, corrected):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {
+        "subagents": {}, "_meta": {"octopus.dev/dispatch": True}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        prompt = "fixture corrected dispatch" if corrected else "fixture explicit dispatch"
+        frames = await _turn(address, sid, "dispatch", prompt)
+        assert frames[-1]["content"]["status"] == "success"
+        children = {event["task_id"]: event for event in frames if event.get("task_id") in ("alpha", "beta")}
+        assert len(children) == 2
+        dispatch, wait = [event["runtime_metadata"]["tool_call_id"] for event in frames if event["type"] == "tool_use"]
+        invocations = [event for event in frames if event.get("acp_subagent_invocation")]
+        bindings = [event["acp_dispatch"] for event in invocations if event["card_id"] == dispatch]
+        expected = [child["card_id"] for child in children.values()]
+        assert bindings == [[], expected[:1], expected]
+        witness = None if corrected else dispatch
+        assert all(child.get("acp_dispatch_call") == witness for child in children.values())
+        snapshot = await client.get(f"/api/sessions/{sid}", params={"view": "browser"})
+        observed = {row["tool_input"]["card_id"]: row["tool_input"].get("acp_dispatch_call")
+                    for row in snapshot.json()["messages"] if row["type"] == "native_subagent"
+                    and row["tool_input"]["card_id"] in expected}
+        assert observed == dict.fromkeys(expected, witness)
+        assert all(not event["acp_dispatch"] for event in invocations if event["card_id"] == wait)
+        for child in children.values():
+            response = await client.get(f"/api/sessions/{sid}/native-details/{child['seq']}")
+            assert response.status_code == 200, response.text
+            assert [row["content"] for row in response.json()["messages"]] == [child["task_id"]]
+        page = await client.get(f"/api/sessions/{sid}/messages",
+                                params={"before_seq": invocations[-2]["seq"] + 1, "limit": 1, "view": "browser"})
+        saved, = page.json()["messages"]
+        assert saved["acp_subagent_invocation"] and saved["tool_input"]["acp_dispatch"] == expected
+        assert saved["tool_input"]["description"] == "Review both files"
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_resume_message_origin_and_gap_follow_the_first_frame(overflow):
+    run, driver, update = _child_driver(resumed=False)
+    driver._session_id, driver._resuming_root = None, "root"
+    try:
+        update("root", "subagent_update", sessionId="reader", title="First", state={"state": "running"})
+        first = driver._children.get("reader").work
+        initial = {"content": [{"type": "text", "text": "first."}]} if overflow else {}
+        update("reader", "session_message", messageId="m", senderSessionId="root", **initial)
+        update("root", "subagent_update", sessionId="reader", state={"state": "idle", "stopReason": "end_turn"})
+        update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+        second = driver._children.get("reader").work
+        assert first != second
+        tail = "x" * (antigravity_acp.EVENT_BUFFER_BYTES // 4) if overflow else "late."
+        update("reader", "session_message_chunk", messageId="m", content={"type": "text", "text": tail})
+        update("root", "subagent_update", sessionId="reader", title="Second")
+        update("reader", "session_message", messageId="n", content=[{"type": "text", "text": "new."}])
+        driver._session_id, driver._resuming_root, driver._resumed = "root", None, True
+        events = driver._promote_resume_updates(run).events
+        more = update("reader", "session_message_chunk", messageId="n", content={"type": "text", "text": "more."})
+        events.extend(more.events)
+        events.extend(driver.connection_eof(run, clean=True).events)
+
+        def message_rows(identifier):
+            return [(event.observation_work, event.content) for event in events
+                    if (event.tool_input or {}).get("acp_session_message", {}).get("message_id") == identifier]
+
+        original = message_rows("m")
+        assert [work for work, _ in original] == [first] * (1 if overflow else 2)
+        assert original[-1][1] == ("first." if overflow else "late.")
+        gaps = [event.observation_work for event in events if event.work_observation and event.work_observation.truncated]
+        assert gaps == ([first] if overflow else [])
+        assert message_rows("n") == [(second, "new."), (second, "more.")]
+        assert driver._children.get("reader").title == "Second"
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("late", ["staged", "live", "after-stop"])
+async def test_dropped_participants_cannot_move_their_message_to_the_next_child_work(late):
+    run, driver, update = _child_driver(resumed=False)
+    driver._session_id, driver._resuming_root = None, "root"
+    try:
+        update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+        first = driver._children.get("reader").work
+        oversized = "x" * (antigravity_acp.EVENT_BUFFER_BYTES // 4)
+        update("reader", "agent_message_chunk", content={"type": "text", "text": oversized})
+
+        def promote():
+            driver._session_id, driver._resuming_root, driver._resumed = "root", None, True
+            return driver._promote_resume_updates(run).events
+
+        events = promote() if late == "after-stop" else []
+        update("reader", "session_message", messageId="m", senderSessionId="root", recipientSessionId="reader")
+        update("root", "subagent_update", sessionId="reader", state={"state": "idle", "stopReason": "end_turn"})
+        update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+        second = driver._children.get("reader").work
+        if late == "live":
+            events.extend(promote())
+        tail = update("reader", "session_message_chunk", messageId="m", content={"type": "text", "text": "old."})
+        assert not tail.activity
+        events.extend(tail.events)
+        current = update("reader", "session_message", messageId="n", content=[{"type": "text", "text": "new."}])
+        events.extend(current.events)
+        if late == "staged":
+            events.extend(promote())
+        events.extend(driver.connection_eof(run, clean=True).events)
+        gaps = [event.observation_work for event in events if event.work_observation and event.work_observation.truncated]
+        assert gaps == [first]
+        assert [(event.observation_work, event.content) for event in events
+                if (event.tool_input or {}).get("acp_session_message")] == [(second, "new.")]
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("resuming", [False, True])
+async def test_message_activity_tracks_the_first_unshown_segment(monkeypatch, resuming):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", 0)
+    run, driver, update = _child_driver(resumed=not resuming)
+    if resuming:
+        driver._session_id, driver._resuming_root = None, "root"
+    else:
+        _write_prompt(run, driver)
+    try:
+        update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+        first = driver._children.get("reader")
+        update("reader", "session_message", messageId="old", senderSessionId="root")
+        if resuming:
+            driver._session_id, driver._resuming_root, driver._resumed = "root", None, True
+            driver._promote_resume_updates(run)
+            _write_prompt(run, driver)
+        update("root", "subagent_update", sessionId="reader", state={"state": "idle", "stopReason": "end_turn"})
+        update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+        current = driver._children.get("reader")
+        assert first.work is current.work is None and first.work_segment != current.work_segment
+        before = current.last_progress_at
+        body = {"type": "text", "text": "progress"}
+        late = update("reader", "session_message_chunk", messageId="old", content=body)
+        assert not late.activity and not late.events and current.last_progress_at == before
+        fresh = update("reader", "session_message_chunk", messageId="new", content=body)
+        assert fresh.activity and not fresh.events and current.last_progress_at > before
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("card_limit", [2, 3])
+async def test_full_message_owner_index_preserves_known_work_and_blocks_unattributed_tails(monkeypatch, card_limit):
+    from server.harness import _agy_acp_children, _agy_acp_messages
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", card_limit)
+    monkeypatch.setattr(_agy_acp_messages, "_OWNER_LIMIT", 2)
+    run, driver, update = _child_driver()
+    _write_prompt(run, driver)
+    try:
+        for session in ("left", "right"):
+            update("root", "subagent_update", sessionId=session, state={"state": "running"})
+            update(session, "session_message", messageId="known", senderSessionId="root")
+        left = driver._children.get("left").work
+        right = driver._children.get("right").work
+        events = update("left", "session_message", messageId="lost", senderSessionId="root").events
+        update("root", "subagent_update", sessionId="left", state={"state": "idle", "stopReason": "end_turn"})
+        events.extend(update("root", "subagent_update", sessionId="left", state={"state": "running"}).events)
+        current = driver._children.get("left")
+        assert (current.work is None) == (card_limit == 2)
+        before = current.last_progress_at
+        for session, message, active in (("left", "lost", False), ("left", "known", False), ("right", "known", True)):
+            patch = update(session, "session_message_chunk", messageId=message, content={"type": "text", "text": message})
+            assert patch.activity is active
+            assert current.last_progress_at == before
+            events.extend(patch.events)
+        events.extend(driver.connection_eof(run, clean=True).events)
+        assert sum(event.error_code == "native_observation_truncated" for event in events) == 1
+        assert [(event.observation_work, event.content) for event in events
+                if (event.tool_input or {}).get("acp_session_message")] == [(left, "known"), (right, "known")]
+        assert driver.activity_observation()["activity_coverage_limited"]
+    finally:
+        await run.stop()
+
+
+async def test_resume_staging_keeps_receipts_when_the_next_child_work_has_no_card(monkeypatch):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", 1)
+    run, driver, update = _child_driver(resumed=False)
+    driver._session_id, driver._resuming_root = None, "root"
+    try:
+        update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+        update("reader", "session_message", messageId="m", content=[{"type": "text", "text": "first."}])
+        update("reader", "tool_call", toolCallId="t", name="read", status="in_progress")
+        update("reader", "compaction_update", compactionId="x", status="in_progress")
+        update("root", "subagent_update", sessionId="reader", state={"state": "idle", "stopReason": "end_turn"})
+        update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+        update("reader", "session_message_chunk", messageId="m", content={"type": "text", "text": "tail."})
+        update("reader", "tool_call_update", toolCallId="t", status="completed", rawOutput="receipt")
+        update("reader", "compaction_update", compactionId="x", status="completed")
+        driver._session_id, driver._resuming_root, driver._resumed = "root", None, True
+        events = [*driver._promote_resume_updates(run).events, *driver.connection_eof(run, clean=True).events]
+        assert any(event.content == "tail." for event in events)
+        assert any((event.tool_patch or {}).get("raw_output") == "receipt" for event in events)
+        assert len([event for event in events if event.type == "native_compaction"]) == 2
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_acp_message_admission_and_truncation_follow_original_work(monkeypatch, oversized):
+    from server.harness import _agy_acp_children
+
+    monkeypatch.setattr(_agy_acp_children, "WORK_OBSERVATION_LIMIT", 2 if oversized else 1)
+    run, driver, update = _child_driver()
+    first = update("root", "subagent_update", sessionId="reader", state={"state": "running"}).events[0]
+    update("reader", "session_message", messageId="m", content=[{"type": "text", "text": "first."}])
+    update("root", "subagent_update", sessionId="reader", state={"state": "idle", "stopReason": "end_turn"})
+    update("root", "subagent_update", sessionId="reader", state={"state": "running"})
+    late = update("reader", "session_message_chunk", messageId="m",
+                  content={"type": "text", "text": "x" * 500000 if oversized else "original tail."})
+    events = [*late.events, *driver.connection_eof(run, clean=True).events,
+              *driver.retirement_events("native_session_closed")]
+    if oversized:
+        assert {event.observation_work.card_id for event in events if event.work_observation and event.work_observation.truncated} == {
+            first.observation_work.card_id}
+    else:
+        assert any(event.observation_work == first.observation_work and event.content == "original tail." for event in events)
+
+
+async def test_acp_late_message_and_tool_settle_in_the_original_work_after_restart(acp_installation, monkeypatch):
+    # The redactor holds the trailing "e" in " late" until the stream closes.
+    monkeypatch.setattr(settings, "auth_token", "example-test-token")
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        frames = await _turn(address, sid, "two-works", "fixture child works twice")
+        assert frames[-1]["content"]["status"] == "success"
+        cards = {event["card_id"]: event for event in frames if event.get("task_id") == "reader"}
+        assert len(cards) == 2
+        patches = [frame for frame in frames if frame["type"] == "native_compaction"]
+        assert [frame["runtime_metadata"]["record"]["work"]["card_id"] for frame in patches] == [next(iter(cards))] * 3
+        assert all(card["runtime_metadata"]["record"]["observation"]["observation_status"] == "closed"
+                   for card in cards.values())
+    async with boot() as (client, _):
+        details = []
+        for card in cards.values():
+            response = await client.get(f"/api/sessions/{sid}/native-details/{card['seq']}")
+            assert response.status_code == 200, response.text
+            details.append(response.json())
+        first, second = details
+        assert [row["content"] for row in first["messages"] if row["type"] == "native_compaction"] == [
+            frame["content"] for frame in patches]
+        assert [(detail["child"]["name"], detail["child"]["stop_reason"]) for detail in details] == [
+            ("First", "end_turn"), ("Second", "cancelled")]
+        opening, *late = [row for row in first["messages"] if row["type"] == "text"]
+        assert opening["content"] == "first message"
+        assert opening["tool_input"]["acp_session_message"]["replace_content"]
+        assert all(row["tool_input"]["acp_session_message"]["message_id"] == "m" for row in (opening, *late))
+        assert not any(row["tool_input"]["acp_session_message"].get("replace_content") for row in late)
+        assert "".join(row["content"] for row in late) == " late"
+        assert any(row["type"] == "tool_patch" and row["content"].get("raw_output") == "old result"
+                   for row in first["messages"])
+        assert [row["content"] for row in second["messages"]] == ["second output"]
+
+
 async def test_acp_session_communication_and_tool_reference_keep_separate_observations(acp_installation, monkeypatch):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
     boot, _, work, agent_id = acp_installation
@@ -381,7 +749,8 @@ async def test_acp_session_communication_and_tool_reference_keep_separate_observ
         assert [(row["role"], row["content"], row["tool_input"]["acp_session_message"]["message_id"]) for row in messages] == [
             ("system", "Shared work", "incoming"), ("system", " instructions", "incoming"),
         ]
-        assert {event["card_id"] for event in frames if event["type"] == "subagent"} == {card["card_id"]}
+        assert {event["card_id"] for event in frames if event["type"] == "subagent"} == {
+            card["card_id"], tool["runtime_metadata"]["tool_call_id"]}
         assert [frame["session"] for frame in _wire(work) if frame.get("method") == "session/prompt"] == [NATIVE_SESSION]
 
 
@@ -524,6 +893,93 @@ async def test_acp_coverage_gap_keeps_full_root_queue_and_original_permission(ac
         await run.stop()
 
 
+def _write_prompt(run, driver):
+    driver._input = antigravity_acp.AcpNativeInputEvidence(
+        input_id="request", attempt_id="attempt", rpc_id="prompt", thread_id="root", state="unknown",
+        connection_generation=driver._connection.generation,
+    )
+    run.input_may_have_run = True
+
+
+@pytest.mark.parametrize("history_size", [4096, 4097, "bytes"])
+async def test_ordinary_resume_history_leaves_capacity_for_the_current_tool(history_size):
+    run, driver, update = _child_driver()
+    driver._standard_children = False
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    terminal = {"name": "invoke_subagent", "status": "completed", "rawOutput": "done"}
+    try:
+        ids = ["0", "x" * (256 * 1024)] if history_size == "bytes" else list(map(str, range(history_size)))
+        for identifier in ids:
+            assert not update("root", "tool_call", toolCallId=identifier, **terminal).activity
+        _write_prompt(run, driver)
+        for identifier in (ids[0], ids[-1]):
+            late = update("root", "tool_call_update", toolCallId=identifier, **terminal)
+            assert not late.activity
+            if identifier == ids[0]:
+                assert any(event.type == "tool_patch" for event in late.events)
+        assert run.activity_observation()["acp_subagent_invocations"] == 0
+        assert driver.output_capacity_observation()["tool_identity_count"] == 0
+        assert driver.output_capacity_observation()["tool_identity_bytes"] == 0
+        current = update("root", "tool_call", toolCallId="current", name="invoke_subagent", status="in_progress")
+        assert current.activity and any(event.type == "tool_use" for event in current.events)
+        assert update("root", "tool_call_update", toolCallId="current", **terminal).activity
+        assert run.collection_error is None
+        assert not run.activity_observation()["activity_coverage_limited"]
+        assert run.activity_observation()["acp_subagent_invocations"] == 1
+        assert driver.output_capacity_observation()["tool_identity_count"] == 1
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("declared", [False, True])
+async def test_resume_metadata_and_load_playback_are_not_live_activity(declared):
+    # AGY 1.5.31 steer_resume and steer_session_load, reduced to the update order.
+    run, driver, _ = _child_driver()
+    driver._standard_children = declared
+    run.bind_tool_context("request", "attempt")
+    driver._output = antigravity_acp._OutputStream(antigravity_acp.AcpOutputRedactor(()))
+    ticks = []
+    run.bind_activity(lambda _: ticks.append(run.activity_scope))
+
+    async def update(kind, **fields):
+        await run.deliver_driver_output(lambda: driver.receive_frame(run, {
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "root", "update": {"sessionUpdate": kind, **fields}},
+        }))
+
+    try:
+        for kind in ("config_option_update", "config_option_update", "available_commands_update",
+                     "available_commands_update", "session_info_update", "available_commands_update", "usage_update"):
+            await update(kind)
+        await update("agent_message_chunk", content={"type": "text", "text": "Earlier root"})
+        await update("tool_call", toolCallId="done", status="completed", name="invoke_subagent")
+        await update("tool_call", toolCallId="old", status="in_progress", name="invoke_subagent")
+        await update("tool_call_update", toolCallId="partial", status="completed")
+        if declared:
+            await update("session_message", messageId="old", content=[{"type": "text", "text": "Earlier"}])
+        assert not ticks
+        _write_prompt(run, driver)
+        for call in ("done", "old", "partial"):
+            await update("tool_call_update", toolCallId=call, name="invoke_subagent", status="completed", rawOutput="Tail")
+        assert not ticks and run.activity_observation()["acp_subagent_invocations"] == 0
+        if declared:
+            await update("session_message_chunk", messageId="old", content={"type": "text", "text": " tail"})
+            assert not ticks
+        await update("agent_message_chunk", content={"type": "text", "text": "New progress"})
+        assert ticks == ["root"]
+        driver._replay = antigravity_acp._OpeningReplay("root", ("opening",), phase="loading")
+        for n in range(2):
+            await update("user_message_chunk", content={"type": "text", "text": "opening"})
+            await update("tool_call", toolCallId=str(n), status="completed", name="invoke_subagent")
+            await update("user_message_chunk", content={"type": "text", "text": "steer"})
+            await update("agent_message_chunk", content={"type": "text", "text": "History"})
+        assert ticks == ["root"]
+        assert run.activity_observation()["acp_subagent_invocations"] == 0
+    finally:
+        await run.stop()
+
+
 @pytest.mark.parametrize("presentation", ["visible", "truncated", "unshown"])
 def test_acp_current_child_activity_is_independent_of_presentation(presentation, monkeypatch):
     from server.harness import _agy_acp_children
@@ -537,7 +993,8 @@ def test_acp_current_child_activity_is_independent_of_presentation(presentation,
     def update(session, kind, **fields):
         return driver._receive_update(run, {"sessionId": session, "update": {"sessionUpdate": kind, **fields}})
 
-    update("root", "subagent_update", sessionId="child", state={"state": "idle"})
+    _write_prompt(run, driver)
+    assert not update("root", "subagent_update", sessionId="child", state={"state": "idle"}).activity
     child = driver._children.get("child")
     assert child is not None and (child.work is None) == (presentation == "unshown")
     if presentation == "truncated":
@@ -563,6 +1020,7 @@ async def test_acp_original_tool_and_state_progress_drive_the_activity_callback(
     assert isinstance(driver, AntigravityDriver)
     driver._session_id, driver._resumed, driver._standard_children = "root", True, True
     driver._working_dir = str(tmp_path)
+    _write_prompt(run, driver)
     ticks = []
     run.bind_activity(ticks.append)
 
@@ -629,7 +1087,7 @@ async def test_acp_original_tool_and_state_progress_drive_the_activity_callback(
         await update("child", "tool_call", True, **untyped, status="completed")
         await update("child", "tool_call_update", False, **untyped, kind="read", status="pending")
         await update("child", "tool_call_update", False, **untyped, locations=paths[0])
-        await update("child", "tool_call_update", True, **untyped, kind="read", status="completed", locations=paths[0])
+        await update("child", "tool_call_update", False, **untyped, kind="read", status="completed", locations=paths[0])
         editing = {"toolCallId": "edit"}
         reported_diff = {**diff, "path": paths[0][0]["path"]}
         await update("child", "tool_call", True, **editing, kind="edit", status="in_progress", content=[reported_diff])
@@ -637,6 +1095,9 @@ async def test_acp_original_tool_and_state_progress_drive_the_activity_callback(
         next_diff = {**reported_diff, "path": paths[1][0]["path"]}
         await update("child", "tool_call_update", True, **editing, locations=paths[1], content=[next_diff])
         await update("root", "subagent_update", True, sessionId="child", state={"state": "idle", "stopReason": "end_turn"})
+        await update("child", "agent_message_chunk", False, content={"type": "text", "text": "Late detail"})
+        await update("root", "subagent_update", True, sessionId="child", state={"state": "running"})
+        await update("child", "tool_call_update", False, **executed, status="completed", rawOutput="Old segment")
     finally:
         await run.stop()
 
@@ -652,6 +1113,7 @@ async def test_acp_session_message_activity_tracks_content_before_display(presen
     driver = run._driver
     assert isinstance(driver, AntigravityDriver)
     driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+    _write_prompt(run, driver)
     ticks = []
     run.bind_activity(ticks.append)
 
@@ -702,6 +1164,10 @@ async def test_acp_session_message_activity_tracks_content_before_display(presen
             await update("other-child", "session_message", False, **message, content=body)
         await update("other-child", "session_message", False, **message, content=[])
         await update("other-child", "session_message", True, **message, content=body)
+        await update("root", "subagent_update", True, sessionId="child", state={"state": "idle", "stopReason": "end_turn"})
+        await update("root", "subagent_update", True, sessionId="child", state={"state": "running"})
+        await update("child", "session_message_chunk", False, **message, content={"type": "text", "text": "Old segment"})
+        await update("child", "session_message_chunk", True, messageId="new", content={"type": "text", "text": "Now"})
         driver._answer_sealed = True
         await update("child", "session_message_chunk", False, **message, content={"type": "text", "text": "Late"})
     finally:
@@ -716,6 +1182,7 @@ async def test_acp_session_message_participants_leave_activity_capacity_for_sibl
     driver = run._driver
     assert isinstance(driver, AntigravityDriver)
     driver._session_id, driver._resumed, driver._standard_children = "root", True, True
+    _write_prompt(run, driver)
     ticks = []
     run.bind_activity(ticks.append)
 
@@ -785,13 +1252,15 @@ async def test_acp_resume_retains_activity_when_details_cannot_be_staged(present
                 "jsonrpc": "2.0", "id": json.loads(data)["id"], "result": {"sessionId": "root"},
             }))
             assert await response == {"sessionId": "root"} and not ticks
+        await update("child", "agent_message_chunk", False, content={"type": "text", "text": "Before prompt."})
+        _write_prompt(run, driver)
         await update("child", "tool_call_update", True, **tool, status="in_progress")
         await update("child", "tool_call_update", True, **tool, rawOutput="Read successfully")
         await update("child", "tool_call_update", False, **tool, rawOutput="Read successfully")
         await update("child", "tool_call_update", False, **untyped, kind="read", status="pending")
         locations = [{"path": str(tmp_path / "resumed.py")}]
         await update("child", "tool_call_update", False, **untyped, locations=locations)
-        await update("child", "tool_call_update", True, **untyped, kind="read", status="completed", locations=locations)
+        await update("child", "tool_call_update", False, **untyped, kind="read", status="completed", locations=locations)
         await update("child", "session_message", False, **message, content=body)
         await update("child", "session_message_chunk", True, **message, content={"type": "text", "text": " After."})
     finally:
@@ -1284,19 +1753,26 @@ def test_acp_checks_required_state_before_changing_child_labels(monkeypatch, pre
     )
 
 
-@pytest.mark.parametrize("root_length, present", [
-    (48166, True), (48184, True), (48185, False), (48194, False), (48195, False),
-])
-def test_acp_child_scope_measures_required_event_shapes_near_limit(root_length, present):
+@pytest.mark.parametrize("offset", [-18, 0, 1, 10, 11])
+def test_acp_child_scope_measures_required_event_shapes_near_limit(offset):
     from server.harness._agy_acp_children import AcpChildren
     from server.harness._agy_acp_codec import new_rpc_id
     from server.harness.events import WORK_STATE_EVENT_BYTES, event_payload_size
 
-    root = "L" * root_length
+    assert WORK_STATE_EVENT_BYTES == 96 * 1024
+    # Measure a complete close independently of the registry's size check.
+    # Each extra ASCII character occurs in both the root and parent IDs.
+    sample = AcpChildren().announce("L", "L", {"sessionId": "child"}, str, original_directory=None)
+    assert sample is not None and sample.work is not None
+    sample.state, sample.stop_reason = "requires_action", "max_turn_requests"
+    close = sample.observe("L", new_rpc_id(), close_reason="native_session_closed")
+    base_size = len(json.dumps(close, default=vars).encode())
+    extra = (WORK_STATE_EVENT_BYTES - base_size) // 2 + offset
+    root = "L" * (1 + extra)
     registry = AcpChildren()
     child = registry.announce(root, root, {"sessionId": "child"}, str, original_directory=None)
-    assert child is not None and (child.work is not None) == present
-    if present:
+    assert child is not None and (child.work is not None) == (offset <= 0)
+    if offset <= 0:
         group = new_rpc_id()
         child.title = "Long label. " * 80
         anchor, label = registry.present(child, child.source(root, group))
@@ -1305,12 +1781,10 @@ def test_acp_child_scope_measures_required_event_shapes_near_limit(root_length, 
         child.state, child.stop_reason = "requires_action", "max_turn_requests"
         state = child.observe(root, group)
         close = child.observe(root, group, close_reason="native_session_closed")
-        # The root is also the parent. The widest required event includes
-        # every serialized field, even an unset status_seq.
         events = (anchor, state, close)
         sizes = [len(json.dumps(event, default=vars).encode()) for event in events]
         assert sizes == list(map(event_payload_size, events))
-        assert max(sizes) == WORK_STATE_EVENT_BYTES - 2 * (48184 - root_length)
+        assert max(sizes) == base_size + 2 * extra <= WORK_STATE_EVENT_BYTES
 
 
 async def test_acp_load_history_never_arms_child_cancel_but_addresses_new_requests(acp_installation, monkeypatch):

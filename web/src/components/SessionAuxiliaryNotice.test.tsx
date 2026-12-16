@@ -8,7 +8,7 @@ beforeEach(() => useSessionStore.setState({ ...useSessionStore.getInitialState()
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it("retries auxiliary data without reloading the transcript or losing live cards", async () => {
-  useSessionStore.getState().setSessionAuxiliaryError("s", "background", "Could not refresh background task details.");
+  useSessionStore.getState().setSessionAuxiliaryError("s", "Could not refresh background task details.");
   let complete!: (response: Response) => void;
   const fetcher = vi.fn((_url: RequestInfo | URL) => new Promise<Response>((resolve) => { complete = resolve; }));
   vi.stubGlobal("fetch", fetcher);
@@ -23,11 +23,11 @@ it("retries auxiliary data without reloading the transcript or losing live cards
 });
 
 it("drops old-account retry failures without showing them to the next account", async () => {
-  useSessionStore.getState().setSessionAuxiliaryError("s", "research", "Could not refresh research updates.");
+  useSessionStore.getState().setSessionAuxiliaryError("s", "Could not refresh background task details.");
   let fail!: (error: Error) => void;
   vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((_resolve, reject) => { fail = reject; })));
   render(<SessionAuxiliaryNotice sessionId="s" />);
-  fireEvent.click(screen.getByRole("button", { name: "Retry research updates" }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry background task details" }));
   act(() => useSessionStore.getState().setToken("next-account"));
   await act(async () => fail(new Error("offline")));
   expect(screen.queryByRole("alert")).toBeNull();
@@ -43,7 +43,7 @@ it("keeps the retry attached to its transcript when a virtual row unmounts", () 
     runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "call",
       receipt: { kind: "bg", task_id: "task" } },
   }]);
-  state.setAuxiliaryTaskFailure("background", "s", "task", true);
+  state.setAuxiliaryTaskFailure("s", "task", true);
   const notice = <SessionAuxiliaryNotice sessionId="s" />;
   const content = () => <>{notice}<BgTaskChip sessionId="s" taskId="task" /></>;
   const view = render(content());

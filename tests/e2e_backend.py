@@ -6,8 +6,9 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from starlette.routing import Mount
 
@@ -18,14 +19,27 @@ if os.environ.get("OCTOPUS_E2E_MODE") != "offline":
 
 audit_path = Path(os.environ["OCTOPUS_E2E_AUDIT_FILE"]).resolve()
 fixtures = Path(__file__).with_name("_fixtures").resolve()
-with NamedTemporaryFile(mode="w", dir=audit_path.parent, prefix=audit_path.stem + "-", suffix=".agy", delete=False) as launcher:
-    agy_binary = Path(launcher.name)
-    launcher.write(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(fixtures)!r})\n"
-                   "from fake_agy import main\nmain(offline_ui=True)\n")
-agy_binary.chmod(0o700)
-atexit.register(agy_binary.unlink, missing_ok=True)
+# The ACP driver observes settings and login material under HOME before
+# opening a connection. Never bind the developer's installation to a peer.
+offline_home = TemporaryDirectory(prefix="octopus-offline-home-")
+os.environ["HOME"] = offline_home.name
+
+
+def peer_binary(suffix, script):
+    with NamedTemporaryFile(mode="w", dir=audit_path.parent, prefix=audit_path.stem + "-", suffix=suffix, delete=False) as launcher:
+        binary = Path(launcher.name)
+        launcher.write(f"#!{sys.executable}\nimport sys\n{script}\n")
+    binary.chmod(0o700)
+    atexit.register(binary.unlink, missing_ok=True)
+    return binary
+
+
+agy_binary = peer_binary(".agy", f"sys.path.insert(0, {str(fixtures)!r})\nfrom fake_agy import main\nmain(offline_ui=True)")
+codex_binary = peer_binary(".codex", "import os, runpy\nsys.argv[1:] = [os.getcwd(), 'offline_ui']\n"
+                           f"runpy.run_path({str(fixtures / 'fake_app_server.py')!r}, run_name='__main__')")
 os.environ["OCTOPUS_ANTIGRAVITY_CLI_BINARY"] = str(agy_binary)
-record = install(audit_path, agy_binary=agy_binary)
+os.environ["OCTOPUS_CODEX_APP_SERVER_BINARY"] = str(codex_binary)
+record = install(audit_path, agy_binary=agy_binary, codex_binary=codex_binary)
 
 # The guard is active before the app, lifespan or harness registry is imported.
 from server import fork_git, fork_helpers
@@ -68,6 +82,12 @@ for backend in all_backends():
     if backend == "antigravity-cli":
         continue
     harness = get_harness(backend)
+    if backend == "codex":
+        # Admission records the transport before the turn config is captured.
+        # Use the same App Server profile for admission and the actual launch.
+        harness.profile = replace(harness.profile, discover_model_settings=None,
+                                  oneshot=OneshotAdapter.strict(offline_oneshot_argv, str.strip))
+        continue
     harness.profile = process_profile(
         harness.profile,
         binary=OFFLINE_ARGV[0],
@@ -75,8 +95,6 @@ for backend in all_backends():
         oneshot=OneshotAdapter.strict(offline_oneshot_argv, str.strip),
         new_driver=lambda runtime: ArgvDriver(runtime, ClaudeEventParser()),
         premature_exit_recovery=False,
-        activity_observer=None,
-        prepare_resume=None,
     )
 
 from server.main import app as app

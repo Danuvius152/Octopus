@@ -30,13 +30,9 @@ from tests.check_fixtures import pytest_template as pytest_template
 pytestmark = pytest.mark.gate_selftest
 
 
-def test_local_backend_reuses_green_run_and_invalidates_on_shared_conftest(pytest_checkout, tmp_path):
-    root, env = pytest_checkout
-    (root / "tests/test_gate.py").write_text(
-        "import os, pytest\ndef test_passes(): assert os.environ['OCTOPUS_ENV_FILE'] == '/dev/null'\n"
-        "@pytest.mark.gate_selftest\ndef test_opt_in_only(): pytest.fail('self-test ran by default')\n"
-    )
-    (root / ".env").symlink_to(tmp_path / "outside.env")
+@pytest.fixture
+def controller_log(pytest_checkout, tmp_path) -> Path:
+    root, _ = pytest_checkout
     controllers = tmp_path / "controllers"
     (root / "tests/conftest.py").write_text(f"""
 from pathlib import Path
@@ -45,6 +41,16 @@ def pytest_sessionstart(session):
         with Path({str(controllers)!r}).open("a") as trace:
             trace.write("controller\\n")
 """)
+    return controllers
+
+
+def test_local_backend_reuses_green_run_and_invalidates_on_shared_conftest(pytest_checkout, tmp_path, controller_log):
+    root, env = pytest_checkout
+    (root / "tests/test_gate.py").write_text(
+        "import os, pytest\ndef test_passes(): assert os.environ['OCTOPUS_ENV_FILE'] == '/dev/null'\n"
+        "@pytest.mark.gate_selftest\ndef test_opt_in_only(): pytest.fail('self-test ran by default')\n"
+    )
+    (root / ".env").symlink_to(tmp_path / "outside.env")
     result, first = backend_check(root, env, tmp_path / "first")
     assert result.returncode == 0 and first["action"] == "run", result.stdout + result.stderr
 
@@ -55,7 +61,7 @@ def pytest_sessionstart(session):
     (root / "web/src/Chat.tsx").write_text("export const name = 'UI';\n")
     result, warm = backend_check(root, env, tmp_path / "unchanged")
     assert result.returncode == 0 and warm["action"] == "reuse", result.stdout + result.stderr
-    assert controllers.read_text().splitlines() == ["controller"]
+    assert controller_log.read_text().splitlines() == ["controller"]
 
     # An ignored root conftest invalidates the shared key and triggers a full rebuild.
     with (root / ".git/info/exclude").open("a") as excludes:
@@ -239,7 +245,7 @@ def test_backend_shared_resource_restoration(pytest_checkout, tmp_path, monkeypa
     # process. The writer releases the lock only after restoring the value.
     (root / "tests/conftest.py").write_text(f"""
 from pathlib import Path
-import fcntl, os, time, subprocess, sys, pytest, sqlite3
+import fcntl, json, os, time, subprocess, sys, pytest, sqlite3
 from contextlib import chdir, closing
 state = Path({str(state)!r})
 mode = "both-locked" if state.with_name("fixed").exists() else {mode!r}
@@ -275,7 +281,7 @@ def wait_for(path, value):
 @pytest.fixture
 def octopus_write_consumers(request):
     affected = {{}}
-    if not hasattr(request.config, "workerinput"):
+    if not hasattr(request.config, "workerinput") or ({mode == "private"} and state.with_name("fixed").exists()):
         yield affected
         return
     with state.open('r') as lock:
@@ -287,6 +293,13 @@ def octopus_write_consumers(request):
             yield affected
         finally:
             write("0")
+            if mode == "shared":
+                # The first notice must be available before this teardown can finish.
+                manifest = state.parent / "overlap/results.json"
+                deadline = time.monotonic() + 8
+                while "first_failure" not in json.loads(manifest.read_text())["gates"][0]:
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
             affected[state] = [] if mode in ("private", "both-locked") else ["tests/test_b.py"]
 @pytest.fixture
 def reader():
@@ -309,7 +322,7 @@ import pytest
 def tmp_path(): return Path({str(tmp_path / "writer")!r})
 def test_writer(octopus_write_consumers, tmp_path):
     observed = Path({str(tmp_path / "observed")!r})
-    if observed.exists() and (observed.read_text() == "1" or {mode != "shared"}):
+    if observed.exists() and (observed.read_text() == "1" or {mode in ("private", "both-locked")}):
         raise RuntimeError("same")
 """)
     (root / "tests/test_b.py").write_text("def test_reader(reader): pass\n")
@@ -321,6 +334,17 @@ def test_writer(octopus_write_consumers, tmp_path):
     assert execution["workers_started"] == 2 and execution["distribution"] == "loadfile"
     assert row["failed_nodes"] == ["tests/test_a.py::test_writer"] and row["counts"]["passed"] == 2
     isolated = mode in ("private", "both-locked")
+    [writer] = row["failed_nodes"]
+    teardown = execution["phases"][writer][-1]
+    assert row["first_failure"]["nodeid"] == writer and row["first_failure"]["phase"] == "call"
+    assert teardown["outcome"] == "passed" and teardown["restored"] is True
+    if isolated:
+        assert teardown["consumers"] == [] and teardown["write_reason"] is None
+        assert not row.get("write_effects")
+    else:
+        reason, readers = ("unknown path", None) if mode == "dir-fd" else ("shared write", ["tests/test_b.py"])
+        assert (teardown["write_reason"], teardown["consumers"]) == (reason, readers)
+        assert row["write_effects"] == {writer: {"reason": reason, "consumers": readers}}
     if mode == "sqlite":
         with closing(sqlite3.connect(state)) as db:
             assert db.execute("SELECT value FROM sample").fetchone() == ("0",)
@@ -330,24 +354,29 @@ def test_writer(octopus_write_consumers, tmp_path):
     passed = json.loads((root / ".git/octopus-check/backend.json").read_text())["passed"]
     if mode == "dir-fd":
         assert not passed
+    else:
+        assert set(passed) == ({"tests/test_gate.py", "tests/test_b.py"} if isolated else {"tests/test_gate.py"})
+    if mode not in ("private", "dir-fd", "shared"):
         return
-    assert set(passed) == ({"tests/test_gate.py", "tests/test_b.py"} if isolated else {"tests/test_gate.py"})
+    ledger = root / ".git/octopus-check/backend.json"
+    (tmp_path / "observed").unlink()
     if mode == "shared":
-        ledger = root / ".git/octopus-check/backend.json"
         before = ledger.read_bytes()
-        (tmp_path / "observed").unlink()
         isolated_run = tmp_path / "alone"
         subprocess.run(["./scripts/check.sh", "--pytest-target", "tests/test_a.py", "--output", str(isolated_run)],
                        cwd=root, env=env, timeout=30, check=True)
         assert ledger.read_bytes() == before
-        (tmp_path / "fixed").touch()
-        assert runner.run_checks(root, [make_backend_gate(root)], tmp_path / "locked") == 0
-        [fixed] = json.loads((tmp_path / "locked/results.json").read_text())["gates"]
-        retry = json.loads(Path(fixed["execution_context"]).read_text())
-        assert retry["targets"] == ["tests/test_a.py", "tests/test_b.py"] and retry["distribution"] == "loadfile"
-        assert retry["workers_started"] == 2 and {p[0]["worker"] for p in retry["phases"].values()} == {"gw0", "gw1"}
+    (tmp_path / "fixed").touch()
+    assert runner.run_checks(root, [make_backend_gate(root)], tmp_path / "retry") == 0
+    [fixed] = json.loads((tmp_path / "retry/results.json").read_text())["gates"]
+    retry = json.loads(Path(fixed["execution_context"]).read_text())
+    expected = {"private": ["tests/test_a.py"], "shared": ["tests/test_a.py", "tests/test_b.py"], "dir-fd": ["tests/"]}
+    assert retry["targets"] == expected[mode] and retry["distribution"] == "loadfile"
+    assert fixed["reused_files"] == len(passed) and retry["workers_started"] == 2
+    if not isolated:
+        assert {p[0]["worker"] for p in retry["phases"].values()} == {"gw0", "gw1"}
         assert (tmp_path / "observed").read_text() == "0"
-        assert fixed["retest_passed_files"] == ["tests/test_a.py"] and not json.loads(ledger.read_text())["failed"]
+    assert fixed["retest_passed_files"] == ["tests/test_a.py"] and not json.loads(ledger.read_text())["failed"]
 
 
 @pytest.mark.parametrize("drift", [False, True])
@@ -435,7 +464,8 @@ def test_write():
     Path({str(tmp_path / "external")!r}).write_text("1")
     raise AssertionError('same')
 def test_child():
-    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    # An explicit cwd exercises the recorded launch, without an additional posix_spawn audit event.
+    subprocess.run([sys.executable, "-c", "pass"], cwd=Path.cwd(), check=True)
     raise AssertionError('same')
 """
     (root / "tests/test_gate.py").write_text(shared if external else framework)
@@ -450,6 +480,16 @@ def test_child():
         assert (detail["phases"][failure["nodeid"]][-1]["consumers"] is None) is external
     assert row["executed_files"] == 1 and row["reused_files"] == 0 and not row.get("sources")
     assert not json.loads((root / ".git/octopus-check/backend.json").read_text())["passed"]
+    if external:
+        assert row["write_effects"]["tests/test_gate.py::test_child"] == {
+            "reason": "command mismatch", "consumers": None,
+        }
+        assert {node.split("::")[-1]: phases[-1]["write_reason"]
+                for node, phases in detail["phases"].items()} == {
+            "test_session": "long-lived fixture",
+            "test_write": "shared write",
+            "test_child": "command mismatch",
+        }
 
 
 @pytest.mark.parametrize("change", [
@@ -727,7 +767,9 @@ def test_case(value):
     assert check("done", 0, 0)["executed_files"] == 0
 
 
-def test_worker_change_cannot_replace_the_failed_file_selection(pytest_checkout, tmp_path, monkeypatch, check_backend):
+def test_worker_change_cannot_replace_the_failed_file_selection(
+    pytest_checkout, tmp_path, monkeypatch, check_backend, controller_log,
+):
     root, _ = pytest_checkout
     monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "4")
     name = "tests/test_gate.py"
@@ -748,9 +790,16 @@ def test_gate(value):
     phase.write_text("fail")
     first = check_backend("single", 1)
     assert first["executed_files"] == 1 and not first["evidence_error"]
+    assert first["counts"]["total"] == 2 and first["failed_nodes"] == [name + "::test_gate[a]"]
     shared.write_text("1")
     phase.write_text("pass")
-    check_backend("switch", 0)
+    switched = check_backend("switch", 0)
+    assert switched["executed_files"] == 2
+    before = controller_log.read_bytes()
+    hit = check_backend("switch-hit", 0)
+    assert hit["action"] == "reuse" and hit["sources"] == [switched["report"]]
+    assert (hit["executed_files"], hit["reused_files"]) == (0, 2)
+    assert controller_log.read_bytes() == before
 
     shared.write_text("0")
     phase.write_text("short")
@@ -758,6 +807,7 @@ def test_gate(value):
     assert second["failed_nodes"] == [name + "::test_gate[a]"] and "test_gate[b]" in second["evidence_error"]
     phase.write_text("pass")
     fixed = check_backend("restored", 0)
+    assert json.loads(Path(fixed["execution_context"]).read_text())["workers_started"] == 4
     history = json.loads(Path(fixed["retest_report"]).read_text())[name]
     assert {(item["workers"], item["report"]) for item in [history, *history["additional_failures"]]} == {
         (1, first["report"]), (4, second["report"]),
@@ -825,18 +875,18 @@ async def test_only_a_live_private_listener_bounds_callback_writes(monkeypatch, 
         worker.observe_write("octopus.test_callback", (listener,))
         with socket.socket() as tcp:
             worker.observe_write("socket.connect", (tcp, address))
-            assert not effects.unbounded and effects.consumers(request.node) is None
+            assert effects.write_scope(request.node) == (None, "active callback")
         with socket.socket(type=socket.SOCK_DGRAM) as udp:
             other = worker.CaseEffects()
             monkeypatch.setattr(worker, "_current", other)
             worker.observe_write("octopus.test_callback", (listener,))
             worker.observe_write("socket.connect", (udp, address))
-            assert other.unbounded
+            assert other.write_scope(request.node) == (None, "other unknown")
             monkeypatch.setattr(worker, "_current", effects)
-    assert effects.consumers(request.node) == []
+    assert effects.write_scope(request.node) == ([], None)
     with socket.socket() as tcp:
         worker.observe_write("socket.connect", (tcp, address))
-    assert effects.unbounded
+    assert effects.write_scope(request.node) == (None, "other unknown")
 
 
 async def test_each_private_launch_needs_its_own_retirement(tmp_path, monkeypatch, request, octopus_write_consumers):
@@ -857,10 +907,10 @@ async def test_each_private_launch_needs_its_own_retirement(tmp_path, monkeypatc
     process = await asyncio.create_subprocess_exec(*command, cwd=tmp_path, start_new_session=True)
     await process.wait()
     await peer.retire()
-    assert effects.consumers(request.node) == []
+    assert effects.write_scope(request.node) == ([], None)
     worker.observe_write("subprocess.Popen", event)
     subprocess.run(command, cwd=tmp_path, check=True)
-    assert effects.consumers(request.node) is None
+    assert effects.write_scope(request.node) == (None, "command mismatch")
 
 
 def test_private_creation_and_unresolved_link(tmp_path):
@@ -873,11 +923,11 @@ def test_private_creation_and_unresolved_link(tmp_path):
     shared.mkdir()
     (tmp_path / "alias").symlink_to(shared)
     effects.write_path(str(tmp_path / "alias/users/workspace"), entry=True)
-    assert not effects.unbounded and effects.writes == {str(new), str(shared / "users/workspace")}
+    assert effects.unknown_reason is None and effects.writes == {str(new), str(shared / "users/workspace")}
     link = tmp_path / "loop"
     link.symlink_to(link)
     effects.write_path(str(link))
-    assert effects.unbounded
+    assert effects.unknown_reason == "unknown path"
 
 
 def test_backend_private_tmp_path_does_not_revoke_an_independent_file(pytest_checkout, tmp_path, monkeypatch):

@@ -23,19 +23,25 @@ function uploadState(file: File, ownerSessionId: string | null, generation: numb
 }
 
 /** A File is the draft; an upload ID belongs to one session and attempt. */
-export function useDraftAttachments(activeSessionId: string | null, onEdit?: () => void) {
+export function useDraftAttachments(selectedSessionId: string | null, onEdit?: () => void,
+  recoverySessionId?: string, restorePending = false) {
   // These handles identify Files only within this draft, never wire requests.
   const scope = useId();
   const sequence = useRef(0);
-  const [draft, setDraft] = useState<{ owner: string | null; attachments: PendingAttachment[]; rejected: RejectedFile[] }>(
-    { owner: activeSessionId, attachments: [], rejected: [] });
+  const [draft, setDraft] = useState<{ owner: string | null; bound: boolean; attachments: PendingAttachment[]; rejected: RejectedFile[] }>(
+    { owner: selectedSessionId, bound: false, attachments: [], rejected: [] });
+  // A late receipt can spend the recovery source while newer Files still
+  // belong to its conversation. Ordinary shared Files follow navigation.
+  const bound = Boolean((recoverySessionId || draft.bound) && (draft.attachments.length || draft.rejected.length));
+  // Keep the selection local to its writer until the tab's draft is known.
+  const activeSessionId = recoverySessionId ?? (bound || restorePending && draft.attachments.length ? draft.owner : selectedSessionId);
   if (draft.owner !== activeSessionId) {
     // Adjust derived state before React commits the new session. Uploads
     // belong in the effect; the synchronous owner transition does not.
-    setDraft({ owner: activeSessionId, rejected: draft.rejected, attachments: draft.attachments.map((file) => ({
+    setDraft({ owner: activeSessionId, bound, rejected: draft.rejected, attachments: draft.attachments.map((file) => ({
       ...file, ...uploadState(file.file, activeSessionId, file.generation + 1),
     })) });
-  }
+  } else if (bound !== draft.bound) setDraft({ ...draft, bound });
   const attachments = draft.attachments;
   const setAttachments = useCallback((update: SetStateAction<PendingAttachment[]>) => {
     setDraft((current) => ({ ...current, attachments: typeof update === "function" ? update(current.attachments) : update }));
@@ -50,7 +56,7 @@ export function useDraftAttachments(activeSessionId: string | null, onEdit?: () 
         requests.current.delete(uid);
       }
     }
-    if (!activeSessionId) return;
+    if (!activeSessionId || restorePending) return;
     for (const file of attachments) {
       if (file.ownerSessionId !== activeSessionId || file.status !== "uploading" || requests.current.has(file.uid)) continue;
       const owner = activeSessionId;
@@ -76,7 +82,7 @@ export function useDraftAttachments(activeSessionId: string | null, onEdit?: () 
         if (requests.current.get(file.uid) === captured) requests.current.delete(file.uid);
       });
     }
-  }, [activeSessionId, attachments, setAttachments]);
+  }, [activeSessionId, attachments, setAttachments, restorePending]);
 
   useEffect(() => {
     const pending = requests.current;
@@ -86,8 +92,15 @@ export function useDraftAttachments(activeSessionId: string | null, onEdit?: () 
     };
   }, []);
 
+  const beginEdit = useCallback(() => {
+    onEdit?.();
+    if (activeSessionId !== selectedSessionId) {
+      setDraft({ owner: selectedSessionId, bound: false, attachments: [], rejected: [] });
+    }
+  }, [activeSessionId, selectedSessionId, onEdit]);
   const addFiles = useCallback((files: File[]) => {
-    if (files.length) onEdit?.();
+    if (!files.length) return;
+    beginEdit();
     const incoming = files.map((file) => ({ uid: `${scope}-${++sequence.current}`, file }));
     setDraft((current) => {
       if (current.owner === null) return current;
@@ -100,11 +113,11 @@ export function useDraftAttachments(activeSessionId: string | null, onEdit?: () 
         })),
       ] };
     });
-  }, [scope, onEdit]);
+  }, [scope, beginEdit]);
   const removeAttachment = useCallback((uid: string) => {
-    onEdit?.();
+    beginEdit();
     setAttachments((current) => current.filter((file) => file.uid !== uid));
-  }, [onEdit, setAttachments]);
+  }, [beginEdit, setAttachments]);
   const retryAttachment = useCallback((uid: string) => {
     setAttachments((current) => current.map((file) => file.uid !== uid ? file : {
       ...file, ...uploadState(file.file, file.ownerSessionId, file.generation + 1),
@@ -122,6 +135,6 @@ export function useDraftAttachments(activeSessionId: string | null, onEdit?: () 
   const unready = draft.rejected.length > 0 || attachments.some((file) => file.ownerSessionId !== activeSessionId || file.status !== "ready" || !file.meta);
   const readyIds = attachments.filter((file) => file.ownerSessionId === activeSessionId && file.status === "ready" && file.meta)
     .map((file) => file.meta!.id);
-  return { attachments, rejectedFiles: draft.rejected, dismissRejectedFiles, addFiles, removeAttachment, retryAttachment,
+  return { owner: activeSessionId, attachments, rejectedFiles: draft.rejected, dismissRejectedFiles, addFiles, removeAttachment, retryAttachment,
     restoreAttachments, clearAttachments, unready, readyIds };
 }

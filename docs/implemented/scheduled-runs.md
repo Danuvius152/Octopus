@@ -85,6 +85,13 @@ restore a later deletion or re-enable a disabled schedule. Deletion commits
 before removing its trigger. Cancelling the HTTP/MCP waiter does not cancel this
 responsibility or its list-change notification.
 
+Global and session controls capture the original work and target before the
+first asynchronous read. Update and delete compare the observed definition,
+excluding execution history. All writes recheck work eligibility after cursor
+cleanup immediately before queuing commit, including edits without time fields.
+Closure or a conflicting definition returns 409 without changing the trigger.
+Out-of-scope targets remain invisible.
+
 Target validation observes one captured definition. Startup and archive/restore
 ask the Runner to reconcile the schedule ID. A suppressed fire can request this
 check while its original registration still owns the schedule. Under the
@@ -205,7 +212,7 @@ the result; nobody is waiting to answer questions.
 Every new fire captures `interaction_policy="unattended"` in its original work
 context, even if a human authored the definition. A later human input in the same
 session captures human policy; the session's origin does not classify all future
-work. BG, Research and delegation descendants/returns keep the fire's original
+work. BG and delegation descendants/returns keep the fire's original
 policy.
 
 If a necessary decision has no authorized default, the original question closes

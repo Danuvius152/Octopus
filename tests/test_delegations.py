@@ -24,6 +24,7 @@ the completion then drives the captured parent prompt.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -1554,6 +1555,9 @@ async def test_route_follow_up_requires_live_parent(models, client, monkeypatch)
     # / hard delete between rounds).
     session_manager.sessions.pop(parent["id"], None)
 
+    archived = await client.get(f"/api/sessions/{parent['id']}/delegations/{did}/rounds/{create.json()['work_id']}")
+    assert archived.status_code == 200 and archived.json()["state"] == "completed"
+
     r = await client.post(
         f"/api/sessions/{parent['id']}/delegations/{did}/follow-up",
         json={"request": "round 2"},
@@ -1594,16 +1598,43 @@ async def test_route_follow_up(models, client, monkeypatch):
         "type": "result", "session_id": did, "is_error": False,
     })
 
+    url = f"/api/sessions/{parent['id']}/delegations/{did}"
+    original = create.json()["work_id"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    belongs = session_manager.session_belongs_to
+
+    async def delayed(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await belongs(*args, **kwargs)
+
+    with monkeypatch.context() as barrier:
+        barrier.setattr(session_manager, "session_belongs_to", delayed)
+        late = asyncio.create_task(client.post(f"{url}/cancel", json={"reason": "old"}))
+        await asyncio.wait_for(entered.wait(), 3)
     r = await client.post(
         f"/api/sessions/{parent['id']}/delegations/{did}/follow-up",
         json={"request": "round 2"},
         headers=client.headers,
     )
+    release.set()
+    assert (await late).json()["work_id"] == original
     assert r.status_code in (200, 201), r.text
     body = r.json()
     assert body["delegation_id"] == did
     assert body["state"] == "running"
     assert body["request"] == "round 2"
+    assert body["phase"] == "unconfirmed"
+    for wrong in ("", "wrong", None):
+        assert (await client.post(f"{url}/cancel", json={"work_id": wrong})).status_code == 404
+    assert (await client.post(f"{url}/cancel", json={"work_id": original})).json()["state"] == "completed"
+    old = await client.get(f"{url}/rounds/{original}")
+    assert old.json()["request"] == "round 1" and old.json()["state"] == "completed"
+    assert (await client.get(f"{url}/rounds/{body['work_id']}")).json()["state"] == "running"
+    other = await _post_session(client, octo["id"])
+    for wrong_url in (url.replace(parent["id"], other["id"]), url + "x"):
+        assert (await client.get(f"{wrong_url}/rounds/{original}")).status_code == 404
+        assert (await client.post(f"{wrong_url}/cancel", json={"work_id": original})).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1760,6 +1791,24 @@ async def test_list_delegations_newest_first(models, dm, mgr, db, monkeypatch):
     )
     listed = dm.list_delegations(parent.id)
     assert [r.delegation_id for r in listed] == [r2.delegation_id, r1.delegation_id]
+
+
+@pytest.mark.asyncio
+async def test_list_keeps_early_running_round_beside_latest_25_terminals(models, dm, mgr, db, monkeypatch):
+    monkeypatch.setattr(mgr, "start_message", models.start_for(mgr))
+    parent = await _make_session(mgr, (await db.get_system_agent())["id"])
+    await _make_agent(db, "Vera")
+    early = await dm.start_delegation(parent_session_id=parent.id, agent_name="Vera", request="slow")
+    completed = []
+    for i in range(26):
+        rec = await dm.start_delegation(parent_session_id=parent.id, agent_name="Vera", request=str(i))
+        await models.emit(dm, {"type": "result", "session_id": rec.delegation_id, "is_error": False})
+        assert rec.state == "completed"
+        completed.append(rec.work_id)
+    assert [r.work_id for r in dm.list_delegations(parent.id)] == [*completed[:0:-1], early.work_id]
+    cancelled = await dm.cancel_delegation(early.delegation_id, work_id=early.work_id)
+    assert cancelled.state == "cancelled"
+    assert [r.work_id for r in dm.list_delegations(parent.id)] == completed[:0:-1]
 
 
 @pytest.mark.asyncio

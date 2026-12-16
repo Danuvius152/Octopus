@@ -378,17 +378,16 @@ async def test_normal_model_ttft_excludes_anomalous_and_unbound_turns(metrics):
 async def test_native_retirement_cutoff_includes_a_stalled_supplementary_file_read(native_runtime, metrics, tmp_path, monkeypatch, phase):
     from server.harness import codex_activity, codex_app_server
 
-    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    entered, release = threading.Event(), threading.Event()
+    held = set()
     read = os.read
     source = tmp_path / "codex-home" / "sessions" / f"rollout-{ROOT}.jsonl"
 
     def hold_source(fd, size):
         if Path(f"/proc/self/fd/{fd}").resolve() == source:
+            held.add(Path(f"/proc/self/fd/{fd}"))
             entered.set()
-            try:
-                assert release.wait(3), "test did not release its supplementary file read"
-            finally:
-                finished.set()
+            assert release.wait(3), "test did not release its supplementary file read"
         return read(fd, size)
 
     manager, database, session, _, _, _ = native_runtime
@@ -404,7 +403,8 @@ async def test_native_retirement_cutoff_includes_a_stalled_supplementary_file_re
     waiting = asyncio.create_task(manager.await_session_execution(session.id, timeout=4))
     try:
         await until(entered.is_set)
-        inject(tmp_path, item(ROOT, "turn-1", "answer", "Saved before collection cutoff"), terminal())
+        inject(tmp_path, response(ROOT, "turn-1", "past-cutoff", 17),
+               item(ROOT, "turn-1", "answer", "Saved before collection cutoff"), terminal())
         await asyncio.wait_for(asyncio.shield(waiting), .6)
         assert run.retirement_state == "proven" and not release.is_set()
         result = await database.read_session_result(session.id, receipt["request_id"])
@@ -415,7 +415,9 @@ async def test_native_retirement_cutoff_includes_a_stalled_supplementary_file_re
     finally:
         release.set()
         await waiting
-        assert await asyncio.to_thread(finished.wait, 1)
+        await until(lambda: all(descriptor.resolve() != source for descriptor in held))
+    await metrics.drain()
+    assert await query.codex(metrics.conn) == []
 
 
 @pytest.mark.parametrize("failure", ["close", "finish"])

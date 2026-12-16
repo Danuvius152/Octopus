@@ -1,55 +1,48 @@
 import { deferred } from "../test-support/deferred";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { loadBgTaskSnapshot, loadResearchSnapshot, observeSessionAuxiliary } from "./hydrateSession";
+import { loadBgTaskSnapshot, observeSessionAuxiliary } from "./hydrateSession";
 import { handleWsMessage } from "../hooks/useWebSocket";
-import { useSessionStore, type BgTask, type ResearchJob } from "../stores/sessionStore";
+import { useSessionStore, type BgTask } from "../stores/sessionStore";
 
 const bg = { id: "task", session_id: "s", status: "running", command: "echo", description: null,
   started_at: "start", completed_at: null, output_preview: "", has_output: false, preview_truncated: false } satisfies BgTask;
-const research = { id: "task", session_id: "s", question: "A question", status: "running", phase: "search" } as ResearchJob;
 beforeEach(() => {
   useSessionStore.setState(useSessionStore.getInitialState(), true);
-  useSessionStore.setState({ token: "token", dispatchGeneration: "service", bgTasks: { s: [bg] }, research: { s: [research] } });
+  useSessionStore.setState({ token: "token", dispatchGeneration: "service", bgTasks: { s: [bg] } });
 });
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(["background", "research"] as const)("accepts completion across two %s snapshots sharing a running baseline", async (kind) => {
+it("accepts completion across two background snapshots sharing a running baseline", async () => {
   const a = deferred<Response>(), b = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => a.promise).mockImplementationOnce(() => b.promise));
-  const load = kind === "background" ? loadBgTaskSnapshot : loadResearchSnapshot;
-  const row = kind === "background" ? bg : research;
-  const first = load("s"), second = load("s");
-  a.resolve(Response.json([{ ...row }]));
+  const first = loadBgTaskSnapshot("s"), second = loadBgTaskSnapshot("s");
+  a.resolve(Response.json([{ ...bg }]));
   await first;
-  b.resolve(Response.json([{ ...row, status: "completed" }]));
+  b.resolve(Response.json([{ ...bg, status: "completed" }]));
   await second;
-  expect((kind === "background" ? useSessionStore.getState().bgTasks.s : useSessionStore.getState().research.s)[0].status).toBe("completed");
+  expect(useSessionStore.getState().bgTasks.s[0].status).toBe("completed");
 });
 
-it.each(["background", "research"] as const)("keeps completed %s when a later-started running snapshot arrives last", async (kind) => {
+it("keeps a completed background task when a later-started running snapshot arrives last", async () => {
   const a = deferred<Response>(), b = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => a.promise).mockImplementationOnce(() => b.promise));
-  const load = kind === "background" ? loadBgTaskSnapshot : loadResearchSnapshot;
-  const row = kind === "background" ? bg : research;
-  const first = load("s"), second = load("s");
-  a.resolve(Response.json([{ ...row, status: "completed" }]));
+  const first = loadBgTaskSnapshot("s"), second = loadBgTaskSnapshot("s");
+  a.resolve(Response.json([{ ...bg, status: "completed" }]));
   await first;
-  b.resolve(Response.json([{ ...row }]));
+  b.resolve(Response.json([{ ...bg }]));
   await second;
-  expect((kind === "background" ? useSessionStore.getState().bgTasks.s : useSessionStore.getState().research.s)[0].status).toBe("completed");
+  expect(useSessionStore.getState().bgTasks.s[0].status).toBe("completed");
 });
 
-it.each(["background", "research"] as const)("accepts an older-started completed %s response after the newer running response", async (kind) => {
+it("accepts an older-started completed background task response after the newer running response", async () => {
   const a = deferred<Response>(), b = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => a.promise).mockImplementationOnce(() => b.promise));
-  const load = kind === "background" ? loadBgTaskSnapshot : loadResearchSnapshot;
-  const row = kind === "background" ? bg : research;
-  const first = load("s"), second = load("s");
-  b.resolve(Response.json([{ ...row }]));
+  const first = loadBgTaskSnapshot("s"), second = loadBgTaskSnapshot("s");
+  b.resolve(Response.json([{ ...bg }]));
   await second;
-  a.resolve(Response.json([{ ...row, status: "completed" }]));
+  a.resolve(Response.json([{ ...bg, status: "completed" }]));
   await first;
-  expect((kind === "background" ? useSessionStore.getState().bgTasks.s : useSessionStore.getState().research.s)[0].status).toBe("completed");
+  expect(useSessionStore.getState().bgTasks.s[0].status).toBe("completed");
 });
 
 it("keeps real BG completion and a new task while both old lists finish", async () => {
@@ -69,7 +62,7 @@ it.each(["unknown", null] as const)("allows an old list's terminal fact without 
   const a = deferred<Response>(), b = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => a.promise).mockImplementationOnce(() => b.promise));
   const list = loadBgTaskSnapshot("s");
-  const detail = observeSessionAuxiliary("s", "background", "task");
+  const detail = observeSessionAuxiliary("s", "task");
   b.resolve(Response.json({ ...bg, delivery_disposition: disposition,
     delivery_error: disposition ? "New delivery" : null }));
   await detail.done;
@@ -82,28 +75,15 @@ it.each(["unknown", null] as const)("allows an old list's terminal fact without 
   });
 });
 
-it.each(["background", "research"] as const)("cancels only the %s observation", async (kind) => {
+it("cancels only the background observation", async () => {
   const response = deferred<Response>();
   const fetcher = vi.fn((_url: RequestInfo | URL) => response.promise);
   vi.stubGlobal("fetch", fetcher);
-  const read = observeSessionAuxiliary("s", kind);
+  const read = observeSessionAuxiliary("s");
   read.cancel();
-  response.resolve(Response.json([{ ...(kind === "background" ? bg : research), status: "completed" }]));
+  response.resolve(Response.json([{ ...bg, status: "completed" }]));
   await read.done;
-  expect((kind === "background" ? useSessionStore.getState().bgTasks.s : useSessionStore.getState().research.s)[0].status).toBe("running");
+  expect(useSessionStore.getState().bgTasks.s[0].status).toBe("running");
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(String(fetcher.mock.calls[0][0])).not.toContain("cancel");
-});
-
-it("keeps receipt and parent processing facts distinct across a late research list", async () => {
-  const response = deferred<Response>();
-  vi.stubGlobal("fetch", vi.fn(() => response.promise));
-  const read = loadResearchSnapshot("s");
-  handleWsMessage({ type: "research_completed", session_id: "s", research_id: "task" });
-  handleWsMessage({ type: "research_delivery", session_id: "s", research_id: "task", injection_status: "delivered",
-    delivery_receipt: { request_id: "return", version: 2, stage: "queued", browser_confirmed_version: 1 } });
-  response.resolve(Response.json([{ ...research, status: "completed", injection_status: "pending" }]));
-  await read;
-  expect(useSessionStore.getState().research.s[0]).toMatchObject({ injection_status: "delivered",
-    delivery_receipt: { stage: "queued", version: 2, browser_confirmed_version: 1 } });
 });

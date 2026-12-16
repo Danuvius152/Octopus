@@ -121,14 +121,11 @@ Credential refresh, connector loading and other slow preparation happen after
 capture releases the lock. Revoking a credential can still prevent spawn or
 any later frame write; capture grants no continuing authorization.
 
-Research rechecks the original live Session identity and admission after capture
-returns, before registering a job. A session deleted or archived while that
-result was pending cannot admit research from its retained configuration copy.
 
 Context-affecting changes follow [context binding](#上下文样本与配置绑定).
 
 `resolve_credential_by_id` in [credentials.py](../../server/sessions/credentials.py)
-serves ordinary sessions, Research, files and Agent operations. It owns
+serves ordinary sessions, files and Agent operations. It owns
 the account/credential refresh task, shields it from an individual waiter's
 cancellation, conditionally commits refreshed secrets and rechecks authorization
 after waiting. Manager/database shutdown drains those original tasks. An explicit
@@ -266,12 +263,6 @@ business input. Fast maps to native `priority`; Normal is explicit `default`,
 so a resumed thread cannot retain its previous Fast setting. Model-only changes
 keep the effort binding; effort is not converted into another model. The
 independent exec adapter can render `-m` and TOML effort/tier overrides, but
-Research forwards the captured model, `reasoning_effort` and `service_tier`
-through [manager](../../server/research/manager.py),
-[orchestrator](../../server/research/orchestrator.py) and both
-[leaf entry points](../../server/research/leaf.py), into `RunConfig` or
-`OneShotContext`. This establishes parameter transmission; provider adoption
-and effects require the corresponding backend evidence.
 One-shot schedule parsing and file-reference resolution pass the selected
 settings to the text worker. No global Codex config or saved agent row is rewritten.
 
@@ -338,8 +329,7 @@ cache_creation_input_tokens`，不含output，也不累加工具前后或同消�
 Claude在发送前登记opening输入UUID及同attempt已送出的steer UUID；根assistant
 须证明原输入来源，排除child、旧opening、无身份的后继根通知和旧消息重放。
 消息身份与可补窗的数值候选分别有界保留；result不能为压缩前候选补窗复活旧值。
-原生输入关联不等于Owner写权限：无Owner的Research leaf仍可接收其真实终态和
-费用，但没有会话圆环写权限。原task-notification终态不能关闭新输入的观察。
+原生输入关联仍须核对 Owner 写权限。原 task-notification 终态不能关闭新输入的观察。
 
 自动压缩按item身份和有序观察区间收集候选。started保留有说明的压缩前样本并
 标记正在压缩；completed与可证明的原生重算候选一次提交，否则stale。锁版

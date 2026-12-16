@@ -1367,7 +1367,6 @@ test.describe("slash-command autocomplete", () => {
       "/wiki",
       "/schedule",
       "/remember",
-      "/research",
       "/showme",
       "/model",
       "/rewind",

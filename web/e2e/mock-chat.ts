@@ -35,7 +35,7 @@ export function mockSignedOut(page: Page) {
 
 export function isEmptyChatCollection(path: string, sessionIds: readonly string[]): boolean {
   return ["/api/applications", "/api/connectors", "/api/credentials", "/api/schedules"].includes(path) ||
-    sessionIds.some((id) => ["bg-task-summaries", "delegations", "research", "wiki-jobs"]
+    sessionIds.some((id) => ["bg-task-summaries", "delegations", "wiki-jobs"]
       .some((collection) => path === `/api/sessions/${id}/${collection}`));
 }
 

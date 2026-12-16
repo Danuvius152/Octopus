@@ -17,8 +17,8 @@ from tests.native_app_server import (
     wire_frames,
 )
 from tests.native_app_server import native_runtime as native_runtime
+from tests.return_session import return_session as return_session
 from tests.session_runtime import wait_dispatch_idle
-from tests.test_research_session_return import returning_research as returning_research
 
 
 async def test_human_native_optional_uses_creation_deadline_and_system_expiry_once(native_runtime, tmp_path, monkeypatch):
@@ -217,13 +217,13 @@ async def test_same_session_admits_schedule_then_human_with_distinct_persisted_p
     assert decode_context(row["payload"]["knowledge"]).interaction_policy == "human"
 
 
-async def test_actual_async_returns_inherit_the_original_human_policy(returning_research, tmp_path, monkeypatch):
+async def test_actual_async_returns_inherit_the_original_human_policy(return_session, tmp_path, monkeypatch):
     from server.agent_manager import AgentManager
     from server.bg_tasks import BgTaskManager
     from server.delegations import DelegationManager
     from server.knowledge import decode_context
 
-    database, manager, research, started, release, processed = returning_research
+    database, manager, _ = return_session
     agent = await database.get_system_agent()
     session = await manager.create_session(agent["id"], "Original human work")
     admitted = manager.start_message
@@ -243,17 +243,13 @@ async def test_actual_async_returns_inherit_the_original_human_policy(returning_
     try:
         bg = await background.start_task(session_id=session.id, command="printf 'human background'", working_dir=str(tmp_path))
         await asyncio.wait_for(asyncio.shield(background._running[bg.id].task), 3)
-        job = await research.start(session.id, "Human research")
-        await asyncio.wait_for(started.wait(), 2)
-        release.set()
-        await asyncio.wait_for(research._task(job["id"]), 3)
         await AgentManager(database).create_agent(name="Policy child", user_id=session.user_id)
         rec = await delegations.start_delegation(parent_session_id=session.id, agent_name="Policy child", request="Human child work")
         async with asyncio.timeout(3):
             while not any(source == "delegation" for source, _policy in policies):
                 await asyncio.sleep(.01)
         await delegations.confirm_recording()
-        assert ("bg", "human") in policies and ("research", "human") in policies
+        assert ("bg", "human") in policies
         assert all(policy == "human" for _source, policy in policies)
         assert rec.owned_context.execution.interaction_policy == "human"
     finally:

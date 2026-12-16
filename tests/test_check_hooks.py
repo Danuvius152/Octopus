@@ -121,6 +121,15 @@ def test_lefthook_routes_direct_nested_cross_directory_and_renamed_inputs(hooks)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "EXECUTED:contracts" in result.stdout
 
+    (root / "server/sessions").mkdir()
+    (root / "server/sessions/owner.py").touch()
+    git(root, env, "add", "--", "server/sessions/owner.py")
+    commit_fixture(root, env)
+    git(root, env, "rm", "--", "server/sessions/owner.py")
+    result = run_pre_commit(root, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "EXECUTED:contracts" in result.stdout
+
 
 def test_lefthook_and_contract_inputs_declare_expected_patterns():
     config = yaml.safe_load((PROJECT / "lefthook.yml").read_text())["pre-commit"]["commands"]
@@ -2036,6 +2045,59 @@ test('hold', async () => {{
 
 
 # OpenAPI contracts check (working-tree & staged pre-commit hook)
+
+
+def test_real_commit_reuses_both_suites_but_rechecks_owner_contract(vitest_checkout, contracts_template, tmp_path):
+    root, env = vitest_checkout
+    for folder in ("scripts", "server", "web/src/api"):
+        shutil.copytree(contracts_template / folder, root / folder, dirs_exist_ok=True, symlinks=True)
+    generator = root / "web/node_modules/.bin/openapi-typescript"
+    generator.parent.mkdir()
+    generator.symlink_to(PROJECT / "web/node_modules/.bin/openapi-typescript")
+    package = root / "web/package.json"
+    manifest = json.loads(package.read_text())
+    scripts = json.loads((contracts_template / "web/package.json").read_text())["scripts"]
+    manifest["scripts"]["generate:contracts"] = scripts["generate:contracts"]
+    package.write_text(json.dumps(manifest))
+    (root / "tests/test_gate.py").write_text("def test_green(): pass\n")
+    # Give the fixture a schema field derived solely from the nested Owner module.
+    owner = root / "server/sessions/owner.py"
+    owner.parent.mkdir()
+    owner.write_text("class SessionOwner:\n    field = 'original'\n")
+    (root / "server/submission_models.py").write_text(
+        "from pydantic import create_model\nfrom server.sessions.owner import SessionOwner\n"
+        "Reply = create_model('Reply', **{SessionOwner.field: (str, ...)})\n"
+    )
+    git(root, env, "add", "--", "tests", "web", "scripts", "server")
+    command = install_check_commit_hook(root, env, "contracts", "vitest-evidence", "backend-evidence")
+    warm = subprocess.run(
+        ["./scripts/check.sh", "--gate", "vitest", "--gate", "pytest", "--gate", "contracts",
+         "--output", str(tmp_path / "warm")], cwd=root, env=env, text=True, capture_output=True, timeout=40,
+    )
+    assert warm.returncode == 0, warm.stdout + warm.stderr
+    env.update(OCTOPUS_PYTEST_OUTPUT=str(tmp_path / "backend"), OCTOPUS_VITEST_OUTPUT=str(tmp_path / "vitest"))
+    accepted = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=30)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert "contracts.ts is in sync" in accepted.stdout + accepted.stderr
+    for suite, ids in (("backend", ["pytest"]), ("vitest", ["vitest-frontend", "vitest-tooling"])):
+        receipt = json.loads((tmp_path / suite / "results.json").read_text())
+        assert receipt["success"] and receipt["inputs_changed"] is False
+        assert [row["id"] for row in receipt["gates"]] == ids
+        for row in receipt["gates"]:
+            assert (row["action"], row["executed_files"], row["reused_files"]) == ("reuse", 0, 1)
+
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, env=env)
+    owner.write_text("class SessionOwner:\n    field = 'changed'\n")
+    git(root, env, "add", "--", "server/sessions/owner.py")
+    env.update(OCTOPUS_PYTEST_OUTPUT=str(tmp_path / "changed"), OCTOPUS_VITEST_OUTPUT=str(tmp_path / "unrelated"))
+    blocked = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=30)
+    assert blocked.returncode == 1 and "contracts.ts is STALE" in blocked.stdout + blocked.stderr
+    assert "changed: string" in blocked.stdout + blocked.stderr
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, env=env) == head
+    [backend] = json.loads((tmp_path / "changed/results.json").read_text())["gates"]
+    assert backend["action"] == "run" and backend["status"] == "passed"
+    projects = json.loads((tmp_path / "unrelated/results.json").read_text())["gates"]
+    assert [gate["action"] for gate in projects] == ["skip", "skip"]
 
 
 def test_working_tree_contract_check_source_isolation_and_failure_paths(contracts_checkout, tmp_path):

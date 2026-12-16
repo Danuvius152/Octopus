@@ -9,6 +9,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
+from ..config import settings
 from ..credential_bindings import (
     CredentialBindingError,
     require_storable_credential,
@@ -16,6 +17,7 @@ from ..credential_bindings import (
 )
 from ..credential_use import CredentialUse
 from ..crypto import decrypt, encrypt
+from ..diagnostics import diagnostic_text, exception_diagnostic
 from ..harness import HarnessCredential, get_harness
 from ..harness.model_settings import effective_settings
 from ..models import CredentialStatus
@@ -255,8 +257,13 @@ class CredentialsMixin(SessionManagerBase):
                 provider = get_provider(backend)
                 new_ts: OAuthTokenSet = await provider.refresh_access_token(refresh_token)
             except Exception as error:
-                failure = error
-                logger.exception("Credential %s: OAuth refresh failed", credential_id)
+                # Neither the waiter nor a future Run owns these old tokens.
+                secrets = (settings.auth_token, access_token, refresh_token)
+                logger.error("Credential %s: OAuth refresh failed\n%s", credential_id,
+                             exception_diagnostic(error, secrets=secrets))
+                message = diagnostic_text(str(error), secrets=secrets)
+                failure = (OAuthRefreshError(message, error.code, reconnect=error.reconnect)
+                           if isinstance(error, OAuthRefreshError) else RuntimeError(message))
             else:
                 new_bundle = {
                     "access_token": new_ts.access_token, "refresh_token": new_ts.refresh_token,

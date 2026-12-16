@@ -455,7 +455,9 @@ async def test_effect_survives_failure_or_stop_and_app_only_observes_business_wo
 
 
 @pytest.mark.parametrize(("field", "malformed"), [("command_completed", '"true"'), ("command_source", "42")])
-async def test_storage_verifier_rejects_malformed_compact_command_evidence(native_runtime, tmp_path, field, malformed):
+async def test_storage_verifier_rejects_malformed_compact_command_evidence(native_runtime, tmp_path, monkeypatch, field, malformed):
+    # Establish a successful compact before corrupting its stored evidence.
+    monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 3)
     manager, _, session, mode, _, _ = native_runtime
     await submit_client_message(manager, session.id, "Create native history", [], "before", wiki_mode=None)
     await wait_dispatch_idle(manager, session.id)

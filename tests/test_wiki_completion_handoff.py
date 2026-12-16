@@ -56,7 +56,7 @@ async def completion_worker(jobs, client, tmp_path, monkeypatch):
         return [sys.executable, "-u", str(model), scope.session_id, str(gate)], {"cwd": context.working_dir}
 
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, prepare_resume=None, activity_observer=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True, build_turn_argv=argv,
     ))
     spawn, create, submit = asyncio.create_subprocess_exec, harness.create_run, manager.start_message

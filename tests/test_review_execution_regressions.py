@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import signal
 import sys
@@ -21,10 +20,6 @@ from server.app_backends import RUNNING, STOPPED, BackendState, BackendSuperviso
 from server.applications import ApplicationError, app_scope_token
 from server.config import settings
 from server.harness import Harness, OneshotAdapter
-from server.research import manager as research_mod
-from server.research.leaf import LeafResult
-from server.research.manager import ResearchManager
-from server.research.orchestrator import run_research
 from server.routers import applications as app_routes
 from server.sessions.runtime_types import SessionMailboxFull
 from tests import test_app_agent as app_fixtures
@@ -339,72 +334,3 @@ async def test_f20_sequential_timeouts_respect_default_four_execution_limit(aam,
     finally:
         release.set()
         await mgr.drain_turns(timeout=5)
-
-
-@pytest.mark.parametrize("failure", ["auth_expired", "reasoning leaf timed out", "empty", "retirement_failure"])
-async def test_f16_failed_synthesis_is_failed_and_retains_gathered_evidence(
-    am, db, mgr, monkeypatch, failure,
-):
-    phases, events, injected = [], [], []
-
-    async def reason(prompt):
-        if "Decompose" in prompt:
-            return LeafResult(text='["one angle"]')
-        if failure == "retirement_failure":
-            raise RuntimeError("One-shot process retirement remains unconfirmed")
-        return LeafResult(text="   " if failure == "empty" else "", error=None if failure == "empty" else failure)
-
-    async def search(prompt):
-        if "Fact-check" in prompt:
-            return LeafResult(text='{"refuted":false,"verified":true}')
-        return LeafResult(text='[{"claim":"Retained finding","url":"https://example.invalid/source"}]')
-
-    async def pipeline(question, *, on_progress=None, **kwargs):
-        async def progress(p):
-            phases.append(p.phase)
-            if on_progress:
-                await on_progress(p)
-        return await run_research(question, reason=reason, search=search, on_progress=progress, **kwargs)
-
-    async def no_injection(*args, **kwargs):
-        injected.append((args, kwargs))
-        raise AssertionError("failed research must not inject a success report")
-
-    monkeypatch.setattr(research_mod, "run_research", pipeline)
-    monkeypatch.setattr(mgr, "start_message", no_injection)
-    rm = ResearchManager()
-    rm.bind(session_mgr=mgr, db=db)
-    mgr.on_broadcast("review-research", lambda event: _capture_event(events, event))
-    agent = await db.get_system_agent()
-    session = await mgr.create_session(agent["id"], "Research failure")
-    try:
-        row = await rm.start(session.id, "A research question")
-        if failure == "retirement_failure":
-            with pytest.raises(RuntimeError, match="retirement remains unconfirmed"):
-                await rm._task(row["id"])
-            assert rm._task(row["id"]) is not None
-        else:
-            await rm._task(row["id"])
-        saved = await db.get_research_job(row["id"])
-        assert saved["status"] == "failed" and saved["phase"] == "synthesize"
-        assert ("retirement remains unconfirmed" if failure == "retirement_failure" else "Report synthesis failed") in saved["error"]
-        assert saved["report_path"] is None
-        assert phases == ["scope", "search", "verify", "synthesize"]
-        assert any(event["type"] == "research_failed" for event in events)
-        assert not any(event["type"] == "research_completed" for event in events)
-        assert not injected
-        if failure != "retirement_failure":
-            evidence = Path(research_mod._research_dir(session.user_id)) / row["id"] / "synthesis-failure.json"
-            retained = json.loads(evidence.read_text())
-            assert retained["findings"][0]["claim"] == "Retained finding"
-            assert retained["sources"] == ["https://example.invalid/source"]
-    finally:
-        if failure == "retirement_failure":
-            with pytest.raises(RuntimeError, match="retirement remains unconfirmed"):
-                await rm.shutdown()
-        else:
-            await rm.shutdown()
-
-
-async def _capture_event(events, event):
-    events.append(event)

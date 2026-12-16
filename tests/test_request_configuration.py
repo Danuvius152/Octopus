@@ -59,7 +59,6 @@ async def configuration_host(tmp_path, monkeypatch):
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, build_turn_argv=argv,
-        activity_observer=None, prepare_resume=None,
         model_settings=lambda credential: ModelSettings(reasoning_efforts=["low", "high"], service_tiers=["default", "fast"]),
     ))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
@@ -521,30 +520,40 @@ async def test_default_changes_after_capture_do_not_change_retry_configuration(c
         manager.remove_broadcast("change-before-retry")
 
 
-async def test_default_updates_after_capture_apply_to_the_queued_request(configuration_host, monkeypatch):
+@pytest.mark.parametrize("change_agent", [False, True])
+async def test_default_updates_after_capture_apply_to_the_queued_request(configuration_host, monkeypatch, change_agent):
     client, manager, session, credential_ids, effects = configuration_host
     captured, release = asyncio.Event(), asyncio.Event()
     resolve = manager._resolve_credential
+    url = f"/api/sessions/{session.id}"
+    version = (await client.get(f"{url}/info")).json()["configuration_version"]
+    versions = []
 
-    async def hold_assembly(*args):
+    async def hold_assembly(configured, agent, harness):
         captured.set()
         await release.wait()
-        return await resolve(*args)
+        versions.append(configured.configuration_version)
+        return await resolve(configured, agent, harness)
 
     monkeypatch.setattr(manager, "_resolve_credential", hold_assembly)
     first = await manager.start_message(session.id, "Keep the original request's defaults")
     try:
         await asyncio.wait_for(captured.wait(), 3)
         second = await manager.start_message(session.id, "Use the new defaults")
-        updated = await client.patch(f"/api/sessions/{session.id}", json={"expected_backend": "codex", "expected_configuration_version": session.configuration_version, "model": "session-new"})
-        assert updated.status_code == 200, updated.text
-        updated = await client.patch(f"/api/agents/{session.agent_id}", json={
-            "model": "agent-new", "reasoning_effort": "high", "service_tier": "fast", "credential_id": credential_ids[1],
+        controls = {"reasoning_effort": "high", "service_tier": "fast", "credential_id": credential_ids[1]}
+        updated = await client.patch(url, json={
+            "expected_backend": "codex", "expected_configuration_version": version, "model": "session-new",
+            **({} if change_agent else controls),
         })
         assert updated.status_code == 200, updated.text
+        assert updated.json()["configuration_version"] == version + 1
+        if change_agent:
+            updated = await client.patch(f"/api/agents/{session.agent_id}", json={"model": "agent-new", **controls})
+            assert updated.status_code == 200, updated.text
         release.set()
         assert (await asyncio.wait_for(first.wait(), 5)).outcome.status == "success"
         assert (await asyncio.wait_for(second.wait(), 5)).outcome.status == "success"
+        assert versions == [version, version + 1]
         assert [json.loads(line) for line in effects.read_text().splitlines()] == [
             {"model": "agent-old", "effort": "low", "tier": "default", "credential": credential_ids[0]},
             {"model": "session-new", "effort": "high", "tier": "fast", "credential": credential_ids[1]},

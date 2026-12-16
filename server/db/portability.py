@@ -29,7 +29,7 @@ _ACCOUNT_FILTERS = {
 # Chat exclusions include ACP group answers and their input receipts,
 # message-private Git baselines, pending revert writer identities, and BG summaries.
 EXCLUDED = {"auth_tokens", "invites", "sessions", "messages", "schedules", "bg_tasks", "client_submissions",
-            "research_jobs", "wiki_job_notifications", "message_runtime_relations", "message_relation_integrity",
+            "wiki_job_notifications", "message_runtime_relations", "message_relation_integrity",
             "message_relation_command_events"}
 _INITIAL_CONTEXT_REVISION = 0
 _OAUTH_ARCHIVE_STATE = {

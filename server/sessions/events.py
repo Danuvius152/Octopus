@@ -20,6 +20,15 @@ from .base import (
 )
 
 
+def _invocation_display(event: HarnessEvent) -> dict[str, Any]:
+    inputs = event.tool_input or {}
+    if event.observation_work is not None and isinstance(inputs.get("acp_dispatch_call"), str):
+        return {"acp_dispatch_call": inputs["acp_dispatch_call"]}
+    if inputs.get("acp_subagent_invocation") is not True:
+        return {}
+    return {key: inputs[key] for key in ("acp_root", "acp_type", "acp_dispatch") if key in inputs}
+
+
 def unbound_answer_text(event: HarnessEvent, *, source_required: bool) -> bool:
     """An unbound completed block cannot become an answer or replay row."""
     return source_required and event.type == "text" and event.answer_source is None
@@ -80,6 +89,7 @@ class EventsMixin(SessionManagerBase):
             details.pop("summary", None)
             details.pop("prompt", None)
             details.pop("runtime_metadata", None)  # The typed message field owns this source.
+            details.update(_invocation_display(event))
             if event.raw is not None and "acp_state" in event.raw:
                 details["acp_state"] = event.raw["acp_state"]
             return MessageContent(role=MessageRole.system, type="native_subagent", tool_input=details,
@@ -156,7 +166,9 @@ class EventsMixin(SessionManagerBase):
         metadata = update.runtime_metadata or {}
         request, attempt = metadata.get("request_id"), metadata.get("attempt_id")
         key = (request, attempt, card or call, None if card else update.task_id) if request and attempt else card or call
-        session._subagents[key] = update.merged_with(session._subagents.get(key))
+        # ACP descriptions are assignments or labels, never a step log.
+        session._subagents[key] = update.merged_with(session._subagents.get(key),
+                                                     description_is_step=session.backend != "antigravity-cli")
         while len(session._subagents) > _MAX_SUBAGENTS_PER_SESSION:
             session._subagents.pop(next(iter(session._subagents)))
 
@@ -232,6 +244,7 @@ class EventsMixin(SessionManagerBase):
                 "tool_use_id": event.tool_use_id,
                 "output": event.content,
                 "is_error": event.is_error,
+                **({"tool": event.child_tool.name} if event.child_tool else {}),
                 **({"tool_input": event.tool_input} if event.tool_input else {}),
             }
         if event.type == "tool_patch":
@@ -250,6 +263,7 @@ class EventsMixin(SessionManagerBase):
                 "native_turn_id": u.native_turn_id,
                 "parent_thread_id": u.parent_thread_id,
                 "runtime_metadata": event.runtime_metadata or u.runtime_metadata,
+                **_invocation_display(event),
                 **({"acp_subagent_invocation": True}
                    if (event.tool_input or {}).get("acp_subagent_invocation") is True else {}),
                 "status": u.status,

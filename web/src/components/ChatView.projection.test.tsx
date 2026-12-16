@@ -24,6 +24,190 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+it("keeps the original Claude layout for a saved helper without its parent in the window", () => {
+  const saved: Message = { role: "system", type: "native_subagent", seq: 3,
+    runtime_metadata: { request_id: "r", attempt_id: "a", tool_call_id: "call" },
+    tool_input: { task_id: "task", card_id: "card", tool_call_id: "call", name: "Explore",
+      status: "completed", description: "Reading files", prompt: "Check the notes", summary: "Found it",
+      steps: ["Opened notes"], tokens: 0, tool_uses: 0, duration_ms: 0 } };
+  useSessionStore.setState(state => ({ sessions: state.sessions.map(s => ({ ...s, backend: "claude-code" })) }));
+  applyTranscript("foreground", { messages: [saved], oldest_loaded_seq: 3, next_message_seq: 4, has_more_messages: true });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const toggle = view.getByRole("button", { name: /Explore/ });
+  expect(toggle).toHaveAccessibleName(/^Explore\s*done$/);
+  expect(view.getByText("Found it")).toBeVisible();
+  fireEvent.click(toggle);
+  expect(view.container.querySelector(".subagent-detail")?.textContent).toMatch(/answer.*Found it.*Opened notes.*brief.*Check the notes/);
+});
+
+it.each([
+  { expanded: true, adjacent: false, preview: false },
+  { expanded: false, adjacent: false, preview: false },
+  { expanded: true, adjacent: true, preview: false },
+  { expanded: true, adjacent: false, preview: true },
+])("keeps an unnamed receipt's reading state when the original call arrives ($expanded, $adjacent, $preview)", async ({ expanded, adjacent, preview }) => {
+  const runtime_metadata = { request_id: "r", attempt_id: "a", tool_call_id: "call" };
+  const receipt: Message = { role: "tool", type: "tool_result", seq: 3, content: "Earlier wait returned", runtime_metadata };
+  const call: Message = { role: "assistant", type: "tool_use", seq: 2, tool_name: "subagent:wait_agent", runtime_metadata };
+  const other = { ...runtime_metadata, tool_call_id: "other" };
+  const full = { ...receipt, content: "Earlier wait returned in full" };
+  const reads = vi.fn(() => Response.json(full));
+  if (preview) {
+    useSessionStore.setState({ token: "receipt-reader" });
+    receipt.body_state = "preview";
+    receipt.detail_ref = "/api/sessions/foreground/messages/3";
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) =>
+      new URL(String(input), document.baseURI).pathname === receipt.detail_ref
+        ? reads() : Response.json({ items: [], next_cursor: null }));
+  }
+  const messages = adjacent ? [{ ...receipt, seq: 2, content: "Other receipt", runtime_metadata: other }, receipt] : [receipt];
+  const earlier = adjacent ? [{ ...call, seq: 0, runtime_metadata: other }, { ...call, seq: 1 }] : [call];
+  applyTranscript("foreground", { messages, oldest_loaded_seq: messages[0].seq!, next_message_seq: 4, has_more_messages: true });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const result = view.getByRole("button", { name: /Result.*Earlier wait returned/ });
+  expect(reads).not.toHaveBeenCalled();
+  fireEvent.click(result);
+  const text = preview ? "Earlier wait returned in full" : "Earlier wait returned";
+  const selected = (await view.findByText(text)).firstChild!;
+  if (expanded) document.getSelection()!.setBaseAndExtent(selected, 0, selected, 7);
+  else fireEvent.click(result);
+  act(() => {
+    const store = useSessionStore.getState();
+    expect(store.prependMessages("foreground", earlier, earlier[0].seq!, false,
+      { window: store.messageWindows.foreground, beforeSeq: messages[0].seq! }).state).toBe("merged");
+  });
+  expect(view.getByRole("button", { name: /Assistant activity/, expanded })).toBeVisible();
+  if (expanded) {
+    expect(result).toHaveAccessibleName(/Wait for assistants · Returned/);
+    expect(view.getByText(text).firstChild).toBe(selected);
+    expect(document.getSelection()?.toString()).toBe("Earlier");
+    if (preview) expect(reads).toHaveBeenCalledTimes(1);
+  } else {
+    expect(view.queryByText("Earlier wait returned")).toBeNull();
+  }
+});
+
+it("preserves the selected helper between two receipts as their calls enter the window", () => {
+  const receipt = (seq: number): Message => ({ role: "tool", type: "tool_result", seq, content: `Receipt ${seq}`,
+    runtime_metadata: { request_id: "r", attempt_id: "a", tool_call_id: `call-${seq}` } });
+  const opening = (seq: number, result: number): Message => ({ role: "assistant", type: "tool_use", seq,
+    tool_name: "subagent:wait_agent", runtime_metadata: receipt(result).runtime_metadata });
+  const card: Message = { role: "system", type: "native_subagent", seq: 4,
+    runtime_metadata: { request_id: "r", attempt_id: "a", tool_call_id: "child" },
+    tool_input: { task_id: "task", card_id: "card", tool_call_id: "child", name: "Explore",
+      status: "completed", summary: "Selected answer" } };
+  applyTranscript("foreground", { messages: [receipt(3), card, receipt(5)], oldest_loaded_seq: 3,
+    next_message_seq: 6, has_more_messages: true });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const helper = view.getByRole("button", { name: /Explore/ });
+  fireEvent.click(helper);
+  const text = view.getByText("Selected answer").firstChild!;
+  document.getSelection()!.setBaseAndExtent(text, 0, text, 8);
+  const order = () => Array.from(view.container.querySelectorAll<HTMLElement>("[data-message-key]"), el => el.dataset.messageKey);
+  const original = order();
+  act(() => {
+    const store = useSessionStore.getState();
+    const earlier = [opening(1, 3), opening(2, 5)];
+    expect(store.prependMessages("foreground", earlier, 1, false,
+      { window: store.messageWindows.foreground, beforeSeq: 3 }).state).toBe("merged");
+  });
+  expect(view.getAllByRole("button", { name: /Assistant activity/, expanded: false })).toHaveLength(2);
+  expect(order()).toEqual(original);
+  expect(helper).toHaveAttribute("aria-expanded", "true");
+  expect(view.getByText("Selected answer").firstChild).toBe(text);
+  expect(document.getSelection()?.toString()).toBe("Selected");
+});
+
+it.each([true, false])("keeps a failed receipt visible and restores the action only on its own full record (same call=%s)", async same => {
+  const scope = { request_id: "r", attempt_id: "a", tool_call_id: "call" };
+  const call: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "subagent:wait_agent", runtime_metadata: scope };
+  const receipt: Message = { role: "tool", type: "tool_result", seq: 2, is_error: true, content: "Failure preview",
+    runtime_metadata: scope, body_state: "preview", detail_ref: "/api/sessions/foreground/messages/2" };
+  const reads = vi.fn(() => Response.json({ role: "tool", type: "tool_result", seq: 2, is_error: true,
+    content: "Full failure", runtime_metadata: same ? scope : { ...scope, attempt_id: "other" } }));
+  useSessionStore.setState({ token: "reader" });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) =>
+    new URL(String(input), document.baseURI).pathname === receipt.detail_ref
+      ? reads() : Response.json({ items: [], next_cursor: null }));
+  applyTranscript("foreground", { messages: [call, receipt], oldest_loaded_seq: 1, next_message_seq: 3 });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const failure = view.getByRole("button", { name: /Wait for assistants · Failed.*Failure preview/ });
+  expect(reads).not.toHaveBeenCalled();
+  fireEvent.click(failure);
+  expect(await view.findByText("Full failure")).toBeVisible();
+  expect(failure).toHaveAccessibleName(same ? /Wait for assistants · Failed/ : /^Error$/);
+  expect(view.getByRole("button", { name: /Assistant activity · 1 record/, expanded: false })).toBeVisible();
+  expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it("recovers unnamed exec receipts only from their own saved calls and keeps failures visible", () => {
+  const call = { request_id: "request", attempt_id: "attempt", tool_call_id: "wait-call" };
+  const opening: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "subagent:wait_agent",
+    tool_use_id: "raw", runtime_metadata: call };
+  const result: Message = { role: "tool", type: "tool_result", seq: 2, tool_use_id: "raw",
+    content: "Earlier wait returned", runtime_metadata: call };
+  const failed = { ...call, tool_call_id: "failed" };
+  applyTranscript("foreground", { messages: [opening, result,
+    { ...result, seq: 3, content: "Other attempt", runtime_metadata: { ...call, attempt_id: "later" } },
+    { ...opening, seq: 4, runtime_metadata: failed },
+    { ...result, seq: 5, runtime_metadata: failed, is_error: true, content: "Failed receipt" }],
+    oldest_loaded_seq: 1, next_message_seq: 6 });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  expect(view.queryByText("Earlier wait returned")).toBeNull();
+  expect(view.getByRole("button", { name: /Result.*Other attempt/ })).toBeVisible();
+  expect(view.getByRole("button", { name: /Wait for assistants · Failed.*Failed receipt/ })).toBeVisible();
+  fireEvent.click(view.getByRole("button", { name: /Assistant activity · 2 records/ }));
+  expect(view.getByRole("button", { name: /Wait for assistants · Returned.*Earlier wait returned/ })).toBeVisible();
+  expect(result.tool_name).toBeUndefined();
+});
+
+it("retains the open activity and selected receipt when an earlier action joins the group", () => {
+  const receipt = (seq: number): Message => ({ role: "tool", type: "tool_result", seq,
+    tool_name: "subagent:wait_agent", content: `Waiting receipt ${seq}`,
+    runtime_metadata: { request_id: "r", attempt_id: "a", tool_call_id: `call-${seq}` } });
+  applyTranscript("foreground", { messages: [receipt(3)], oldest_loaded_seq: 3,
+    next_message_seq: 4, has_more_messages: true });
+  const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
+    <ChatView sendMessage={vi.fn()} interrupt={vi.fn()} answerQuestion={vi.fn()}
+      connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
+  </VirtuosoMockContext.Provider>);
+  fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
+  const toggle = view.getByRole("button", { name: /Assistant activity/ });
+  fireEvent.click(toggle);
+  fireEvent.click(view.getByRole("button", { name: /Wait for assistants/ }));
+  const selected = view.getByText("Waiting receipt 3").firstChild!;
+  document.getSelection()!.setBaseAndExtent(selected, 0, selected, 7);
+  act(() => {
+    const store = useSessionStore.getState();
+    expect(store.prependMessages("foreground", [receipt(2)], 2, false,
+      { window: store.messageWindows.foreground, beforeSeq: 3 }).state).toBe("merged");
+  });
+  expect(view.getByRole("button", { name: /Assistant activity · 2 records/ })).toBe(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(view.getByText("Waiting receipt 3").firstChild).toBe(selected);
+  expect(document.getSelection()?.toString()).toBe("Waiting");
+});
+
 it.each(["live", "snapshot", "snapshot without the first start"])("keeps one visible helper anchor with both tool observations in %s state", (mode) => {
   const sid = "foreground";
   const identity = { request_id: "request", attempt_id: "attempt", tool_call_id: "same-spawn" };
@@ -49,7 +233,10 @@ it.each(["live", "snapshot", "snapshot without the first start"])("keeps one vis
       connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
   </VirtuosoMockContext.Provider>);
   fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
-  const toolRows = view.getAllByRole("button", { name: "subagent:spawn_agent" });
+  expect(view.queryByText(/subagent:spawn_agent/)).toBeNull();
+  expect(view.getByRole("button", { name: /Native helper/ })).toBeVisible();
+  fireEvent.click(view.getByRole("button", { name: /Assistant activity/ }));
+  const toolRows = view.getAllByRole("button", { name: "Create assistant · subagent:spawn_agent" });
   expect(toolRows).toHaveLength(mode === "snapshot without the first start" ? 1 : 2);
   const anchors = view.container.querySelectorAll(".subagent-card");
   expect(anchors).toHaveLength(1);
@@ -61,16 +248,17 @@ it.each(["live", "snapshot", "snapshot without the first start"])("keeps one vis
 it.each(["snapshot", "card-only window", "live"])("shows the AGY invocation gap once in a %s", (mode) => {
   const sessionId = "foreground";
   const metadata = { request_id: "request", attempt_id: "attempt" };
-  const card: SubagentRun = { task_id: "call", card_id: "call", tool_call_id: "call", name: "AGY helper",
-    status: "unknown", description: "", prompt: "", summary: "", steps: [] };
+  const card = { task_id: "call", card_id: "call", tool_call_id: "call", name: "AGY helper",
+    status: "unknown" as const, description: "Read the notes", acp_type: "research", prompt: "", summary: "", steps: [] };
   const rows: Message[] = [{ role: "system", type: "native_subagent", seq: 2, runtime_metadata: metadata,
     acp_subagent_invocation: true, tool_input: card }];
   const tool: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "invoke_subagent",
+    tool_input: { Role: "Other role", Prompt: "Unrelated notes" },
     runtime_metadata: { ...metadata, tool_call_id: "call", record: {
       version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root" },
     } } };
   if (mode === "live") {
-    handleWsMessage({ type: "tool_use", session_id: sessionId, seq: 1, tool: tool.tool_name, input: {},
+    handleWsMessage({ type: "tool_use", session_id: sessionId, seq: 1, tool: tool.tool_name, input: tool.tool_input,
       runtime_metadata: tool.runtime_metadata });
     handleWsMessage({ type: "subagent", session_id: sessionId, seq: 2, ...card, runtime_metadata: metadata,
       acp_subagent_invocation: true });
@@ -83,9 +271,16 @@ it.each(["snapshot", "card-only window", "live"])("shows the AGY invocation gap 
       connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
   </VirtuosoMockContext.Provider>);
   fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
-  for (const button of view.getAllByRole("button", { name: /AGY helper.*unconfirmed/ })) fireEvent.click(button);
+  const button = view.getByRole("button", { name: /AGY helper.*Read the notes.*Dispatched.*unconfirmed/ });
+  expect(view.queryByText(/invoke_subagent/)).toBeNull();
+  fireEvent.click(button);
+  expect(view.getByText("research")).toBeVisible();
+  expect(view.queryByText(/1 steps/)).toBeNull();
   expect(view.getAllByText(/Local transcript supplement is unavailable/)).toHaveLength(1);
-  if (mode !== "card-only window") expect(view.getByRole("button", { name: "invoke_subagent" })).toBeVisible();
+  if (mode !== "card-only window") {
+    fireEvent.click(view.getByRole("button", { name: /Assistant activity/ }));
+    expect(view.getByRole("button", { name: "invoke_subagent" })).toBeVisible();
+  }
 });
 
 it("keeps the open helper at the same tool row when its saved card enters through pagination", () => {
@@ -129,7 +324,7 @@ it("keeps the open helper at the same tool row when its saved card enters throug
     expect(selection.anchorNode).toBe(reading);
     expect(selection.toString()).toBe("Retained");
     expect(view.getByRole("button", { name: "invoke_subagent" })).toBeVisible();
-    expect(view.getByText("Parent call: failed · Child work: unconfirmed")).toBeVisible();
+    expect(view.getByText("Dispatch failed · Child unconfirmed")).toBeVisible();
     expect(view.getByText(/Local transcript supplement is unavailable/)).toBeVisible();
   } finally {
     selection.removeAllRanges();
@@ -158,7 +353,10 @@ it("keeps same-ID tool attempts and multiple workers independent through refresh
       connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
   </VirtuosoMockContext.Provider>);
   fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
-  const [earlier, latest] = view.getAllByRole("button", { name: "subagent:spawn_agent" });
+  const activity = view.getAllByRole("button", { name: /Assistant activity/ });
+  expect(activity).toHaveLength(2);
+  activity.forEach(button => fireEvent.click(button));
+  const [earlier, latest] = view.getAllByRole("button", { name: "Create assistant · subagent:spawn_agent" });
   expect(view.getByRole("button", { name: /Earlier worker/ }).closest(".msg-row")).toBe(earlier.closest(".msg-row"));
   for (const name of [/Current worker/, /Sibling worker/]) {
     expect(view.getByRole("button", { name }).closest(".msg-row")).toBe(latest.closest(".msg-row"));
@@ -252,6 +450,7 @@ it.each(["canonical call", "legacy spawn card"])("keeps an expanded App Server c
   </VirtuosoMockContext.Provider>);
   fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
   const button = view.getByRole("button", { name: /App Server helper/ });
+  expect(view.queryByText(/Parent call:|^Turn /)).toBeNull();
   fireEvent.click(button);
   act(() => {
     handleWsMessage({ type: "subagent", session_id: sessionId, seq: 4, ...card, native_turn_id: "child-turn",
@@ -285,7 +484,8 @@ it.each(["canonical call", "legacy spawn card"])("keeps an expanded App Server c
     });
     checkCard();
     expect(view.getByRole("button", { name: /^spawnAgent/ })).toBeVisible();
-    expect(view.getByRole("button", { name: /^Result/ })).toBeVisible();
+    fireEvent.click(view.getByRole("button", { name: /Assistant activity/ }));
+    expect(view.getByRole("button", { name: /^Create assistant · Returned/ })).toBeVisible();
     expect(selection.anchorNode).toBe(reading);
     expect(selection.toString()).toBe("Collected");
   } finally {
@@ -301,7 +501,8 @@ it.each(["opener", "result and cards", "result and cards without a snapshot", "r
   const item = { type: "collabAgentToolCall", tool: "spawnAgent", id: "spawn", senderThreadId: "root",
     receiverThreadIds: ["child"], agentsStates: {}, status: "completed" };
   const opening: Message = { role: "assistant", type: "tool_use", seq: 1, tool_name: "spawnAgent", tool_use_id: "spawn",
-    runtime_metadata, tool_input: { threadId: "root", turnId: "root-turn", item: { ...item, status: "inProgress" } } };
+    body_state: "preview", detail_ref: `/api/sessions/${sessionId}/messages/1`, runtime_metadata,
+    tool_input: { threadId: "root", turnId: "root-turn", item: { ...item, prompt: "Inspect logs…", status: "inProgress" } } };
   const result: Message = { role: "tool", type: "tool_result", seq: 2, tool_name: "spawnAgent", tool_use_id: "spawn",
     runtime_metadata, content: JSON.stringify({ threadId: "root", turnId: "root-turn", item }) };
   const child = { ...runtime_metadata, native: { ...runtime_metadata.native, thread_id: "child", turn_id: "child-turn",
@@ -338,7 +539,7 @@ it.each(["opener", "result and cards", "result and cards without a snapshot", "r
       connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
   </VirtuosoMockContext.Provider>);
   fireEvent.click(view.getByRole("button", { name: "Browse loaded content" }));
-  const helper = view.getByRole("button", { name: resultInitiallyVisible || hasSnapshot ? /Paged helper/ : /agent child/ });
+  const helper = view.getByRole("button", { name: resultInitiallyVisible || hasSnapshot ? /Paged helper/ : /sub-agent/ });
   fireEvent.click(helper);
   const content = readingDetails ? "Selected saved detail" : "Selected child answer";
   const reading = (await view.findByText(content)).firstChild!;
@@ -355,8 +556,13 @@ it.each(["opener", "result and cards", "result and cards without a snapshot", "r
     expect(helper).toHaveAttribute("aria-expanded", "true");
     expect(selection.anchorNode).toBe(reading);
     expect(selection.toString()).toBe("Selected");
-    expect(view.getByRole("button", { name: /^Result.*spawnAgent/ })).toBeVisible();
-    expect(view.getByRole("button", { name: /^spawnAgent/ })).toBeVisible();
+    const activity = view.getByRole("button", { name: /Assistant activity/ });
+    expect(activity).toHaveAttribute("aria-expanded", "false");
+    expect(view.queryByText(/spawnAgent/)).toBeNull();
+    fireEvent.click(activity);
+    expect(view.getByRole("button", { name: /^Create assistant · Returned.*spawnAgent/ })).toBeVisible();
+    expect(view.getByRole("button", { name: /^Create assistant · spawnAgent/ })).toBeVisible();
+    expect(helper.closest(".subagent-card")?.querySelector(".subagent-prompt")).toHaveTextContent("Inspect logs…");
     expect(view.getByText("Parent call: returned · Child work: running")).toBeVisible();
     if (readingDetails) {
       expect(view.getByText(content).firstChild).toBe(reading);
@@ -400,7 +606,7 @@ it("keeps the mounted App Server card when a snapshot drops and restores its cac
     act(() => snapshot([], 2));
     expect(view.container.querySelectorAll(".subagent-card")).toHaveLength(1);
     expect(useSessionStore.getState().messageWindows[sessionId]).toBe(messageWindow);
-    const observed = view.getByRole("button", { name: /agent child.*unconfirmed/ });
+    const observed = view.getByRole("button", { name: /sub-agent.*unconfirmed/ });
     expect(observed.closest<HTMLElement>("[data-message-key]")?.dataset.messageKey).toBe(mount);
     expect(observed).toBe(helper);
     expect(helper).toHaveAttribute("aria-expanded", "true");

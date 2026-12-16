@@ -37,6 +37,7 @@ from ..app_agent import APP_REQUEST_STATUS_PATH, AppAgentError, app_agent_manage
 from ..app_backends import (
     BackendAbsentError,
     BackendCapacityError,
+    BackendExitUnconfirmed,
     BackendUse,
     backend_supervisor,
 )
@@ -493,16 +494,24 @@ async def proxy_application_api(request: Request, app_id: str, path: str):
             timeout=httpx.Timeout(30.0, read=300.0),
         )
         use.add_cleanup(client.aclose)
-        use.require_running()
-        resp = await client.send(upstream, stream=True)
+        resp = await use.send(client, upstream)
         own_response(use, resp)
         response = BackendStreamingResponse(resp.aiter_raw(), use=use, status_code=resp.status_code)
         _prepare_proxy_response(request, resp, response)
         use.detach()
         return response
+    except BackendExitUnconfirmed as exc:
+        # The managed writer already joined its cleanup. A subsequent stop
+        # can resume it, but cannot change this request's original result.
+        raise HTTPException(503, "Application backend retirement unconfirmed") from exc
     except BaseException as exc:
         if use.owner is asyncio.current_task() or use.owner is None:
-            await use.finish()
+            try:
+                await use.finish()
+            except Exception as cleanup:
+                if use.retiring and isinstance(exc, Exception):
+                    raise HTTPException(503, "Application backend retirement unconfirmed") from cleanup
+                raise
         if isinstance(exc, BackendCapacityError):
             raise HTTPException(503, str(exc)) from exc
         if isinstance(exc, httpx.HTTPError):

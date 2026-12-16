@@ -100,7 +100,7 @@ class AppMutation:
     async def forward(self, use, request):
         """Own dispatch, receipt interpretation and the original client transfer."""
         self.use = use
-        self._dispatched = self._settled = False
+        self._settled = False
         client: httpx.AsyncClient | None = None
 
         async def close_client() -> None:
@@ -113,9 +113,7 @@ class AppMutation:
         use.add_cleanup(self._retire_effect)
         try:
             client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
-            use.require_running()
-            self._dispatched = True
-            response = await client.send(request, stream=True)
+            response = await use.send(client, request)
             close_response = own_response(use, response)
             await response.aread()
             await use.release_cleanup(close_response)
@@ -151,7 +149,7 @@ class AppMutation:
             raise
 
     async def _retire_effect(self):
-        if self._dispatched and not self._settled:
+        if self.use.dispatched and not self._settled:
             await self.abort(self.use)
         else:
             await self.finish()
@@ -248,8 +246,8 @@ class AppMutation:
             try:
                 while True:
                     try:
-                        use.require_running()
-                        response = await client.send(client.build_request("GET", f"{base}/api/jobs/{job_id}"), stream=True)
+                        poll = client.build_request("GET", f"{base}/api/jobs/{job_id}")
+                        response = await use.send(client, poll)
                         close_response = own_response(use, response)
                         try:
                             await response.aread()
@@ -293,7 +291,10 @@ class AppMutation:
                     "Wiki application job observation failed" if use.retired else "Wiki application cleanup failed", exc_info=error
                 )
                 if not use.retired:
-                    return  # Shutdown must still report unconfirmed cleanup.
+                    # Keep reporting this failed follower until active control
+                    # proves exit and completes its original registration.
+                    use.on_retired = lambda: _pending.pop(task, None)
+                    return
             _pending.pop(task, None)
 
         task.add_done_callback(finished)

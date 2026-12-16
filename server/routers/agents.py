@@ -255,8 +255,8 @@ async def list_agent_schedules(agent_id: str, user_id: ScopeUser = None, _: str 
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
     from .schedules import _get_db, to_schedule_info
 
-    rows = await _get_db().load_schedules()
-    return [to_schedule_info(r) for r in rows if r["agent_id"] == agent_id]
+    rows = await _get_db().load_schedules(user_id, agent_id=agent_id)
+    return [to_schedule_info(r) for r in rows]
 
 
 @router.post(

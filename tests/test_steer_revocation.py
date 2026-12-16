@@ -4,7 +4,10 @@ import asyncio
 import json
 import subprocess
 import threading
+import time
 from contextlib import asynccontextmanager
+from datetime import timedelta
+from uuid import uuid4
 
 import anyio
 import httpx
@@ -15,14 +18,22 @@ from mcp.server.fastmcp import FastMCP
 
 from server import deps, mcp_http
 from server.config import settings
+from server.connector_manager import (
+    ConnectorBindingOperationUnavailable,
+    ConnectorManager,
+)
 from server.database import Database
 from server.db.base import ConfigurationGuard
+from server.harness.codex_app_server import build_argv as codex_argv
 from server.mcp_identity import mint
+from server.oauth_providers import OAuthTokenSet
+from server.routers import connectors
 from server.sessions.client_submissions import confirmed_execution
 from server.users import UserManager
 from tests.callback_api import start_callback_api
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
+from tests.connector_runtime import metrics as metrics
 from tests.native_app_server import active_root, until
 from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
@@ -177,6 +188,100 @@ async def test_worker_wait_cannot_carry_withdrawn_permission(native_runtime, tmp
         release.set()
         (tmp_path / "native-finish").touch()
         await api.stop()
+
+
+@pytest.mark.parametrize("receipt,confirmed", [
+    pytest.param({"id": "m1"}, False, id="missing-labels"),
+    pytest.param({"id": "m1", "labelIds": []}, True, id="empty-labels"),
+])
+async def test_late_gmail_write_keeps_its_receipt_across_binding_replacement(
+    native_runtime, tmp_path, monkeypatch, metrics, receipt, confirmed,
+):
+    _, db, session, _, starts, _ = native_runtime
+    owner, agent = session.user_id, session.agent_id
+    deps.set_user_manager(UserManager(db))
+    manager = ConnectorManager(db)
+    monkeypatch.setattr(connectors, "_manager", manager)
+    monkeypatch.delenv("OCTOPUS_API_BASE", raising=False)
+    entered, release = asyncio.Event(), asyncio.Event()
+    writes = []
+    send = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def upstream(transport, request):
+        if request.url.host == "127.0.0.1":
+            return await send(transport, request)
+        assert request.url.host == "gmail.googleapis.com"
+        account = request.headers["Authorization"].removeprefix("Bearer ")
+        if request.method == "GET" and request.url.path == "/gmail/v1/users/me/profile":
+            return httpx.Response(200, json={"emailAddress": f"{account}@example.com"}, request=request)
+        writes.append((account, request.method, request.url.path, json.loads(request.content)))
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json=receipt, request=request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", upstream)
+
+    async def install_gmail(account):
+        tokens = OAuthTokenSet(account, None, time.time() + 3600, scopes=["https://www.googleapis.com/auth/gmail.modify"])
+        row = await manager.complete_install(kind="gmail", token_set=tokens, user_id=owner)
+        return row["id"]
+
+    original, other = await install_gmail("first"), await install_gmail("second")
+    await manager.set_agent_connector(agent, original, True, owner)
+    api = await start_callback_api(connectors.router, readiness_token=mint("ready", user_id=owner))
+    monkeypatch.setattr(settings, "port", api.port)
+    try:
+        await active_root(native_runtime, tmp_path)
+        entry, = [e for e in starts[0].mcp_servers if e.installation_id == original]
+        async with client(entry) as tools:
+            args = {"message_id": "m1", "label_ids": ["A", "B"]}
+            pending = asyncio.create_task(tools.call_tool("unlabel", args))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                first, second = uuid4(), uuid4()
+                old, status, enabled = await manager.reserve_agent_connector(agent, original, True, first, owner)
+                assert (status, enabled) == ("reserved", True)
+                await manager.replace_agent_connectors(agent, [other], owner)
+                new, status, enabled = await manager.reserve_agent_connector(agent, original, True, second, owner)
+                assert (status, enabled) == ("reserved", False) and old != new
+
+                # Both intents address the same binding. Only the new one may restore it.
+                with pytest.raises(ConnectorBindingOperationUnavailable):
+                    await manager.apply_agent_connector(agent, original, old, first, owner)
+                assert await manager.settle_agent_connector(agent, original, old, owner) == ("retired", False)
+                denied = await asyncio.wait_for(tools.call_tool("unlabel", args), 3)
+                assert denied.isError and "no longer available" in denied.content[0].text
+                assert not pending.done()
+                release.set()
+                result = await asyncio.wait_for(pending, 3)
+                assert not result.isError
+                output = result.content[0].text
+                if confirmed:
+                    assert json.loads(output) == {"id": "m1", "labels": []}
+                else:
+                    failure = json.loads(output.removeprefix("Error: "))
+                    assert failure["outcome"] == "outcome_unknown"
+                    assert "unlabel" in failure["operation"] and "m1" in failure["next_step"]
+                assert await manager.get_agent_connector_bindings(agent, owner) == ([other], {original: new})
+                await manager.apply_agent_connector(agent, original, new, second, owner)
+                assert await manager.settle_agent_connector(agent, original, new, owner) == ("applied", True)
+                assert await manager.settle_agent_connector(agent, original, old, owner) == ("retired", True)
+                bound, reserved = await manager.get_agent_connector_bindings(agent, owner)
+                assert set(bound) == {original, other} and not reserved
+            finally:
+                release.set()
+                await asyncio.gather(pending, return_exceptions=True)
+    finally:
+        (tmp_path / "native-finish").touch()
+        await api.stop()
+
+    assert writes == [("first", "POST", "/gmail/v1/users/me/messages/m1/modify", {"removeLabelIds": ["A", "B"]})]
+    await metrics.drain()
+    event, = await metrics.conn.execute_fetchall(
+        "SELECT session_id, ok, error_code, detail FROM events WHERE kind = 'connector_call'"
+    )
+    assert event[:3] == (session.id, int(confirmed), None if confirmed else "resource_decode")
+    assert json.loads(event[3])["installation_id"] == original
 
 
 @pytest.fixture(params=["claude", "codex"])
@@ -642,21 +747,21 @@ async def test_claude_native_end_closes_input_before_owner_result(claude_runtime
     first, = await inputs(tmp_path, 1)
     await until(lambda: manager.dispatch_snapshot(session.id)["input_action"] == "steer")
     backend = session._run.backend
-    draining, release = asyncio.Event(), asyncio.Event()
-    drain = HarnessRun._drain_observations
+    publishing, release = asyncio.Event(), asyncio.Event()
+    emit = HarnessRun.emit_event
 
-    async def hold(run):
-        if run is backend and not draining.is_set():
-            draining.set()
+    async def hold(run, event):
+        if run is backend and event.type == "result":
+            publishing.set()
             await release.wait()
-        await drain(run)
+        await emit(run, event)
 
-    monkeypatch.setattr(HarnessRun, "_drain_observations", hold)
+    monkeypatch.setattr(HarnessRun, "emit_event", hold)
     plan.unlink()
     inject(tmp_path, {"type": "result", "session_id": SID, "subtype": "success", "is_error": False,
                       "result": "Done", "user_message_uuid": first["input"]["uuid"]})
     try:
-        await asyncio.wait_for(draining.wait(), 3)
+        await asyncio.wait_for(publishing.wait(), 3)
         await until(lambda: manager.dispatch_snapshot(session.id)["input_action"] == "no_target")
         correction = await manager.start_message(session.id, "B", steerable=True)
         assert correction.disposition == "accepted"
@@ -781,3 +886,119 @@ async def test_claude_disabled_after_intent_withdraws_without_retry(claude_runti
         inject(tmp_path, {"type": "result", "session_id": SID, "subtype": "success", "is_error": False,
                           "result": "Done", "user_message_uuid": first["input"]["uuid"]})
         await asyncio.wait_for(root.wait(), 5)
+
+
+async def test_codex_github_write_receipt_after_slow_rotation(native_runtime, tmp_path, monkeypatch):
+    _, db, session, _, starts, _ = native_runtime
+    owner = session.user_id
+    deps.set_user_manager(UserManager(db))
+    manager = ConnectorManager(db)
+    await manager.set_client_creds("github", "client", "secret")
+    monkeypatch.setattr(connectors, "_manager", manager)
+    monkeypatch.delenv("OCTOPUS_API_BASE", raising=False)
+    send = httpx.AsyncHTTPTransport.handle_async_request
+    get_token = manager.get_access_token
+    posts = []
+    url = "https://github.com/org/project/issues/7"
+    # Scale the native deadline and elapsed phases together. Each phase
+    # fits its own budget, but 34s for the token plus 28s exceeds 60s.
+    scale = 0.02
+
+    async def queued_token(*args):
+        await asyncio.sleep(20 * scale)
+        return await get_token(*args)
+
+    async def upstream(transport, request):
+        if request.url.host == "127.0.0.1":
+            return await send(transport, request)
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"id": 42, "login": "octo"})
+        assert request.method == "POST"
+        posts.append(request.url.path)
+        if request.url.path == "/login/oauth/access_token":
+            await asyncio.sleep(14 * scale)
+            return httpx.Response(200, json={"access_token": "new", "refresh_token": "next",
+                                             "expires_in": 3600, "refresh_token_expires_in": 15897600})
+        assert request.headers["Authorization"] == "Bearer new"
+        await asyncio.sleep(28 * scale)
+        return httpx.Response(201, json={"number": 7, "html_url": url})
+
+    monkeypatch.setattr(manager, "get_access_token", queued_token)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", upstream)
+    tokens = OAuthTokenSet("old", "single-use", time.time() + 15, scopes=["repo"])
+    row = await manager.complete_install(kind="github", user_id=owner, token_set=tokens)
+    await manager.set_agent_connector(session.agent_id, row["id"], True, owner)
+    api = await start_callback_api(connectors.router, readiness_token=mint("ready", user_id=owner))
+    monkeypatch.setattr(settings, "port", api.port)
+    try:
+        await active_root(native_runtime, tmp_path)
+        entry, = [e for e in starts[0].mcp_servers if e.installation_id == row["id"]]
+        argv, _ = codex_argv(starts[0])
+        prefix = f"mcp_servers.{entry.key}.tool_timeout_sec="
+        deadline = next((int(arg.removeprefix(prefix)) for arg in argv if arg.startswith(prefix)), 60)
+        async with client(entry) as tools:
+            result = await tools.call_tool("create_issue", {"repo": "org/project", "title": "test"},
+                                           read_timeout_seconds=timedelta(seconds=deadline * scale))
+        assert not result.isError
+        assert json.loads(result.content[0].text) == {"created": True, "number": 7, "url": url}
+        assert posts == ["/login/oauth/access_token", "/repos/org/project/issues"]
+        assert deadline == 150  # both callbacks, resource budget and receipt delivery
+    finally:
+        (tmp_path / "native-finish").touch()
+        await api.stop()
+
+
+@pytest.mark.parametrize("change", ["equivalent", "omitted", "rename", "reduced", "empty", "offline"])
+async def test_github_rotation_on_original_run(native_runtime, tmp_path, monkeypatch, change):
+    from server.crypto import decrypt
+
+    manager, db, session, mode, _, _ = native_runtime
+    owner = session.user_id
+    connectors_manager = ConnectorManager(db)
+    await connectors_manager.set_client_creds("github", "client", "secret")
+    name = "original"
+    resources = []
+
+    async def provider(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"id": 42, "login": name})
+        assert request.url.path == "/login/oauth/access_token"
+        resources.append(request.url.path)
+        body = {"access_token": "new", "refresh_token": "next", "expires_in": 3600,
+                "refresh_token_expires_in": 15897600}
+        if change != "omitted":
+            body["scope"] = {"empty": "", "offline": "offline_access", "reduced": "repo"}.get(
+                change, " read:org,repo  repo ")
+        return httpx.Response(200, json=body)
+
+    actual = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: actual(**kw, transport=httpx.MockTransport(provider)))
+    legacy = OAuthTokenSet("old", "single-use", time.time() + 15, scopes=["repo", " read:org offline_access", "repo"])
+    row = await connectors_manager.complete_install(kind="github", user_id=owner, token_set=legacy)
+    iid = row["id"]
+    await connectors_manager.set_agent_connector(session.agent_id, iid, True, owner)
+    await active_root(native_runtime, tmp_path)
+    try:
+        token = await connectors_manager.get_access_token(iid, owner)
+        assert token["access_token"] == "new" and len(resources) == 1
+        if change == "rename":
+            name = "renamed"
+            same = OAuthTokenSet("again", "last", time.time() + 3600, scopes=["repo", "read:org"])
+            assert (await connectors_manager.complete_install(kind="github", user_id=owner, token_set=same))["id"] == iid
+        expected = {"empty": [], "offline": [], "reduced": ["repo"]}.get(change, ["read:org", "repo"])
+        record = await db.get_connector_installation(iid)
+        key = await UserManager(db).data_key_for(owner)
+        secret = json.loads(decrypt(await db.get_connector_secret(iid), key))
+        assert sorted(record["scopes"]) == sorted(secret["scopes"]) == expected
+        grant, = db.tool_grants
+        assert await db.permits_tool(grant, "github", iid, "list_repos") == (change in {"equivalent", "omitted", "rename"})
+        item = await manager.start_message(session.id, "Continue", steerable=True)
+        assert item.disposition == ("steered" if change in {"equivalent", "omitted"} else "accepted")
+        if item.disposition == "steered":
+            async with asyncio.timeout(3):
+                while (await db.get_submission_for_request(session.id, item.request_id))["delivery_state"] != "confirmed":
+                    await asyncio.sleep(.005)
+    finally:
+        mode[0] = "normal"
+        (tmp_path / "native-finish").touch()
+    assert (await asyncio.wait_for(item.wait(), 5)).outcome.status == "success"

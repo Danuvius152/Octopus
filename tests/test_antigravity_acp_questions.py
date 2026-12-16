@@ -496,7 +496,9 @@ async def test_private_ask_view_preserves_unrelated_host_entries(acp_installatio
 async def test_private_ask_and_empty_acp_parameters_preserve_run_routes(
     acp_installation, monkeypatch, selection,
 ):
-    _private_host(monkeypatch)
+    config = _private_host(monkeypatch)
+    if selection == "ask":
+        (config / "mcp_config.json").touch()
     boot, db, work, agent_id = acp_installation
     await db.update_agent(agent_id, mcp_servers=[] if selection == "empty" else ["ask"])
     owner = (await db.get_agent(agent_id))["user_id"]
@@ -564,6 +566,29 @@ async def test_private_ask_and_empty_acp_parameters_preserve_run_routes(
             assert eager == (["wiki"] if selection == "resume" else [])
         finally:
             await managers[0].interrupt(sid)
+
+
+@pytest.mark.parametrize("content", [b"", b"{", b" ", b'{"mcpServers":null}'])
+async def test_acp_native_empty_mcp_file_has_no_route_conflicts(acp_installation, monkeypatch, content):
+    # A fresh 1.5.31 installation creates a zero-byte mcp_config.json.
+    config = _private_host(monkeypatch) / "mcp_config.json"
+    config.write_bytes(content)
+    boot, db, work, agent_id = acp_installation
+    await db.update_agent(agent_id, mcp_servers=["bg"])
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "chat", "fixture steering reservation")
+        try:
+            await _events(socket, lambda event: event["type"] == "assistant_delta")
+            detail = (await client.get(f"/api/sessions/{sid}")).json()
+            assert detail["can_steer"] == (content == b"")
+            assert [frame["eager_mcp"] for frame in _wire(work) if "eager_mcp" in frame] == [
+                ["bg"] if content == b"" else None
+            ]
+        finally:
+            (work / "release-steering").touch()
+        await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert config.read_bytes() == content
 
 
 @pytest.mark.parametrize(("source", "key"), [("project", "ask"), ("project", "bg"), ("project", "other"),

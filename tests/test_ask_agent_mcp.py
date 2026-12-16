@@ -131,6 +131,7 @@ async def test_ask_agent_success(monkeypatch):
     assert "abcd1234" in out
     assert "Vera" in out
     assert "agent-reply:Vera" in out
+    assert "independent" in out and "release" in out and "read" in out
     receipt = decode_receipt("mcp__ask_agent__ask", out, False)
     assert receipt and receipt.delegation_id == "abcd1234" and receipt.work_id == "first-work"
 
@@ -327,6 +328,18 @@ def test_cancel_agent_task_success(monkeypatch):
 # ---------------------------------------------------------------------------
 # list_agent_tasks
 # ---------------------------------------------------------------------------
+
+
+def test_list_agent_tasks_retains_early_active_work(monkeypatch):
+    monkeypatch.setenv("OCTOPUS_API_BASE", "http://x")
+    monkeypatch.setenv("OCTOPUS_SESSION_ID", "s")
+    monkeypatch.setenv("OCTOPUS_AUTH_TOKEN", "t")
+    rows = [{"delegation_id": "d", "work_id": str(i), "state": "completed"} for i in range(25)]
+    rows.append({"delegation_id": "early", "work_id": "active", "state": "running"})
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(200, json=rows))
+    out = _call("list_agent_tasks")
+    assert len(out.splitlines()) == 27
+    assert "work_id=active" in out.splitlines()[-1]
 
 
 def test_list_agent_tasks_empty(monkeypatch):

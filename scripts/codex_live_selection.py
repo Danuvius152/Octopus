@@ -1,6 +1,7 @@
 """Verify requested Codex live targets after pytest's native deselection."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -12,11 +13,18 @@ def pytest_addoption(parser):
     group = parser.getgroup("Codex live acceptance")
     group.addoption("--codex-selection-output", type=Path)
     group.addoption("--codex-expect-target", action="append", default=[])
+    group.addoption("--codex-unverified-cli", action="append", default=[])
 
 
 @pytest.hookimpl(wrapper=True)
 def pytest_collection(session):
-    result = yield
+    # Some live modules extend PATH during import. Selection must not change
+    # which CLI the runner fingerprinted, even when collecting the full tree.
+    path = os.environ["PATH"]
+    try:
+        result = yield
+    finally:
+        os.environ["PATH"] = path
     output = session.config.getoption("codex_selection_output")
     if output is None or session.testsfailed:
         return result
@@ -40,6 +48,9 @@ def pytest_collection(session):
         raise pytest.UsageError(f"Codex live targets matched no eligible cases: {', '.join(unmatched)}")
     if len(set(selected)) != len(selected):
         raise pytest.UsageError("Duplicate Codex live node IDs")
+    missing = required.intersection(session.config.getoption("codex_unverified_cli"))
+    if missing:
+        raise pytest.UsageError(f"Unverified Codex executable identity: {sorted(missing)}")
     session.config.pluginmanager.register(SerialExecution(output, observation))
     return result
 

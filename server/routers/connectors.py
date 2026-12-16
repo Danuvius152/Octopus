@@ -275,6 +275,8 @@ async def oauth_callback(
         return _callback_page(title, str(e))
 
     if error:
+        if pl.connector.kind == "github":
+            error = "GitHub authorization was not completed"
         _login_mgr.mark_error(pl.login_id, error)
         return _callback_page("Connection cancelled", f"Provider returned: {error}")
     if not code:

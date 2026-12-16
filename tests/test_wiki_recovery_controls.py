@@ -3,10 +3,14 @@
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+import struct
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -327,31 +331,183 @@ async def test_restart_reobserves_same_recovery_with_new_generation_and_never_re
 @pytest.mark.parametrize("committed", [False, True])
 async def test_mapping_failure_before_or_after_commit_does_not_repeat_accepted_mapping(uncertain, monkeypatch, committed):
     client, root, store, original, _ = uncertain
+    clock = SimpleNamespace(monotonic=lambda: 10)
+    monkeypatch.setattr("server.wiki.events.time", clock)
+    path = root / original["path"]
+    path.rename(root.parent / "removed.md")
+    path.write_bytes(b"# Replacement\n")
     result = await plan(client)
+    assert result["cutoff"] > 0
     await approve(client, result)
-    raw = (root / original["path"]).read_bytes()
-    manager = registry.recoveries()
-    audit, reload = recovery_state.audit, manager._reload
+    connect = WikiStore.connect
 
-    def fail_audit(db, rid, generation, kind, body):
-        if kind == "mapping":
-            raise RuntimeError("Before mapping commit")
-        return audit(db, rid, generation, kind, body)
-
-    def fail_reload(h):
-        reload(h)
-        raise RuntimeError("After mapping commit")
+    @contextmanager
+    def interrupt_mapping(current):
+        with connect(current) as db:
+            yield db
+            mapping = db.in_transaction and db.execute(
+                "SELECT 1 FROM filesystem_recoveries WHERE phase='mapping_applied'"
+            ).fetchone()
+            if mapping and not committed:
+                raise RuntimeError("Before mapping commit")
+        if mapping:
+            raise RuntimeError("After mapping commit")
 
     with monkeypatch.context() as patch:
-        patch.setattr(manager, "_reload", fail_reload) if committed else patch.setattr(recovery_state, "audit", fail_audit)
+        patch.setattr(WikiStore, "connect", interrupt_mapping)
         with pytest.raises(RuntimeError, match="mapping commit"):
             await apply(client, result)
     row = sql(store, "SELECT * FROM filesystem_recoveries")[0]
     assert row["phase"] == ("mapping_applied" if committed else "prepared")
     assert len(sql(store, "SELECT * FROM filesystem_recovery_audit WHERE kind='mapping'")) == int(committed)
+    clock.monotonic = lambda: 12
+    (root / "Library/later.md").write_bytes(b"# Later\n")
     await finish(client, result)
     assert len(sql(store, "SELECT * FROM filesystem_recovery_audit WHERE kind='mapping'")) == 1
-    assert (root / original["path"]).read_bytes() == raw
+    read = await client.get("/api/wiki/read", params={"doc": original["path"]})
+    assert read.status_code == 200 and read.json()["content"] == "# Replacement\n"
+    assert read.json()["id"] == result["files"][0]["document_id"] != original["id"]
+    assert (await client.get("/api/wiki/read", params={"doc": "Library/later.md"})).status_code == 200
+    assert not sql(store, "SELECT seq FROM filesystem_inbox WHERE status='pending'")
+
+
+async def test_same_observer_directory_move_can_finish_after_handoff(uncertain, monkeypatch):
+    client, root, store, original, _ = uncertain
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+    h = handle()
+    h.stop_pump()
+    # Hold the second half of one kernel rename across receiver publication.
+    read = os.read
+    tail = []
+
+    def split(fd, size):
+        if fd != h.observer._fd:
+            return read(fd, size)
+        if tail:
+            raise BlockingIOError
+        data = read(fd, size)
+        _, mask, cookie, length = struct.unpack_from("iIII", data)
+        assert mask & 0x40 and cookie
+        tail.append(data[16 + length:])
+        return data[:16 + length]
+
+    with monkeypatch.context() as patch:
+        patch.setattr("server.wiki.events.time", SimpleNamespace(monotonic=lambda: 10))
+        patch.setattr(os, "read", split)
+        (root / "Library").rename(root / "Moved")
+        await finish(client, result)
+        assert tail and tail[0]
+        patch.setattr(os, "read", lambda fd, n: tail.pop() if fd == h.observer._fd and tail else read(fd, n))
+        (root / "Moved/note.md").touch()
+        moved = await client.get("/api/wiki/read", params={"doc": "Moved/note.md"})
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["id"] == result["files"][0]["document_id"] != original["id"]
+    rows = sql(store, "SELECT * FROM filesystem_inbox WHERE seq>? ORDER BY seq", (result["cutoff"],))
+    assert len(rows) >= 2 and all(row["status"] == "applied" for row in rows)
+    assert len({row["observer_epoch"] for row in rows}) == 1
+
+
+@pytest.mark.parametrize("replace_immediately", [False, True])
+async def test_directory_leaving_between_scan_and_cutoff_requires_a_new_plan(uncertain, monkeypatch, replace_immediately):
+    client, root, store, _, _ = uncertain
+    directory = root / "Spare"
+    directory.mkdir()
+    outside = root.parent / "outside"
+    manager = registry.recoveries()
+    scan = manager._scan
+
+    def move_after_scan(h):
+        snapshot = scan(h)
+        directory.rename(outside)
+        if replace_immediately:
+            directory.mkdir()
+        return snapshot
+
+    monkeypatch.setattr("server.wiki.events.time", SimpleNamespace(monotonic=lambda: 10))
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_scan", move_after_scan)
+        refused = await client.post("/api/wiki/recovery/plan", json={"retain": []})
+    assert refused.status_code == 409, refused.text
+    pending = sql(store, "SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq")
+    assert any(record.get("path") == "Spare" and record.get("mask", 0) & 0x40
+               for row in pending for record in json.loads(row["payload"])["records"])
+    assert (await client.get("/api/wiki/read", params={"doc": "Library/note.md"})).status_code == 503
+    directory.mkdir(exist_ok=True)
+    (directory / "note.md").write_text("# Replacement\n")
+    (outside / "note.md").write_text("# Outside\n")
+    result = await plan(client)
+    assert sql(store, "SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq")[:len(pending)] == pending
+    await approve(client, result)
+    await finish(client, result)
+    expected = next(item["document_id"] for item in result["files"] if item["path"] == "Spare/note.md")
+    for removed in (False, True):
+        if removed:
+            (outside / "note.md").unlink()
+        response = await client.get("/api/wiki/read", params={"doc": "Spare/note.md"})
+        assert response.status_code == 200 and response.json()["id"] == expected
+        assert response.json()["content"] == "# Replacement\n"
+
+
+@pytest.mark.parametrize("before_plan", [True, False])
+async def test_directory_move_out_preserves_watches_on_the_replacement(uncertain, monkeypatch, before_plan):
+    client, root, _, original, _ = uncertain
+    clock = SimpleNamespace(monotonic=lambda: 10)
+    monkeypatch.setattr("server.wiki.events.time", clock)
+    monkeypatch.setattr("server.wiki.recovery.Handle.start", lambda self: None)
+    outside = root.parent / "moved"
+    if before_plan:
+        (root / "Library").rename(outside)
+        (root / "Library").mkdir()
+        (root / original["path"]).write_text("# First replacement\n")
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+    if not before_plan:
+        (root / "Library").rename(outside)
+        registry.recoveries().flush(handle().metadata.user_id)
+    await finish(client, result)
+    if not before_plan:
+        clock.monotonic = lambda: 12
+        (root / "Library").mkdir()
+        (root / original["path"]).write_text("# First replacement\n")
+
+    async def identity():
+        response = await client.get("/api/wiki/read", params={"doc": original["path"]})
+        assert response.status_code == 200, response.text
+        return response.json()["id"]
+
+    first = await identity()
+    assert first != original["id"]
+    (outside / "note.md").unlink()
+    assert await identity() == first
+    path = root / original["path"]
+    with path.open("rb"):
+        path.unlink()
+        path.write_text("# Second replacement\n")
+    assert await identity() != first
+
+
+@pytest.mark.parametrize("side", ["prefix", "tail"])
+async def test_recovery_refuses_a_replaced_observer_epoch_without_consuming_receipts(uncertain, side):
+    client, root, store, _, _ = uncertain
+    result = await plan(client)
+    (root / "Library/new.md").write_text("# New\n")
+    registry.recoveries().flush(handle().metadata.user_id)
+    if side == "prefix":
+        result = await plan(client)
+    await approve(client, result)
+    row = sql(store, "SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq DESC")[0]
+    assert (row["seq"] <= result["cutoff"]) == (side == "prefix")
+    sql(store, "UPDATE filesystem_inbox SET observer_epoch='other' WHERE seq=?", (row["seq"],))
+    refused = await apply(client, result)
+    assert refused.status_code == 409, refused.text
+    assert sql(store, "SELECT phase FROM filesystem_recoveries") == [{"phase": "prepared"}]
+    sql(store, "UPDATE filesystem_inbox SET observer_epoch=? WHERE seq=?", (row["observer_epoch"], row["seq"]))
+    assert sql(store, "SELECT * FROM filesystem_inbox WHERE seq=?", (row["seq"],)) == [row]
+    await finish(client, result)
+    assert (await client.get("/api/wiki/read", params={"doc": "Library/new.md"})).status_code == 200
 
 
 async def test_derived_rebuild_failure_retains_mapping_and_continuous_reception(uncertain, monkeypatch):
@@ -378,6 +534,35 @@ async def test_derived_rebuild_failure_retains_mapping_and_continuous_reception(
     await finish(client, result)
     assert registry.store(owner).read(original["path"])["id"] == result["files"][0]["document_id"]
     assert registry.store(owner).read("Library/while-failing.md")["characters"] > 0
+
+
+async def test_handoff_retry_keeps_receiving_on_the_installed_permit(uncertain, monkeypatch):
+    from server.wiki.event_inbox import EventInbox
+
+    client, root, store, original, _ = uncertain
+    result = await plan(client)
+    await approve(client, result)
+    await stage(client, result, "handoff")
+    h = handle()
+    h.stop_pump()
+
+    def unavailable(*args, **kwargs):
+        raise WikiError("Handoff interrupted", 503)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EventInbox, "arm", unavailable)
+        assert (await apply(client, result)).status_code == 503
+        patch.setattr(EventInbox, "__init__", unavailable)
+        assert (await apply(client, result)).status_code == 503
+    assert (await client.get("/api/wiki/read", params={"doc": original["path"]})).status_code == 503
+    (root / "Library/new.md").write_text("# During handoff\n")
+    registry.recoveries().flush(h.metadata.user_id)
+    pending = sql(store, "SELECT * FROM filesystem_inbox WHERE status='pending'")
+    assert pending and all(batch["seq"] > result["cutoff"] for batch in pending)
+    await finish(client, result)
+    assert sql(store, "SELECT * FROM filesystem_inbox WHERE status='pending'") == pending
+    read = await client.get("/api/wiki/read", params={"doc": "Library/new.md"})
+    assert read.status_code == 200 and read.json()["content"] == "# During handoff\n"
 
 
 async def test_completion_commit_before_publish_is_retried_by_its_exact_receipt(uncertain, monkeypatch):
@@ -455,6 +640,39 @@ async def test_job_ledger_damage_blocks_ordinary_admission_after_filesystem_reco
     assert (await client.get("/api/wiki/read", params={"doc": "Library/after-handoff.md"})).status_code == 200
     jobs = await registry.run_sync(WikiJobs, owner)
     assert await job_notifications.dispatch(jobs, manager) == 0
+
+
+async def test_live_control_definition_drift_preserves_work_and_recovery_evidence(uncertain):
+    client, _, store, original, _ = uncertain
+    result = await plan(client)
+    await approve(client, result)
+    owner = handle().metadata.user_id
+    await finish(client, result)
+    jobs = WikiJobs(owner)
+    job = jobs.maintain("review", "", "Review", [original["path"]], None, [], "human")
+    first = jobs.mark_cancelled(job["id"], operation_id="original")
+    queued = jobs.maintain("second", "", "Review", [original["path"]], None, [], "human")
+
+    def evidence():
+        with sqlite3.connect(store.db_path) as db:
+            return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                    for table in ("jobs", "wiki_job_outbox",
+                                  "filesystem_recovery_audit", "filesystem_recoveries")} | {
+                "controls": db.execute("SELECT job_id,operation_id,request_hash FROM wiki_job_controls").fetchall(),
+                "triggers": db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger' ORDER BY name").fetchall(),
+            }
+
+    before = evidence()
+    assert all(before.values())
+    sql(store, "ALTER TABLE wiki_job_controls ADD COLUMN unexpected TEXT")
+    for target, operation in ((job, "original"), (queued, "another")):
+        with pytest.raises(WikiError, match="control receipts") as refused:
+            jobs.mark_cancelled(target["id"], operation_id=operation)
+        assert refused.value.status == 503
+    assert evidence() == before
+    sql(store, "ALTER TABLE wiki_job_controls DROP COLUMN unexpected")
+    assert jobs.mark_cancelled(job["id"], operation_id="original") == first
+    assert evidence() == before
 
 
 async def test_completed_recovery_retry_cannot_publish_a_later_recovery(uncertain, monkeypatch):

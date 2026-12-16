@@ -43,7 +43,7 @@ async def returning(jobs, client, tmp_path, monkeypatch):
         return [sys.executable, "-u", str(model), str(gate), "return" if automatic else "original"], {"cwd": context.working_dir}
 
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, prepare_resume=None, activity_observer=None,
+        harness.profile, binary=sys.executable,
         build_turn_argv=argv,
     ))
     request = await manager.start_message(original.id, "Review these selected notes")

@@ -3,13 +3,25 @@
 import asyncio
 import sys
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from server.agent_manager import AgentManager
+from server.config import settings
 from server.delegations import DelegationManager
+from server.deps import get_session_manager, get_user_manager
 from server.harness import get_harness
+from server.routers import delegations as delegation_router
 from tests.harness_profiles import process_profile, session_turn_argv
-from tests.native_app_server import ROOT, inject, item, until, wire_frames
+from tests.native_app_server import (
+    ROOT,
+    inject,
+    item,
+    question_request,
+    until,
+    wire_frames,
+)
 from tests.native_app_server import native_runtime as native_runtime
 
 
@@ -25,6 +37,56 @@ async def protocol_runtime(native_runtime):
         yield manager, delegations, parent
     finally:
         delegations.shutdown()
+
+
+async def test_optional_input_and_timeout_retirement_keep_original_phase(
+    protocol_runtime, native_runtime, tmp_path, monkeypatch,
+):
+    manager, delegations, parent = protocol_runtime
+    *_, events = native_runtime
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 1)
+    monkeypatch.setattr(settings, "turn_idle_max_retries", 0)
+    monkeypatch.setattr(delegation_router, "delegation_manager", delegations)
+    app = FastAPI()
+    app.include_router(delegation_router.router)
+    app.dependency_overrides[get_session_manager] = lambda: manager
+    token = await get_user_manager().issue_token(parent.user_id)
+    rec = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Protocol reviewer", request="Ask without waiting",
+    )
+    path = f"/api/sessions/{parent.id}/delegations/{rec.delegation_id}/rounds/{rec.work_id}"
+    child = manager.get_session(rec.delegation_id)
+    await until(lambda: child._run.backend is not None and child._run.backend.active_turn is not None)
+    run = child._run.backend
+    stop = run._stop
+    retiring, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_exit():
+        retiring.set()
+        await release.wait()
+        await stop()
+
+    monkeypatch.setattr(run, "_stop", hold_exit)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                     headers={"Authorization": "Bearer " + token}) as client:
+            question = question_request("optional")
+            question["params"]["isBlocking"] = False
+            inject(tmp_path, question)
+            await until(lambda: manager.get_pending_questions(child.id))
+            inject(tmp_path, item(ROOT, "turn-1", "progress", "Still executing"))
+            await until(lambda: any(e.get("content") == "Still executing" for e in events))
+            assert manager.get_pending_questions(child.id)
+            during = (await client.get(path)).json()
+            await asyncio.wait_for(retiring.wait(), 4)
+            closing = (await client.get(path)).json()
+            assert [during["phase"], closing["phase"]] == ["executing", "finishing"]
+            assert closing["state"] == "running"
+    finally:
+        release.set()
+        await manager.await_session_execution(child.id, timeout=5)
+        await delegations.confirm_recording()
+    assert rec.state == "failed"
 
 
 @pytest.mark.parametrize("empty_final", [False, True])

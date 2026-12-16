@@ -11,6 +11,7 @@ from ..config import settings
 from ..context_models import ContextBinding
 from ..harness import Harness, HarnessCredential, HarnessEvent, HarnessRun
 from ..models import (
+    AttemptActivity,
     IdlePolicySource,
     MessageContent,
     RuntimeMetadata,
@@ -28,11 +29,18 @@ if TYPE_CHECKING:
     from .owner_questions import QuestionNotification
 
 
+WorkPhase = Literal[
+    "queued", "queued_quota", "queued_paused", "queued_busy", "starting",
+    "executing", "waiting_answer", "finishing",
+]
+
+
 @dataclass
 class _Settlement:
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     work_id: str | None = None
     attempt_id: str | None = None
+    activity: AttemptActivity | None = None
     protocol_issues: dict[str, int] = field(default_factory=dict)
     protocol_locations: list[dict[str, Any]] = field(default_factory=list)
     native_responses: dict[str, list[NativeResponseFact]] = field(default_factory=dict)
@@ -235,9 +243,16 @@ class _Attempt:
         return (self.result.error_code if self.result else None) or self.error_code
 
     @property
+    def public_failure_code(self) -> str | None:
+        """Provider codes may be arbitrary strings. Only classifiers use the original."""
+        code = self.failure_code
+        return self.backend.format_diagnostic((code,)) if code else None
+
+    @property
     def failure_message(self) -> str | None:
         """An accepted terminal owns the diagnostic even if it supplied no text."""
-        return self.result.content if self.result is not None else self.error_diagnostic
+        text = self.result.content if self.result is not None else self.error_diagnostic
+        return self.backend.format_diagnostic((text,)) if text else None
 
 @dataclass
 class _Turn:

@@ -126,7 +126,7 @@ async def test_the_session_manager_drains_its_turns_when_the_db_closes(tmp_path,
 
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=argv, prepare_resume=None, activity_observer=None,
+        harness.profile, build_turn_argv=argv,
     ))
     mgr.on_broadcast("closing-original-process", observe)
     receipt = await mgr.start_message(session.id, "Keep running")

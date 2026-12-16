@@ -1,7 +1,7 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { DispatchState } from "../src/lib/sessionDispatch";
-import { test, expect, type Page } from "./test";
+import { test, expect, type Page, type WebSocketRoute } from "./test";
 import { accountToken, enterAccountCredentials } from "./current-account";
 
 const hostSignIn = "Run agy as the account that runs the Octopus service to sign in.";
@@ -26,6 +26,57 @@ async function createAntigravitySession(page: Page, name: string, agentName = "O
   await expect(page.locator(".chat-header .crumb-current")).toHaveText(name);
   return session;
 }
+
+test("Antigravity keeps live activity and Stop bound to the same attempt after reconnect", async ({ page }) => {
+  const sockets: WebSocketRoute[] = [];
+  const starts: { attempt_id: string; request_id: string }[] = [];
+  const stops: unknown[] = [];
+  await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+    sockets.push(socket);
+    const server = socket.connectToServer();
+    server.onMessage((payload) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type === "attempt_started") starts.push(frame);
+      socket.send(payload);
+    });
+    socket.onMessage((payload) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type === "interrupt") stops.push(frame);
+      server.send(payload);
+    });
+  });
+  await page.goto("/");
+  await enterAccountCredentials(page);
+  const session = await createAntigravitySession(page, "Antigravity activity");
+  const next = path.join(session.working_dir, "next-activity");
+  try {
+    await page.locator(".chat-input-bar textarea").fill("fixture root progress");
+    await page.locator("button.btn-send").click();
+    const last = page.getByRole("status").filter({ hasText: "Root session only" }).locator("time");
+    await expect(last).toBeVisible();
+    const first = await last.getAttribute("datetime");
+    await writeFile(next, "");
+    await expect(last).not.toHaveAttribute("datetime", first!);
+    await expect(last).toBeVisible();
+    const latest = await last.getAttribute("datetime");
+    const restored = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === `/api/sessions/${session.id}` && response.request().method() === "GET");
+    await sockets.at(-1)!.close({ code: 1012 });
+    const detail = await (await restored).json();
+    expect(starts).toHaveLength(1);
+    const { request_id, attempt_id } = starts[0];
+    expect(detail.active_attempt).toEqual({ request_id, attempt_id });
+    expect(detail.dispatch_state.activity).toMatchObject({ attempt_id, last_activity_at: latest });
+    await expect(last).toHaveAttribute("datetime", latest!);
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(page.locator(".chat-header .status-idle")).toBeVisible();
+    expect(stops).toEqual([expect.objectContaining({ request_id, attempt_id })]);
+    await expect(page.locator(".msg-row:has(.result-badge)").getByText("Root session only").locator("time[datetime]"))
+      .toHaveAttribute("datetime", latest!);
+  } finally {
+    await rm(next, { force: true });
+  }
+});
 
 test("Antigravity uses model-specific controls and restores defaults on resume", async ({ page }) => {
   await page.goto("/");
@@ -158,8 +209,17 @@ test("Antigravity uses host sign-in and keeps an unconfirmed input recoverable",
   await send(originalInput);
   await expect(page.getByText("Waiting for browser Stop", { exact: true })).toBeVisible();
   await composer.fill("A follow-up");
-  await expect(page.getByRole("button", { name: "Queue message" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Send to running turn" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Send to running turn" })).toBeVisible();
+  // Invalidate this connection while keeping the same draft and active request.
+  const instructions = path.join(session.working_dir, "GEMINI.md");
+  await writeFile(instructions, "Review the updated project instructions.", { flag: "wx" });
+  try {
+    await expect(page.getByText("Queue because the running configuration changed.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send to running turn" })).toHaveCount(0);
+  } finally {
+    await rm(instructions, { force: true });
+  }
+  await expect(composer).toHaveValue("A follow-up");
   await page.getByRole("button", { name: "Queue message" }).click();
   const queue = page.getByLabel("Queued messages", { exact: true });
   await expect(queue).toContainText("A follow-up");

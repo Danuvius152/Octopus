@@ -22,8 +22,8 @@ from ..service_installation import InstallationError, guard_vault
 from . import catalog, source_bindings, storage
 from . import format as document_format
 from . import recovery_state as ledger
-from .event_inbox import EventInbox
-from .events import FileChanges, VaultEvents
+from .event_inbox import EventInbox, read_inbox, read_state
+from .events import VaultEvents
 from .extract import SUPPORTED, extract
 from .history import WikiHistory, atomic
 from .store import DocumentTooLarge, WikiError, WikiStore, read_document_bytes, revision
@@ -64,13 +64,14 @@ class Metadata:
         self.db_path = self.state / "index.sqlite3"
         if not self.db_path.is_file() or self.db_path.is_symlink():
             raise WikiError("Filesystem recovery requires the retained registered database", 503)
-        self.inbox = EventInbox.__new__(EventInbox)
-        self.inbox.db_path, self.inbox.root = self.db_path, str(self.root)
-        self.inbox.vault_id, self.inbox.recovery = self.config["vault_id"], None
-        self.inbox.health = self.health
 
     @contextlib.contextmanager
     def connect(self, *, write=False):
+        with self.with_inbox(write=write) as (db, _, _):
+            yield db
+
+    @contextlib.contextmanager
+    def with_inbox(self, *, write=False):
         from . import protocols
         from .schema import require_current_format, validate_filesystem_ledger
 
@@ -87,8 +88,8 @@ class Metadata:
                 validate_filesystem_ledger(db)
                 ledger.require(db)
                 source_bindings.validate(db)
-                self.inbox.pending_rows(db)
-                yield db
+                state, pending = read_inbox(db, self.root, self.config["vault_id"])
+                yield db, state, pending
         except sqlite3.DatabaseError as exc:
             raise WikiError("Filesystem recovery metadata is unavailable; database retained: " + str(exc), 503) from exc
 
@@ -122,12 +123,10 @@ class Metadata:
         return row
 
     def snapshot(self, *, full=False):
-        with self.connect() as db:
-            state = dict(self.inbox.state(db))
-            pending = self.inbox.pending_rows(db)
+        with self.with_inbox() as (db, state, pending):
             row = self.record(db)
             result = {"vault_id": self.config["vault_id"], "registration_generation": self.config["registration_generation"],
-                      "root_available": self.root.is_dir() and not self.root.is_symlink(), "filesystem": state,
+                      "root_available": self.root.is_dir() and not self.root.is_symlink(), "filesystem": dict(state),
                       "pending_batches": len(pending), "pending": [{key: batch[key] for key in
                           ("seq", "batch_id", "observer_epoch", "root_generation", "payload_hash")} for batch, _ in pending[:10]],
                       "pending_truncated": len(pending) > 10,
@@ -218,11 +217,14 @@ class Permit:
         if h.error is not None:
             raise WikiError("Filesystem recovery reception is uncertain; create a new reviewed plan", 503) from h.error
         receiver.check(db)
+        _, pending = read_inbox(db, h.metadata.root, self.config["vault_id"])
+        self.observer.check_recovery_tail(pending)
         return receiver
 
     def uncertain(self, db, reason, *, require_root=True):
         row = self.check(db, require_root=require_root)
-        ledger.audit(db, row["id"], row["generation"], "uncertain", {"reason": reason, "received_seq": self.handle.metadata.inbox.state(db)["received_seq"]})
+        state = read_state(db, self.handle.metadata.root, self.config["vault_id"])
+        ledger.audit(db, row["id"], row["generation"], "uncertain", {"reason": reason, "received_seq": state["received_seq"]})
         if row["phase"] != "complete":
             ledger.update(db, row, uncertainty_generation=row["uncertainty_generation"] + 1)
         db.execute("UPDATE filesystem_state SET uncertain=? WHERE singleton=1", (reason[:2048],))
@@ -259,9 +261,7 @@ class Handle:
     def drain(self):
         with self.observer._lock:
             try:
-                changes = self.observer.drain()
-                self.observer.queued.merge(changes)
-                self.observer._uncertain_reason = None
+                self.observer.collect_recovery()
                 if self.handoff_receiver is not None:
                     try:
                         stat = self.metadata.root.stat(follow_symlinks=False)
@@ -406,8 +406,7 @@ class RecoveryManager:
         except InstallationError as error:
             raise WikiError(str(error), 503) from error
         key = self.key(metadata.user_id)
-        with metadata.connect() as db:
-            state = metadata.inbox.state(db)
+        with metadata.with_inbox() as (db, state, _):
             if ledger.active(db) is None and not (state["uncertain"] or state["armed_epoch"]):
                 raise WikiError("No uncertain filesystem history requires recovery", 409)
         with self._lock:
@@ -423,9 +422,8 @@ class RecoveryManager:
         h.metadata = metadata
         if h.observer.mode != "inotify" or h.observer._closed:
             raise WikiError("Filesystem recovery requires a live continuous observer; ordinary access stays closed", 503)
-        with h.observer._lock, self.registry.registration_lock(metadata.user_id), metadata.connect(write=True) as db:
+        with h.observer._lock, self.registry.registration_lock(metadata.user_id), metadata.with_inbox(write=True) as (db, state, pending):
             metadata.check_binding()
-            state = metadata.inbox.state(db)
             previous = ledger.active(db)
             if previous is None and not (state["uncertain"] or state["armed_epoch"]):
                 raise WikiError("No uncertain filesystem history requires recovery", 409)
@@ -435,7 +433,7 @@ class RecoveryManager:
                         "root_generation": h.observer.root_generation,
                         "previous_recovery": {key: previous[key] for key in ("id", "generation", "phase", "plan_hash", "mapping_receipt", "completion_receipt")} if previous else None,
                         "pending_receipts": [{key: row[key] for key in ("seq", "batch_id", "payload_hash", "observer_epoch", "root_generation")}
-                                             for row, _ in metadata.inbox.pending_rows(db)]}
+                                             for row, _ in pending]}
             # Earlier plans/receipts remain in the immutable audit on replan.
             # The same recovery ID advances a generation, never repeats an old mapping.
             identifier = previous["id"] if previous else uuid.uuid4().hex
@@ -525,14 +523,13 @@ class RecoveryManager:
         return {"path": relative, "revision": digest, "file_key": WikiStore.file_key(stat), "stamp": list(stamp)}, raw
 
     def _scan(self, h):
-        files, directories = [], []
+        files, watches = [], {}
 
         def visit(directory):
-            h.observer.watch(directory)
-            with h.observer._lock:
-                if directory not in h.observer._directories.values():
-                    raise WikiError("Recovery directory watch is unavailable; evidence retained", 503)
-            directories.append(directory.relative_to(h.metadata.root).as_posix())
+            descriptor = h.observer.watch(directory)
+            if descriptor is None or descriptor in watches:
+                raise WikiError("Recovery directory watch is unavailable; evidence retained", 503)
+            watches[descriptor] = directory
             with os.scandir(directory) as children:
                 entries = sorted(children, key=lambda entry: entry.name)
             for entry in entries:
@@ -546,18 +543,18 @@ class RecoveryManager:
 
         with h.observer.watching():
             visit(h.metadata.root)
-        return sorted(files, key=lambda item: item["path"]), directories
+        return sorted(files, key=lambda item: item["path"]), watches
 
     def plan(self, user_id, retain=()):
         with self.gate(user_id):
             metadata = Metadata(self.registry, user_id, health=self.health)
             h = self._begin(metadata)
-            files, directories = self._scan(h)
+            files, watches = self._scan(h)
+            directories = [path.relative_to(metadata.root).as_posix() for path in watches.values()]
             h.drain()
-            with metadata.connect() as db:
+            with h.observer._lock, metadata.with_inbox() as (db, state, observed):
                 row = h.permit.check(db)
-                state = metadata.inbox.state(db)
-                observed = metadata.inbox.pending_rows(db)
+                h.observer.begin_recovery_tail(watches)
                 before = {"basis": basis(db), "filesystem": dict(state),
                           "receipts": [{key: batch[key] for key in ("seq", "batch_id", "payload_hash", "observer_epoch", "root_generation")} for batch, _ in observed]}
                 identities = {entry[0]: entry[1] for entry in before["basis"]["document_identities"]}
@@ -638,12 +635,11 @@ class RecoveryManager:
         if (h.metadata.root.is_symlink() or f"{stat.st_dev}:{stat.st_ino}" != plan["root_generation"]
                 or row["uncertainty_generation"] != plan["uncertainty_generation"]):
             raise WikiError("Filesystem recovery root or uncertainty changed; replan required", 409)
-        with h.metadata.connect() as db:
+        with h.metadata.with_inbox() as (db, _, pending):
             current = h.permit.check(db)
             if (current["generation"] != row["generation"] or current["plan_hash"] != row["plan_hash"]
                     or current["uncertainty_generation"] != plan["uncertainty_generation"]):
                 raise WikiError("Filesystem recovery observation changed; replan required", 409)
-            pending = h.metadata.inbox.pending_rows(db)
             if before_mapping and ledger.digest(basis(db)) != plan["ledger_hash"]:
                 raise WikiError("Filesystem recovery identity/source evidence changed", 409)
         later = [record for batch, records in pending if batch["seq"] > plan["cutoff"] for record in records]
@@ -664,24 +660,6 @@ class RecoveryManager:
             h.store = WikiStore(h.metadata.root, h.metadata.state, h.metadata.config["vault_id"],
                                 on_construct=captured, recovery=h.permit, health=self.health)
         return h.store
-
-    def _reload(self, h):
-        """Reconstruct only receipts beyond the approved cutoff, in their order."""
-        with h.observer._lock, h.metadata.connect() as db:
-            pending = h.metadata.inbox.pending_rows(db)
-            h.observer.queued = FileChanges()
-            h.observer._changes = FileChanges()
-            h.observer._moves.clear()
-            previous_epoch = None
-            for row, records in pending:
-                if previous_epoch != row["observer_epoch"] and h.observer._moves:
-                    raise WikiError("Filesystem recovery cannot pair moves across observer epochs", 409)
-                previous_epoch = row["observer_epoch"]
-                for record in records:
-                    h.observer.process_record(record, replay=True)
-                h.observer._changes.receipts.append(row["seq"])
-            h.observer.queued.merge(h.observer._changes)
-            h.observer._changes = FileChanges()
 
     def _map(self, h, row, plan):
         store = self._store(h)
@@ -735,7 +713,12 @@ class RecoveryManager:
                         ))
                 db.execute("DELETE FROM watch_directories")
                 db.executemany("INSERT INTO watch_directories VALUES(?)", [(path,) for path in plan["directories"]])
-                covered = [batch["seq"] for batch, _ in h.metadata.inbox.pending_rows(db) if batch["seq"] <= plan["cutoff"]]
+                _, pending = read_inbox(db, h.metadata.root, plan["vault_id"])
+                prefix = [batch for batch, _ in pending if batch["seq"] <= plan["cutoff"]]
+                if prefix != [item["receipt"] for item in plan["received_batches"]]:
+                    raise WikiError("Filesystem recovery receipts changed since approval", 409)
+                h.observer.check_recovery_tail(pending[len(prefix):])
+                covered = [batch["seq"] for batch in prefix]
                 h.observer.journal.mark_applied(db, covered)
                 body = {"plan_hash": current["plan_hash"], "cutoff": plan["cutoff"],
                         "before_ledger_hash": plan["ledger_hash"], "covered": covered,
@@ -743,7 +726,6 @@ class RecoveryManager:
                 ledger.audit(db, current["id"], current["generation"], "mapping", body)
                 ledger.update(db, current, phase="mapping_applied", mapping_receipt=ledger.digest(body))
                 db.execute("UPDATE index_state SET epoch=epoch+1,checked_at=NULL,error=NULL WHERE singleton=1")
-            self._reload(h)
 
     def _prepare(self, h, entry):
         observed, raw = self._file(h.metadata.root, entry["path"], body=True)
@@ -831,7 +813,7 @@ class RecoveryManager:
                         if actual is None or tuple(actual) != tuple(binding):
                             raise WikiError("Filesystem recovery changed an original source target", 503)
                 catalog.finish(db)
-                state = h.metadata.inbox.state(db)
+                state = read_state(db, h.metadata.root, plan["vault_id"])
                 if state["applied_seq"] < plan["cutoff"] or state["armed_epoch"]:
                     raise WikiError("Filesystem recovery reception or covered prefix is unfinished", 503)
                 ledger.update(db, current, phase="handoff")
@@ -845,23 +827,24 @@ class RecoveryManager:
         with h.observer._lock, self.registry.registration_lock(h.metadata.user_id):
             h.drain()
             self._fence(h, row, plan)
-            h.handoff_permit = Permit(h, row["generation"], intake=False)
-            receiver = EventInbox(h.metadata.db_path, h.metadata.root, h.metadata.config["vault_id"],
-                                  recovery=h.handoff_permit, health=self.health)
-            h.observer.journal = receiver
-            self._reload(h)
+            receiver = h.handoff_receiver
+            if receiver is None:
+                h.handoff_permit = Permit(h, row["generation"], intake=False)
+                receiver = EventInbox(h.metadata.db_path, h.metadata.root, h.metadata.config["vault_id"],
+                                      recovery=h.handoff_permit, health=self.health)
+                h.observer.journal = receiver
             # Exercise the ordinary durable arm/receive path without inventing
             # a filesystem notification or consuming a post-cutoff receipt.
             receiver.arm(h.observer.epoch)
             receiver.receive([], h.observer.epoch, h.observer.root_generation, armed=True)
             h.drain()
-            receiver.pending()
-            with h.metadata.connect(write=True) as db:
+            with h.metadata.with_inbox(write=True) as (db, state, pending):
                 current = h.handoff_permit.check(db)
                 self._fence(h, current, plan)
-                state = h.metadata.inbox.state(db)
                 if state["uncertain"] or state["armed_epoch"]:
                     raise WikiError("Filesystem recovery handoff reception is uncertain", 503)
+                receiver.check(db)
+                h.observer.check_recovery_tail(pending)
                 body = {"plan_hash": current["plan_hash"], "mapping_receipt": current["mapping_receipt"],
                         "observer_epoch": h.observer.epoch, "root_generation": h.observer.root_generation,
                         "received_seq": state["received_seq"], "applied_seq": state["applied_seq"]}

@@ -53,9 +53,20 @@ In the Set up dialog, follow the steps (link goes to GitHub Developer settings):
 3. Register, then **Generate a new client secret**.
 4. Paste the Client ID + secret into Set up → **Save** → **Connect**.
 
-Octopus requests scopes `repo` and `read:org`. Expiry and refresh depend on the
-provider token response and grant settings; Octopus does not assign a universal
-GitHub token lifetime.
+Connect and Reconnect request `repo`, `read:org` and `offline_access`. The last
+scope requests [expiring tokens](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#expiring-access-tokens)
+without granting extra repository access. When a tool needs a token with less
+than five minutes left, Octopus exchanges the refresh token once and saves the
+new pair. There is no scheduled renewal. Existing expiring grants with refresh
+tokens work automatically. A non-expiring token keeps working until revoked.
+
+Use **Connectors → Reconnect** on the existing card to upgrade a non-expiring
+grant or recover from **needs reconnect** or **Rotation unconfirmed**. Sign in
+with the same GitHub account. Octopus checks the numeric account ID and keeps
+the installation, default selection and Agent bindings even after a rename.
+If GitHub may already have rotated the pair, Octopus blocks both old tokens.
+Fix any OAuth client configuration or application suspension first. Restarting
+Octopus cannot resolve an uncertain exchange.
 
 ## Gmail (Google Cloud)
 

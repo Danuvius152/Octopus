@@ -296,10 +296,29 @@ class AttachmentMetadata(BaseModel):
     mime_type: str
 
 
+IdlePolicySource = Literal["backend", "global", "profile", "default"]
+
+
+class AttemptActivity(BaseModel):
+    """An observation of one attempt. Parent calls do not establish child status."""
+
+    model_config = ConfigDict(frozen=True)
+    attempt_id: str
+    idle_limit_seconds: int
+    warning_seconds: int | None
+    idle_policy_source: IdlePolicySource
+    overall_limit_seconds: int
+    coverage: Literal["root", "root_and_child"]
+    unconfirmed_calls: int | None
+    last_activity_scope: Literal["root", "child"] | None = None
+    last_activity_at: str | None = None
+
+
 class TurnRecovery(BaseModel):
     kind: Literal["recovery"] = "recovery"
     request_id: str
     phase: Literal["diagnostic", "retrying", "recovered"]
+    activity: AttemptActivity | None = Field(default=None, exclude_if=lambda value: value is None)
     code: str
     message: str
     attempt: int | None = None
@@ -329,7 +348,6 @@ class FinalAnswerRef(BaseModel):
         return value
 
 
-IdlePolicySource = Literal["backend", "global", "profile", "default"]
 WatchdogReason = Literal["idle", "overall"]
 
 
@@ -351,6 +369,7 @@ class TurnOutcome(BaseModel):
     message: str | None = None
     code: str | None = None
     watchdog: TurnWatchdogTimeout | None = Field(default=None, exclude_if=lambda value: value is None)
+    activity: AttemptActivity | None = Field(default=None, exclude_if=lambda value: value is None)
     provider_code: str | None = None
     error_details: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     recovery: dict[str, int] = Field(default_factory=dict)
@@ -775,6 +794,7 @@ class DispatchState(BaseModel):
     active_request_id: str | None = None
     active_operation: OperationKind | None = None
     idle_warning: IdleWarning | None = Field(default=None, exclude_if=lambda value: value is None)
+    activity: AttemptActivity | None = Field(default=None, exclude_if=lambda value: value is None)
     items: list[DispatchQueueItem] = []
 
 
@@ -1383,6 +1403,13 @@ class CredentialStatus(str, Enum):
     needs_reconnect = "needs_reconnect"
 
 
+class ModelProbeUnavailable(BaseModel):
+    """Exit errors retain a text detail. Existing scope conflicts have structured details."""
+
+    code: Literal["exit_pending", "exit_failed"] | None = None
+    detail: str | dict[str, str]
+
+
 class CredentialInfo(BaseModel):
     """Credential metadata returned to clients — never includes the secret.
 
@@ -1516,7 +1543,7 @@ class ConnectorRejectionRequest(BaseModel):
 
 
 class ConnectorRejectionResponse(BaseModel):
-    disposition: Literal["applied", "obsolete", "gone"]
+    disposition: Literal["applied", "obsolete", "gone", "rotation_unconfirmed"]
 
 
 class AgentConnectorsResponse(BaseModel):

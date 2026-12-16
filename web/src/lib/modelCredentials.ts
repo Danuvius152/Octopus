@@ -1,12 +1,19 @@
 import { accountFetch } from "./accountFetch";
 import { useSessionStore, type CredentialInfo } from "../stores/sessionStore";
 import type { RefreshResult } from "./listState";
+import { probeExitMessage } from "./modelProbe";
 
 const API = `${window.location.origin}/api/credentials`;
 const READ_TIMEOUT = 30_000;
 type Identity = { account: number; token: string };
 type Read = Identity & { controller: AbortController; result: Promise<RefreshResult> };
 let reading: Read | undefined;
+
+export function signInLabel(rows: CredentialInfo[], id: string, missing = `Selected sign-in (${id})`): string {
+  const row = rows.find(item => item.id === id);
+  if (!row) return missing;
+  return rows.some(item => item.label === row.label && item.id !== id) ? `${row.label} (${id})` : row.label;
+}
 
 const identity = (): Identity => {
   const state = useSessionStore.getState();
@@ -78,6 +85,19 @@ function confirm() {
   return refresh();
 }
 
+async function deletionError(response: Response): Promise<string> {
+  const fallback = `Could not delete credential (HTTP ${response.status})`;
+  const text = await response.text().catch(() => "");
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { body = text.trim(); }
+  const reason = probeExitMessage(body);
+  if (reason) return reason;
+  const detail = body && typeof body === "object" && "detail" in body ? body.detail : body;
+  // Older servers sent only text. Never surface arbitrary proxy or process output.
+  if (detail === "Codex is still closing a model lookup. Retry deletion." || detail === "credential not found") return detail;
+  return fallback;
+}
+
 async function remove(id: string): Promise<void> {
   const owner = identity();
   try {
@@ -85,7 +105,7 @@ async function remove(id: string): Promise<void> {
       method: "DELETE", headers: { Authorization: `Bearer ${owner.token}` },
     });
     if (!current(owner)) return;
-    if (!response.ok) throw new Error(`Could not delete credential (HTTP ${response.status})`);
+    if (!response.ok) throw new Error(await deletionError(response));
     // Each acknowledgment changes the current projection, independent of other writes.
     retireRead();
     useSessionStore.setState((s) => ({ credentials: s.credentials.filter((row) => row.id !== id),

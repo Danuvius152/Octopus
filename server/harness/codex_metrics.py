@@ -17,7 +17,10 @@ _STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 _PRIMITIVE = re.compile(r'(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
 _TOKENS = dict.fromkeys(("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"))
 _PAYLOAD = {**dict.fromkeys(("type", "role", "thread_id", "turn_id", "response_id", "model", "effort", "service_tier", "time_to_first_token_ms")),
-            "usage": _TOKENS, "info": {"last_token_usage": _TOKENS, "total_token_usage": _TOKENS}}
+            "usage": _TOKENS,
+            # Validate snapshot keys so malformed metadata breaks the timing window.
+            # Only token_usage_record supplies response counts.
+            "info": {"last_token_usage": _TOKENS, "total_token_usage": _TOKENS}}
 _FIELDS = {"type": None, "timestamp": None, "payload": _PAYLOAD}
 _DECODER = json.JSONDecoder()
 _INPUTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output", "agent_message"}
@@ -99,7 +102,7 @@ def _project(text: str, fields: dict, position: int = 0) -> tuple[dict[str, Any]
 class CodexResponseMetrics:
     """One verified native turn; callers own file and subprocess identity."""
 
-    def __init__(self, thread_id: str, turn_id: str, started: float, *, modern_usage_only: bool = False) -> None:
+    def __init__(self, thread_id: str, turn_id: str, started: float) -> None:
         self.thread_id, self.turn_id, self.started = thread_id, turn_id, started
         self.model: str | None = None
         self.effort: str | None = None
@@ -108,10 +111,8 @@ class CodexResponseMetrics:
         self._start: float | None = None
         self._end: float | None = None
         self._next_start: float | None = None
-        self._pending: tuple[dict, str | None, float] | None = None
+        self._pending: tuple[dict, str, float] | None = None
         self._seen: set[str] = set()
-        self._modern = modern_usage_only
-        self._last_signature: tuple | None = None
 
     def feed_line(self, line: bytes, now: float) -> list[HarnessEvent]:
         try:
@@ -140,25 +141,17 @@ class CodexResponseMetrics:
     def _reset(self, start: float | None) -> None:
         self._start, self._end, self._next_start, self._pending = start, None, None, None
 
-    def _measurement(self, usage: dict, response_id: str | None, ts: float) -> list[HarnessEvent]:
+    def _measurement(self, usage: dict, response_id: str, ts: float) -> list[HarnessEvent]:
         output = usage.get("output_tokens")
         if type(output) is not int or output < 0:
             self._reset(self._next_start or ts)
             return []
         end = self._end
         duration = (end - self._start) * 1000 if end is not None and self._start is not None and end > self._start else None
-        signature = (end, tuple(sorted(usage.items())))
-        if response_id is None and self._last_signature is not None and (
-            signature == self._last_signature
-            or (end is None and signature[1] == self._last_signature[1])
-        ):
-            self._reset(self._next_start or ts)
-            return []
-        self._last_signature = signature
         raw: dict[str, Any] = {
             "kind": "codex_response", "model": self.model or "unknown",
             "native_thread_id": self.thread_id, "native_turn_id": self.turn_id,
-            "response_id": response_id or f"legacy:{end or ts:.6f}",
+            "response_id": response_id,
             "completed_at": end or ts, "output_tokens": output,
             "effort": self.effort, "service_tier": self.tier,
             "timing_source": "client_response_window", "timing_status": "measured" if duration else "missing_boundary",
@@ -234,32 +227,16 @@ class CodexResponseMetrics:
                     self._next_start = ts
                 return events
             return []
-        if record_type == "token_usage_record":
-            self._modern = True
-            identifier = payload.get("response_id")
-            if not isinstance(identifier, str) or not identifier or len(identifier) > 300 or identifier in self._seen:
-                return []
-            self._seen.add(identifier)
-            usage = payload.get("usage")
-        elif record_type == "event_msg" and kind == "token_count" and not self._modern:
-            identifier = None
-            info = payload.get("info")
-            usage = info.get("last_token_usage") if isinstance(info, dict) else None
-        else:
+        if record_type != "token_usage_record":
             return []
+        identifier = payload.get("response_id")
+        if not isinstance(identifier, str) or not identifier or len(identifier) > 300 or identifier in self._seen:
+            return []
+        self._seen.add(identifier)
+        usage = payload.get("usage")
         if not isinstance(usage, dict):
             return []
-        if (identifier is None and self._end is None and self._last_signature is not None
-                and tuple(sorted(usage.items())) == self._last_signature[1]):
-            # Legacy token_count also repeats the previous response on
-            # rate-limit/context updates; it has no fresh response identity.
-            return []
         if self._pending is not None:
-            previous, previous_id, previous_ts = self._pending
-            if previous_id is None and previous == usage:
-                # Upgrade a legacy mirror to its canonical modern identity.
-                self._pending = (usage, identifier, previous_ts)
-                return []
             # Distinct usage without an intervening input is ambiguous.
             # Retain counts with missing timing rather than combine spans.
             self.missing_boundary()

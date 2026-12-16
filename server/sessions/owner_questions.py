@@ -474,6 +474,8 @@ class OwnerQuestions:
         if session._run.question_attempt_id == attempt_id:
             session._run.question_attempt_id = None
             session._run.question_clock = None
+            if session._dispatch_projection and "activity" in session._dispatch_projection:
+                self.owner.manager._dispatch_event(session, observation="activity")
         for pending in captured:
             if self._owned(pending):
                 self._retain_prefix(pending)

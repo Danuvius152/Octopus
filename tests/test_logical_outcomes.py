@@ -64,7 +64,7 @@ def scripted_cli(monkeypatch, scripts):
         return [sys.executable, "-u", "-c", code], {"cwd": ctx.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     return prompts
 
 

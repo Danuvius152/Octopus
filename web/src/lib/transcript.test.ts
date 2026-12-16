@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { captureStreamingRead, useSessionStore, type Message } from "../stores/sessionStore";
+import { deferred } from "../test-support/deferred";
 import { applyTranscript, observeOlderMessages } from "./transcript";
 import { handleWsMessage } from "../hooks/useWebSocket";
 
@@ -260,8 +261,8 @@ describe("loadOlderMessages", () => {
   });
 
   it("advances an overlapping page with zero new rows without duplicating its live prefix", async () => {
-    let respond!: (response: Response) => void;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { respond = resolve; })));
+    const { promise, resolve: respond } = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(() => promise));
     try {
       const reading = loadOlderMessages("s1");
       handleWsMessage({ type: "user_message", session_id: "s1", seq: 9, content: "msg-9" });
@@ -327,8 +328,8 @@ describe("loadOlderMessages", () => {
   });
 
   it("rejects a late page across a replaced window without closing its gap", async () => {
-    let respond!: (response: Response) => void;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { respond = resolve; })));
+    const { promise, resolve: respond } = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(() => promise));
     const older = loadOlderMessages("s1");
     applyTranscript("s1", { messages: [msg(600), msg(601)], oldest_loaded_seq: 600,
       has_more_messages: true, next_message_seq: 602 });
@@ -341,8 +342,8 @@ describe("loadOlderMessages", () => {
   });
 
   it("accepts a valid old page across WS tail appends and equivalent row copies", async () => {
-    let respond!: (response: Response) => void;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { respond = resolve; })));
+    const { promise, resolve: respond } = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(() => promise));
     const older = loadOlderMessages("s1");
     handleWsMessage({ type: "assistant_text", session_id: "s1", seq: 12, content: "new tail" });
     const state = useSessionStore.getState();
@@ -354,25 +355,13 @@ describe("loadOlderMessages", () => {
   });
 
   it("does not ask twice at once", async () => {
-    let resolve!: (v: unknown) => void;
-    const fetchMock = vi.fn(
-      () =>
-        new Promise((r) => {
-          resolve = r;
-        })
-    );
+    const reply = deferred<Response>();
+    const fetchMock = vi.fn(() => reply.promise);
     vi.stubGlobal("fetch", fetchMock);
     const first = loadOlderMessages("s1");
     const second = loadOlderMessages("s1");
     expect(await second).toEqual({ state: "in_flight" });
-    resolve({
-      ok: true,
-      json: async () => ({
-        messages: [msg(9)],
-        oldest_loaded_seq: 9,
-        has_more_messages: false,
-      }),
-    });
+    reply.resolve(Response.json({ messages: [msg(9)], oldest_loaded_seq: 9, has_more_messages: false }));
     expect(await first).toEqual({ state: "merged", added: 1 });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     vi.unstubAllGlobals();

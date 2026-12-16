@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { isImeComposing } from "./composerKeys";
+import { composerCommand, isImeComposing } from "./composerKeys";
+
+it("leaves retired research commands as ordinary input", () => {
+  expect(composerCommand("/research")).toBeUndefined();
+  expect(composerCommand("/Research compare sources")).toBeUndefined();
+  expect(composerCommand("/schedule daily")).toBe("/schedule");
+});
 
 describe("isImeComposing", () => {
   it("is true while a composition is active (standard flag)", () => {

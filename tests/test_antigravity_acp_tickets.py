@@ -35,10 +35,10 @@ from server.mcp_identity import (
 )
 from server.portability import export_account, import_account
 from server.process_groups import group_exists
-from server.routers import delegations
+from server.routers import bg_tasks, delegations
 from server.runtime_record_reads import RuntimeRecordError
 from server.service_installation import configure_service
-from server.sessions import agy_history, owner_runtime
+from server.sessions import agy_history
 from server.storage_verification import verify_main, verify_storage
 from server.users import UserManager
 from tests.agy_acp_support import (
@@ -339,6 +339,7 @@ async def test_ticket_history_probe_retirement_failure_blocks_receiving_prompt(
     boot, db, work, agent_id = acp_installation
     managers = []
     failure = RuntimeError("Fixture cannot prove history observer retirement")
+    observations, notifications = [], []
     failed = asyncio.Event()
     previous_stop = HarnessRun._stop_process
     (work / "ticket-handoff-success").touch()
@@ -346,7 +347,7 @@ async def test_ticket_history_probe_retirement_failure_blocks_receiving_prompt(
     (work / "save-group-install").touch()
 
     def fatal(error, *, diagnostic=None):
-        assert error is failure
+        notifications.append(error)
         failed.set()
 
     monkeypatch.setattr(db.health, "fail", fatal)
@@ -358,6 +359,7 @@ async def test_ticket_history_probe_retirement_failure_blocks_receiving_prompt(
             await previous_stop(run)
             if isinstance(run._driver, antigravity_history.AcpHistoryDriver):
                 assert chat._run.retirements[id(run)].backend is run
+                observations.append(run.retirement_observation)
                 raise failure
 
         monkeypatch.setattr(HarnessRun, "_stop_process", fail_history_retirement)
@@ -368,6 +370,14 @@ async def test_ticket_history_probe_retirement_failure_blocks_receiving_prompt(
         await _commit_acp_proof(db, chat._run.backend, sid, "amend", "accepted")
         (work / "ticket-release-steer").touch()
         await asyncio.wait_for(failed.wait(), 8)
+        observation, = observations
+        assert observation.state == "failed"
+        with pytest.raises(RuntimeError) as original:
+            await observation.wait()
+        assert original.value is failure
+        reported, = notifications
+        assert isinstance(reported, RuntimeError) and reported is not failure
+        assert str(reported) == "Private native history observation failed"
         assert not any("[ticket-handoff fixture-next-ticket]" in frame.get("prompt", "") for frame in _wire(work))
         handoff = await db.get_client_submission(sid, "handoff:fixture-next-ticket")
         assert not handoff["payload"].get("fresh_native_id")
@@ -785,7 +795,7 @@ async def test_antigravity_final_acceptance_can_close_before_native_ack(acp_inst
     (False, "versioned"), (True, "versioned"), (True, "missing"), (True, "stopped"),
 ])
 async def test_antigravity_vera_starts_on_domain_receipt_and_return_requires_success(
-    acp_installation, managed_acp_profile, opening_success, answer,
+    acp_installation, managed_acp_peer, opening_success, answer,
 ):
     boot, db, work, agent_id = acp_installation
     for marker in ("ticket-handoff-success", "ticket-review", "ticket-handoff-finish-opening"):
@@ -903,13 +913,13 @@ async def test_antigravity_ticket_settlement_commit_survives_restart_without_rep
 
 
 @pytest.fixture
-def managed_acp_profile(monkeypatch):
-    harness = get_harness(BACKEND)
-    assert not harness.profile.managed_return_session_scope
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, managed_return_session_scope=True))
+def managed_acp_peer(acp_peer):
+    # initialize.agentInfo from the new and resumed 1.5.31 ACP traces.
+    (acp_peer / "fixture-agent-name").write_text("Antigravity ACP Server")
+    (acp_peer / "fixture-agent-version").write_text("1.5.31")
 
 
-async def test_acp_background_from_before_handoff_stays_in_the_original_job(acp_installation, managed_acp_profile):
+async def test_acp_background_from_before_handoff_stays_in_the_original_job(acp_installation, managed_acp_peer):
     boot, _, work, agent_id = acp_installation
     managers = []
     for marker in ("ticket-handoff-success", "ticket-old-background"):
@@ -952,193 +962,249 @@ async def _retained_input(client, url):
             await asyncio.sleep(.01)
 
 
-@pytest.mark.parametrize(("mode", "opening_state"), [("managed-disconnect", "unknown"), ("managed-eof", "accepted")])
-async def test_acp_background_disconnect_keeps_its_original_delivery(
-    acp_installation, managed_acp_profile, mode, opening_state,
+async def test_acp_late_background_keeps_its_place_across_a_new_request_and_connection(acp_installation, managed_acp_peer):
+    boot, _, work, agent_id = acp_installation
+    release = work / "release-steering"
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        url = f"/api/sessions/{sid}"
+        try:
+            await _send(socket, sid, "original", "fixture steering managed-delayed")
+            await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+            task, = (await client.get(f"{url}/bg-tasks")).json()
+            delivery = f"{url}/submissions/bg:bg:{task['id']}"
+            release.touch()
+            await _events(socket, lambda frame: frame.get("terminal"))
+            release.unlink()
+            await _send(socket, sid, "replacement", "fixture steering managed-successor")
+            await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+            current, = [row for row in (await client.get(f"{url}/bg-tasks")).json() if row["id"] != task["id"]]
+            state = (await client.get(url)).json()["dispatch_state"]
+            assert state["input_action"] == "steer"
+            (work / "release-background").touch()
+            previous = await _retained_input(client, delivery)
+            assert previous["disposition"] == "accepted"
+            (work / "release-successor").touch()
+            successor = await _retained_input(client, f"{url}/submissions/bg:bg:{current['id']}")
+            assert successor["disposition"] == "accepted"
+            await _send(socket, sid, "later", "Following human input")
+            later = (await _events(socket, lambda frame: frame["type"] == "submission"
+                                   and frame.get("client_request_id") == "later"))[-1]
+            assert later["disposition"] == "accepted"
+            state = (await client.get(url)).json()["dispatch_state"]
+            assert [item["request_id"] for item in state["items"]] == [
+                previous["request_id"], successor["request_id"], later["request_id"],
+            ]
+            assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
+                "fixture steering managed-delayed", "fixture steering managed-successor",
+            ]
+        finally:
+            (work / "release-background").touch()
+            (work / "release-successor").touch()
+            release.touch()
+        await _events(socket, lambda frame: frame.get("terminal") and frame.get("request_id") == later["request_id"])
+        saved = (await client.get(delivery)).json()
+        assert saved["execution"]["execution_owner_request_id"] == previous["request_id"]
+        prompts = [frame["prompt"] for frame in _wire(work) if "prompt" in frame]
+        assert len(prompts) == 5 and "Managed background output" in prompts[2]
+        assert "Current background output" in prompts[3] and prompts[4] == "Following human input"
+
+
+async def test_acp_older_outstanding_reply_does_not_keep_a_return_target_alive(acp_installation, managed_acp_peer):
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        url = f"/api/sessions/{sid}"
+        try:
+            await _send(socket, sid, "original", "fixture steering managed-delayed")
+            await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+            task, = (await client.get(f"{url}/bg-tasks")).json()
+            delivery = f"{url}/submissions/bg:bg:{task['id']}"
+            await _steer(managers[0], sid, "first", "First human update")
+            await _steer(managers[0], sid, "second", "Second human update")
+            await _events(socket, lambda event: event.get("tool_use_id", "").endswith(":two-written"))
+            (work / "release-steering").touch()
+            await _events(socket, lambda event: event.get("tool_use_id", "").endswith(":opening-ended"))
+            (work / "release-last").touch()
+            await _events(socket, lambda event: event.get("tool_use_id", "").endswith(":tail-ended"))
+            (work / "release-background").touch()
+            admitted = await _retained_input(client, delivery)
+            assert admitted["disposition"] == "accepted"
+            assert admitted["execution"]["delivery_state"] == "none"
+            assert not any("Managed background output" in frame.get("prompt", "") for frame in _wire(work))
+            await _send(socket, sid, "later", "Following human input")
+            later = (await _events(socket, lambda event: event["type"] == "submission"
+                                   and event.get("client_request_id") == "later"))[-1]
+            assert later["disposition"] == "accepted"
+            state = (await client.get(url)).json()["dispatch_state"]
+            assert [item["request_id"] for item in state["items"]] == [admitted["request_id"], later["request_id"]]
+        finally:
+            for marker in ("release-steering", "release-last", "release-first", "release-background"):
+                (work / marker).touch()
+        await _events(socket, lambda frame: frame.get("terminal") and frame.get("request_id") == later["request_id"])
+        saved = (await client.get(delivery)).json()
+        assert saved["execution"]["execution_owner_request_id"] == admitted["request_id"]
+        following = (await client.get(f"{url}/submissions/later")).json()
+        assert following["execution"]["execution_owner_request_id"] == later["request_id"]
+        prompts = [frame["prompt"] for frame in _wire(work) if "prompt" in frame]
+        assert len(prompts) == 5 and "Managed background output" in prompts[3] and prompts[4] == "Following human input"
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_acp_background_keeps_its_own_execution_and_receipt_after_restart(
+    acp_installation, managed_acp_peer, disconnect,
 ):
     boot, db, work, agent_id = acp_installation
-    async with boot() as (client, address):
+    if disconnect:
+        (work / "disconnect-background").touch()
+    async with boot() as (client, address), connect(address) as socket:
         sid = await _conversation(client, work, agent_id)
-        submissions = f"/api/sessions/{sid}/submissions"
-        async with connect(address) as socket:
-            await _send(socket, sid, "root", f"fixture steering {mode}")
+        url = f"/api/sessions/{sid}"
+        try:
+            await _send(socket, sid, "root", "fixture steering managed-order")
             await _events(socket, lambda frame: frame["type"] == "assistant_delta")
-            task, = (await client.get(f"/api/sessions/{sid}/bg-tasks")).json()
-            delivery = f"{submissions}/bg:bg:{task['id']}"
-            try:
-                assert (await _retained_input(client, delivery))["disposition"] == "steered"
-                await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
-            finally:
-                (work / "release-steering").touch()
-        opening = (await client.get(f"{submissions}/root")).json()
+            task, = (await client.get(f"{url}/bg-tasks")).json()
+            delivery = f"{url}/submissions/bg:bg:{task['id']}"
+            queued = await _retained_input(client, delivery)
+            assert queued["disposition"] == "accepted" and queued["execution"]["delivery_state"] == "none"
+            assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == ["fixture steering managed-order"]
+        finally:
+            (work / "release-steering").touch()
+        await _events(socket, lambda event: event.get("terminal") and event.get("request_id") == queued["request_id"])
         saved = (await client.get(delivery)).json()
-        carrier, = opening["execution"]["native_inputs"]
+        assert saved["request_id"] == saved["execution"]["execution_owner_request_id"] == queued["request_id"]
         native, = saved["execution"]["native_inputs"]
-        assert carrier["state"] == opening_state
-        assert native["state"] == saved["execution"]["delivery_state"] == saved["execution"]["state"] == "unknown"
-        assert native["owner_request_id"] == saved["execution"]["execution_owner_request_id"] == opening["request_id"]
-        assert saved.get("outcome") is None
-        assert (await client.get(f"/api/sessions/{sid}/bg-tasks/{task['id']}")).json()["status"] == "completed"
+        assert native["kind"] == "start" and native["state"] == ("unknown" if disconnect else "accepted")
+        assert saved["execution"]["delivery_state"] == ("unknown" if disconnect else "confirmed")
+        assert (await client.get(f"{url}/bg-tasks/{task['id']}")).json()["status"] == "completed"
         sent = [frame for frame in _wire(work) if "Managed background output" in frame.get("prompt", "")]
-        assert len(sent) == 1
-    with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored, closing(sqlite3.connect(":memory:")) as copy:
-        assert verify_main(stored) == CURRENT_VERSION
-        if opening_state == "unknown":
-            stored.backup(copy)
-            for field, invalid in (("connection_generation", "stale"), ("thread_id", "other"), ("rpc_id", carrier["rpc_id"])):
-                copy.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,?,?) WHERE request_id=?",
-                             (f"$[0].{field}", invalid, saved["request_id"]))
-                with pytest.raises(RuntimeError, match="invalid current native input evidence"):
-                    verify_main(copy)
-                copy.rollback()
-    async with boot() as (client, _):
+        assert len(sent) == 1 and sent[0]["rpc"] == native["rpc_id"]
+        from server.knowledge import decode_context
+
+        row = await db.get_client_submission(sid, f"bg:bg:{task['id']}")
+        assert decode_context(row["payload"]["knowledge"]).trusted_request == "fixture steering managed-order"
+    managers = []
+    async with boot(managers.append) as (client, _):
+        restored = await bg_tasks.bg_task_manager.get_task(task["id"])
+        assert restored is not None and restored._return_attempt_id is None
+        duplicate = await managers[0].deliver_bg_result(restored)
+        assert duplicate.request_id == saved["request_id"]
         assert (await client.get(delivery)).json() == saved
         assert [frame for frame in _wire(work) if "Managed background output" in frame.get("prompt", "")] == sent
 
 
-@pytest.mark.parametrize("eligible", [False, True], ids=["human-only", "managed-and-human"])
-async def test_acp_managed_background_and_human_use_their_qualified_order(
-    acp_installation, monkeypatch, eligible,
+async def test_acp_unknown_steer_cannot_borrow_a_different_group(acp_installation):
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "root", "fixture steering disconnect")
+        await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+        await _steer(managers[0], sid, "first", "First correction")
+        await _steer(managers[0], sid, "second", "Second correction")
+        await _events(socket, lambda frame: frame.get("terminal"))
+        opening = (await client.get(f"/api/sessions/{sid}/submissions/root")).json()
+        saved = (await client.get(f"/api/sessions/{sid}/submissions/first")).json()
+        carrier, = opening["execution"]["native_inputs"]
+        native, = saved["execution"]["native_inputs"]
+        assert native["state"] == carrier["state"] == "unknown"
+        assert native["owner_request_id"] == saved["execution"]["execution_owner_request_id"] == opening["request_id"]
+    with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored, closing(sqlite3.connect(":memory:")) as copy:
+        assert verify_main(stored) == CURRENT_VERSION
+        stored.backup(copy)
+        for field, invalid in (("connection_generation", "stale"), ("thread_id", "other"), ("rpc_id", carrier["rpc_id"])):
+            copy.execute("UPDATE client_submissions SET native_inputs=json_set(native_inputs,?,?) WHERE request_id=?",
+                         (f"$[0].{field}", invalid, saved["request_id"]))
+            with pytest.raises(RuntimeError, match="invalid (current native input|ACP resume exit) evidence"):
+                verify_main(copy)
+            copy.rollback()
+
+
+@pytest.mark.parametrize("mismatch", ["name", "version", None])
+async def test_acp_human_steers_before_a_background_result_but_cannot_overtake_it(
+    acp_installation, managed_acp_peer, mismatch,
 ):
-    harness = get_harness(BACKEND)
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, managed_return_session_scope=eligible))
-    boot, db, work, agent_id = acp_installation
+    boot, _, work, agent_id = acp_installation
+    if mismatch:
+        (work / f"fixture-agent-{mismatch}").unlink()
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        url = f"/api/sessions/{sid}"
+        try:
+            await _send(socket, sid, "root", "fixture steering managed-human")
+            await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+            task, = (await client.get(f"{url}/bg-tasks")).json()
+            await _send(socket, sid, "human", "First human update")
+            async with asyncio.timeout(5):
+                while not any(frame.get("prompt") == "First human update" for frame in _wire(work)):
+                    await asyncio.sleep(.01)
+            (work / "release-background").touch()
+            delivery = f"{url}/submissions/bg:bg:{task['id']}"
+            queued = await _retained_input(client, delivery)
+            assert queued["disposition"] == "accepted" and queued["execution"]["delivery_state"] == "none"
+            await _send(socket, sid, "later", "Following human input")
+            later = (await _events(socket, lambda event: event["type"] == "submission"
+                                   and event.get("client_request_id") == "later"))[-1]
+            assert later["disposition"] == "accepted"
+            assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
+                "fixture steering managed-human", "First human update",
+            ]
+        finally:
+            (work / "release-background").touch()
+            (work / "release-steering").touch()
+        await _events(socket, lambda frame: frame.get("terminal") and frame.get("request_id") == later["request_id"])
+        human = (await client.get(f"{url}/submissions/human")).json()
+        assert human["disposition"] == "steered" and human["execution"]["delivery_state"] == "confirmed"
+        assert (await client.get(delivery)).json()["execution"]["execution_owner_request_id"] == queued["request_id"]
+        prompts = [frame["prompt"] for frame in _wire(work) if "prompt" in frame]
+        assert len(prompts) == 4 and "Managed background output" in prompts[2] and prompts[3] == "Following human input"
+
+
+async def test_acp_stop_keeps_background_paused_through_a_human_correction(acp_installation, managed_acp_peer):
+    boot, _, work, agent_id = acp_installation
     async with boot() as (client, address):
         sid = await _conversation(client, work, agent_id)
-        submissions = f"/api/sessions/{sid}/submissions"
+        url = f"/api/sessions/{sid}"
         async with connect(address) as socket:
             await _send(socket, sid, "root", "fixture steering managed-order")
-            await _events(socket, lambda frame: frame["type"] == "assistant_delta")
-            task, = (await client.get(f"/api/sessions/{sid}/bg-tasks")).json()
-            delivery = f"{submissions}/bg:bg:{task['id']}"
-            try:
-                admitted = await _retained_input(client, delivery)
-                assert admitted["disposition"] == ("steered" if eligible else "accepted")
-                await _send(socket, sid, "human", "Apply the human requirement")
-                await _events(socket, lambda event: event["type"] == "submission" and event.get("client_request_id") == "human")
-                async with asyncio.timeout(5):
-                    while not any(frame.get("prompt") == "Apply the human requirement" for frame in _wire(work)):
-                        await asyncio.sleep(.01)
-                observed = [frame["prompt"] for frame in _wire(work) if "prompt" in frame]
-                assert len(observed) == (3 if eligible else 2)
-                assert observed[-1] == "Apply the human requirement"
-                if eligible:
-                    assert "Managed background output" in observed[1]
-                (work / "release-managed-ack").touch()
-                async with asyncio.timeout(5):
-                    for url in (f"{submissions}/human", delivery) if eligible else (f"{submissions}/human",):
-                        while (await client.get(url)).json()["execution"]["delivery_state"] != "confirmed":
-                            await asyncio.sleep(.01)
-            finally:
-                (work / "release-managed-ack").touch()
-                (work / "release-steering").touch()
-            root = (await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal")))[-1]
-        human = (await client.get(f"{submissions}/human")).json()
-        assert human["disposition"] == "steered"
-        async with asyncio.timeout(5):
-            while (saved := (await client.get(delivery)).json())["execution"]["state"] != "done":
-                await asyncio.sleep(.01)
-        assert saved["request_id"] == admitted["request_id"]
-        assert saved["execution"]["delivery_state"] == "confirmed"
-        assert saved["execution"]["execution_owner_request_id"] == (root["request_id"] if eligible else saved["request_id"])
-        if eligible:
-            from server.knowledge import decode_context
-
-            messages = await db.load_messages(sid)
-            for request_id, trusted_text in (
-                (saved["request_id"], "fixture steering managed-order"),
-                (human["request_id"], "fixture steering managed-order\n\n人类更新任务正文（保留已有控制与限制）：\nApply the human requirement"),
-            ):
-                contexts = [(row.get("tool_input") or {}).get("request_context", {}) for row in messages]
-                original, = [value for value in contexts if value.get("request_id") == request_id]
-                assert decode_context(json.dumps(original["knowledge"])).trusted_request == trusted_text
-        assert sum("Managed background output" in frame.get("prompt", "") for frame in _wire(work)) == 1
-
-
-@pytest.mark.parametrize("boundary", ["before-preparation", "target-ended", "stop-before-write"])
-async def test_acp_managed_background_keeps_proved_unwritten_return(
-    acp_installation, managed_acp_profile, monkeypatch, boundary,
-):
-    boot, db, work, agent_id = acp_installation
-    managers = []
-    marked, release = asyncio.Event(), asyncio.Event()
-    record = db.record_native_input
-    load = owner_runtime.load_pending_input
-
-    async def hold_send_marker(session_id, request_id, evidence, **kwargs):
-        committed = await record(session_id, request_id, evidence, **kwargs)
-        if evidence.kind == "steer" and evidence.is_send_marker:
-            marked.set()
-            await release.wait()
-        return committed
-
-    async def hold_before_preparation(manager, session_id, pending):
-        if pending.source == "bg" and not marked.is_set():
-            marked.set()
-            await release.wait()
-        return await load(manager, session_id, pending)
-
-    if boundary == "before-preparation":
-        monkeypatch.setattr(owner_runtime, "load_pending_input", hold_before_preparation)
-    else:
-        monkeypatch.setattr(db, "record_native_input", hold_send_marker)
-    async with boot(managers.append) as (client, address):
-        sid = await _conversation(client, work, agent_id)
-        async with connect(address) as socket:
-            await _send(socket, sid, "root", "fixture steering managed-order")
-            await _events(socket, lambda frame: frame["type"] == "assistant_delta")
-            task, = (await client.get(f"/api/sessions/{sid}/bg-tasks")).json()
-            delivery = f"/api/sessions/{sid}/submissions/bg:bg:{task['id']}"
+            prefix = await _events(socket, lambda frame: frame["type"] == "assistant_delta")
+            task, = (await client.get(f"{url}/bg-tasks")).json()
+            delivery = f"{url}/submissions/bg:bg:{task['id']}"
             admitted = await _retained_input(client, delivery)
-            assert admitted["disposition"] == "steered"
-            try:
-                async with asyncio.timeout(5):
-                    await marked.wait()
-                    run = managers[0].get_session(sid)._run.backend
-                    assert run is not None and run.active_input_target is not None
-                    if boundary == "stop-before-write":
-                        assert await managers[0].interrupt(sid)
-                    else:
-                        (work / "release-steering").touch()
-                    while run.active_input_target is not None:
-                        await asyncio.sleep(.01)
-                    assert not any("Managed background output" in frame.get("prompt", "") for frame in _wire(work))
-            finally:
-                release.set()
-                (work / "release-steering").touch()
-            await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
-        if boundary == "stop-before-write":
-            pending = (await client.get(delivery)).json()
-            state = (await client.get(f"/api/sessions/{sid}")).json()["dispatch_state"]
-            assert state["paused"] and [item["request_id"] for item in state["items"]] == [admitted["request_id"]]
-            assert pending["execution"]["delivery_state"] == "none"
-            assert (await client.post(f"/api/sessions/{sid}/dispatch/resume")).is_success
+            assert admitted["disposition"] == "accepted"
+            await _stop(socket, sid, prefix)
+            await _events(socket, lambda frame: frame.get("terminal"))
+        await _turn(address, sid, "correction", "Apply this correction", match_request=True)
+        state = (await client.get(url)).json()["dispatch_state"]
+        assert state["paused"] and [item["request_id"] for item in state["items"]] == [admitted["request_id"]]
+        assert (await client.get(delivery)).json()["execution"]["delivery_state"] == "none"
+        assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
+            "fixture steering managed-order", "Apply this correction",
+        ]
+        assert (await client.post(f"{url}/dispatch/resume")).is_success
         async with asyncio.timeout(5):
             while (saved := (await client.get(delivery)).json())["execution"]["state"] != "done":
                 await asyncio.sleep(.01)
         assert saved["request_id"] == saved["execution"]["execution_owner_request_id"] == admitted["request_id"]
-        facts = [(item["kind"], item["state"]) for item in saved["execution"]["native_inputs"]]
-        assert facts == ([("start", "accepted")] if boundary == "before-preparation"
-                         else [("steer", "rejected"), ("start", "accepted")])
         assert sum("Managed background output" in frame.get("prompt", "") for frame in _wire(work)) == 1
 
 
-@pytest.mark.parametrize(("parent_backend", "eligible"), [(BACKEND, True), (BACKEND, False), ("codex", True)])
+@pytest.mark.parametrize("parent_backend", [BACKEND, "codex"])
 async def test_acp_vera_returns_only_her_root_answer_and_keeps_native_details(
-    acp_installation, monkeypatch, parent_backend, eligible,
+    acp_installation, managed_acp_peer, monkeypatch, parent_backend,
 ):
     from server.harness import codex_app_server
     from tests.native_app_server import PEER, inject, terminal, wire_frames
 
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
-    acp = get_harness(BACKEND)
-    monkeypatch.setattr(acp, "profile", replace(acp.profile, managed_return_session_scope=eligible))
     boot, db, work, agent_id = acp_installation
+    eligible = parent_backend == "codex"
     agent = await db.get_agent(agent_id)
     await AgentManager(db).create_agent(name="Vera", backend=BACKEND, user_id=agent["user_id"])
     if parent_backend == "codex":
         harness = get_harness("codex")
-        monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(harness.profile),
+        monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(),
             build_turn_argv=lambda context: ([sys.executable, "-u", str(PEER), str(work), "steer_wait"],
                 {"cwd": context.working_dir, "env": {"CODEX_HOME": str(work / "codex-home")}})))
 

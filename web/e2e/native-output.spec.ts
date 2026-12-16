@@ -26,6 +26,7 @@ test("native root and helper items stay separate through completion, reconnect a
   const detailReads: number[] = [];
   const nativeDetailsPrefix = `/api/sessions/${session.id}/native-details/`;
   let fullRecordReads = 0;
+  let submissions = 0;
   await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
@@ -71,7 +72,7 @@ test("native root and helper items stay separate through completion, reconnect a
   await mockChatSocket(page, "browser-token", (ws) => {
     socket = ws;
     connections += 1;
-  });
+  }, { session, receive: () => { submissions++; } });
   const send = (frame: Record<string, unknown>) => socket.send(JSON.stringify({ session_id: session.id, ...frame }));
   const open = async () => {
     await page.locator(".agent-item", { hasText: "Octo" }).click();
@@ -94,10 +95,19 @@ test("native root and helper items stay separate through completion, reconnect a
   send({ type: "assistant_delta", content: "Helper partial", runtime_metadata: identity("helper", "same") });
   await expect(page.locator('[data-testid="streaming-text"] .msg-streaming-text')).toHaveText("Root partial");
   await expect(card.locator(".subagent-summary")).toHaveText("Helper partial");
-  const child: Message = { role: "assistant", type: "text", seq: 2, content: "Helper saved answer", runtime_metadata: identity("helper", "same") };
+  await card.locator(".subagent-summary").evaluate(body => {
+    const text = body.querySelector("span")!.firstChild!;
+    document.getSelection()!.setBaseAndExtent(text, 0, text, 6);
+  });
+  const selected = () => page.evaluate(() => document.getSelection()?.toString());
+  const source = identity("helper", "same");
+  const child: Message = { role: "assistant", type: "text", seq: 2, content: "Helper saved answer",
+    runtime_metadata: { ...source, native: { ...source.native!, phase: "final_answer" } } };
   messages.push(child);
   send({ ...child, type: "assistant_text" });
   await expect(card.locator(".subagent-summary")).toHaveText("Helper saved answer");
+  await expect(card.getByText("Result", { exact: true })).toBeVisible();
+  expect(await selected()).toBe("Helper");
   await expect(card.locator(".subagent-summary-row")).toHaveAttribute("aria-expanded", "true");
   expect(await originalShell!.evaluate((element) => element.isConnected && element === document.querySelector(".subagent-card"))).toBe(true);
   await expect(page.locator('[data-testid="streaming-text"] .msg-streaming-text')).toHaveText("Root partial");
@@ -143,12 +153,20 @@ test("native root and helper items stay separate through completion, reconnect a
   send({ type: "status", status: "idle" });
   await expect(page.locator('[data-testid="streaming-text"]')).toHaveCount(0);
   await expect(card).toHaveClass(/subagent-completed/);
-  await expect(card.locator(".subagent-description")).toHaveText("helper finished");
+  await expect(card.locator(".subagent-description")).toHaveText("Reviewing");
+  await expect(card.locator(".subagent-status")).toHaveText("helper finished");
   await expect(card.locator(".subagent-summary-row")).toHaveAttribute("aria-expanded", "true");
   const savedDetails = card.getByRole("region", { name: "Saved helper details" });
   await expect(savedDetails.getByText("Helper saved answer", { exact: true })).toBeVisible();
   await expect(savedDetails.getByText(/parent has consumed/)).toBeVisible();
-  await card.locator(".subagent-summary-row").click();
+  expect(await selected()).toBe("Helper");
+  const detailText = savedDetails.getByText("Helper saved answer", { exact: true });
+  const originalDetail = await detailText.elementHandle();
+  await detailText.evaluate(element => {
+    const text = element.firstChild!;
+    document.getSelection()!.setBaseAndExtent(text, 7, text, 12);
+  });
+  expect(await selected()).toBe("saved");
   reconnectGeneration = connections + 1;
   socket!.close({ code: 1012, reason: "Original stream reconnect" });
   await expect.poll(() => connections).toBeGreaterThanOrEqual(reconnectGeneration);
@@ -156,6 +174,11 @@ test("native root and helper items stay separate through completion, reconnect a
   // This name exists only in the reconnected HTTP snapshot. Its rendered
   // appearance proves that hydration applied; the old DOM cannot satisfy it.
   await expect(card.locator(".subagent-name")).toHaveText("/root/reviewer restored");
+  await expect(card.locator(".subagent-summary-row")).toHaveAttribute("aria-expanded", "true");
+  await expect(savedDetails.getByText("Helper saved answer", { exact: true })).toBeVisible();
+  await expect(savedDetails.getByRole("status")).toHaveCount(0);
+  expect(await originalDetail!.evaluate(element => element.isConnected)).toBe(true);
+  expect(await selected()).toBe("saved");
   await expect(card).toHaveCount(1);
   await expect(card.locator(".subagent-summary")).toHaveText("Helper saved answer");
   await page.reload();
@@ -173,4 +196,5 @@ test("native root and helper items stay separate through completion, reconnect a
   await page.getByRole("button", { name: "View full message", exact: true }).click();
   await expect(page.getByRole("region", { name: "Full saved helper record" })).toContainText("Complete saved description");
   expect(fullRecordReads).toBe(1);
+  expect(submissions).toBe(0);
 });

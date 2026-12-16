@@ -1,0 +1,15 @@
+diff --git a/server/main.py b/server/main.py
+index 878dfc3fc96adbd9f0708aeac37ffcbe07e3c338..2b1dd59d22639e1e8cacf49b29a85bd72b4b7c27 100644
+--- a/server/main.py
++++ b/server/main.py
+@@ -682,3 +682,4 @@ async def quiesce_installation(request: Request, user: deps.CurrentUser):
+     health = request.app.state.service_health
+-    if owner.profile is None:
++    standalone_request = os.environ.get("OCTOPUS_STANDALONE_HANDOFF_ID")
++    if owner.profile is None and not standalone_request:
+         return JSONResponse({"detail": "Use the standalone process owner to stop this installation"}, status_code=409)
+@@ -688,2 +689,4 @@ async def quiesce_installation(request: Request, user: deps.CurrentUser):
+         return JSONResponse({"detail": "A valid request_id is required"}, status_code=400)
++    if owner.profile is None and request_id != standalone_request:
++        return JSONResponse({"detail": "Standalone handoff belongs to another request"}, status_code=409)
+     if owner.offline_request is not None:

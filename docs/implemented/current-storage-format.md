@@ -2,7 +2,7 @@
 
 > **Status:** implemented — 当前格式准入、持久资源、完整记录与离线交接不变量。
 
-The main database uses format **18** and Wiki uses format **17**. Each database
+The main database uses format **19** and Wiki uses format **17**. Each database
 has one `PRAGMA user_version` marker. An existing database must match exactly
 before a writer opens; a genuinely empty database creates the complete current
 layout and marker in one transaction. Startup does not interpret older layouts,
@@ -65,7 +65,7 @@ receipt、正文、来源、当前任务或未决效果。实际清理另受当�
 | Registered Wiki originals and ledger | `server/wiki/schema_ddl.py`, Wiki registry/store | Originals, jobs, receipts, sources and identity history are durable; only declared projections are rebuildable |
 | Private/shared memory, owned keys and credentials | `agent_memory.py`, `crypto.py`, credential stores | Account transfer preserves supported stable relationships and rewraps owned secrets |
 | App code / `.data` / `.runtime` | `applications.py`, `app_backends.py` | Code and data have distinct lifetimes; dependencies are rebuildable, runtime logs are diagnostic |
-| Chats, input receipts, BG/Research/delegation history and provider transcripts | Their domain owners and provider homes | Complete backup includes configured roots; account transfer excludes execution history |
+| Chats, input receipts, BG/delegation history and provider transcripts | Their domain owners and provider homes | Complete backup includes configured roots; account transfer excludes execution history |
 | Monitor metrics | `server/monitor/` | Separate bounded store, not input or execution authority |
 | Process handles, callbacks, capacity claims and browser drafts | Original process or browser lifetime | Not restored as pending execution or permission |
 
@@ -115,6 +115,11 @@ display label. The current table CHECK and complete verifier reject NULL,
 existing identity rules. Per-account/kind uniqueness is unchanged, including
 the existing shared uniqueness scope for NULL and empty account IDs. Online behavior belongs to the
 [Connector contract](connectors.md#github-identity).
+
+The existing GitHub installation field `last_refresh_error_code` reserves
+`github_rotation_unconfirmed` for an outstanding exchange against the stored
+encrypted grant. Account transfer and full backups retain both fields. See
+[GitHub token rotation](connectors.md#github-token-rotation) for recovery.
 
 ## Complete record projections
 
@@ -217,8 +222,8 @@ name. An unbound result claiming version 1 with populated native and attempt
 identities is invalid. Readers detect those claims before folding duplicate
 JSON members. Older terminals remain readable after main storage is converted.
 
-Complete-record SELECTs for agents, applications, background tasks, research
-jobs, connector installations, custom connectors and credentials use explicit
+Complete-record SELECTs for agents, applications, background tasks,
+connector installations, custom connectors and credentials use explicit
 `RecordProjection` declarations in `server/db/base.py`. Each declaration supplies
 both SQL expressions and output field names; readers require the exact declared
 length before applying their existing domain conversions. Agent active-session
@@ -912,9 +917,7 @@ unfinished deletion (`retiring`/`files`,
 `keep_files`, optional error); successful deletion removes the owning app row.
 Existing `sessions.app_id` records new development sessions and their archive
 successors; the current app-session reference remains valid for existing rows.
-No historical relationship is inferred from working directories. Research
-additionally retains an `unknown` admission observation in its existing status
-field, without converting it into permission to replay an input.
+No historical relationship is inferred from working directories.
 
 Account snapshots retain unfinished deletion and its original file choice/error
 while excluding sessions, BG and delegation execution history, including the
@@ -976,22 +979,36 @@ the conversion's stop scope when the conversion touches their data. Complete
 installation recovery follows the separate
 [backup and restore guide](../backup-and-migrate.md#complete-backup-and-restore).
 
-The [main-format 17 to 18 converter](../../scripts/upgrade-main-17-to-18.py)
-runs under offline installation ownership after writer retirement. It checks
-the detached main database against the pinned v17 declaration and verifies
-its account keys with the effective master key. The synced baseline binds the
-original and backup database files, source and candidate, converter, settings
-and master key. The converter installs the schedule and submission layouts,
-rebuilds the message relation projection from original rows and advances
-`user_version` in one transaction. It verifies the complete v18 layout and
-preserves original values, row IDs, indexes, allocation high-water marks and
-foreign-key relationships. The legacy schedule time and link remain independent
-clues tagged `legacy/unknown`. The verifier binds each current active fire to
-its original input and admission receipt on a session of the plan's Agent
-and account. Wiki keeps format 17.
+The [offline publisher](../../scripts/publish_main_19.py) accepts a settled
+format 18 installation. Verify the previous release and the original writer's
+drain and exit before taking the installation lock. Bind the SQLite snapshot,
+legacy and per-account report inventories, source and target releases,
+settings, keys and stop evidence to the same recovery point. Outstanding
+jobs or unconfirmed processing of a submitted report prevent conversion.
+A failed or cancelled job that never sent a report needs no delivery receipt.
 
-The publisher uses the same offline lock to recheck the recovery point and
-prepare the first start receipt. The receipt binds the verified release, the
+The [converter](../../scripts/upgrade_main_18_to_19.py) verifies the source
+and disables foreign keys before the transaction that removes `research_jobs`,
+rebuilds the Agent declaration and advances `user_version` to 19. Remove only
+the exact built-in `research` selection. Preserve explicit empty selections,
+other permissions, row identities, indexes, links and application references.
+Compare retained rows as well as checking foreign keys before commit. A valid
+foreign key alone cannot detect a lost binding or a reference changed to null.
+Reopen with enforcement enabled and verify the complete target. Wiki stays at 17.
+
+Publish the managed environment and then registration after the database.
+Only a verified prefix of that order can resume under the frozen plan.
+Leave standalone installations unregistered and preserve existing directories,
+ownership markers, links and historical messages. Legacy report submissions
+remain readable and dismissible by their original identities. Recovery cannot
+enqueue them again. See [local handoff](../local-wsl.md#发布中的存储迁移).
+
+Under the installation lock the publisher verifies the recovery point and
+reserves the first start before converting the database. From reservation
+onward resume only under the frozen plan. Restoring the database alone leaves
+startup bound to the candidate. The managed unit stays masked across release
+and reacquisition of the lock for storage verification and the pointer switch.
+The receipt binds the verified release, the
 database and WAL, the recovery files and the current boot. Before opening a
 writable connection, the managed candidate confirms the receipt, syncs its
 directory and rechecks the paired recovery point and effective key. Startup

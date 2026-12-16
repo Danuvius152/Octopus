@@ -14,7 +14,7 @@ from tests.accounts import create_account
 
 @pytest.mark.parametrize(("suffix", "read_status", "reader"), [
     ("", 200, "message_sequence_state"),
-    ("/fork-preview?rewind_to_msg_seq=0", 400, "read_fork_preview_target"),
+    ("/fork-preview?rewind_to_msg_seq=0", 400, "read_rewind_target"),
 ])
 async def test_delayed_transcript_read_does_not_erase_a_later_confirmed_message(
     tmp_path, monkeypatch, suffix, read_status, reader,
@@ -30,9 +30,9 @@ async def test_delayed_transcript_read_does_not_erase_a_later_confirmed_message(
     read = getattr(database, reader)
     held = False
 
-    async def hold_completed_read(session_id, *args):
+    async def hold_completed_read(session_id, *args, **kwargs):
         nonlocal held
-        result = await read(session_id, *args)
+        result = await read(session_id, *args, **kwargs)
         if session_id == session.id and not held:
             held = True
             captured.set()

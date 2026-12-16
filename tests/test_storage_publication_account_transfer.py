@@ -12,6 +12,7 @@ from server.crypto import master_key
 from server.database import Database
 from server.db.portability import snapshot_account
 from server.db.schema import CURRENT_VERSION
+from server.db.tool_grants import ToolGrant
 from server.portability import export_account, import_account
 from server.service_installation import InstallationError
 from server.storage_verification import verify_main, verify_storage
@@ -111,6 +112,66 @@ async def test_full_database_backup_preserves_ignored_proof_while_account_transf
         assert reader.execute('SELECT * FROM message_relation_command_events').fetchall() == []
         assert reader.execute('SELECT writing,dirty,working_id FROM message_relation_integrity').fetchall() == [(0, 0, None)]
         assert reader.execute('SELECT id FROM users').fetchall() == [(owner,)]
+
+
+async def test_account_transfer_preserves_retired_reports_and_restricted_agents(installation, tmp_path):
+    source = Path(installation.db_path)
+    rule = "mcp__research__deep_research"
+    prompt = "My /research notes 原文"
+    with closing(sqlite3.connect(source)) as stored, stored:
+        owner, agent = stored.execute("SELECT user_id,id FROM agents WHERE is_system=1").fetchone()
+        stored.execute("""UPDATE agents SET mcp_servers='["ask"]', tool_allow=?, system_prompt=?
+                          WHERE id=?""", (rule, prompt, agent))
+        stored.execute("""INSERT INTO agents(user_id,id,name,mcp_servers,created_at,updated_at)
+                          VALUES(?,'empty','No tools','[]','time','time')""", (owner,))
+    reports = Path(installation.users_root) / owner / "research"
+    assert not reports.exists()
+    material = {
+        "job.md": "# 原始报告\r\n".encode(),
+        "job/evidence.json": b'{"sources": [1, 2]}\n',
+        "failed/synthesis-failure.json": b'{"failed": true}',
+    }
+    for name, data in material.items():
+        path = reports / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o600)
+    archive = tmp_path / "account.zip"
+    export_account(installation, owner, archive, home=source.parent)
+    target = import_account(archive, home=tmp_path / "destination")
+    restored = Path(target.users_root) / owner / "research"
+    for name, data in material.items():
+        assert (reports / name).read_bytes() == (restored / name).read_bytes() == data
+        assert (restored / name).stat().st_mode & 0o777 == 0o600
+    with closing(sqlite3.connect(target.db_path)) as reader:
+        assert verify_main(reader) == CURRENT_VERSION
+        assert reader.execute("SELECT id FROM users").fetchall() == [(owner,)]
+        for table in ("sessions", "messages", "client_submissions", "bg_tasks"):
+            assert reader.execute(f"SELECT 1 FROM {table}").fetchone() is None
+    database = Database(target.db_path)
+    await database.initialize()
+    try:
+        assert (await database.get_agent("empty"))["mcp_servers"] == []
+        grant = ToolGrant(database, agent, owner, frozenset({"ask", "bg"}), lambda: None, lambda: True)
+        saved = await database.capture_run_agent(grant)
+        assert (saved["mcp_servers"], saved["tool_allow"], saved["system_prompt"]) == (["ask"], rule, prompt)
+        assert not grant.permits("ask", None, "user")
+        assert not grant.permits("research", None, "deep_research")
+    finally:
+        await database.close()
+
+
+def test_account_export_rejects_format_18_without_modifying_source(installation, tmp_path):
+    source = Path(installation.db_path)
+    with closing(sqlite3.connect(source)) as stored, stored:
+        owner, = stored.execute("SELECT id FROM users").fetchone()
+        stored.execute("PRAGMA user_version=18")
+    original = source.read_bytes()
+    archive = tmp_path / "refused.zip"
+    with pytest.raises(RuntimeError, match="current storage format"):
+        export_account(installation, owner, archive, home=source.parent)
+    assert not archive.exists()
+    assert source.read_bytes() == original
 
 
 @pytest.mark.parametrize("alternate_layout", [False, True])

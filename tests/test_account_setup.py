@@ -187,7 +187,7 @@ async def test_lost_setup_response_is_recoverable_by_ordinary_login(installation
 
 
 @pytest.mark.parametrize("retained", ["agents_dir", "wiki_dir", "applications_dir", "attachments_dir",
-                                     "large_prompts_dir", "codex_home_dir", "research_dir", "users_root", "database"])
+                                     "large_prompts_dir", "codex_home_dir", "users_root", "database"])
 async def test_setup_never_adopts_retained_business_files_or_rows(installations, retained):
     clients, database = installations
     source = None
@@ -255,7 +255,7 @@ from server.mcp_identity import mint
 with TestClient(app) as client:
     for token in ('setup-proof-only',mint('diagnostic',user_id=None)):
         headers={'Authorization':'Bearer '+token}
-        for path in ('/api/sessions','/api/agents','/api/applications','/api/backends/codex/models','/mcp/research/mcp'):
+        for path in ('/api/sessions','/api/agents','/api/applications','/api/backends/codex/models','/mcp/bg/mcp'):
             response=client.get(path,headers=headers)
             assert response.status_code==401,(path,response.status_code)
         try:

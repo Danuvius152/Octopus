@@ -103,7 +103,8 @@ async def websocket_endpoint(session_manager: SessionMgr, ws: WebSocket, token: 
         except Exception:
             logger.exception("Browser event projection failed type=%s", msg.get("type"))
             projected = unavailable_event(msg)
-        delivery.offer(projected, session_scoped=msg.get("type") != "session_deleted", warning_source=warning_source)
+        delivery.offer(projected, session_scoped=msg.get("type") != "session_deleted", warning_source=warning_source,
+                       activity_update=msg.get("_dispatch_observation") == "activity")
 
     session_manager.on_broadcast(conn_id, broadcast, user_id, browser=True)
     delivery.start()

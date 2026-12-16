@@ -1,5 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { Profiler } from "react";
+import { VirtuosoMockContext } from "react-virtuoso";
+import * as streamingText from "../hooks/useStreamingTextNode";
+import { ChatTranscript } from "./ChatTranscript";
+import { mockChatViewport } from "./chatViewport.test-support";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { components } from "../api/contracts";
 import { NativeSubagentCard } from "./SubagentCard";
@@ -100,6 +104,34 @@ it("keeps expanded command audit rows and selection when a newly linked call pre
   }
 });
 
+it.each(["Check alpha logs", ""])("prefers the verified ACP task %j to the child description when collapsed", (task) => {
+  const scope = { request_id: "request", attempt_id: "attempt" };
+  const child: Message = { role: "system", type: "native_subagent", seq: 3, runtime_metadata: { ...scope,
+    record: { version: 1, source: { kind: "acp", session_id: "reader", parent_session_id: "root", root_session_id: "root" },
+      work: { card_id: "work" } } }, tool_input: { task_id: "reader", card_id: "work", status: "running",
+      name: "Reader", description: "Research assistant", acp_dispatch_call: "dispatch" } };
+  const invocation: Message = { role: "system", type: "native_subagent", seq: 2, runtime_metadata: scope,
+    acp_subagent_invocation: true, tool_input: { task_id: "dispatch", card_id: "dispatch", tool_call_id: "dispatch",
+      status: "unknown", name: "Log reader", description: task, acp_root: "root", acp_dispatch: ["work"] } };
+  const rows = [invocation, child];
+  useSessionStore.getState().setMessages("session", rows);
+  const visible = nativeOutput.nativeChatMessages(rows);
+  expect(visible).toHaveLength(1);
+  render(<NativeSubagentCard sessionId="session" row={visible[0]} />);
+  const toggle = screen.getByRole("button", { name: /Log reader/ });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(toggle).toHaveTextContent(task || "Research assistant");
+});
+
+it("shows a cancelled dispatch without claiming the child stopped when the tool is off-page", () => {
+  const row: Message = { role: "system", type: "native_subagent", seq: 5, acp_subagent_invocation: true,
+    runtime_metadata: { request_id: "request", attempt_id: "attempt" },
+    tool_input: { card_id: "call", tool_call_id: "call", task_id: "call", name: "Reader", status: "cancelled" } };
+  useSessionStore.getState().setMessages("session", [row]);
+  render(<NativeSubagentCard sessionId="session" row={row} />);
+  expect(screen.getByRole("button", { name: /Reader.*Dispatch cancelled.*Child unconfirmed/ })).toBeVisible();
+});
+
 it("does not treat invocation metadata inside a saved card payload as browser provenance", () => {
   useSessionStore.getState().setMessages("session", [{ role: "system", type: "native_subagent", seq: 1,
     runtime_metadata: { request_id: "request", attempt_id: "attempt" },
@@ -177,6 +209,32 @@ it("keeps an expanded ACP child, selection and scroll during parent output and d
   }
 });
 
+it("labels only an identified child final, ahead of its commentary and unrelated root reply", () => {
+  const store = useSessionStore.getState();
+  const text = (seq: number, content: string, phase: string, thread = "child-0"): Message => ({
+    role: "assistant", type: "text", seq, content,
+    runtime_metadata: { ...identity(0), native: { ...identity(0, String(seq)).native, thread_id: thread, phase } },
+  });
+  store.setMessages("session", [...saved(), text(200, "Checking", "commentary"),
+    text(201, "All verified", "final_answer"), text(202, "Parent answer", "final_answer", "root")]);
+  useSessionStore.setState({ token: "" });
+  const { container } = render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
+  fireEvent.click(screen.getByRole("button"));
+  expect(container.querySelector(".subagent-detail")?.textContent).toMatch(/Result.*All verified\s+Output.*Checking/);
+  expect(screen.queryByText("Parent answer")).toBeNull();
+});
+
+it("keeps legacy waiting text as output even when the work has a terminal status", () => {
+  useSessionStore.setState({ token: "" });
+  useSessionStore.getState().setMessages("session", [{ ...saved()[0],
+    tool_input: { ...saved()[0].tool_input, summary: "Wait returned", status: "completed" } }]);
+  render(<NativeSubagentCard sessionId="session" cardId="card-0" />);
+  fireEvent.click(screen.getByRole("button"));
+  expect(screen.getByText("Wait returned")).toBeInTheDocument();
+  expect(screen.getByText("Output")).toBeInTheDocument();
+  expect(screen.queryByText("Result")).toBeNull();
+});
+
 it("reads a long saved window once across mounted historical cards", () => {
   const count = 16;
   const history: Message[] = Array.from({ length: 6_000 }, (_, seq) => {
@@ -201,6 +259,61 @@ it("reads a long saved window once across mounted historical cards", () => {
   expect([...container.querySelectorAll(".subagent-summary")].map((row) => row.textContent))
     .toEqual(Array.from({ length: count }, (_, index) => `Historical answer ${index}`));
   expect(rowReads).toBeLessThanOrEqual(history.length);
+});
+
+it.each(["direct", "transcript"])("keeps four cards and two open readers stable across unrelated saved appends (%s)", async (entry) => {
+  const store = useSessionStore.getState();
+  const fetch = vi.fn(async (url: string) => {
+    const i = Number(new URL(url, document.baseURI).pathname.split("/").at(-1));
+    return Response.json({ anchor_seq: i, availability: "not_collected", messages: [], has_more: false,
+      child: { ...saved()[i].tool_input, runtime_metadata: identity(i), status_seq: i } });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const commits: string[] = [];
+  mockChatViewport();
+  // Each card has one answer segment. Count renders of the actual text in
+  // the virtual list as well as Profiler commits for the isolated subscriber.
+  const answers = vi.spyOn(streamingText, "useStreamingTextNode");
+  const { container } = entry === "transcript" ? render(
+    <VirtuosoMockContext.Provider value={{ viewportHeight: 12000, itemHeight: 48 }}>
+      <ChatTranscript sessionId="session" restoreInputDisabled={false} answerQuestion={vi.fn()} />
+    </VirtuosoMockContext.Provider>
+  ) : render(<>{[0, 1, 2, 3].map((i) =>
+    <Profiler key={i} id={String(i)} onRender={id => commits.push(id)}>
+      <NativeSubagentCard sessionId="session" cardId={`card-${i}`} />
+    </Profiler>)}</>);
+  if (entry === "transcript") fireEvent.click(screen.getByRole("button", { name: "Browse loaded content" }));
+  await screen.findByText("Saved child 0");
+  const cards = container.querySelectorAll<HTMLElement>(".subagent-card");
+  expect(cards).toHaveLength(4);
+  expect(fetch).not.toHaveBeenCalled();
+  for (const card of [cards[0], cards[1]]) fireEvent.click(within(card).getByRole("button"));
+  await screen.findAllByText("Observed helper state: running");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(answers.mock.calls.map(([text]) => text)).toEqual(expect.arrayContaining(
+    [0, 1, 2, 3].map(i => `Saved child ${i}`)));
+  answers.mockClear();
+  commits.length = 0;
+  for (let seq = 200; seq < 220; seq++) act(() => store.addMessage("session", {
+    role: "assistant", type: "text", seq, content: `Root progress ${seq}`,
+  }));
+  expect(commits).toEqual([]);
+  expect(answers.mock.calls.filter(([text]) => text.startsWith("Saved child"))).toHaveLength(0);
+  commits.length = 0;
+  act(() => store.addMessage("session", { role: "assistant", type: "text", seq: 220,
+    content: "Only first work", runtime_metadata: identity(0, "answer") }));
+  act(() => store.addMessage("session", { ...saved()[0], seq: 221,
+    tool_input: { ...saved()[0].tool_input, status: "completed" } }));
+  // Mounting the newly collected detail has its own React commit.
+  if (entry === "direct") expect(new Set(commits)).toEqual(new Set(["0"]));
+  expect(answers.mock.calls.map(([text]) => text)).toContain("Only first work");
+  expect(answers.mock.calls.filter(([text]) => /^Saved child [123]$/.test(text))).toHaveLength(0);
+  expect(cards[0].isConnected && cards[1].isConnected).toBe(true);
+  expect(cards[0].querySelector(".subagent-summary")).toHaveTextContent("Only first work");
+  expect(within(cards[0]).getByRole("region")).toHaveTextContent("Only first work");
+  expect(within(cards[0]).getByRole("region")).toHaveTextContent("Observed helper state: completed");
+  expect(within(cards[1]).getByRole("region")).toHaveTextContent("Observed helper state: running");
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it("reuses delta admission and commits only the affected card across twenty live deltas", () => {

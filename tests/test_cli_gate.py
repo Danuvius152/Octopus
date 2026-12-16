@@ -203,39 +203,6 @@ def test_native_gate_missing_configured_binary_does_not_probe_another_login(code
     assert calls == []
 
 
-@pytest.mark.parametrize("timed_out", [False, True])
-def test_research_credential_discovery_uses_the_shared_gate(tmp_path, monkeypatch, timed_out):
-    from server.config import settings
-    from tests import test_research_real as research
-
-    for name in ("first", "second"):
-        home = tmp_path / name
-        home.mkdir()
-        (home / "auth.json").write_text('{"test_credential": "configured"}')
-    monkeypatch.setattr(settings, "codex_home_dir", str(tmp_path))
-    calls = []
-
-    def probe(home):
-        calls.append(pathlib.Path(home).name)
-        if timed_out:
-            raise CliProbeTimeout("could not verify login")
-        return pathlib.Path(home).name == "second"
-
-    monkeypatch.setattr(research, "codex_home_works", probe, raising=False)
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1))
-    research._usable_codex_credential.cache_clear()
-    try:
-        if timed_out:
-            with pytest.raises(CliProbeTimeout):
-                research._usable_codex_credential()
-            assert calls == ["first"]
-        else:
-            assert research._usable_codex_credential() == "second"
-            assert calls == ["first", "second"]
-    finally:
-        research._usable_codex_credential.cache_clear()
-
-
 @pytest.mark.parametrize("markers,expected", [
     ({"real", "real_codex"}, "low"),
     ({"real", "codex_bin"}, "low"),

@@ -72,6 +72,37 @@ it.each(["initial socket", "replacement socket", "known socket"] as const)("conf
   } finally { hook.unmount(); }
 });
 
+it("replaces a pre-disconnect connector read on same-generation reconnect and ignores old accounts", async () => {
+  vi.useFakeTimers(); Socket.reset(0); vi.stubGlobal("WebSocket", Socket);
+  useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "connector-bearer",
+    accountGeneration: useSessionStore.getState().accountGeneration + 1, dispatchGeneration: "service" });
+  const reads: ReturnType<typeof deferred<Response>>[] = [];
+  vi.stubGlobal("fetch", vi.fn((url: string) => {
+    if (!url.endsWith("/api/connectors")) return Promise.resolve(Response.json([]));
+    const read = deferred<Response>();
+    reads.push(read);
+    return read.promise;
+  }));
+  const hook = renderHook(() => useWebSocket());
+  try {
+    const first = Socket.instances[0];
+    await act(async () => { first.readyState = 1; first.onopen?.(); });
+    act(() => { first.readyState = 3; first.onclose?.({ code: 1013 }); vi.advanceTimersByTime(3000); });
+    const second = Socket.instances[1];
+    await act(async () => { second.readyState = 1; second.onopen?.(); });
+    expect(reads).toHaveLength(2);
+    const warning = { id: "github", kind: "github", last_refresh_error_code: "github_rotation_unconfirmed" };
+    await act(async () => reads[1].resolve(Response.json([warning])));
+    await act(async () => reads[0].resolve(Response.json([])));
+    expect(useSessionStore.getState().connectorInstallations).toEqual([warning]);
+    act(() => second.onmessage?.({ data: JSON.stringify({ type: "connector_installations_changed" }) }));
+    expect(reads).toHaveLength(3);
+    act(() => useSessionStore.getState().setToken("another-account"));
+    await act(async () => reads[2].resolve(Response.json([warning])));
+    expect(useSessionStore.getState().connectorInstallations).toEqual([]);
+  } finally { hook.unmount(); }
+});
+
 it.each([false, true])("reconnects Agent coverage lazily and retires overlapping old snapshots (All loaded=%s)", async (loaded) => {
   vi.useFakeTimers(); Socket.reset(0); vi.stubGlobal("WebSocket", Socket);
   useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "agent-bearer",

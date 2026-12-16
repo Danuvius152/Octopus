@@ -11,6 +11,9 @@ const a = { id: "draft-chat-a", name: "A", status: "idle", backend: "codex", cre
 const b = { ...a, id: "draft-chat-b", name: "B" };
 const saved = 'octopus.text-draft.v1:["chat-owner","chat","shared"]';
 const openings = 'octopus.text-draft.v1:["chat-owner","opening-receipts","chat","shared"]';
+const snapshot = () => JSON.parse(sessionStorage.getItem('octopus.text-draft.v1:["chat-owner","chat-snapshot","shared"]') ?? "null");
+const savedText = () => (snapshot()?.text ?? sessionStorage.getItem(saved)) || null;
+const savedOpenings = () => snapshot()?.openings ?? JSON.parse(sessionStorage.getItem(openings) ?? "[]");
 const pending = (sessionId: string, clientId: string, text = "Old opening") =>
   ({ sessionId, clientId, text, fileIds: ["original-file"], originalDraft: true });
 const retryOpening = "Retry admission confirmation";
@@ -20,6 +23,16 @@ const pickFile = () => fireEvent.change(screen.getByTestId("attachment-file-inpu
 const box = () => screen.getByRole<HTMLTextAreaElement>("textbox");
 const edit = (value: string) => fireEvent.change(box(), { target: { value } });
 const confirmIdentity = () => act(() => useSessionStore.getState().setIdentity({ user_id: "chat-owner", label: "Chat owner", is_admin: false }));
+// Retire the page's in-memory records, carrying only the tab's stored values.
+function reloadTab() {
+  cleanup();
+  const snapshot = Object.entries(sessionStorage);
+  const { sessions, activeSessionId, setToken } = useSessionStore.getState();
+  setToken("");
+  setToken("chat-draft-test");
+  useSessionStore.setState({ sessions, activeSessionId });
+  for (const [key, value] of snapshot) sessionStorage.setItem(key, value);
+}
 function mount(sendMessage = vi.fn<Parameters<typeof ChatView>[0]["sendMessage"]>()) {
   return { ...render(<VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 80 }}>
     <ChatView sendMessage={sendMessage} interrupt={vi.fn()} answerQuestion={vi.fn()} connected onToggleSidebar={vi.fn()} onOpenSchedules={vi.fn()} />
@@ -40,6 +53,51 @@ const arrow = (key: "ArrowUp" | "ArrowDown") => {
   box().setSelectionRange(box().value.length, box().value.length);
   fireEvent.keyDown(box(), { key });
 };
+
+it.each([false, true])("checks a stored recovery binding before offering to send it (eligible %s)", async eligible => {
+  const clientId = "old:input";
+  const recovery = { sessionId: a.id, clientId, requiredFiles: 0, opening: false };
+  sessionStorage.setItem('octopus.text-draft.v1:["chat-owner","chat-snapshot","shared"]',
+    JSON.stringify({ text: "Saved report", recovery, openings: [] }));
+  const execution = { state: "withdrawn", recoverable_input: eligible, delivery_state: "none" };
+  const summary = { client_request_id: clientId, request_id: "old", operation: "message", execution };
+  const lookup = deferred<Response>();
+  const detail = { ...summary, accepted: true, session_id: a.id,
+    input: { kind: "message", content: "Saved report", attachment_ids: [], attachments: [] } };
+  let dismissed = false;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/submissions")) return Response.json({ items: [{ ...summary, preview: "Report notice", attachment_count: 0 }] });
+    if (url.endsWith(`/${a.id}/submission?client_id=old%3Ainput`)) return (await lookup.promise).clone();
+    if (url.endsWith(`/${a.id}/submission/recovery?client_id=old%3Ainput`) && init?.method === "DELETE") {
+      dismissed = true;
+      return new Response(null, { status: 204 });
+    }
+    return Response.json([]);
+  }));
+  confirmIdentity();
+  const { sendMessage } = mount();
+  await screen.findByText("Report notice");
+  expect(screen.queryByText(/Recovered draft/)).toBeNull();
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(sendMessage).not.toHaveBeenCalled();
+  await act(async () => lookup.resolve(Response.json(detail)));
+  if (eligible) {
+    await screen.findByText(/Recovered draft/);
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(sendMessage.mock.calls[0][5]).toBe(clientId);
+    return;
+  }
+  expect(await screen.findByText(/This draft is read-only/)).toBeVisible();
+  expect(screen.queryByText(/send it again|Recovered draft|Restore to input/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Review saved input" }));
+  await waitFor(() => expect(document.querySelector("pre")).toHaveTextContent("Saved report"));
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+  await waitFor(() => expect(screen.queryByText("Report notice")).toBeNull());
+  expect(dismissed).toBe(true);
+  expect(box()).toHaveValue("Saved report");
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(sendMessage).not.toHaveBeenCalled();
+});
 const prompt = (seq: number, content: string) => ({ seq, role: "user" as const, type: "text", content });
 
 it.each(["same", "clear"])("merges all saved openings after a pre-identity edit (%s)", async mode => {
@@ -60,8 +118,8 @@ it.each(["same", "clear"])("merges all saved openings after a pre-identity edit 
   fireEvent.click(actions[0]);
   await waitFor(() => expect(screen.getAllByRole("button", { name: retryOpening })).toHaveLength(1));
   expect(box()).toHaveValue(current);
-  expect(sessionStorage.getItem(saved)).toBe(current || null);
-  expect(JSON.parse(sessionStorage.getItem(openings)!)).toEqual([
+  expect(savedText()).toBe(current || null);
+  expect(savedOpenings()).toEqual([
     { ...pending(a.id, "two"), originalDraft: false }, { ...pending(b.id, "one"), originalDraft: false },
   ]);
   act(() => useSessionStore.setState({ activeSessionId: b.id }));
@@ -72,10 +130,7 @@ it.each([false, true].flatMap(early => [false, true].map(empty => ({ early, empt
   "merges a file-only opening before identity (early: $early, empty: $empty)", async ({ early, empty }) => {
     const source = { session_id: b.id, revision: "a".repeat(64) };
     useSessionStore.setState({ sessions: [{ ...a, handoff_source: source, fork_prefilled_prompt: "Previous suggestion" }, b] });
-    if (!empty) {
-      sessionStorage.setItem(saved, "Independent saved text");
-      sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "old")]));
-    }
+    if (!empty) sessionStorage.setItem(saved, "Independent saved text");
     vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/attachments")
       ? Response.json({ id: "new-file", name: "new.txt" }) : Response.json([])));
     const result = deferred<{ accepted: true; requestId: string }>();
@@ -90,16 +145,15 @@ it.each([false, true].flatMap(early => [false, true].map(empty => ({ early, empt
     confirmIdentity();
     const expected = empty ? "" : "Independent saved text";
     expect(box()).toHaveValue(expected);
-    expect(sessionStorage.getItem(saved)).toBe(expected || null);
-    const receipts = JSON.parse(sessionStorage.getItem(openings)!);
-    if (!empty) expect(receipts).toContainEqual({ ...pending(a.id, "old"), originalDraft: false });
+    expect(savedText()).toBe(expected || null);
+    const receipts = savedOpenings();
     if (!early) {
       expect(receipts).toContainEqual(expect.objectContaining({ clientId: id, fileIds: ["new-file"] }));
       await act(async () => result.resolve({ accepted: true, requestId: "fresh" }));
     }
     expect(box()).toHaveValue(expected);
     expect(screen.queryByText("new.txt")).toBeNull();
-    expect(sessionStorage.getItem(openings) ?? "").not.toContain(id);
+    expect(JSON.stringify(savedOpenings())).not.toContain(id);
 });
 
 it.each([
@@ -147,25 +201,103 @@ it.each([
   expect(send.mock.calls[1][5]).toBe(empty ? clientId : undefined);
 });
 
-it("keeps files selected before identity when checking a saved opening", async () => {
-  sessionStorage.setItem(saved, "Old opening");
+it.each(["Old opening", "Independent saved text"])("keeps files selected before identity when checking a saved opening with %s", async text => {
+  const source = { session_id: b.id, revision: "a".repeat(64) };
+  useSessionStore.setState({ sessions: [{ ...a, handoff_source: source }, b] });
+  sessionStorage.setItem(saved, text);
   sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "old")]));
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/attachments")
+  const fetch = vi.fn(async (url: string) => url.endsWith("/attachments")
     ? Response.json({ id: "new-file", name: "new.txt" }) : url.endsWith("/submission?client_id=old")
     ? Response.json({ session_id: a.id, client_request_id: "old", operation: "message",
       accepted: true, request_id: "first", execution: { state: "done", delivery_state: "confirmed" } })
-    : Response.json([])));
-  mount();
+    : Response.json([]));
+  vi.stubGlobal("fetch", fetch);
+  const view = mount();
   pickFile();
+  const send = screen.getByRole("button", { name: "Send message" });
+  expect(send).toBeDisabled();
+  expect(fetch.mock.calls.some(([url]) => url.endsWith("/attachments"))).toBe(false);
   confirmIdentity();
+  await waitFor(() => expect(send).toBeEnabled());
+  await act(async () => fireEvent.click(send));
+  expect(view.sendMessage).not.toHaveBeenCalled();
+  expect(savedOpenings()).toContainEqual({ ...pending(a.id, "old"), originalDraft: false,
+    editedHere: text === "Old opening" ? true : undefined });
   fireEvent.click(screen.getByRole("button", { name: retryOpening }));
-  await waitFor(() => expect(sessionStorage.getItem(openings)).toBeNull());
+  await waitFor(() => expect(savedOpenings()).toEqual([]));
   expect(screen.getByText("new.txt")).toBeVisible();
-  expect(box()).toHaveValue("Old opening");
+  expect(box()).toHaveValue(text);
+  expect(savedText()).toBe(text);
+  expect(snapshot()).toBeNull();
+  expect(sessionStorage.getItem(openings)).toBeNull();
+  expect(view.sendMessage).not.toHaveBeenCalled();
 });
 
 const withdrawnOpening = () => Response.json({ session_id: a.id, client_request_id: "original", operation: "message",
   accepted: true, request_id: "first", execution: { state: "withdrawn", delivery_state: "none", recoverable_input: true } });
+
+it.each(["", "Old opening"])("waits for identity before sending over a legacy receipt (%j)", async text => {
+  if (text) sessionStorage.setItem(saved, text);
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original", text)]));
+  const lookups: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (!url.includes("/submission?")) return Response.json([]);
+    lookups.push(url);
+    return withdrawnOpening();
+  }));
+  const view = mount();
+  edit("New version");
+  const send = screen.getByRole("button", { name: "Send message" });
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(view.sendMessage).not.toHaveBeenCalled();
+  expect(send).toBeDisabled();
+  expect(lookups).toEqual([]);
+  confirmIdentity();
+  fireEvent.click(send);
+  expect(view.sendMessage).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
+  expect(lookups).toEqual([expect.stringMatching(/\/submission\?client_id=original$/)]);
+  expect(box()).toHaveValue("New version");
+  expect(send).toBeDisabled();
+});
+
+it("keeps an unreadable legacy receipt until the original ID can be checked", async () => {
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original", "")]));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/submission?client_id=original")
+    ? withdrawnOpening() : Response.json([])));
+  const view = mount();
+  const failure = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("denied"); });
+  confirmIdentity();
+  const retry = screen.getByRole("button", { name: "Retry draft check" });
+  edit("Keep this version");
+  fireEvent.click(retry);
+  expect(screen.getByText(/Text draft could not be saved/)).toBeVisible();
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(view.sendMessage).not.toHaveBeenCalled();
+  failure.mockRestore();
+  fireEvent.click(retry);
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
+  expect(box()).toHaveValue("Keep this version");
+});
+
+it("allows an explicit send when reading the saved ordinary draft keeps failing", () => {
+  confirmIdentity();
+  mount();
+  edit("Unsent plain text");
+  reloadTab();
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("denied", "SecurityError"); });
+  const view = mount();
+  confirmIdentity();
+  expect(screen.getByText(/Text draft could not be saved/)).toBeVisible();
+  edit("Send from memory");
+  const send = screen.getByRole("button", { name: "Send message" });
+  expect(send).toBeEnabled();
+  fireEvent.click(send);
+  expect(view.sendMessage).toHaveBeenCalledExactlyOnceWith(a.id, "Send from memory", undefined,
+    undefined, expect.any(String), undefined, a.backend);
+});
 
 it.each(["Old opening", ""])("requires the original file after a withdrawn opening reload (%j)", async text => {
   sessionStorage.setItem(saved, text);
@@ -176,10 +308,14 @@ it.each(["Old opening", ""])("requires the original file after a withdrawn openi
     ? Response.json({ id: "replacement", name: "new.txt" }) : url.endsWith("/submission?client_id=original")
     ? withdrawnOpening() : Response.json([])));
   confirmIdentity();
-  const view = mount();
+  const first = mount();
   expect(box()).toHaveValue(text);
   fireEvent.click(screen.getByRole("button", { name: retryOpening }));
-  await waitFor(() => expect(sessionStorage.getItem(openings)).toBeNull());
+  await waitFor(() => expect(savedOpenings()).toEqual([]));
+  expect(screen.getByText(/Re-attach 1 file/)).toBeVisible();
+  first.unmount();
+  const view = mount();
+  expect(box()).toHaveValue(text);
   expect(screen.getByText(/Re-attach 1 file/)).toBeVisible();
   fireEvent.keyDown(box(), { key: "Enter" });
   expect(view.sendMessage).not.toHaveBeenCalled();
@@ -192,25 +328,50 @@ it.each(["Old opening", ""])("requires the original file after a withdrawn openi
   expect(view.sendMessage.mock.calls[0][5]).toBe("original");
 });
 
-it("keeps a background withdrawal checkable until its composer can require the original attachment", async () => {
+it("preserves same-chat editing during confirmation without permitting an incomplete send", async () => {
   sessionStorage.setItem(saved, "Old opening");
   sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
   const lookup = deferred<Response>();
-  let checks = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/submission?client_id=original")
-    ? ++checks === 1 ? lookup.promise : withdrawnOpening() : Response.json([])));
+    ? lookup.promise : Response.json([])));
   confirmIdentity();
   const view = mount();
   fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  edit("Edited during confirmation");
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(view.sendMessage).not.toHaveBeenCalled();
+  edit("Old opening");
+  await act(async () => lookup.resolve(withdrawnOpening()));
+  expect(screen.getByText(/Re-attach 1 file/)).toBeVisible();
+  expect(box()).toHaveValue("Old opening");
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+});
+
+it.each(["Old opening", ""])("binds a background withdrawal across navigation, prefill and reload (%j)", async text => {
+  sessionStorage.setItem(saved, text);
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original", text)]));
+  useSessionStore.setState({ sessions: [a, { ...b, fork_prefilled_prompt: "Suggestion B" }] });
+  const lookup = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/submission?client_id=original")
+    ? (await lookup.promise).clone() : Response.json([])));
+  confirmIdentity();
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
   act(() => useSessionStore.setState({ activeSessionId: b.id }));
   await act(async () => lookup.resolve(withdrawnOpening()));
-  expect(screen.queryByText(/Re-attach/)).toBeNull();
+  reloadTab();
+  const view = mount();
+  confirmIdentity();
+  expect(box()).toHaveValue(text);
+  expect(await screen.findByText(/Return to the original conversation/)).toBeVisible();
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(view.sendMessage).not.toHaveBeenCalled();
   act(() => useSessionStore.setState({ activeSessionId: a.id }));
   fireEvent.keyDown(box(), { key: "Enter" });
   expect(view.sendMessage).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  expect(screen.queryByRole("button", { name: retryOpening })).toBeNull();
   expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
-  expect(box()).toHaveValue("Old opening");
+  expect(box()).toHaveValue(text);
 });
 
 it.each(["delete", "delete first", "return"])("retires a background recovery when a new shared draft replaces it (%s)", async action => {
@@ -236,16 +397,374 @@ it.each(["delete", "delete first", "return"])("retires a background recovery whe
     undefined, undefined, expect.any(String), undefined, a.backend);
 });
 
-it.each(["direct", "GET"])("retires the retry after %s acceptance without consuming the next edit", async via => {
+it.each(["delete", "discard", "account", "before identity"])("retires the recovery and its files on %s", async end => {
+  sessionStorage.setItem(saved, "Old opening");
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+  const uploads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/attachments")) {
+      uploads.push(new URL(url).pathname);
+      return Response.json({ id: "replacement", name: "new.txt" });
+    }
+    return url.endsWith("/submission?client_id=original") ? withdrawnOpening() : Response.json([]);
+  }));
+  confirmIdentity();
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  await screen.findByText(/Re-attach 1 file/);
+  pickFile();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
+  act(() => useSessionStore.setState({ activeSessionId: b.id }));
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  if (end === "before identity") {
+    reloadTab();
+    act(() => { sessions.remove(a.id); });
+    mount();
+    confirmIdentity();
+  } else if (end === "delete") act(() => { sessions.remove(a.id); });
+  else if (end === "account") act(() => {
+    useSessionStore.getState().setIdentity({ user_id: "other", label: "Other", is_admin: false });
+    useSessionStore.setState({ activeSessionId: b.id, sessions: [b] });
+  });
+  else fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+  expect(box()).toHaveValue("");
+  expect(screen.queryByText("new.txt")).toBeNull();
+  expect(uploads).toEqual([`/api/sessions/${a.id}/attachments`]);
+  expect(savedText()).toBeNull();
+  expect(screen.queryByRole("button", { name: "Discard draft" })).toBeNull();
+});
+
+it.each(["typing", "file", "history"])("does not transfer recovered Files into a new chat draft started by %s", async mode => {
+  sessionStorage.setItem(saved, "Old opening");
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+  const uploads: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (!url.endsWith("/attachments")) return url.endsWith("/submission?client_id=original") ? withdrawnOpening() : Response.json([]);
+    const file = (init?.body as FormData).get("file") as File;
+    uploads.push(new URL(url).pathname + "/" + file.name);
+    return Response.json({ id: file.name, filename: file.name });
+  }));
+  confirmIdentity();
+  const view = mount();
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  await screen.findByText(/Re-attach 1 file/);
+  pickFile();
+  const button = () => screen.getByRole("button", { name: "Send message" });
+  await waitFor(() => expect(button()).toBeEnabled());
+  act(() => {
+    useSessionStore.getState().setMessages(b.id, [prompt(1, "Message B")]);
+    useSessionStore.setState({ activeSessionId: b.id });
+  });
+  if (mode === "file") fireEvent.change(screen.getByTestId("attachment-file-input"), {
+    target: { files: [new File(["for B"], "b.txt", { type: "text/plain" })] },
+  });
+  else if (mode === "history") arrow("ArrowUp");
+  else edit("Message B");
+  await waitFor(() => expect(button()).toBeEnabled());
+  expect(uploads).toEqual([`/api/sessions/${a.id}/attachments/new.txt`,
+    ...(mode === "file" ? [`/api/sessions/${b.id}/attachments/b.txt`] : [])]);
+  expect(screen.queryByRole("button", { name: "Remove new.txt" })).toBeNull();
+  fireEvent.click(button());
+  expect(view.sendMessage).toHaveBeenCalledExactlyOnceWith(b.id, mode === "file" ? "Old opening" : "Message B",
+    mode === "file" ? ["b.txt"] : undefined, undefined, expect.any(String), undefined, b.backend);
+});
+
+it("keeps the prior lookup intact when saving the confirmed withdrawal fails", async () => {
+  sessionStorage.setItem(saved, "Old opening");
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/submission?client_id=original")
+    ? withdrawnOpening() : Response.json([])));
+  confirmIdentity();
+  const view = mount();
+  const failure = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  expect(await screen.findByText(/Text draft could not be saved/)).toBeVisible();
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(view.sendMessage).not.toHaveBeenCalled();
+  failure.mockRestore();
+  reloadTab();
+  confirmIdentity();
+  const next = mount();
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(next.sendMessage).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
+});
+
+it("preserves the original recovery when the visited chat is deleted before identity", async () => {
+  sessionStorage.setItem(saved, "Old opening");
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/submission?client_id=original")
+    ? withdrawnOpening() : Response.json([])));
+  confirmIdentity();
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  await screen.findByText(/Re-attach 1 file/);
+  act(() => useSessionStore.setState({ activeSessionId: b.id }));
+  reloadTab();
+  act(() => { sessions.remove(b.id); });
+  act(() => useSessionStore.setState({ activeSessionId: a.id }));
+  mount();
+  confirmIdentity();
+  expect(box()).toHaveValue("Old opening");
+  expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
+});
+
+it.each(["recoverable", "unknown"].flatMap(phase => ["send", "upload"].map(action => ({ phase, action }))))(
+  "holds $action until identity resolves a $phase snapshot", async ({ phase, action }) => {
+    sessionStorage.setItem(saved, "Old opening");
+    sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+    const uploads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/attachments")) {
+        uploads.push(new URL(url).pathname);
+        return Response.json({ id: "new-file", filename: "new.txt" });
+      }
+      return url.endsWith("/submission?client_id=original") ? withdrawnOpening() : Response.json([]);
+    }));
+    confirmIdentity();
+    const first = mount(vi.fn().mockResolvedValue({ accepted: false, state: "unknown" }));
+    fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+    await screen.findByText(/Re-attach 1 file/);
+    const button = () => screen.getByRole("button", { name: "Send message" });
+    if (phase === "unknown") {
+      pickFile();
+      await waitFor(() => expect(button()).toBeEnabled());
+      await act(async () => fireEvent.click(button()));
+      expect(first.sendMessage).toHaveBeenCalledOnce();
+    }
+    reloadTab();
+    uploads.length = 0;
+    const view = mount();
+    edit("Edited while waiting");
+    if (action === "upload") {
+      await act(async () => pickFile());
+      act(() => useSessionStore.setState({ activeSessionId: b.id }));
+      expect(uploads).toEqual([]);
+    }
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(view.sendMessage).not.toHaveBeenCalled();
+    expect(button()).toBeDisabled();
+    confirmIdentity();
+    act(() => useSessionStore.setState({ activeSessionId: a.id }));
+    expect(box()).toHaveValue("Edited while waiting");
+    expect(view.sendMessage).not.toHaveBeenCalled();
+    if (action === "send") {
+      expect(button()).toBeDisabled();
+      pickFile();
+    }
+    await waitFor(() => expect(uploads).toEqual([`/api/sessions/${a.id}/attachments`]));
+    if (phase === "unknown") {
+      expect(button()).toBeDisabled();
+      expect(screen.getByRole("button", { name: retryOpening })).toBeVisible();
+    } else {
+      await waitFor(() => expect(button()).toBeEnabled());
+      fireEvent.click(button());
+      expect(view.sendMessage).toHaveBeenCalledExactlyOnceWith(a.id, "Edited while waiting", ["new-file"],
+        undefined, expect.any(String), "original", a.backend);
+    }
+  });
+
+it("retries identity and a failed snapshot read without overwriting the saved recovery", async () => {
+  sessionStorage.setItem(saved, "Old opening");
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/auth/identity")) return Response.json({ user_id: "chat-owner", label: "Chat owner", is_admin: false });
+    return url.endsWith("/submission?client_id=original") ? withdrawnOpening() : Response.json([]);
+  }));
+  confirmIdentity();
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  await screen.findByText(/Re-attach 1 file/);
+  reloadTab();
+  const view = mount();
+  const failure = vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(() => { throw new DOMException("denied"); });
+  const retry = screen.getByRole("button", { name: "Retry draft check" });
+  fireEvent.click(retry);
+  expect(await screen.findByText(/Text draft could not be saved/)).toBeVisible();
+  failure.mockRestore();
+  edit("Edited during read failure");
+  fireEvent.keyDown(box(), { key: "Enter" });
+  expect(view.sendMessage).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
+  expect(box()).toHaveValue("Edited during read failure");
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  expect(screen.queryByText(/Text draft could not be saved/)).toBeNull();
+});
+
+it("keeps a deliberate clear while the stored chat snapshot awaits identity and fork prefill", () => {
+  confirmIdentity();
+  sessionStorage.setItem(openings, JSON.stringify([{ ...pending(b.id, "other"), originalDraft: false }]));
+  mount();
+  edit("Saved plain text");
+  reloadTab();
+  useSessionStore.setState({ sessions: [{ ...a, fork_prefilled_prompt: "Suggestion A" }, b] });
+  mount();
+  edit("Edited while waiting");
+  edit("");
+  confirmIdentity();
+  expect(box()).toHaveValue("");
+});
+
+it.each(["recoverable", "unknown", "independent"])("merges edits before identity with a %s draft", async phase => {
+  sessionStorage.setItem(saved, "Old opening");
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+  const checks: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/attachments")) return Response.json({ id: "replacement", name: "new.txt" });
+    if (!url.includes("/submission?")) return Response.json([]);
+    const id = new URL(url).searchParams.get("client_id")!;
+    checks.push(id);
+    return id === "original" ? withdrawnOpening() : Response.json({ session_id: a.id, client_request_id: id,
+      operation: "message", accepted: true, request_id: "retry", execution: { state: "done", delivery_state: "confirmed" } });
+  }));
+  const send = vi.fn<Parameters<typeof ChatView>[0]["sendMessage"]>().mockResolvedValue({ accepted: false, state: "unknown" });
+  confirmIdentity();
+  mount(send);
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  await screen.findByText(/Re-attach 1 file/);
+  const button = () => screen.getByRole("button", { name: "Send message" });
+  if (phase === "unknown") {
+    pickFile();
+    await waitFor(() => expect(button()).toBeEnabled());
+    await act(async () => fireEvent.click(button()));
+  }
+  reloadTab();
+  mount(send);
+  if (phase === "independent") act(() => useSessionStore.setState({ activeSessionId: b.id }));
+  edit("New before identity");
+  act(() => useSessionStore.setState({ activeSessionId: phase === "independent" ? a.id : b.id }));
+  confirmIdentity();
+  act(() => useSessionStore.setState({ activeSessionId: a.id }));
+  expect(box()).toHaveValue("New before identity");
+  if (phase === "unknown") {
+    await act(async () => pickFile());
+    expect(screen.getByText("new.txt")).toBeVisible();
+  }
+  fireEvent.keyDown(box(), { key: "Enter" });
+  if (phase === "independent") {
+    expect(send).toHaveBeenCalledExactlyOnceWith(a.id, "New before identity", undefined, undefined, expect.any(String), undefined, a.backend);
+    return;
+  }
+  expect(send).toHaveBeenCalledTimes(phase === "unknown" ? 1 : 0);
+  expect(button()).toBeDisabled();
+  if (phase === "unknown") {
+    fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: retryOpening })).toBeNull());
+    expect(checks).toEqual(["original", send.mock.calls[0][4]]);
+    expect(box()).toHaveValue("New before identity");
+    expect(screen.getByText("new.txt")).toBeVisible();
+  } else {
+    expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
+    pickFile();
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.click(button());
+    expect(send.mock.calls[0][5]).toBe("original");
+  }
+});
+
+it("keeps an ordinary recovery on its new message ID after 404 without offering handoff closure", async () => {
+  const execution = { state: "withdrawn", state_version: 2, execution_owner_request_id: "ordinary", recoverable_input: true };
+  const item = { client_request_id: "saved", request_id: "ordinary", operation: "message", execution };
+  const lookups: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/submissions")) return Response.json({ items: [{ ...item, preview: "Saved message", attachment_count: 0 }] });
+    if (!url.includes("/submission?")) return Response.json([]);
+    const id = new URL(url).searchParams.get("client_id")!;
+    if (id === "saved") return Response.json({ session_id: a.id, ...item, accepted: true,
+      input: { kind: "message", content: "Saved message", attachment_ids: [], attachments: [] } });
+    lookups.push(id);
+    return new Response(null, { status: 404 });
+  }));
+  confirmIdentity();
+  const send = vi.fn<Parameters<typeof ChatView>[0]["sendMessage"]>().mockResolvedValue({ accepted: false, state: "unknown" });
+  mount(send);
+  fireEvent.click(await screen.findByRole("button", { name: "Restore to input" }));
+  await waitFor(() => expect(box()).toHaveValue("Saved message"));
+  await act(async () => fireEvent.keyDown(box(), { key: "Enter" }));
+  const id = send.mock.calls[0][4];
+  expect(id).not.toBe("saved");
+  expect(send.mock.calls[0][5]).toBe("saved");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: retryOpening })));
+    expect(screen.queryByRole("button", { name: "Close original submission" })).toBeNull();
+    expect(screen.getByText(/Submission confirmation failed \(404\)/)).toBeVisible();
+  }
+  expect(lookups).toEqual([id, id]);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it("checks only the new ID after metadata disappears and preserves edits through refusal and acceptance", async () => {
+  sessionStorage.setItem(saved, "Old opening");
+  sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
+  const checks: string[] = [];
+  const status = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/attachments")) return Response.json({ id: "replacement", name: "new.txt" });
+    if (!url.includes("/submission?")) return Response.json([]);
+    checks.push(new URL(url).searchParams.get("client_id")!);
+    return checks.length === 1 ? withdrawnOpening() : status.promise;
+  }));
+  const refusal = deferred<{ accepted: false; message: string }>();
+  const send = vi.fn<Parameters<typeof ChatView>[0]["sendMessage"]>()
+    .mockReturnValueOnce(refusal.promise).mockResolvedValueOnce({ accepted: false, state: "unknown" });
+  useSessionStore.setState({ sessions: [{ ...a, handoff_source: { session_id: b.id, revision: "a".repeat(64) } }, b] });
+  confirmIdentity();
+  mount(send);
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  expect(await screen.findByText(/Re-attach 1 file/)).toBeVisible();
+  const submit = async () => {
+    const button = screen.getByRole("button", { name: "Send message" });
+    await waitFor(() => expect(button).toBeEnabled());
+    await act(async () => fireEvent.click(button));
+  };
+  pickFile();
+  await submit();
+  edit("Updated");
+  await act(async () => refusal.resolve({ accepted: false, message: "Review this edit" }));
+  expect(screen.getByText("Review this edit")).toBeVisible();
+  expect(box()).toHaveValue("Updated");
+  fireEvent.click(screen.getByRole("button", { name: "Remove new.txt" }));
+  expect(screen.getByText(/Re-attach 1 file/)).toBeVisible();
+  edit("Old opening");
+  act(() => useSessionStore.setState({ sessions: [a, b] }));
+  pickFile();
+  await submit();
+  const id = send.mock.calls[1][4]!;
+  expect(id).not.toBe(send.mock.calls[0][4]);
+  expect(send.mock.calls.map(call => call[5])).toEqual(["original", "original"]);
+  reloadTab();
+  mount(send);
+  confirmIdentity();
+  pickFile();
+  await screen.findByRole("button", { name: "Remove new.txt" });
+  edit("New text");
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  fireEvent.keyDown(box(), { key: "Enter" });
+  edit("Old opening");
+  fireEvent.click(screen.getByRole("button", { name: retryOpening }));
+  await act(async () => status.resolve(Response.json({ session_id: a.id, client_request_id: id, operation: "message",
+    accepted: true, request_id: "retry", execution: { state: "done", delivery_state: "confirmed" } })));
+  expect(checks).toEqual(["original", id]);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(box()).toHaveValue("Old opening");
+  expect(screen.getByText("new.txt")).toBeVisible();
+  await submit();
+  expect(send.mock.calls[2][5]).toBeUndefined();
+});
+
+it.each(["direct", "GET", "background"])("retires the retry after %s acceptance without consuming the next edit", async via => {
   sessionStorage.setItem(saved, "Old opening");
   sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "original")]));
   const source = { session_id: b.id, revision: "a".repeat(64) };
   useSessionStore.setState({ sessions: [{ ...a, handoff_source: source }, b] });
   const direct = deferred<{ accepted: true; requestId: string }>();
   const status = deferred<Response>();
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/attachments")
+  const fetch = vi.fn(async (url: string) => url.endsWith("/attachments")
     ? Response.json({ id: "replacement", name: "new.txt" }) : url.endsWith("/submission?client_id=original")
-    ? withdrawnOpening() : url.includes("/submission?client_id=") ? status.promise : Response.json([])));
+    ? withdrawnOpening() : url.includes("/submission?client_id=") ? status.promise : Response.json([]));
+  vi.stubGlobal("fetch", fetch);
   const send = vi.fn<Parameters<typeof ChatView>[0]["sendMessage"]>();
   if (via === "GET") send.mockResolvedValueOnce({ accepted: false, state: "unknown" });
   else send.mockReturnValueOnce(direct.promise);
@@ -262,10 +781,20 @@ it.each(["direct", "GET"])("retires the retry after %s acceptance without consum
   if (via === "GET") fireEvent.click(screen.getByRole("button", { name: retryOpening }));
   edit("Next edit");
   fireEvent.click(screen.getByRole("button", { name: "Remove new.txt" }));
+  if (via === "background") {
+    await act(async () => pickFile());
+    act(() => useSessionStore.setState({ activeSessionId: b.id }));
+  }
   if (via === "GET") await act(async () => status.resolve(Response.json({ session_id: a.id,
     client_request_id: send.mock.calls[0][4], operation: "message", accepted: true, request_id: "next",
     execution: { state: "done", delivery_state: "confirmed" } })));
   else await act(async () => direct.resolve({ accepted: true, requestId: "next" }));
+  if (via === "background") {
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    expect(fetch.mock.calls.some(([url]) => url.endsWith(`/${b.id}/attachments`))).toBe(false);
+    act(() => useSessionStore.setState({ activeSessionId: a.id }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove new.txt" }));
+  }
   act(() => useSessionStore.setState({ sessions: [a, b] }));
   expect(box()).toHaveValue("Next edit");
   expect(screen.queryByText(/Re-attach/)).toBeNull();
@@ -299,7 +828,7 @@ it("only the latest opening owns the shared text and re-uploaded File across ses
   await act(async () => second.resolve({ accepted: true, requestId: "second" }));
   expect(box()).toHaveValue("");
   expect(screen.queryByText("new.txt")).toBeNull();
-  expect(sessionStorage.getItem(openings)).toBeNull();
+  expect(savedOpenings()).toEqual([]);
 });
 
 it("keeps an edited handoff draft after a stale source refusal and uses only an explicitly reviewed revision", async () => {
@@ -323,7 +852,7 @@ it("keeps an edited handoff draft after a stale source refusal and uses only an 
   fireEvent.keyDown(box(), { key: "Enter" });
   await waitFor(() => expect(send).toHaveBeenCalledOnce());
   expect(send.mock.calls[0][7]).toEqual(source);
-  expect(sessionStorage.getItem(saved)).toBe("My edits to the handoff");
+  expect(savedText()).toBe("My edits to the handoff");
   await act(async () => first.resolve({ accepted: false, code: "handoff_source_changed", message: "Review the changed source" }));
   expect(await screen.findByText("Review the changed source")).toBeVisible();
   expect(box()).toHaveValue("My edits to the handoff");
@@ -596,7 +1125,7 @@ it("restores one shared unsent text after identity confirmation and component re
   act(() => useSessionStore.setState({ activeSessionId: b.id }));
   expect(box()).toHaveValue("Saved before refresh 中文");
   edit("Latest shared edit");
-  expect(sessionStorage.getItem(saved)).toBe("Latest shared edit");
+  expect(savedText()).toBe("Latest shared edit");
   view.unmount();
   const next = mount();
   expect(box()).toHaveValue("Latest shared edit");
@@ -612,7 +1141,7 @@ it.each([false, true])("remount never revives a consumed compact command, preser
   const view = mount();
   edit("/compact");
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-  expect(sessionStorage.getItem(saved)).toBeNull();
+  expect(savedText()).toBeNull();
   expect(box()).toHaveValue("/compact");
   if (newer) edit("New unsent text");
   view.unmount();
@@ -632,14 +1161,14 @@ it.each([false, true])("forgets every deleted opening without a mounted editor (
   sessionStorage.setItem(openings, JSON.stringify([pending(a.id, "same"), pending(a.id, "second"), keep]));
   if (known) { confirmIdentity(); mount().unmount(); }
   act(() => { sessions.remove(a.id); });
-  expect(sessionStorage.getItem(saved)).toBeNull();
-  expect(JSON.parse(sessionStorage.getItem(openings)!)).toEqual([keep]);
+  expect(savedText()).toBeNull();
+  expect(savedOpenings()).toEqual([keep]);
   if (!known) confirmIdentity();
   act(() => useSessionStore.setState({ activeSessionId: b.id }));
   mount();
   expect(box()).toHaveValue("");
   expect(screen.getByRole("button", { name: retryOpening })).toBeVisible();
-  expect(JSON.parse(sessionStorage.getItem(openings)!)).toEqual([keep]);
+  expect(savedOpenings()).toEqual([keep]);
 });
 
 it.each([404, 200])("only confirmed deletion drops background openings and retires a late GET (%s)", async status => {
@@ -654,14 +1183,14 @@ it.each([404, 200])("only confirmed deletion drops background openings and retir
   act(() => { useSessionStore.setState({ activeSessionId: b.id }); sessions.archive(a.id); });
   edit("My new shared draft");
   await act(async () => { expect(await sessions.deleteArchived(a)).toBe("retry"); });
-  expect(JSON.parse(sessionStorage.getItem(openings)!)).toHaveLength(2);
+  expect(savedOpenings()).toHaveLength(2);
   act(() => { sessions.remove(a.id); });
   await act(async () => lookup.resolve(Response.json({ session_id: a.id, client_request_id: "same", operation: "message",
     accepted: true, request_id: "accepted", execution: { state: "done", delivery_state: "confirmed" } }, { status })));
   expect(screen.queryByRole("button", { name: "Close original submission" })).toBeNull();
   expect(screen.getByRole("button", { name: retryOpening })).toBeEnabled();
-  expect(JSON.parse(sessionStorage.getItem(openings)!)).toEqual([{ ...pending(b.id, "same"), originalDraft: false }]);
-  expect(sessionStorage.getItem(saved)).toBe("My new shared draft");
+  expect(savedOpenings()).toEqual([{ ...pending(b.id, "same"), originalDraft: false }]);
+  expect(savedText()).toBe("My new shared draft");
 });
 
 it.each([false, true])("confirmed current-session deletion clears the shared version even while unmounted=%s", unmounted => {
@@ -670,13 +1199,13 @@ it.each([false, true])("confirmed current-session deletion clears the shared ver
   edit("Delete with this conversation");
   if (unmounted) view.unmount();
   act(() => { sessions.remove(a.id); });
-  expect(sessionStorage.getItem(saved)).toBeNull();
+  expect(savedText()).toBeNull();
   act(() => useSessionStore.setState({ activeSessionId: b.id }));
   if (unmounted) mount();
   expect(box()).toHaveValue("");
   edit("Can still edit after deletion");
   expect(box()).toHaveValue("Can still edit after deletion");
-  expect(sessionStorage.getItem(saved)).toBe("Can still edit after deletion");
+  expect(savedText()).toBe("Can still edit after deletion");
 });
 
 it.each(["saved", "edited", "cleared", "empty"])("fork prefill waits for identity and respects %s shared text", mode => {
@@ -689,7 +1218,7 @@ it.each(["saved", "edited", "cleared", "empty"])("fork prefill waits for identit
   confirmIdentity();
   const expected = mode === "saved" ? "Saved newer fork edit" : mode === "edited" ? "Typed before identity" : mode === "cleared" ? "" : "Original fork prompt";
   expect(box()).toHaveValue(expected);
-  expect(sessionStorage.getItem(saved)).toBe(expected || null);
+  expect(savedText()).toBe(expected || null);
   view.unmount(); mount();
   expect(box()).toHaveValue(expected);
   expect(view.sendMessage).not.toHaveBeenCalled();
@@ -702,7 +1231,7 @@ it("prefills a newly selected fork after an earlier ordinary message consumed th
   expect(box()).toHaveValue("");
   act(() => useSessionStore.setState({ activeSessionId: b.id, sessions: [a, { ...b, fork_prefilled_prompt: "Rewound message" }] }));
   expect(box()).toHaveValue("Rewound message");
-  expect(sessionStorage.getItem(saved)).toBe("Rewound message");
+  expect(savedText()).toBe("Rewound message");
   expect(view.sendMessage).toHaveBeenCalledOnce();
 });
 
@@ -711,7 +1240,7 @@ it("does not overwrite a deliberate clear while fork metadata is still arriving"
   edit("New input while opening"); edit("");
   act(() => useSessionStore.setState({ sessions: [{ ...a, fork_prefilled_prompt: "Late old prompt" }, b] }));
   expect(box()).toHaveValue("");
-  expect(sessionStorage.getItem(saved)).toBeNull();
+  expect(savedText()).toBeNull();
 });
 
 it("consumes a message synchronously and never clears a newer draft on its unknown receipt", async () => {
@@ -720,16 +1249,16 @@ it("consumes a message synchronously and never clears a newer draft on its unkno
   const view = mount(vi.fn(() => receipt.promise));
   edit("Original message");
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-  expect(sessionStorage.getItem(saved)).toBeNull();
+  expect(savedText()).toBeNull();
   edit("New unsent question");
   await act(async () => receipt.resolve({ accepted: false, state: "unknown", clientRequestId: "original-id" }));
   expect(box()).toHaveValue("New unsent question");
-  expect(sessionStorage.getItem(saved)).toBe("New unsent question");
+  expect(savedText()).toBe("New unsent question");
   expect(screen.getByRole("button", { name: "Retry admission confirmation" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Restore draft" })).toBeDisabled();
   expect(view.sendMessage).toHaveBeenCalledOnce();
   edit("");
-  expect(sessionStorage.getItem(saved)).toBeNull();
+  expect(savedText()).toBeNull();
   view.unmount(); mount();
   expect(box()).toHaveValue("");
   expect(screen.queryByRole("button", { name: "Retry admission confirmation" })).toBeNull();
@@ -738,7 +1267,7 @@ it("consumes a message synchronously and never clears a newer draft on its unkno
 it("keeps the shared draft on archive and deletion of another session", () => {
   confirmIdentity(); mount(); edit("Keep shared draft");
   act(() => { sessions.archive(a.id); sessions.remove(b.id); });
-  expect(sessionStorage.getItem(saved)).toBe("Keep shared draft");
+  expect(savedText()).toBe("Keep shared draft");
   act(() => useSessionStore.setState({ sessions: [{ ...b, id: "next-chat" }], activeSessionId: "next-chat" }));
   expect(box()).toHaveValue("Keep shared draft");
 });
@@ -750,7 +1279,7 @@ it("clears the old account's saved scope and cannot revive it across account ABA
     useSessionStore.getState().setIdentity({ user_id: "other-owner", label: "Other", is_admin: false });
     useSessionStore.setState({ activeSessionId: b.id, sessions: [b] });
   });
-  expect(sessionStorage.getItem(saved)).toBeNull();
+  expect(savedText()).toBeNull();
   expect(box()).toHaveValue("");
   edit("Private account B");
   act(() => {
@@ -789,14 +1318,14 @@ it("keeps compact's original GET identity without clearing a newly edited versio
   mount(); edit("/compact");
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
   const confirm = await screen.findByRole("button", { name: "Retry admission confirmation" });
-  expect(sessionStorage.getItem(saved)).toBeNull();
+  expect(savedText()).toBeNull();
   expect(box()).toHaveValue("/compact");
   edit("New question"); edit("/compact"); // Even the same characters are a new version.
   accepted = true;
   fireEvent.click(confirm);
   await waitFor(() => expect(screen.queryByRole("button", { name: "Retry admission confirmation" })).toBeNull());
   expect(box()).toHaveValue("/compact");
-  expect(sessionStorage.getItem(saved)).toBe("/compact");
+  expect(savedText()).toBe("/compact");
   expect(requests.map(request => request.method)).toEqual(["POST", "GET", "GET"]);
   expect(requests[2].url).toBe(requests[1].url);
 });

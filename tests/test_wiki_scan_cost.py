@@ -52,13 +52,18 @@ def test_known_material_match_does_not_inventory_unrelated_directories(store, mo
 
 
 def test_unobserved_hardlink_edit_is_discovered_before_material_miss(store, tmp_path):
-    original = store.read("Library/note.md")
+    history = WikiHistory(store)
+    before = b"# Initial material\nOriginal bytes.\n"
+    history.write("Library/material.md", before, None, "human", "Create material")
+    original = store.read("Library/material.md")
     outside = tmp_path / "outside.md"
     os.link(store.path(original["path"]), outside)
     raw = b"# Changed through an outside hardlink\nCurrent original.\n"
     outside.write_bytes(raw)
-    with WikiHistory(store).locked():
+    with history.locked():
         matched = materials.find(store, raw, markdown_only=True)
+        assert materials.find(store, before, markdown_only=True) is None
+        assert history.read_blob(original["revision"]) == before
     assert matched["id"] == original["id"]
     assert store.path(matched["path"]).read_bytes() == raw
 

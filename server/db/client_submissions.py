@@ -27,6 +27,7 @@ from ..session_operations import (
     decode_payload,
     handoff_human_scope,
     handoff_start,
+    permits_input_recovery,
     source_submission_client_id,
     ticket_started_native_id,
 )
@@ -137,8 +138,10 @@ class TicketInstructionSettlement:
 
 # Only unresolved steer acceptance needs a notice. Accepted evidence stays on
 # the original input without requiring the user to dismiss a success notice.
+_WITHDRAWN_OR_UNKNOWN = "i.execution_state IN ('withdrawn','unknown')"
+_STEERED = "json_extract(i.receipt,'$.disposition')='steered'"
 _NATIVE_STEER_NOTICE = (
-    "(json_extract(i.receipt,'$.disposition')='steered' AND EXISTS(SELECT 1 FROM json_each(i.native_inputs) "
+    f"({_STEERED} AND EXISTS(SELECT 1 FROM json_each(i.native_inputs) "
     "WHERE json_extract(value,'$.kind')='steer' AND json_extract(value,'$.state') IN ('not_sent','unknown'))"
     ")"
 )
@@ -1458,8 +1461,8 @@ class ClientSubmissionsMixin(DatabaseBase):
             if recovery_of:
                 original = await self._get_client_submission(tx, session_id, recovery_of)
                 if (original is None or original["payload"] is None
-                        or original["payload"].get("source") == "handoff"
-                        or original["payload"]["operation"]["kind"] != "message" or decode_payload(payload)["operation"]["kind"] != "message"
+                        or not permits_input_recovery(original["payload"])
+                        or decode_payload(payload)["operation"]["kind"] != "message"
                         or original["execution_state"] != "withdrawn" or original["dismissed"]
                         or original["terminal"] is not None and not (
                             original["delivery_state"] == "none"
@@ -1750,11 +1753,15 @@ class ClientSubmissionsMixin(DatabaseBase):
             quiet = await acp_quiet_deliveries(tx, session_id)
             query = (
                 _SELECT.replace("SELECT ", "SELECT i.rowid,", 1) +
-                "WHERE i.session_id=? AND i.payload IS NOT NULL AND ((i.execution_state IN ('withdrawn','unknown') "
+                "WHERE i.session_id=? AND i.payload IS NOT NULL AND i.dismissed=0 AND i.rowid<=? "
+                # Skip ordinary settled inputs before probing their terminals. A steer
+                # can still need a notice independently of its owner's result.
+                f"AND ({_WITHDRAWN_OR_UNKNOWN} OR {_STEERED}) "
+                f"AND (({_WITHDRAWN_OR_UNKNOWN} "
                 "AND (i.delivery_state='unknown' OR m.id IS NULL OR i.delivery_state='none' "
                 "AND (json_array_length(i.native_inputs)>0 OR json_extract(i.payload,'$.handoff_source') IS NOT NULL))) "
                 f"OR {_NATIVE_STEER_NOTICE}) "
-                "AND i.dismissed=0 AND successor.client_id IS NULL AND i.rowid<=? ORDER BY i.rowid DESC LIMIT ?"
+                "AND successor.client_id IS NULL ORDER BY i.rowid DESC LIMIT ?"
             )
             items: list[dict[str, Any]] = []
             last: int | None = None
@@ -1781,7 +1788,7 @@ class ClientSubmissionsMixin(DatabaseBase):
         async with self.transaction(write=True) as tx:
             cursor = await tx.execute(
                 "UPDATE client_submissions AS i SET dismissed=1,state_version=state_version+1,updated_at=? "
-                f"WHERE session_id=? AND client_id=? AND (execution_state IN ('withdrawn','unknown') OR {_NATIVE_STEER_NOTICE})",
+                f"WHERE session_id=? AND client_id=? AND ({_WITHDRAWN_OR_UNKNOWN} OR {_NATIVE_STEER_NOTICE})",
                 (datetime.now(UTC).isoformat(), session_id, client_id),
             )
             return cursor.rowcount == 1

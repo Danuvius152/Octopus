@@ -140,18 +140,12 @@ class DatabaseBase:
         record.update(enable_by_default=bool(record["enable_by_default"]), needs_reconnect=bool(record["needs_reconnect"]))
         return record
 
-    def _row_to_research_job(self, row: sqlite3.Row) -> dict[str, Any]:
-        record = self._RESEARCH_COLS.read(row)
-        record["delivery_receipt"] = json.loads(record["delivery_receipt"]) if record["delivery_receipt"] else None
-        return record
 
     # Column lists and canned SQL shared by the domain mixins.
     #
     # They live on the base rather than each mixin because several genuinely
-    # cross domains: deleting a session has to clear its background tasks,
-    # research jobs and application threads, so `sessions` needs those column
-    # lists too. Putting them here states that overlap once instead of
-    # duplicating three tuples, and every mixin inherits this class anyway.
+    # cross domains. Deleting a session clears background tasks
+    # and application threads, so sessions needs those column lists too.
     _CREDENTIAL_COLS = RecordProjection(
         ("id", "c.id"), ("backend", "c.backend"), ("label", "c.label"), ("auth_type", "c.auth_type"),
         ("secret_encrypted", "s.secret_encrypted"), ("created_at", "c.created_at"), ("status", "c.status"),
@@ -178,10 +172,6 @@ class DatabaseBase:
         "id", "session_id", "command", "description", "working_dir", "status", "exit_code", "stdout", "stderr",
         "truncated", "started_at", "completed_at", "idle_timeout_seconds", "timeout_seconds", "stop_reason", "work_id", "knowledge_context",
         "delivery_disposition", "delivery_error",
-    )
-    _RESEARCH_COLS = RecordProjection(
-        "id", "session_id", "question", "status", "phase", "error", "report_path", "cost", "created_at", "completed_at",
-        "injection_status", "injected_at", "knowledge_context", "delivery_receipt",
     )
     _APPLICATION_COLS = RecordProjection(
         "id", "name", "description", "icon", "icon_src", "agent_id", "session_id", "app_dir", "entrypoint", "status", "error",

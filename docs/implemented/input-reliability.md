@@ -8,7 +8,7 @@
 | 完成消费者或 Owner 失败接管 | [原请求完成](#原请求完成与失败交接) | 需要退出证明再读[原执行观察](#原执行的观察)及[Harness](harness-layer.md#execution-and-resources) |
 | 读取 App/委派回复正文 | [原请求结果](#原请求结果读取) | 按需查[App 答复与刷新](app-agent-access.md#reply-selection-and-conversation-refresh)、[Codex 最终正文](codex-backend.md#root-completion-and-selected-answer)或[AGY 输入组](inline-steering.md#antigravity-acp-input-groups) |
 | 问题回答、到期或无人值守等待 | [问题结算](#问题结算)、[交互策略](#原工作交互策略与等待) | MCP 清理归[Harness](harness-layer.md#mcp-question-retirement)，原生写帧归[Codex](codex-backend.md#native-question-control) |
-| BG/Research/委派返回 | [公共返回接管](#公共返回接管) | 改来源材料、重试或恢复才读对应领域合同 |
+| BG/委派返回 | [公共返回接管](#公共返回接管) | 改来源材料、重试或恢复才读对应领域合同 |
 | compact | [原生维护输入与 AGY 命令检查](#native-compaction-requests) | 其余协议及效果证据见[Codex](codex-backend.md#native-compaction)或[Claude](harness-layer.md#claude-native-compaction) |
 | 逐票清理模型历史、核对交接 | [票间交接](#ticket-handoffs) | 结票、独立 Vera 和批次验收归[逐票规程](../agents/issue-tracker.md#implement-tickets) |
 | 聊天或应用修改框刷新恢复 | [浏览器文本草稿](#browser-text-drafts) | App 回执及弹层寿命归[列表与视图合同](frontend-interaction-state.md#应用修改草稿与视图寿命)，聊天归[共享聊天稿](frontend-interaction-state.md#共享聊天文字与操作寿命) |
@@ -205,7 +205,7 @@ AGY 写点复核该次运行的资格修订。资格失效后，已证明未发�
 
 接收票在新原生会话已进入首输入路径后可以记录 `handoff_start`。`started` 允许接收轮开始本票工作、登记正式评审，或在最终验收阶段关批。工具和浏览器仍分别展示原生投递状态，成功的原生接纳才设置 `fresh_native_id`。已经启动但缺少接纳证明的 opening 仍形成历史边界。正式评审等自动回传只有在原 opening 已获原生接纳且原接收轮成功结束后才能启动新模型轮，否则结果保留在原任务。
 
-边界前的 BG、Research、委派和 Wiki 结果留在原任务中供查阅。已登记批次的自动回执等当前输入结算，Owner 接纳时复核原人类请求和所有已确认的修改。交接登记期间的暂时忙碌沿用各来源的重试规则，边界提交后关闭旧票的自动返回。Stop 和另发独立人工消息可中止待交接工作及旧批次的自动回执。Owner 在启动和解除归档时根据最新独立人工消息恢复有效登记。未发送的 steer 成为独立消息时，领取事务同时更新原回执与执行归属。Owner 收到提交确认便撤下旧批次引用，附件和 Git 准备继续异步执行。处理 Stop 时先对当前执行发起停止并关闭写入，再于返回回执前更新有效登记。SQLite 只允许更新仍属最新独立消息的登记，覆盖领取已提交但回执未到的情形。旧批次回执解除归档前也复核原授权，已停止或被替代的批次结果仍可在原任务查阅。普通独立委派沿用原请求返回合同。
+边界前的 BG、委派和 Wiki 结果留在原任务中供查阅。已登记批次的自动回执等当前输入结算，Owner 接纳时复核原人类请求和所有已确认的修改。交接登记期间的暂时忙碌沿用各来源的重试规则，边界提交后关闭旧票的自动返回。Stop 和另发独立人工消息可中止待交接工作及旧批次的自动回执。Owner 在启动和解除归档时根据最新独立人工消息恢复有效登记。未发送的 steer 成为独立消息时，领取事务同时更新原回执与执行归属。Owner 收到提交确认便撤下旧批次引用，附件和 Git 准备继续异步执行。处理 Stop 时先对当前执行发起停止并关闭写入，再于返回回执前更新有效登记。SQLite 只允许更新仍属最新独立消息的登记，覆盖领取已提交但回执未到的情形。旧批次回执解除归档前也复核原授权，已停止或被替代的批次结果仍可在原任务查阅。普通独立委派沿用原请求返回合同。
 
 最后一票交接的 `pointers.next_phase="final_acceptance"` 在接收票达到 `started` 后生效，省略该字段表示接收方是实施票。正常关批要求该批次仍有效且已确认进入最终验收。遇到待处理的人工输入，先判定其范围并处理。独立发出的同批补充通过 `mcp__ask_agent__adopt_ticket_batch_update` 绑定到原批次，Owner 核对原文与当前输入。Octo 记录最终检查及已授权交付的结果后调用 `mcp__ask_agent__finish_ticket_batch`。Owner 持久关闭该批次的自动续办，同一关闭请求可重试。尚未写入主聊天和关批后才到达的结果保留在原任务，重启后仍按关闭状态判定。
 
@@ -229,7 +229,8 @@ ACP 在途的 `limit` 或 `adopt` 先记录 `ticket_instruction_intent`。文本
 Its versioned namespace keys contain the confirmed stable `identity.user_id`,
 draft kind and object identity: `application` with App ID, or `chat` with `shared`.
 Chat keeps one shared text across session switches and view remounts, rather than
-one draft per conversation. Values contain only text. Runtime draft
+one draft per conversation. App drafts contain text only. Chat also keeps
+opening receipts and recovery metadata when present. Runtime draft
 versions and record identities prevent an old acknowledgment from clearing a
 new edit, but are not persisted or interpreted as server receipts.
 `accountGeneration` retires runtime ownership and is never the cross-refresh
@@ -247,9 +248,21 @@ Token/account changes clear the previous draft namespace, including entries for
 Apps not opened in this page lifetime; identity confirmation removes entries
 belonging to other accounts. Confirmed App deletion also clears an unopened
 App's saved text, including when identity has not arrived yet.
-Confirmed deletion of the current session clears the shared chat text and
-advances its version even while ChatView is unmounted. Archiving or deleting
-another session does not clear it.
+Confirmed deletion removes that session's opening receipts and clears a
+draft bound to it even while ChatView is unmounted. Unbound shared text
+clears on deletion of the active session. Navigation and same-session edits
+retain a recovery binding. Explicit discard or independent editing in
+another session releases it.
+
+Recovery binds the target session, original submission when present, required
+file count and matching draft. The tab keeps no file contents. Reattach all
+required files before manually resending, including for a file-only opening.
+Pending identity or receipt reconciliation blocks recovery and upload. Submit
+a new ID with the original recovery source. Check that new ID if admission
+is unknown. Refusal preserves the editable draft and acceptance consumes only
+the matching version. Old `source=research` receipts can be queried or
+dismissed but never recovered. The admission transaction rejects stale
+recovery clients before linking or queuing a successor.
 
 At App submission, the captured version immediately leaves unsent-text recovery.
 Its in-memory text remains available while the result is pending or unknown;
@@ -267,8 +280,8 @@ while retaining its in-memory command during observation or unknown admission.
 Acceptance clears only the matching original version; later edits, even identical
 characters, remain unsent text. When its composer retires, a still-consumed command
 is cleared so remount cannot present it without the original confirmation context.
-New edits survive that cleanup. Refresh restores neither confirmation IDs nor
-operation rights, and never submits automatically. Message and compact remain
+New edits survive that cleanup. Refresh cannot restore compact confirmation
+rights or submit automatically. Message and compact remain
 distinct in receipt observation and explicit recovery.
 
 Fork prefill waits for identity restoration. It fills only an empty draft whose
@@ -279,8 +292,8 @@ The one current prefill target survives view remounts, without persisting a task
 or building a per-session draft map. Details follow the
 [chat view contract](frontend-interaction-state.md#共享聊天文字与操作寿命).
 
-Denied reads, quota failures or failed writes/removals leave editing and sending
-available and show a visible save warning. When storage refuses access, recovery
+For ordinary text, denied reads, quota failures or failed writes/removals
+leave editing and sending available and show a visible save warning. When storage refuses access, recovery
 and cleanup cannot be guaranteed; the in-memory text remains usable. This is a
 current-tab text convenience, without attachment, closed-tab or cross-device
 recovery guarantees. No server draft table or storage root is added, and
@@ -332,7 +345,7 @@ revision、活动及 pending 输入门槛。通知期间有新输入、归档／
 覆盖阻塞通知时下一轮实际进入 Harness、逆序通知及关闭／恢复交错。
 
 订阅注册明确区分必需业务消费者与尽力观察者。App 正文及委派问题转发为必需；
-WS、应用构建进展及 Research 交付投影为观察者。受众过滤保持原账户归属。
+WS、应用构建进展为观察者。受众过滤保持原账户归属。
 必需回调的普通异常或自行抛出的取消进入原 publication 的失败事实，并立即停止
 本次有序前缀，不能越过失败继续转发业务问题。观察者故障记录后继续，不改变
 业务结果或必需交付；日志沿原 publication marker 捕获的执行／后端上下文脱敏，
@@ -408,10 +421,10 @@ Manager 核对归属后，在同一生命周期锁内登记永久删除预检。
 [委派接纳存储](current-storage-format.md#json-facts-and-unknown-values)
 删除先登记时即封闭新工作、恢复和新返回接管。在登记有效期间，原账户可加入
 在途的归档删除，或在收尾失败后接续原操作。
-BG、Research 和委派的负责人在锁外确认执行退出并结算持久记录及原回执。观察者
+BG 和委派的负责人在锁外确认执行退出并结算持久记录及原回执。观察者
 断开时，原删除继续；原返回接管继续优先核对已确认回执。普通归档保留独立工作及其结果。
 
-每个 BG 原任务、Research 原 job 和委派原轮次各自持有通知交接状态。一次交接
+每个 BG 原任务和委派原轮次各自持有通知交接状态。一次交接
 释放该来源的通知等待，覆盖当前及以后登记的通知，即使当时尚无发送或发送链已清空。
 发布器按来源顺序执行实际发送，其他来源可以独立发送。交接前已发生的必需通知失败
 仍由原调用者观察。交接前取消等待可撤回尚未发送的通知，或取消并等已开始的发送
@@ -446,7 +459,7 @@ mailbox、控制入口及顺序 publisher 按实际内容计预算，背压到�
 Claude 复用宿主时，Owner 继续保存当前轮的必要输出和终态，并按提交顺序暂存有限的
 通知前缀。暂存超额沿原回执报告通知失败，已提交的结果仍可读取。
 
-每个原 receipt 只有一个 completion Future；构建、App ask/SSE、委派、Research、
+每个原 receipt 只有一个 completion Future；构建、App ask/SSE、委派、
 Wiki 与 scheduler 都消费该原请求事实。App 的成功 done 另需原正文通知前缀已送达，
 响应结束不释放原 driver 槽。App build 核验 entrypoint，scheduler 核验原完成与退休，
 Wiki 核验原 grant 和 applied/indexed 效果；这些领域条件由各自合同维护，不查询
@@ -683,7 +696,7 @@ Harness 在接收时登记取消义务，最终写锁内才选实际协议动作
 ## 原工作交互策略与等待
 
 原输入准入在既有 `KnowledgeContext.interaction_policy` 捕获 human 或 unattended。
-人工输入及其 child、BG/Research/委派/Wiki 返回继承原工作策略；新的 schedule fire
+人工输入及其 child、BG/委派/Wiki 返回继承原工作策略；新的 schedule fire
 与 Wiki worker 根工作使用 unattended。相同 session 可先执行 schedule 再接纳
 human，不以 `session.origin`、机器消息来源或浏览器在线状态改写已有策略。
 旧 JSON 缺失字段保持未知，继续原兼容等待规则，不回填人工或无人值守身份。
@@ -716,7 +729,7 @@ unattended 不创建长期人工表单：根问题立即以 `needs_input` 关闭
 
 ## Independent returns and one-shot schedules
 
-BG, Research and delegation use the [complete return operation](#公共返回接管).
+BG and delegation use the [complete return operation](#公共返回接管).
 Each original delivery has its own admission, native delivery and parent
 settlement evidence. Shutdown ends live delivery observations while preserving
 source results and input facts; restart does not replay uncertain returns.
@@ -732,7 +745,7 @@ current active slot until settlement and share the [one-shot overlap boundary](s
 
 ## 公共返回接管
 
-[`SessionManager.admit_return`](../../server/sessions/turns.py) 拥有 BG、Research、
+[`SessionManager.admit_return`](../../server/sessions/turns.py) 拥有 BG、
 委派终态和问题的一次完整返回接管。来源提供原身份和按需正文准备函数，不再自行
 组合回执查询、会话唤醒和输入提交。采用回调是为了让材料读取仍归来源，同时把
 调用顺序交给会话模块；拆成两个公开阶段会把顺序责任留给调用方，正文引用联合
@@ -744,7 +757,7 @@ current active slot until settlement and share the [one-shot overlap boundary](s
 只在本次调用内使用，不新增持久事实。`ReturnTarget` 由可信来源按原记录构造，
 不能直接承接外部请求字段；目标 session、work 和捕获的 owned binding 必须相符。
 缺失 binding 仍可确认已有 receipt，但不能创建新输入。delivery 身份保持
-`bg:{task_id}`、`research:{job_id}`、`agent-terminal:{work_id}` 和
+`bg:{task_id}`、`agent-terminal:{work_id}` 和
 `agent-question:{work_id}:{question_id}`。
 
 有作用域的调用在返回绑定保存原执行尝试身份。只含请求及 work 身份的历史记录
@@ -760,7 +773,7 @@ current active slot until settlement and share the [one-shot overlap boundary](s
 | 责任 | 所有者与提交事实 |
 | --- | --- |
 | 原回执、资格、准备顺序、合法唤醒及交接 | 会话模块的公共返回操作 |
-| 正文、是否仍需返回、重试节奏与放弃、业务结果 | BG / Research / 委派各来源 |
+| 正文、是否仍需返回、重试节奏与放弃、业务结果 | BG / 委派各来源 |
 | 归档成员关系与暂停恢复 | 原 lifecycle；合法恢复保留 Stop，不重放已取消输入 |
 | 输入接管、digest 冲突与去重 | 原 SessionOwner 和输入事务；完整输入与接纳事实提交后确认 |
 | 父处理、结果、通知与资源退休 | 原 `SubmissionReceipt` 的 completion 及各自原 owner；不新增完成 Future |
@@ -806,14 +819,12 @@ delivery、不重新执行来源；接管未确认也不等于 `RequestCompletio
 ### 来源接入与验证
 
 BG 的 `deliver_bg_result` 转换原身份、材料及辅助说明，manager 保有命令结果、
-诊断与业务重试。Research 正常注入使用公共操作，启动恢复只读原持久接纳与完成，
-不唤醒或重新接纳；恢复分类归[Research 合同](native-deep-research.md#researchmanager-async-job-like-bgdelegationsscheduler)。报告、
-queued/processing/processed、浏览器收讫及父处理仍分别由其原 owner 维护。
+诊断与业务重试。
 委派 `_inject_terminal` / `_inject_question` 保留原轮次和问题的重入保护、round
 CAS / child notice 诊断写入及原 completion 观察，只消费公共接管的三类结果。
 其精确正文、问题关闭及材料删除语义见[委派合同](agent-collaboration.md#reply-delivery-the-original-request-completion)。
 
-BG/Research/委派来源通过公共返回操作解释一次接管；生命周期恢复使用
+BG/委派来源通过公共返回操作解释一次接管；生命周期恢复使用
 会话模块内部 `_restore_task_return`。Wiki/schedule
 仍可使用 `source_receipt` 和通用 `start_message`；Wiki outbox、schedule 首次
 触发、App、人工输入保持各自入口。本操作不引入通用任务框架、执行表、持久队列、
@@ -839,15 +850,14 @@ ACP 的原输入与轮内回传可各自保留写后未知，核验根据原请�
 
 回归通过真实隔离 SQLite/Owner 和可控本地后端观察原输入、receipt、启动与来源
 记录，不替换最终接纳事务：`test_return_admission.py` 覆盖原回执、并发纯准备、
-跳过、错误分类、冲突、取消与失信；`test_bg_session_return.py` 和
-`test_research_session_return.py` 保留各自实际返回、资格与暂停覆盖。
+跳过、错误分类、冲突、取消与失信。`test_bg_session_return.py` 保留实际返回、资格与暂停覆盖。
 `test_return_admission_lifecycle.py` 验证真实归档等待及单次委派接纳；
 `test_delegation_return_admission.py` 验证准备前不唤醒、准备/恢复期间 work 或问题
 关闭，以及 unknown 后材料丢失、Owner 失败仍得到原输入。
 `test_antigravity_acp_tickets.py` 和 `test_antigravity_acp_input.py` 通过产品入口和
 ACP 夹具验证回传资格、写前复核、未知回传
 与持久核验，以及 AGY 委派子工作详情和父端根答复的归属。
-`test_research_return_admission.py` 覆盖同样的报告材料丢失场景；委派重试、诊断
+委派重试、诊断
 失败重入和删除材料的边界由 `test_delegation_return_retry.py`、
 `test_delegation_text_deletion.py` 保持。
 
@@ -1116,7 +1126,7 @@ observation has its own evidence requirement. See [ACP session compaction](https
 The existing pending queue retains its ordinary order. Its sole selection point
 first applies paused/priority eligibility, then chooses an eligible compact ahead
 of ordinary inputs. Current work, its original human question and its owned
-resources finish before native compact starts; independent BG/research/delegation
+resources finish before native compact starts; independent BG/delegation
 jobs are not a barrier. New inputs after compact admission queue rather than
 steer. Previously admitted steer keeps its delivery eligibility; one proven
 unaccepted and returned to the ordinary queue follows compact in its original

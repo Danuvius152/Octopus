@@ -51,6 +51,21 @@ async def claude_runtime(tmp_path, monkeypatch, stable_test_master_key):
         await database.close()
 
 
+def simulate_missing_history(monkeypatch, resume_id: str) -> None:
+    """Refuse only the named resume at launch, before the peer can receive input."""
+    from server.harness.claude_code import ClaudeDriver
+    from server.harness.events import HarnessPreparationError
+
+    bind = ClaudeDriver.bind_launch
+
+    def check_history(driver, context, env):
+        if context.resume_id == resume_id:
+            raise HarnessPreparationError(f"No conversation found with session ID: {resume_id}")
+        return bind(driver, context, env)
+
+    monkeypatch.setattr(ClaudeDriver, "bind_launch", check_history)
+
+
 async def inputs(root, count):
     async with asyncio.timeout(3):
         while len(values := read_frames(root / "claude-inputs.jsonl")) < count:

@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import resource
+import signal
 import struct
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from server.harness.antigravity_execution import AcpExecutionObservation
 from server.harness.antigravity_resume import AcpResumeInputProof
 from server.harness.events import HarnessDeadlineExceeded, HarnessPreparationError
 from server.harness.run import HarnessRun
+from server.process_groups import group_has_live_members_after_kill
 from tests.agy_acp_support import (
     BACKEND,
     _complete,
@@ -32,6 +34,7 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+from tests.harness_profiles import native_submission
 
 FOLLOWUP = "Negotiated follow-up"
 TAIL = "Negotiated tail"
@@ -58,6 +61,60 @@ async def test_configuration_scan_checks_admission_before_reading(acp_peer, monk
     finally:
         await run.stop()
     assert not reads and run.spawned_at is None and not _wire(acp_peer)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_launch_cleanup_error_still_retires_the_original_acp_process(acp_peer, monkeypatch, cancel, caplog):
+    require("mount")
+    (acp_peer / "AGENTS.md").write_text("One")
+    (acp_peer / "GEMINI.md").write_text("Two")
+    run = get_harness(BACKEND).create_run(RunConfig(session_id="configuration", model="fixture", mcp_servers=[]))
+    native_submission(run, "input", "attempt")
+    spawn, close = asyncio.create_subprocess_exec, os.close
+    processes = []
+    descriptors = set()
+
+    async def capture(*argv, **options):
+        process = await spawn(*argv, **options)
+        processes.append(process)
+        descriptors.update(options.get("pass_fds", ()))
+        if cancel:
+            starting.cancel("startup withdrawn")
+        return process
+
+    def fail_first_close(fd):
+        close(fd)
+        if fd in descriptors:
+            descriptors.remove(fd)
+            if descriptors:
+                raise OSError("launch descriptor cleanup failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    monkeypatch.setattr(os, "close", fail_first_close)
+    try:
+        starting = asyncio.create_task(run.start("Do not send", str(acp_peer)))
+        if cancel:
+            with pytest.raises(asyncio.CancelledError, match="startup withdrawn"):
+                await starting
+        else:
+            with pytest.raises(OSError, match="launch descriptor cleanup failed"):
+                await starting
+        await asyncio.wait_for(run.stop(), 3)
+        process, = processes
+        assert "launch descriptor cleanup failed" in caplog.text
+        assert run.retirement_state == "proven" and not run.input_may_have_run
+        assert process.returncode == run.process_exit_code == -signal.SIGKILL
+        assert not group_has_live_members_after_kill(process.pid)
+        assert process.stdout.at_eof() and process.stderr.at_eof()
+        assert not descriptors
+    finally:
+        for fd in descriptors:
+            close(fd)
+        for process in processes:
+            if process.returncode is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            await process.communicate()
+        await run.stop()
 
 
 def _hold_configuration_read(monkeypatch):
@@ -100,7 +157,7 @@ async def test_stop_during_configuration_scan_keeps_the_original_receipt_pending
 
 
 async def test_delegation_revoked_during_configuration_scan_interrupts_before_cancel_commit(acp_installation, monkeypatch):
-    from server.routers import bg_tasks, delegations, research
+    from server.routers import bg_tasks, delegations
 
     boot, db, work, agent_id = acp_installation
     helper, = [agent for agent in await db.load_agents() if agent["name"] == "Fixture helper"]
@@ -112,7 +169,6 @@ async def test_delegation_revoked_during_configuration_scan_interrupts_before_ca
         await manager.interrupt(parent)  # Keep the automatic return queued.
         delegated = delegations.delegation_manager
         monkeypatch.setattr("server.delegations.bg_task_manager", bg_tasks.bg_task_manager)
-        monkeypatch.setattr("server.delegations.research_manager", research.research_manager)
         submit = manager.start_message
         save = db.compare_and_set_delegation_state
         writing, commit = asyncio.Event(), asyncio.Event()

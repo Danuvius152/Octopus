@@ -46,17 +46,6 @@ async def test_background_job_retains_opaque_context_through_completion(database
     assert job["work_id"] == "parent-work"
 
 
-async def test_research_job_retains_context_through_restart_settlement(database):
-    await database.create_research_job(
-        "research-one", "parent", "Why?", CREATED_AT, knowledge_context=CONTEXT,
-    )
-    assert await database.mark_in_flight_research_jobs_interrupted(CREATED_AT) == 1
-    job = await database.get_research_job("research-one")
-    assert job["knowledge_context"] == CONTEXT
-    assert job["status"] == "interrupted"
-    assert job["injection_status"] == "pending"
-
-
 async def test_schedule_keeps_definition_context_when_prompt_is_edited(database):
     await database.save_agent(
         agent_id="storage-agent", name="Storage", created_at=CREATED_AT,
@@ -272,7 +261,6 @@ async def test_current_reopen_preserves_missing_contracts_and_does_not_replay(tm
         await legacy.save_session("parent", "Parent", "/tmp", CREATED_AT,
                                    agent_id=agent["id"], user_id=owner["id"])
         await legacy.create_bg_task("bg-old", "parent", "true", None, "/tmp", CREATED_AT)
-        await legacy.create_research_job("research-old", "parent", "Why?", CREATED_AT)
         await legacy.save_schedule(
             "schedule-old", agent["id"], "Old read", "/wiki Why?", CREATED_AT,
             interval_seconds=600, wiki_mode="read",
@@ -284,17 +272,13 @@ async def test_current_reopen_preserves_missing_contracts_and_does_not_replay(tm
     await upgraded.initialize()
     try:
         bg = await upgraded.get_bg_task("bg-old")
-        research = await upgraded.get_research_job("research-old")
         schedule = (await upgraded.load_schedules())[0]
         assert bg["knowledge_context"] is None
-        assert research["knowledge_context"] is None
         assert schedule["knowledge_context"] is None
         assert schedule["wiki_mode"] == "read"
         assert await upgraded.mark_in_flight_bg_tasks_interrupted(CREATED_AT) == 1
-        assert await upgraded.mark_in_flight_research_jobs_interrupted(CREATED_AT) == 1
         await upgraded.update_schedule("schedule-old", knowledge_context=CONTEXT)
         await upgraded.update_bg_task("bg-old", knowledge_context=CONTEXT)
-        await upgraded.update_research_job("research-old", knowledge_context=CONTEXT)
     finally:
         await upgraded.close()
 
@@ -302,10 +286,8 @@ async def test_current_reopen_preserves_missing_contracts_and_does_not_replay(tm
     await reopened.initialize()
     try:
         assert (await reopened.get_bg_task("bg-old"))["knowledge_context"] == CONTEXT
-        assert (await reopened.get_research_job("research-old"))["knowledge_context"] == CONTEXT
         assert (await reopened.load_schedules())[0]["knowledge_context"] == CONTEXT
         assert await reopened.mark_in_flight_bg_tasks_interrupted(CREATED_AT) == 0
-        assert await reopened.mark_in_flight_research_jobs_interrupted(CREATED_AT) == 0
     finally:
         await reopened.close()
 

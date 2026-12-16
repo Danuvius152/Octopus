@@ -2,9 +2,53 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test } from "vitest";
 import { MessageBubble } from "./MessageBubble";
 import { nativeChatMessages } from "../lib/nativeOutput";
+import { handleWsMessage } from "../hooks/useWebSocket";
 import { useSessionStore } from "../stores/sessionStore";
 
 beforeEach(() => useSessionStore.setState({ messages: {}, streamingItems: {}, subagents: {} }));
+
+test.each([
+  ["spawnAgent", "Create assistant"], ["sendInput", "Send input"], ["sendMessage", "Send message"],
+  ["wait", "Wait for assistants"], ["resumeAgent", "Resume assistant"], ["closeAgent", "Close assistant"],
+  ["listAgents", "List assistants"], ["followupTask", "Continue task"], ["interruptAgent", "Interrupt assistant"],
+])("shows the action and retains the native %s record", (tool, label) => {
+  const runtime_metadata = { request_id: "r", attempt_id: "a", native: {
+    thread_id: "root", turn_id: "t", root_thread_id: "root", root_turn_id: "t", item_id: "action",
+  } };
+  const item = { type: "collabAgentToolCall", tool, id: "action", status: "inProgress",
+    senderThreadId: "root", receiverThreadIds: ["helper"], agentsStates: {} };
+  render(<MessageBubble sessionId="s" message={{ role: "assistant", type: "tool_use", tool_name: tool,
+    runtime_metadata, tool_input: { threadId: "root", turnId: "t", item } }} />);
+  const toggle = screen.getByRole("button");
+  expect(toggle).toHaveTextContent(label);
+  expect(toggle).toHaveTextContent(tool);
+  fireEvent.click(toggle);
+  expect(screen.getByText(/receiverThreadIds/)).toHaveTextContent("helper");
+});
+
+test.each([["wait_agent", "Wait for assistants"], ["resume_agent", "Resume assistant"], ["close_agent", "Close assistant"]])(
+  "keeps the exec %s action on live and saved receipts", (tool, label) => {
+    const sessionId = `exec-${tool}`;
+    handleWsMessage({ type: "tool_result", tool: `subagent:${tool}`, session_id: sessionId,
+      tool_use_id: "item_1", seq: 1, output: "./notes.txt", is_error: false });
+    const [live] = useSessionStore.getState().messages[sessionId];
+    const view = render(<MessageBubble sessionId={sessionId} message={live} />);
+    expect(screen.getByRole("button")).toHaveTextContent(`${label} · Returned`);
+    view.rerender(<MessageBubble sessionId={sessionId} message={{ type: "tool_result", role: "tool",
+      tool_name: `subagent:${tool}`, tool_use_id: "item_1", seq: 1, content: "./notes.txt" }} />);
+    expect(screen.getByRole("button")).toHaveTextContent(`${label} · Returned`);
+  });
+
+test("names a wait receipt without calling it the helper result", () => {
+  const runtime_metadata = { request_id: "r", attempt_id: "a", native: {
+    thread_id: "root", turn_id: "t", root_thread_id: "root", root_turn_id: "t", item_id: "action",
+  } };
+  render(<MessageBubble sessionId="s" message={{ role: "tool", type: "tool_result", tool_name: "wait",
+    runtime_metadata, content: "wait receipt", tool_input: {
+      native_item: { id: "action", type: "collabAgentToolCall", tool: "wait", status: "completed" },
+    } }} />);
+  expect(screen.getByRole("button")).toHaveTextContent("Wait for assistants · Returned");
+});
 
 test("collected native helper body appears in its card after refresh with its actual completion", () => {
   const observed = { request_id: "r", attempt_id: "a", native: {

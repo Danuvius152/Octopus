@@ -9,6 +9,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,7 +20,7 @@ OFFLINE_CLI = Path(__file__).with_name("e2e_offline_cli.py").resolve()
 OFFLINE_ARGV = [sys.executable, str(OFFLINE_CLI)]
 
 
-def install(audit_path: Path, *, agy_binary: Path | None = None):
+def install(audit_path: Path, *, agy_binary: Path | None = None, codex_binary: Path | None = None):
     agy_commands = (
         ["acp", "--process-per-session", "--dangerously-skip-permissions"],
         ["--output-format", "json", "models"],
@@ -69,6 +70,11 @@ def install(audit_path: Path, *, agy_binary: Path | None = None):
         arguments = list(argv)
         if executable == sys.executable and arguments == OFFLINE_ARGV:
             return
+        if (codex_binary is not None and executable == str(codex_binary)
+                and arguments[:2] == [executable, "app-server"] and len(arguments) % 2 == 0
+                and all(flag == "-c" for flag in arguments[2::2])
+                and all(isinstance(value, str) and "=" in value for value in arguments[3::2])):
+            return
         if agy_binary is not None and executable == str(agy_binary) and arguments in (
             [str(agy_binary), *command] for command in agy_commands
         ):
@@ -90,6 +96,16 @@ def install(audit_path: Path, *, agy_binary: Path | None = None):
 
     asyncio.create_subprocess_exec = guarded_exec
     asyncio.create_subprocess_shell = guarded_shell
+    # ACP can run without steering when the optional settings mount is
+    # unavailable. The offline backend cannot launch a host mount helper.
+    which = shutil.which
+
+    def offline_which(cmd, *args, **kwargs):
+        if cmd == "bwrap":
+            return None
+        return which(cmd, *args, **kwargs)
+
+    shutil.which = offline_which
     # Non-removable hooks cover synchronous/low-level dispatch and sockets.
     sys.addaudithook(audit)
     http = httpx.HTTPTransport.handle_request

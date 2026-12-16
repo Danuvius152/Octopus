@@ -105,7 +105,7 @@ async def test_registered_account_agent_uses_defaults_only_at_creation(tmp_path)
             invite_code=invite["code"], username="invited", password="password2",
         )
         agent = await AgentManager(db).create_agent(name="New assistant", user_id=account["id"])
-        assert agent["mcp_servers"] == ["ask", "bg", "ask_agent", "research", "schedule"]
+        assert agent["mcp_servers"] == ["ask", "bg", "ask_agent", "schedule"]
         await db.update_agent(agent["id"], name="Chosen name", mcp_servers=["ask"])
         expected = await db.get_agent(agent["id"], user_id=account["id"])
     finally:

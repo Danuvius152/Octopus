@@ -119,7 +119,7 @@ async def native_rounds(tmp_path, **options):
 
 
 async def test_effort_reaches_new_resumed_native_requests_and_oneshot(catalog_home, native_runtime, tmp_path, monkeypatch):
-    monkeypatch.setattr("server.harness.run._which_with_fallback", lambda _: "/test/bin/codex")
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda _: "/test/bin/codex")
     harness = get_harness("codex")
     run = harness.create_run(RunConfig(model="model-a", reasoning_effort="high", mcp_servers=[]))
     frames = await native_rounds(tmp_path, model="model-a", reasoning_effort="high")
@@ -139,7 +139,7 @@ async def test_effort_reaches_new_resumed_native_requests_and_oneshot(catalog_ho
 
 @pytest.mark.parametrize("tier, rendered", [(None, "default"), ("default", "default"), ("fast", "fast")])
 async def test_speed_reaches_new_resumed_native_requests_and_oneshot(catalog_home, native_runtime, tmp_path, tier, rendered, monkeypatch):
-    monkeypatch.setattr("server.harness.run._which_with_fallback", lambda _: "/test/bin/codex")
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda _: "/test/bin/codex")
     harness = get_harness("codex")
     run = harness.create_run(RunConfig(service_tier=tier, mcp_servers=[]))
     frames = await native_rounds(tmp_path, service_tier=tier)
@@ -220,25 +220,327 @@ async def test_codex_refresh_preserves_the_same_login(client, selected_codex_hom
     assert not (home / "refresh").exists()
 
 
-async def test_codex_delete_can_retry_unfinished_catalog_retirement(client, selected_codex_home, monkeypatch):
+@pytest.fixture
+def catalog_owners(client, monkeypatch):
+    from server import codex_login
+    from server.harness import Harness, registry
+
+    harness = Harness(get_harness("codex").profile)
+    manager = codex_login.CodexLoginManager(session_manager.db)
+    monkeypatch.setitem(registry._REGISTRY, "codex", harness)
+    monkeypatch.setattr(codex_login, "codex_login_manager", manager)
+    return harness, manager
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_codex_failed_probe_blocks_repeated_deletion(client, selected_codex_home, catalog_owners, monkeypatch, failure):
+    from server import process_groups
+
+    harness, manager = catalog_owners
+    agent = await client.post("/api/agents", json={
+        "name": "Bound", "backend": "codex", "model": "selected", "credential_id": "other",
+    })
+    agent_path = "/api/agents/" + agent.json()["id"]
+    session = await client.post("/api/sessions", json={"agent_id": agent.json()["id"], "backend": "codex"})
+    session_path = "/api/sessions/" + session.json()["id"]
+    wait_group_exit = process_groups.wait_group_exit
+    exits = []
+
+    async def fail_proof(pid, **kwargs):
+        await wait_group_exit(pid, **kwargs)
+        exits.append(pid)
+        raise failure("private exit diagnostic")
+
+    monkeypatch.setattr(process_groups, "wait_group_exit", fail_proof)
+    catalog = await client.get("/api/backends/codex/models?credential_id=other")
+    for _ in range(2):
+        deletion = await client.delete("/api/credentials/other")
+        assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
+        assert harness.drain_blockers() and manager.drain_blockers()
+        retry = await client.get("/api/backends/codex/models?credential_id=other&refresh=true")
+        for response in (catalog, deletion, retry):
+            assert response.status_code == 503
+            assert response.json()["code"] == "exit_failed"
+            assert "administrator" in response.json()["detail"].lower()
+            assert "private" not in response.text
+    for path, preconditions in (
+        (agent_path, {}),
+        (session_path, {"expected_backend": "codex", "expected_configuration_version": session.json()["configuration_version"]}),
+    ):
+        refused = await client.patch(path, json={**preconditions, "reasoning_effort": "low"})
+        assert refused.status_code == 400 and "administrator" in refused.text
+        assert (await client.get(path)).json()["reasoning_effort"] is None
+    assert (await client.get(agent_path)).json()["credential_id"] == "other"
+    assert len(exits) == 1
+    with pytest.raises(RuntimeError):
+        await harness.shutdown()
+    with pytest.raises(RuntimeError):
+        await manager.shutdown()
+    assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
+
+
+async def test_claude_static_catalog_needs_no_probe(client, monkeypatch):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Static catalog started a process")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected)
+    response = await client.get("/api/backends/claude-code/models?refresh=true")
+    assert response.status_code == 200 and response.json()["models"]
+
+
+async def test_live_catalog_readers_keep_independent_proofs(client, selected_codex_home, catalog_owners, monkeypatch):
+    from server import process_groups
+
+    harness, manager = catalog_owners
+    wait_group_exit = process_groups.wait_group_exit
+    first_exited = asyncio.Event()
+    release = asyncio.Event()
+    exits = []
+
+    async def delay_first(pid, **kwargs):
+        await wait_group_exit(pid, **kwargs)
+        exits.append(pid)
+        if len(exits) == 1:
+            first_exited.set()
+            await release.wait()
+
+    monkeypatch.setattr(process_groups, "wait_group_exit", delay_first)
+    path = "/api/backends/codex/models?credential_id=other"
+    first = asyncio.create_task(client.get(path))
+    try:
+        await asyncio.wait_for(first_exited.wait(), 3)
+        assert (await client.get(path)).status_code == 200
+        assert len(set(exits)) == 2
+        assert manager.drain_blockers() and harness.drain_blockers()
+    finally:
+        release.set()
+        await first
+    assert first.result().status_code == 200
+    assert not manager.drain_blockers() and not harness.drain_blockers()
+
+
+async def test_abandoned_probe_only_blocks_new_readers_and_deletion(
+    client, selected_codex_home, catalog_owners, monkeypatch,
+):
+    from server import codex_login, process_groups
+
+    harness, manager = catalog_owners
+    monkeypatch.setattr(codex_login, "_REAP_TIMEOUT_SECONDS", .02)
+    original = process_groups.wait_group_exit
+    waiting = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    exits = []
+
+    async def hold(pid, **kwargs):
+        await original(pid, **kwargs)
+        index = len(exits)
+        exits.append(pid)
+        if index < 2:
+            waiting[index].set()
+            await release[index].wait()
+
+    monkeypatch.setattr(process_groups, "wait_group_exit", hold)
+    path = "/api/backends/codex/models?credential_id=other"
+    readers = []
+    try:
+        for event in waiting:
+            readers.append(asyncio.create_task(client.get(path)))
+            await asyncio.wait_for(event.wait(), 3)
+        readers[0].cancel("withdraw")
+        release[1].set()
+        response = await readers[1]
+        assert response.status_code == 200, response.text
+        assert response.json()["models"][0]["id"] == "selected"
+        assert (await client.get(path)).json()["code"] == "exit_pending"
+        assert (await client.delete("/api/credentials/other")).json()["code"] == "exit_pending"
+        assert len(exits) == 2 and manager.drain_blockers() and harness.drain_blockers()
+    finally:
+        for event in release:
+            event.set()
+        await asyncio.gather(*readers, return_exceptions=True)
+    assert readers[0].cancelled()
+    assert not manager.drain_blockers() and not harness.drain_blockers()
+
+
+@pytest.mark.parametrize("failed", [True, False])
+async def test_cold_codex_host_waits_for_its_own_probe(
+    client, catalog_home, selected_codex_home, catalog_owners, monkeypatch, failed,
+):
+    from server import process_groups
+
+    harness, _ = catalog_owners
+    path = "/api/backends/codex/models"
+    cache = catalog_home / "models_cache.json"
+    warm = cache.read_bytes()
+    cache.unlink()
+    original = process_groups.wait_group_exit
+    release = asyncio.Event()
+    exits = []
+
+    async def confirm(pid, **kwargs):
+        await original(pid, **kwargs)
+        exits.append(pid)
+        if len(exits) == 1:
+            if failed:
+                raise RuntimeError("private host failure")
+            await release.wait()
+
+    monkeypatch.setattr(process_groups, "wait_group_exit", confirm)
+    try:
+        first = await client.get(path)
+        retry = await client.get(path + "?refresh=true&model=other")
+        for response in (first, retry):
+            assert response.status_code == 503, response.text
+            assert response.json()["code"] == ("exit_failed" if failed else "exit_pending")
+        assert len(exits) == 1 and harness.drain_blockers()
+        cache.write_bytes(warm)
+        assert (await client.get(path)).json()["models"][0]["id"] == "model-a"
+        assert len(exits) == 1
+        assert (await client.get(path + "?credential_id=other")).status_code == 200
+        assert len(exits) == 2 and harness.drain_blockers()
+    finally:
+        release.set()
+    if failed:
+        with pytest.raises(RuntimeError, match="private host failure"):
+            await harness.shutdown()
+    else:
+        async with asyncio.timeout(3):
+            while harness.drain_blockers():
+                await asyncio.sleep(.01)
+        cache.write_text("damaged")
+        assert (await client.get(path)).status_code == 200
+        assert len(exits) == 3
+
+
+@pytest.mark.parametrize("outcome", ["on_deadline", "retry", "shutdown"])
+async def test_codex_cleanup_deadline_uses_original_exit(client, selected_codex_home, catalog_owners, monkeypatch, outcome):
+    from server import codex_login, process_groups
+
+    harness, manager = catalog_owners
+    monkeypatch.setattr(codex_login, "_REAP_TIMEOUT_SECONDS", .02)
+    original = process_groups.wait_group_exit
+    timeout_at = asyncio.timeout_at
+    reader = asyncio.current_task()
+    deadlines = []
+    exits = []
+    release = asyncio.Event()
+
+    def capture(deadline):
+        timer = timeout_at(deadline)
+        if asyncio.current_task() is reader:
+            deadlines.append(timer)
+        return timer
+
+    async def confirm(pid, **kwargs):
+        await original(pid, **kwargs)
+        exits.append(pid)
+        deadlines[-1].reschedule(asyncio.get_running_loop().time())
+        if outcome != "on_deadline":
+            await release.wait()
+
+    path = "/api/backends/codex/models?credential_id=other"
+    try:
+        with monkeypatch.context() as edge:
+            edge.setattr(asyncio, "timeout_at", capture)
+            edge.setattr(process_groups, "wait_group_exit", confirm)
+            response = await client.get(path)
+        assert deadlines[-1].expired()
+        assert response.status_code == 503
+        if outcome == "on_deadline":
+            assert "retry now" in response.json()["detail"].lower()
+            assert not harness.drain_blockers()
+        else:
+            assert response.json()["code"] == "exit_pending"
+            assert harness.drain_blockers() and manager.drain_blockers()
+            deletion = await asyncio.wait_for(client.delete("/api/credentials/other"), 1)
+            assert deletion.status_code == 503 and deletion.json()["code"] == "exit_pending"
+            assert (await client.get(path)).json()["code"] == "exit_pending"
+            assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
+    finally:
+        release.set()
+        await harness.shutdown()
+    assert len(exits) == 1
+    assert not manager.drain_blockers()
+    if outcome == "shutdown":
+        await manager.shutdown()
+        assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
+    else:
+        assert (await client.delete("/api/credentials/other")).status_code == 204
+        assert not selected_codex_home.exists()
+
+
+async def test_cancelled_catalog_proof_blocks_both_owners(client, selected_codex_home, catalog_owners):
+    from server.harness.managed_process import ManagedProcesses
+
+    _, manager = catalog_owners
+    processes = ManagedProcesses("codex")
+    loop = asyncio.get_running_loop()
+    pending = loop.create_future()
+    manager.track_catalog_read("other", pending)
+    errors = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: errors.append(context))
+    try:
+        with processes.admit(None) as operation:
+            manager.track_catalog_read("other", operation.retired)
+            operation.retired.cancel()
+        await asyncio.sleep(0)
+        assert not errors
+        for _ in range(2):
+            deletion = await asyncio.wait_for(client.delete("/api/credentials/other"), 1)
+            assert deletion.status_code == 503 and deletion.json()["code"] == "exit_failed"
+            assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
+        assert manager.drain_blockers() and processes.drain_blockers()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await processes.shutdown(0)
+    finally:
+        pending.set_result(None)
+        loop.set_exception_handler(previous)
+
+
+async def test_deletion_observer_keeps_own_cancellation(client, selected_codex_home, catalog_owners):
+    _, manager = catalog_owners
+    proof = asyncio.get_running_loop().create_future()
+    manager.track_catalog_read("other", proof)
+    owner = await session_manager.db.get_user_by_username("models-owner")
+    async with asyncio.timeout(3):
+        observer = asyncio.create_task(client.delete("/api/credentials/other"))
+        while not manager.owns_credential("other", owner["id"]):
+            await asyncio.sleep(0)
+        other = asyncio.create_task(client.delete("/api/credentials/other"))
+        catalog = await client.get("/api/backends/codex/models?credential_id=other")
+        observer.cancel("reader left")
+        proof.set_exception(RuntimeError("private proof failure"))
+        result = await other
+        with pytest.raises(asyncio.CancelledError, match="reader left"):
+            await observer
+        assert result.status_code == 503 and result.json()["code"] == "exit_failed"
+        assert catalog.status_code == 503 and catalog.json()["code"] == "exit_pending"
+        assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
+
+
+async def test_codex_delete_accepts_exit_at_its_own_deadline(client, selected_codex_home, catalog_owners, monkeypatch):
     from server import codex_login
 
-    manager = codex_login.codex_login_manager
-    monkeypatch.setattr(codex_login, "_REAP_TIMEOUT_SECONDS", .05)
+    _, manager = catalog_owners
+    monkeypatch.setattr(codex_login, "_REAP_TIMEOUT_SECONDS", .02)
     retired = asyncio.get_running_loop().create_future()
     manager.track_catalog_read("other", retired)
-    release = asyncio.get_running_loop().call_later(.6, retired.set_result, None)
-    try:
-        response = await asyncio.wait_for(client.delete("/api/credentials/other"), 1)
-        assert response.status_code == 503
-        assert selected_codex_home.exists() and await session_manager.db.get_credential("other")
-        assert (await client.get("/api/backends/codex/models?credential_id=other")).status_code == 403
-    finally:
-        release.cancel()
-        if not retired.done():
+    wait = asyncio.wait
+
+    async def exit_at_deadline(futures, **kwargs):
+        done, pending = await wait(futures, **kwargs)
+        if retired in pending:
+            # The deadline fired. The proof completed before the deleting
+            # task resumed, but the completion callback is still queued.
             retired.set_result(None)
-        retry = await client.delete("/api/credentials/other")
-    assert retry.status_code == 204 and not selected_codex_home.exists()
+        return done, pending
+
+    monkeypatch.setattr(asyncio, "wait", exit_at_deadline)
+    response = await asyncio.wait_for(client.delete("/api/credentials/other"), 1)
+    assert retired.done() and response.status_code == 204
+    assert not selected_codex_home.exists() and await session_manager.db.get_credential("other") is None
+    assert not manager.drain_blockers()
 
 
 @pytest.mark.parametrize("change", ["reconnect", "replace", "cancel", "delete"])
@@ -559,7 +861,6 @@ async def test_legal_defaults_save_before_an_old_session_is_repaired_and_resumed
 
     monkeypatch.setattr(harness, 'profile', process_profile(
         harness.profile, binary=sys.executable, build_turn_argv=controlled_process,
-        activity_observer=None, prepare_resume=None,
     ))
     response = await client.post('/api/agents', json={
         'name': 'Legal defaults', 'backend': 'codex', 'model': 'model-a', 'reasoning_effort': 'low',
@@ -716,7 +1017,6 @@ async def test_saved_custom_model_controls_reach_native_argv_and_process(
 
     monkeypatch.setattr(harness, 'profile', process_profile(
         harness.profile, binary=sys.executable, build_turn_argv=controlled_process,
-        activity_observer=None, prepare_resume=None,
     ))
     selected = {'service_tier': 'fast'} if backend == 'codex' else {'tool_deny': 'Write'}
     created = await client.post('/api/agents', json={

@@ -29,12 +29,17 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from .aio import complete_cleanup
+from .aio import await_owned_task, complete_cleanup
 from .codex_credentials import CodexCredentials
 from .codex_identity import login_identity, select_home
 from .config import settings
 from .database import Database
-from .harness.run import _which_with_fallback, augmented_path
+from .harness.managed_process import (
+    probe_exit_error,
+    retirement_failure,
+    wait_for_retirement,
+)
+from .harness.spawn import augmented_path, which_with_fallback
 from .process_groups import wait_group_exit
 
 logger = logging.getLogger(__name__)
@@ -118,7 +123,7 @@ class _CredentialDeletion:
 def build_codex_login_argv() -> list[str] | None:
     """`[<codex>, "login", "--device-auth"]`, or None if codex isn't on PATH.
     A module function so tests can monkeypatch it to point at a fake CLI."""
-    binary = _which_with_fallback("codex")
+    binary = which_with_fallback("codex")
     if binary is None:
         return None
     return [binary, "login", "--device-auth"]
@@ -458,7 +463,10 @@ class CodexLoginManager:
         """Old login files without an owner can only be compared as file revisions."""
         from .harness.events import HarnessOneshotError
 
-        if credential_id not in self._deletions:
+        if credential_id in self._deletions:
+            if error := probe_exit_error(self._catalog_reads.get(credential_id, ())):
+                raise error
+        else:
             try:
                 with (Path(codex_home_for(credential_id)) / "auth.json").open("rb") as source:
                     if login := login_identity(source.read()):
@@ -476,7 +484,7 @@ class CodexLoginManager:
         reads.add(retired)
 
         def finished(done: asyncio.Future[None]) -> None:
-            if done.exception() is None:
+            if retirement_failure(done) is None:
                 reads.discard(done)
                 if not reads:
                     del self._catalog_reads[credential_id]
@@ -496,10 +504,10 @@ class CodexLoginManager:
         if existing is not None:
             if existing.user_id != user_id:
                 return None
-            return await asyncio.shield(self._deletion_task(existing))
+            return await await_owned_task(self._deletion_task(existing))
         deletion = _CredentialDeletion(credential_id, user_id, self.target_for(credential_id, user_id), remove)
         self._deletions[credential_id] = deletion
-        return await asyncio.shield(self._deletion_task(deletion))
+        return await await_owned_task(self._deletion_task(deletion))
 
     def _deletion_task(self, deletion: _CredentialDeletion) -> asyncio.Task[dict[str, Any] | None]:
         task = deletion.task
@@ -520,11 +528,11 @@ class CodexLoginManager:
             if deletion.login is not None:
                 await self.cancel(deletion.login.id)
             if reads := self._catalog_reads.get(deletion.credential_id):
-                done, pending = await asyncio.wait(reads, timeout=_REAP_TIMEOUT_SECONDS)
-                if pending:
-                    raise CodexLoginConflict("Codex is still closing a model lookup. Retry deletion.")
-                for retired in done:
-                    retired.result()
+                await wait_for_retirement(reads, _REAP_TIMEOUT_SECONDS)
+                if error := probe_exit_error(reads):
+                    # No write was submitted. Only a new DELETE can authorize one.
+                    self._deletions.pop(deletion.credential_id)
+                    raise error
             deletion.phase = "deleting_binding"
         if deletion.phase == "deleting_binding":
             try:
@@ -548,6 +556,8 @@ class CodexLoginManager:
         return deletion.removed_row
 
     def drain_blockers(self) -> tuple[str, ...]:
+        if any(probe_exit_error(reads) for reads in self._catalog_reads.values()):
+            return ("model lookup retirement",)
         if self._deletions or any(item.phase != CodexLoginPhase.retired or (item._task is not None and not item._task.done())
                or (item._watchdog is not None and not item._watchdog.done())
                or (item._proc is not None and item._proc.returncode is None)
@@ -593,6 +603,11 @@ class CodexLoginManager:
                 except Exception as error:
                     if self._deletions.get(credential_id) is deletion:
                         failures.append(f"{credential_id}: {error}")
+        proofs = [proof for reads in self._catalog_reads.values() for proof in reads]
+        if proofs:
+            await asyncio.wait(proofs, timeout=_REAP_TIMEOUT_SECONDS)
+        if probe_error := probe_exit_error(proofs):
+            failures.append(str(probe_error))
         if failures:
             raise RuntimeError("Codex login shutdown incomplete: " + "; ".join(failures))
 

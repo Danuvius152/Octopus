@@ -12,8 +12,10 @@ export function backendCatalogFixture(
     oneshot_isolation: { "claude-code": "strict_tool_free", codex: "strict_tool_free" },
     display_name: { "claude-code": "Claude Code", codex: "Codex" },
     idle_policy: {
-      "claude-code": { hard_seconds: 300, soft_seconds: null, source: "default", global_below_profile: false },
-      codex: { hard_seconds: 300, soft_seconds: null, source: "default", global_below_profile: false },
+      "claude-code": { hard_seconds: 300, soft_seconds: null, source: "default", global_below_profile: false,
+        profile_hard_seconds: null, profile_soft_seconds: null },
+      codex: { hard_seconds: 300, soft_seconds: null, source: "default", global_below_profile: false,
+        profile_hard_seconds: null, profile_soft_seconds: null },
     },
     overall_limit_seconds: 0,
   };
@@ -32,6 +34,7 @@ export function antigravityCatalogFixture(): BackendCatalog {
     display_name: { ...base.display_name, [kind]: "Antigravity" },
     idle_policy: { ...base.idle_policy, [kind]: {
       hard_seconds: 1800, soft_seconds: 300, source: "profile", global_below_profile: false,
+      profile_hard_seconds: 1800, profile_soft_seconds: 300,
     } },
   };
 }

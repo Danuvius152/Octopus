@@ -319,14 +319,20 @@ async def test_list_backends_reports_claude_code_support(client):
     (300, {}, (300, None, "global", True)),
     (301, {}, (301, 300, "global", True)),
     (0, {}, (0, None, "global", True)),
+    (300, {"antigravity-cli": 0}, (0, None, "backend", False)),
+    (0, {"antigravity-cli": 1800}, (1800, 300, "backend", False)),
+    (300, {"antigravity-cli": 1800}, (1800, 300, "backend", False)),
     (300, {"antigravity-cli": 900}, (900, 300, "backend", False)),
 ])
-async def test_backend_catalog_reports_effective_watchdogs(client, monkeypatch, global_limit, overrides, expected):
+async def test_backend_catalog_reports_effective_watchdogs(client, monkeypatch, caplog, global_limit, overrides, expected):
     from server.config import settings
+    from server.main import _log_turn_watchdogs
 
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", global_limit)
     monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", overrides)
     monkeypatch.setattr(settings, "turn_max_seconds", 3600)
+    with caplog.at_level("INFO", logger="server.main"):
+        _log_turn_watchdogs()
     response = await client.get("/api/backends")
     assert response.status_code == 200
     catalog = response.json()
@@ -336,8 +342,20 @@ async def test_backend_catalog_reports_effective_watchdogs(client, monkeypatch, 
     assert policies["antigravity-cli"] == {
         "hard_seconds": hard, "soft_seconds": soft, "source": source,
         "global_below_profile": warning,
+        "profile_hard_seconds": 1800, "profile_soft_seconds": 300,
     }
+    assert policies["codex"]["profile_hard_seconds"] is None
+    assert policies["codex"]["profile_soft_seconds"] is None
     assert catalog["overall_limit_seconds"] == 3600
+    assert (f"backend=antigravity-cli idle_limit_seconds={hard} idle_warning_seconds={soft} "
+            f"idle_policy_source={source} overall_limit_seconds=3600") in caplog.text
+    notices = [r.message for r in caplog.records if r.levelname == "WARNING" and "antigravity-cli" in r.message]
+    if hard == 0:
+        assert len(notices) == 1 and "disabled" in notices[0]
+    elif warning:
+        assert len(notices) == 1 and "shortens" in notices[0]
+    else:
+        assert not notices
 
 
 @pytest.mark.asyncio

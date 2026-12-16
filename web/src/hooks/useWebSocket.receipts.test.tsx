@@ -4,7 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CommandNotices } from "../components/CommandNotices";
 import { QuestionPrompt } from "../components/QuestionPrompt";
 import { useSessionStore, type PendingQuestion } from "../stores/sessionStore";
-import { useWebSocket } from "./useWebSocket";
+import { handleWsMessage, useWebSocket } from "./useWebSocket";
+import { deferred } from "../test-support/deferred";
 import { observeSession } from "../lib/hydrateSession";
 
 const optionalQuestion: PendingQuestion = { question_id: "q", request_id: "r", attempt_id: "a",
@@ -29,6 +30,42 @@ beforeEach(() => {
     dispatchGeneration: "g", dispatchStates: { s: { generation: "g", revision: 1, active_request_id: "r", active_operation: "message" as const, paused: false, items: [] } } });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it.each([3, 5])("confirms Stop during continuous activity when the second detail has revision %i", async (revision) => {
+  useSessionStore.setState({ activeAttempts: {} });
+  const { result } = renderHook(useWebSocket);
+  const socket = Socket.instances[0];
+  const base = useSessionStore.getState().dispatchStates.s;
+  const attempt = { request_id: "r", attempt_id: "a" };
+  const dispatch = (n: number) => ({ ...base, revision: n, activity: {
+    attempt_id: "a", coverage: "root", unconfirmed_calls: 0, last_activity_scope: "root",
+    idle_limit_seconds: 0, overall_limit_seconds: 0, warning_seconds: null, idle_policy_source: "global",
+    last_activity_at: new Date(n * 1000).toISOString(),
+  } });
+  const first = deferred<Response>(), confirmation = deferred<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(confirmation.promise);
+  vi.stubGlobal("fetch", fetch);
+  const read = observeSession("s", "detail");
+  const progress = (n: number) => handleWsMessage({
+    type: "dispatch_state", session_id: "s", dispatch_state: dispatch(n),
+  });
+  const detail = (n: number) => Response.json({ id: "s", messages: [], dispatch_state: dispatch(n), active_attempt: attempt });
+  await act(async () => {
+    progress(2);
+    first.resolve(detail(1));
+    await read.done;
+    expect(fetch).toHaveBeenCalledTimes(2);
+    progress(4);
+    confirmation.resolve(detail(revision));
+  });
+  expect(useSessionStore.getState().dispatchStates.s).toEqual(dispatch(Math.max(4, revision)));
+  const pending = result.current.interrupt("s");
+  const payload = JSON.parse(socket.send.mock.calls[0][0]);
+  expect(payload).toMatchObject({ type: "interrupt", ...attempt });
+  act(() => socket.onmessage?.({ data: JSON.stringify({ type: "command_receipt", operation: "interrupt", session_id: "s",
+    client_command_id: payload.client_command_id, accepted: true }) }));
+  expect((await pending).accepted).toBe(true);
+});
 
 it("reports disconnected controls and correlates Stop with its attempt", async () => {
   const { result } = renderHook(useWebSocket);
@@ -230,7 +267,7 @@ it("retains the exact submission identity when confirming after a lost ACK", asy
 it("keeps live card completions across delayed reconnect responses and accepts new jobs", async () => {
   const waiting = new Map<string, (response: Response) => void>();
   vi.stubGlobal("fetch", vi.fn((url: string) => new Promise<Response>((resolve) => waiting.set(new URL(url).pathname, resolve))));
-  useSessionStore.setState({ activeSessionId: "s", subagents: {}, bgTasks: {}, research: {} });
+  useSessionStore.setState({ activeSessionId: "s", subagents: {}, bgTasks: {} });
   renderHook(useWebSocket);
   const socket = Socket.instances[0];
   act(() => socket.onopen?.());
@@ -239,8 +276,6 @@ it("keeps live card completions across delayed reconnect responses and accepts n
     emit({ type: "subagent", task_id: "child", tool_call_id: "call", status: "completed", summary: "fresh answer" });
     emit({ type: "bg_started", task_id: "bg", command: "build", started_at: "now" });
     emit({ type: "bg_completed", task_id: "bg", status: "completed", exit_code: 0, completed_at: "now" });
-    emit({ type: "research_started", research_id: "research", question: "q" });
-    emit({ type: "research_completed", research_id: "research", verified: 2 });
   });
   const finish = async (status: string, newJobs = false) => {
     await act(async () => {
@@ -253,26 +288,16 @@ it("keeps live card completions across delayed reconnect responses and accepts n
         ? [{ ...task, status: "completed" }, { ...task, id: "bg-next" }]
         : [task]));
     });
-    // Research publication waits for detail to establish its service identity.
-    await act(async () => {
-      const research = { id: "research", session_id: "s", question: "q", status, phase: "search", verified: 0 };
-      waiting.get("/api/sessions/s/research")!(Response.json(newJobs
-        ? [{ ...research, status: "completed", phase: "done", verified: 2 }, { ...research, id: "research-next", question: "Next question" }]
-        : [research]));
-    });
+    expect(waiting.has("/api/sessions/s/research")).toBe(false);
   };
   await finish("running");
   expect(useSessionStore.getState().subagents.s.call.summary).toBe("fresh answer");
   expect(useSessionStore.getState().bgTasks.s[0].status).toBe("completed");
-  expect(useSessionStore.getState().research.s[0].verified).toBe(2);
   act(() => socket.onopen?.());
   await finish("running", true);
   expect(useSessionStore.getState().subagents.s.call.status).toBe("completed");
   expect(useSessionStore.getState().bgTasks.s).toEqual([
     expect.objectContaining({ id: "bg", status: "completed" }), expect.objectContaining({ id: "bg-next", status: "running" }),
-  ]);
-  expect(useSessionStore.getState().research.s).toEqual([
-    expect.objectContaining({ id: "research", status: "completed" }), expect.objectContaining({ id: "research-next", status: "running" }),
   ]);
 });
 

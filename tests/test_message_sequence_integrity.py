@@ -108,7 +108,7 @@ async def test_reserved_terminal_does_not_advance_snapshot_watermark(history, mo
     )
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, prepare_resume=None, activity_observer=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True,
         build_turn_argv=lambda context: ([sys.executable, "-u", "-c", code], {"cwd": context.working_dir}),
     ))

@@ -32,10 +32,10 @@ from server.harness import (
     register,
 )
 from server.harness.claude_code import ClaudeDriver
-from server.harness.codex import CODEX_WEB_LEAF
 from server.harness.driver import ArgvDriver, RunDriver
 from server.harness.registry import _REGISTRY
 from server.models import BackendKind
+from tests.codex_jsonl import CODEX_JSONL
 
 FAKE_CLI = Path(__file__).parent / "_fixtures" / "fake_cli.py"
 
@@ -175,17 +175,14 @@ async def test_engine_close_stdin_flag(tmp_path):
 
 @pytest.mark.parametrize("new_driver", [ArgvDriver, ClaudeDriver])
 async def test_resume_preparation_refusal_proves_no_input_submission(tmp_path, new_driver):
-    from dataclasses import replace
-
     from server.harness.events import HarnessPreparationError
 
-    async def refuse(*args):
-        raise RuntimeError("unavailable before spawn")
+    async def refuse():
+        raise HarnessPreparationError("unavailable before spawn")
 
-    profile = replace(_stream_profile(new_driver=new_driver), prepare_resume=refuse)
-    run = Harness(profile).create_run()
+    run = Harness(_stream_profile(new_driver=new_driver)).create_run(RunConfig(authorize_spawn=refuse))
     try:
-        with pytest.raises(HarnessPreparationError):
+        with pytest.raises(HarnessPreparationError, match="unavailable before spawn"):
             await run.start("original", str(tmp_path), resume_id="thread")
         assert run.input_may_have_run is False
         assert run.process_group_id is None
@@ -279,7 +276,7 @@ def test_callback_env_has_session_id_when_present():
 def test_select_mcp_servers_all_by_default():
     env = assembly.build_callback_env("s")
     entries = assembly.select_mcp_servers(None, [], env)
-    assert [e.key for e in entries] == ["bg", "ask", "ask_agent", "research", "schedule"]
+    assert [e.key for e in entries] == ["bg", "ask", "ask_agent", "schedule"]
     bg = next(e for e in entries if e.key == "bg")
     assert bg.env["OCTOPUS_SESSION_ID"] == "s"
     ask_agent_entry = next(e for e in entries if e.key == "ask_agent")
@@ -425,8 +422,8 @@ def test_is_auth_error_claude_matches_401_and_phrases():
     assert not h.is_auth_error("")
 
 
-def test_is_auth_error_codex_web_leaf_matches_and_is_case_insensitive():
-    h = Harness(CODEX_WEB_LEAF)
+def test_is_auth_error_codex_jsonl_matches_and_is_case_insensitive():
+    h = Harness(CODEX_JSONL)
     assert h.is_auth_error("stream error: 401 Unauthorized")
     assert h.is_auth_error("Your authentication token has expired")
     assert not h.is_auth_error("turn completed successfully")
@@ -449,13 +446,13 @@ def test_is_stale_session_error_claude():
     )
 
 
-def test_is_auth_error_codex_web_leaf_matches_a_lapsed_chatgpt_login():
+def test_is_auth_error_codex_jsonl_matches_a_lapsed_chatgpt_login():
     """The verbatim `turn.failed` message a dead ChatGPT login produces. It
     used to match nothing, so the credential was never flagged and the user got
     a generic error instead of a Re-authorize prompt — it only *looked* handled
     because the CLI's stderr happens to carry a websocket "401 Unauthorized"
     alongside it (harness-credential-reauth.md §3)."""
-    h = Harness(CODEX_WEB_LEAF)
+    h = Harness(CODEX_JSONL)
     assert h.is_auth_error(
         "Your access token could not be refreshed. Please log out and sign in again."
     )
@@ -468,7 +465,7 @@ def test_is_auth_error_codex_ignores_bare_unauthorized_from_tools():
     """A non-auth failure that merely contains "unauthorized" (an MCP/connector
     401, a tool error) must NOT be read as a harness-credential failure — the
     patterns are auth-specific, never a bare "unauthorized" (Vera review)."""
-    h = Harness(CODEX_WEB_LEAF)
+    h = Harness(CODEX_JSONL)
     assert not h.is_auth_error("MCP server returned Unauthorized")
     assert not h.is_auth_error("tool failed: GitHub Unauthorized")
     assert not h.is_auth_error("your session token has expired, refetch it")
@@ -477,7 +474,7 @@ def test_is_auth_error_codex_ignores_bare_unauthorized_from_tools():
 def test_is_transient_error_matches_server_reliability_failures():
     """5xx / overloaded / dropped-connection trip the retry classifier on both
     backends (harness-transient-retry.md §3)."""
-    c, x = get_harness("claude-code"), Harness(CODEX_WEB_LEAF)
+    c, x = get_harness("claude-code"), Harness(CODEX_JSONL)
     assert c.is_transient_error("API Error: 529 Overloaded")
     assert c.is_transient_error("API Error: 503 Service Unavailable")
     assert c.is_transient_error("connection reset by peer")
@@ -491,7 +488,7 @@ def test_is_transient_error_excludes_quota_and_auth():
     """Quota/credit and auth failures must NOT be retried — they match no
     transient pattern (harness-transient-retry.md §2), keeping the three
     dispositions mutually exclusive."""
-    c, x = get_harness("claude-code"), Harness(CODEX_WEB_LEAF)
+    c, x = get_harness("claude-code"), Harness(CODEX_JSONL)
     for blob in (
         "rate limit exceeded",
         "429 too many requests",
@@ -523,7 +520,7 @@ def test_is_transient_error_retries_server_side_throttle():
 
 
 def test_prepare_spawn_sets_session_leader(monkeypatch):
-    from server.harness.run import prepare_spawn
+    from server.harness.spawn import prepare_spawn
 
     monkeypatch.setenv("OCTOPUS_MASTER_KEY", "synthetic-signing-key")
     monkeypatch.setenv("octopus_master_key", "synthetic-setting")
@@ -540,7 +537,8 @@ async def test_terminate_process_group_stops_original_child(tmp_path):
     import signal as _signal
 
     from scripts.pytest_capabilities import require
-    from server.harness.run import _terminate_process_group, prepare_spawn
+    from server.harness.spawn import prepare_spawn
+    from server.process_groups import signal_process_group
 
     require("pidfd")
     # Parent starts a backgrounded `sleep`, prints its pid, then waits — so the
@@ -555,7 +553,7 @@ async def test_terminate_process_group_stops_original_child(tmp_path):
     descriptor = os.pidfd_open(child_pid)
     try:
         assert not select.select([descriptor], [], [], 0)[0]
-        sent_group = _terminate_process_group(proc, _signal.SIGKILL)
+        sent_group = signal_process_group(proc, _signal.SIGKILL)
         await asyncio.wait_for(proc.wait(), 3)
         exited, _, _ = await asyncio.to_thread(select.select, [descriptor], [], [], 3)
         assert sent_group is True
@@ -574,26 +572,17 @@ async def test_terminate_process_group_stops_original_child(tmp_path):
 
 @pytest.mark.asyncio
 async def test_run_oneshot_reaps_group_on_cancel(monkeypatch):
-    """Cancelling a run_oneshot mid-flight must reap its process group, not
-    orphan the CLI (Vera review). We spy on the group-kill helper."""
+    """The original command and its group have exited when cancellation returns."""
     import signal as _signal
 
-    import server.harness.run as run_mod
+    from server.process_groups import group_exists
 
-    calls: list[int] = []
-    real = run_mod._terminate_process_group
-
-    def spy(proc, sig):
-        calls.append(sig)
-        return real(proc, sig)
-
-    monkeypatch.setattr(run_mod, "_terminate_process_group", spy)
-    spawned = asyncio.Event()
+    spawned = asyncio.get_running_loop().create_future()
     spawn = asyncio.create_subprocess_exec
 
     async def observed_spawn(*args, **kwargs):
         process = await spawn(*args, **kwargs)
-        spawned.set()
+        spawned.set_result(process)
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", observed_spawn)
@@ -605,11 +594,12 @@ async def test_run_oneshot_reaps_group_on_cancel(monkeypatch):
     task = asyncio.create_task(
         Harness(profile).run_oneshot(OneShotContext(prompt="x"), timeout=30)
     )
-    await asyncio.wait_for(spawned.wait(), 3)
+    process = await asyncio.wait_for(spawned, 3)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert _signal.SIGKILL in calls
+    assert process.returncode == -_signal.SIGKILL
+    assert not group_exists(process.pid)
 
 
 @pytest.mark.asyncio
@@ -617,7 +607,7 @@ async def test_cancelled_oneshot_reports_unconfirmed_process_retirement(tmp_path
     import os
     import signal
 
-    import server.harness.run as run_mod
+    from server import process_groups
 
     pid_file = tmp_path / "oneshot.pid"
 
@@ -633,7 +623,7 @@ async def test_cancelled_oneshot_reports_unconfirmed_process_retirement(tmp_path
         return [sys.executable, "-u", "-c", script], {}
 
     profile = replace(_stream_profile(), oneshot=OneshotAdapter.strict(argv, str))
-    monkeypatch.setattr(run_mod, "_terminate_process_group", lambda *args: None)
+    monkeypatch.setattr(process_groups, "signal_process_group", lambda *args: False)
     task = asyncio.create_task(Harness(profile).run_oneshot(OneShotContext(prompt="synthetic")))
     pid = None
     try:
@@ -977,40 +967,20 @@ async def test_retirement_owns_late_spawn_after_start_and_waiter_cancel(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_native_reader_drain_does_not_keep_cli_alive(tmp_path, short_process_shutdown):
-    from dataclasses import replace
+async def test_pipe_drain_does_not_keep_cli_alive(tmp_path, short_process_shutdown, monkeypatch):
+    from server.harness import run as run_module
 
     close_entered = asyncio.Event()
     allow_close = asyncio.Event()
+    drain = run_module.drain_process_pipes
 
-    class WaitingObserver:
-        def set_event_handler(self, handler):
-            pass
+    async def delayed_drain(process):
+        close_entered.set()
+        await allow_close.wait()
+        await drain(process)
 
-        async def drain_observations(self):
-            pass
-
-        def observe_stdout(self, obj):
-            pass
-
-        def consume_stderr(self, line):
-            return False
-
-        async def start(self):
-            pass
-
-        def invalidate(self):
-            pass
-
-        async def close(self, *, deadline=None):
-            close_entered.set()
-            await allow_close.wait()
-            return True
-
-    profile = replace(_mode_profile("sleep-then", "60"),
-                      activity_observer=lambda *args, **kwargs: WaitingObserver())
-    run = Harness(profile).create_run()
-    run.bind_activity(lambda _: None)
+    monkeypatch.setattr(run_module, "drain_process_pipes", delayed_drain)
+    run = Harness(_mode_profile("sleep-then", "60")).create_run()
     await run.start("prompt", str(tmp_path))
     stopping = asyncio.create_task(run.stop())
     try:

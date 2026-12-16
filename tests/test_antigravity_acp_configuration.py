@@ -511,6 +511,7 @@ async def test_antigravity_retry_waits_for_original_probe_exit(acp_installation,
             assert {row["pid"] for row in _wire(work)} == set(exits)
             for response in (original, retry):
                 assert response.status_code == 503
+                assert response.json()["code"] == "exit_pending"
                 assert "exit" in response.json()["detail"].lower()
         finally:
             release.set()

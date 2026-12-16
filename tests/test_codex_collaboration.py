@@ -2,8 +2,8 @@
 
 import pytest
 
-from server.harness.codex import CodexEventParser
 from server.harness.tool_identity import ToolIdentityTracker
+from tests.codex_jsonl import CodexEventParser
 
 
 @pytest.fixture

@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Annotated, Literal
 
@@ -10,7 +11,24 @@ def startup_env_file() -> str:
     return os.environ.get("OCTOPUS_ENV_FILE") or ".env"
 
 
+RETIRED_ENV_KEYS = frozenset({
+    "OCTOPUS_RESEARCH_DIR", "OCTOPUS_RESEARCH_MAX_CONCURRENT_JOBS", "OCTOPUS_RESEARCH_JOB_TIMEOUT_SECONDS",
+})
+
+
 class Settings(BaseSettings):
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_retired_settings(cls, values):
+        # Dotenv passes unknown keys through with their prefix. Process
+        # environment entries outside the model are filtered by BaseSettings.
+        environment = {name.lower() for name in os.environ}
+        for key in RETIRED_ENV_KEYS:
+            if key.lower() in values or key.lower() in environment:
+                logging.getLogger(__name__).warning("Ignoring retired setting %s", key)
+                values.pop(key.lower(), None)
+        return values
+
     # Setup proof only. An unconfigured installation keeps setup closed.
     auth_token: str = ""
     # Retain the saved display setting when strictly parsing existing dotenv
@@ -65,19 +83,12 @@ class Settings(BaseSettings):
     # in-app Codex login gets `<codex_home_dir>/<credential_id>/`, which holds
     # the `auth.json` Codex writes + manages. `~` expanded at use time.
     codex_home_dir: str = "~/.octopus/codex"
-    # Ordinary requests use the verified App Server; Research owns its exec leaf.
+    # Ordinary requests use the verified App Server.
     codex_app_server_binary: str = "codex"
     # Shared executable for Antigravity conversation, discovery and text commands.
     antigravity_cli_binary: str = "agy"
     # Opts the installation into Run-scoped native MCP settings using an overlay-capable bubblewrap.
     antigravity_mcp_bwrap_binary: str | None = None
-    # A deep-research job's scratch cwd and its report. It was hardcoded to
-    # `~/.octopus/research`, which put every test run's output into whichever
-    # install happened to be deployed on the box, and — once accounts exist —
-    # would have pooled every account's research in one directory no
-    # confinement check covers. A setting for the pre-accounts install, and
-    # `<users_root>/<id>/research` after (multi-tenancy.md §6).
-    research_dir: str = "~/.octopus/research"
     # Rebuildable Wiki indexes, revisions and configuration. Vault originals
     # stay in the registered existing location, separate from this state.
     wiki_dir: str = "~/.octopus/wiki"
@@ -124,12 +135,6 @@ class Settings(BaseSettings):
     # A request's optional overall cap includes all attempts.
     turn_max_seconds: int = 0
     turn_idle_max_retries: int = 2  # 0 disables automatic idle recovery
-
-    # Native deep research (native-deep-research.md §6/§8). Max jobs running
-    # concurrently across all sessions (per-job leaf fan-out is bounded inside
-    # the pipeline); and a hard per-job wall-clock cap.
-    research_max_concurrent_jobs: int = 2
-    research_job_timeout_seconds: int = 1200
 
     # Connector OAuth uses this explicit base when configured; otherwise the
     # router derives it from the browser request, including existing forwarding

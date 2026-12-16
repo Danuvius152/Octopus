@@ -187,7 +187,7 @@ async def native_wiki(jobs, client, tmp_path, monkeypatch):
 
     monkeypatch.setattr(codex_app_server, "build_argv", argv)
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(harness.profile),
+    monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(),
         build_turn_argv=lambda context: codex_app_server.build_argv(context)))
     manager.on_request_complete("native-wiki-effect", completed)
     worker = WikiWorker()

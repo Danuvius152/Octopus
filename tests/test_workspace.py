@@ -30,15 +30,12 @@ class TestPaths:
         a, b = paths_for("u1"), paths_for("u2")
         assert a.workspace != b.workspace
         assert not str(a.workspace).startswith(str(b.workspace))
-        for name in ("agents", "applications", "attachments", "codex_home", "research"):
+        for name in ("agents", "applications", "attachments", "codex_home"):
             assert getattr(a, name) != getattr(b, name)
 
     def test_controlled_inspection_can_locate_historical_roots(self):
         """A path value locates retained data without authorizing business."""
         assert str(paths_for(None).agents) == os.path.expanduser(settings.agents_dir)
-        assert str(paths_for(None).research) == os.path.expanduser(
-            settings.research_dir
-        )
 
 
 class TestConfinement:

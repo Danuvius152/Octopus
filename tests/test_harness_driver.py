@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from server.harness import Harness
-from server.harness.codex import CODEX, CODEX_WEB_LEAF, CodexExecDriver
+from server.harness import Harness, codex, managed_process
+from server.harness.codex import CODEX
 from server.harness.codex_history_driver import HistoryDriver
 from server.harness.driver import RunDriver, SteerNotAccepted
 from server.harness.driver_host import DriverHost
@@ -22,6 +22,7 @@ from server.harness.run import HarnessRun
 from server.submission_models import CodexNativeInputEvidence
 from tests.claude_runtime import SID, inject, inputs
 from tests.claude_runtime import claude_runtime as claude_runtime
+from tests.codex_jsonl import JsonlDriver
 from tests.session_runtime import wait_dispatch_idle
 
 
@@ -40,8 +41,6 @@ def _assert_driver_dependencies(source, module_name):
     tree = ast.parse(source)
     forbidden = ("server.db", "server.database", "server.sessions", "server.session_manager", "server.harness.run",
                  "server.harness.HarnessRun")
-    allowed = ({"server.harness.run._which_with_fallback", "server.harness.run.augmented_path"}
-               if module_name == "server.harness.codex" else set())
     package = module_name.rpartition(".")[0]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -53,7 +52,7 @@ def _assert_driver_dependencies(source, module_name):
         else:
             continue
         for name in imports:
-            assert name in allowed or not any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden), name
+            assert not any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden), name
 
     def is_host(annotation):
         return annotation is not None and any(
@@ -75,7 +74,7 @@ def _assert_driver_dependencies(source, module_name):
 
 
 def test_driver_write_interface_requires_a_scoped_host():
-    profiles = [harness.profile for harness in all_harnesses()] + [CODEX_WEB_LEAF]
+    profiles = [harness.profile for harness in all_harnesses()]
     drivers = {type(profile.new_driver(profile)) for profile in profiles}
     drivers.add(HistoryDriver)  # History builds its driver for each short RPC operation.
     for driver in drivers:
@@ -86,6 +85,11 @@ def test_driver_write_interface_requires_a_scoped_host():
     assert not hasattr(HarnessRun, "write_input")
     assert not hasattr(HarnessRun, "write_authorized_control")
     assert "new_event_parser" not in RuntimeProfile.__dataclass_fields__
+
+
+@pytest.mark.parametrize("module", [codex, managed_process])
+def test_short_commands_do_not_depend_on_the_streaming_host(module):
+    _assert_driver_dependencies(inspect.getsource(module), module.__name__)
 
 
 def _assert_shared_execution_does_not_interpret_wire(source, path):
@@ -113,7 +117,7 @@ def test_shared_execution_does_not_interpret_native_wire_fields():
 
 
 def test_dependency_guard_rejects_an_inherited_wider_host_port():
-    class UnsafeInheritedDriver(CodexExecDriver):
+    class UnsafeInheritedDriver(JsonlDriver):
         async def start_input(self, host: HarnessRun, context):
             pass
 
@@ -150,7 +154,7 @@ def test_wire_guard_rejects_native_resume_json_paths_in_shared_sql():
 
 
 async def test_driver_prepares_then_sends_its_own_input_protocol(tmp_path):
-    class LineDriver(CodexExecDriver):
+    class LineDriver(JsonlDriver):
         input_in_argv = False
 
         async def start_input(self, io: DriverHost, context):
@@ -165,7 +169,7 @@ async def test_driver_prepares_then_sends_its_own_input_protocol(tmp_path):
         "print(json.dumps({'type':'turn.completed','usage':{}}),flush=True)\n"
     )
     profile = replace(
-        CODEX, new_driver=LineDriver, activity_observer=None,
+        CODEX, new_driver=LineDriver,
         build_turn_argv=lambda context: ([sys.executable, "-c", script], {"cwd": context.working_dir}),
     )
     run = Harness(profile).create_run()
@@ -263,7 +267,7 @@ async def test_direct_held_driver_reports_bound_observations_to_its_idle_reader(
 
 
 async def test_retirement_keeps_the_original_terminal_reply_after_business_write(tmp_path, monkeypatch):
-    class LineDriver(CodexExecDriver):
+    class LineDriver(JsonlDriver):
         input_in_argv = False
         multiplexed = True
 
@@ -283,7 +287,7 @@ async def test_retirement_keeps_the_original_terminal_reply_after_business_write
         "  record.write(json.dumps(line.strip()) + '\\n')\n"
         "  record.flush()\n"
     )
-    profile = replace(CODEX, new_driver=LineDriver, activity_observer=None,
+    profile = replace(CODEX, new_driver=LineDriver,
         build_turn_argv=lambda context: ([sys.executable, "-u", "-c", script, str(frames)], {"cwd": context.working_dir}))
     run = Harness(profile).create_run()
     draining, release = asyncio.Event(), asyncio.Event()

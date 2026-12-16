@@ -3,7 +3,7 @@ import katex from "katex";
 import { bgTaskOutputLine } from "../lib/bgTaskOutput";
 import { isConfirmingBackgroundCompletion } from "../lib/hydrateSession";
 import { backgroundResultMessage } from "../lib/injectedTurns";
-import { isNativeChild, nativeAnswer, nativeCardId, nativeCardKey, nativeCardState, nativeChatMessages, nativeItemKey, nativeWorkKey, nativeWorkPreviews } from "../lib/nativeOutput";
+import { isNativeChild, nativeAnswer, nativeCardId, nativeCardKey, nativeCardState, nativeChatMessages, nativeItemKey, nativeWorkKey, nativeWorkPreviews, parentHelperKey, unnamedReceipt } from "../lib/nativeOutput";
 import { readAttemptIdentity, sameAttempt } from "../lib/toolIdentity";
 import { streamingTranscriptSource, type BgTask, type Message, type SubagentRun, type useSessionStore } from "../stores/sessionStore";
 import type { RuntimeMetadata } from "../api";
@@ -11,7 +11,7 @@ import { clippedMathmlSelector, formulaBodySelector, formulaProbeOptions, projec
 import { bgTaskCardClass, bgTaskOutputClass, bgTaskSummaryClass, bgTaskSummaryDetails } from "./bgTaskSummary";
 import {
   toolResultCardClass, toolResultHeaderClass, toolResultIconClass, toolResultLabelClass,
-  toolResultPresentation, toolResultPreviewClass, usesSavedAcpOutput,
+  collaborationLabel, toolResultPresentation, toolResultPreviewClass, usesSavedAcpOutput,
 } from "./toolResultPresentation";
 
 type SessionState = ReturnType<typeof useSessionStore.getState>;
@@ -66,6 +66,61 @@ interface ChatProjectionIndex {
 // saved inputs, including before React commits a newly saved row.
 const projectedWindows = new WeakMap<Message[], WeakMap<SavedHelpers, ChatProjection>>();
 const projectionIndexes = new WeakMap<Message[], ChatProjectionIndex>();
+
+function isAssistantActivity(row: Message) {
+  return (row.type === "tool_use" || row.type === "tool_result") && row.seq !== undefined &&
+    !row.is_error && !row.identity_unavailable && (Boolean(collaborationLabel(row)) ||
+      Boolean(row.helper_invocation && !row.tool_output_message?.is_error && row.helper_invocation.tool_input?.status !== "failed"));
+}
+
+// A parent can wait on several children, or none. Keep the audit on the
+// parent turn and leave each work at its original transcript anchor.
+export function groupAssistantActivity(rows: Message[], previous: Message[] = EMPTY_ROWS): Message[] {
+  // Partition in transcript order. Splitting an already folded group would
+  // pull later readers in front of any cards between the original receipts.
+  const anchors = new Set<number>();
+  for (const row of previous) {
+    if (row.seq !== undefined && (row.helper_activity || (!row.is_error && unnamedReceipt(row)))) {
+      anchors.add(row.helper_activity_anchor ?? row.seq);
+    }
+  }
+  let group: Message | undefined;
+  const visible: Message[] = [];
+  const openings = new Map<string, string | undefined>();
+  for (const original of rows) {
+    let row = original;
+    // Old exec settlements omitted the name. Recover only an unambiguous
+    // preceding call in this attempt, never a provider's short tool ID.
+    if ((row.type === "tool_use" || row.type === "tool_result") && !row.runtime_metadata?.native &&
+        !row.runtime_metadata?.record && !row.identity_unavailable) {
+      const key = parentHelperKey(row.runtime_metadata);
+      if (key && row.type === "tool_use") {
+        const name = collaborationLabel(row) ? row.tool_name : undefined;
+        openings.set(key, !openings.has(key) || openings.get(key) === name ? name : undefined);
+      } else if (key && !row.tool_name && openings.get(key)) {
+        row = { ...row, tool_name: openings.get(key) };
+      }
+    }
+    if (!isAssistantActivity(row)) {
+      if (row.type !== "native_subagent") group = undefined;
+      visible.push(row);
+      continue;
+    }
+    const source = row.runtime_metadata?.native;
+    const first = group?.runtime_metadata?.native;
+    const anchor = row.seq !== undefined && anchors.has(row.seq) ? row.seq : undefined;
+    const preservePosition = anchor !== undefined && (group?.helper_activity_anchor !== undefined || group !== visible.at(-1));
+    if (!preservePosition && group?.helper_activity && !row.helper_cards?.length && sameAttempt(group.runtime_metadata ?? undefined,
+      row.runtime_metadata ?? undefined) && source?.thread_id === first?.thread_id && source?.turn_id === first?.turn_id) {
+      group.helper_activity.push(row);
+      if (anchor !== undefined) group.helper_activity_anchor = anchor;
+    } else {
+      group = { ...row, helper_activity: [row], helper_activity_anchor: anchor };
+      visible.push(group);
+    }
+  }
+  return visible;
+}
 
 export function chatProjection(messages = EMPTY_ROWS, cards = EMPTY_HELPERS, activeRequest?: string | null): Message[] {
   let snapshots = projectedWindows.get(messages);
@@ -278,7 +333,7 @@ export function recordTranscriptOutput(pending: PendingTranscriptOutput, sid: st
       const queuedTool = message.type === "tool_result" && pending.saved.has(seq) && usesSavedAcpOutput(message);
       if (known.has(seq) && !pending.awaitingToolOutput.has(seq) && !queuedTool) continue;
       if (message.type === "tool_result") {
-        if (isNativeChild(message.runtime_metadata)) continue;
+        if (isNativeChild(message.runtime_metadata) || isAssistantActivity(message)) continue;
         const patchBacked = usesSavedAcpOutput(message);
         if (patchBacked && !known.has(seq) && seq <= (before.lastAppliedSeq[sid] ?? -1)) continue;
         const result = patchBacked ? (projection ??= chatProjectionIndex(
@@ -444,6 +499,7 @@ export function readableSpansOutside(body: HTMLElement, spans: TextSpan[], port?
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
     let offset = 0;
     for (let node = walker.nextNode(); node && offset < end; node = walker.nextNode()) {
+      if (node.parentElement?.closest("[data-output-heading]")) continue;
       const value = node.textContent ?? "";
       const first = Math.max(0, start - offset);
       const changed = value.slice(first, Math.max(0, end - offset));

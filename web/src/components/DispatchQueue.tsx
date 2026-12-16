@@ -7,7 +7,7 @@ import type { SubmissionReply } from "../lib/submission";
 export type CancelCompact = (sessionId: string, requestId: string, generation: string) => void | Promise<SubmissionReply>;
 
 const SOURCE_LABELS: Record<string, string> = {
-  human: "You", bg: "Background task", delegation: "Agent", research: "Research",
+  human: "You", bg: "Background task", delegation: "Agent",
   schedule: "Schedule", app: "App",
 };
 

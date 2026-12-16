@@ -101,7 +101,7 @@ function SummaryLine({ task, sessionId, taskId, failed }: Props & { task?: BgTas
       {failed ? <span role="alert" className="shrink-0">Could not read summary</span> :
         <span className={bgTaskOutputClass} title={text} data-bg-output={output ? taskId : undefined}>{text}</span>}
       {failed && <button type="button" className="shrink-0 underline" aria-label="Retry task summary"
-        onClick={() => confirmAuxiliaryTask("background", sessionId, taskId, "card")}>Retry</button>}
+        onClick={() => confirmAuxiliaryTask(sessionId, taskId, "card")}>Retry</button>}
       {bgTaskSummaryDetails(task, failed).map(({ key, className, title, text }) =>
         <span key={key} className={className} title={title}>{text}</span>)}
     </div>
@@ -182,7 +182,7 @@ function BgTaskCard({ task, failed }: { task: BgTask; failed: boolean }) {
           </button>
         )}
       </div>
-      <TaskControlFeedback control={control} onRefresh={() => { void control.refresh(() => observeSessionAuxiliary(sessionId, "background", taskId)); }} />
+      <TaskControlFeedback control={control} onRefresh={() => { void control.refresh(() => observeSessionAuxiliary(sessionId, taskId)); }} />
       {expanded && stopReason && (
         <div className="border-t border-border/60 px-3 py-1 text-[11px] text-muted-foreground">
           {stopReason}

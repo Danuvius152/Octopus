@@ -32,6 +32,14 @@ uncertain operations. A later explicit user request establishes a new execution.
 <a id="5-behavior"></a>
 ## Behavior
 
+Preview reads the requested message by its actual sequence. Execution keeps
+full history validation in the same snapshot, including the original error
+order when the target and another row are both damaged. Empty and sparse
+histories distinguish physical row count from the largest sequence. Native
+copy and replay still reject corruption away from the tail. Release decoded
+rows after collecting the required history facts. Keep the original prefill,
+attachment lineage and Git anchor tied to the selected cut.
+
 <a id="51-forking-from-the-browser"></a>
 ### Forking from the browser
 

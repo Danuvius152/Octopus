@@ -37,7 +37,7 @@ def gated_cli(runtime, tmp_path, monkeypatch):
 
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv), prepare_resume=None, activity_observer=None,
+        harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv),
     ))
     return release
 

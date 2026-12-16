@@ -52,6 +52,7 @@ from .db.schedules import (
     ScheduleChangedError,
     ScheduleFire,
     ScheduleFireOutstanding,
+    ScheduleNotFound,
     ScheduleOriginChanged,
     schedule_delivery_id,
 )
@@ -60,6 +61,7 @@ from .monitor import record as _mon_record
 
 logger = logging.getLogger(__name__)
 _RETRY_DELAY = timedelta(seconds=5)
+_CONTROL_REFUSALS = (ScheduleNotFound, ScheduleChangedError, RequestingWorkClosedError, ScheduleParseError)
 
 
 @dataclass(frozen=True)
@@ -495,8 +497,19 @@ class ScheduleRunner:
         ))
         return committed if committed is not None else existing
 
-    async def delete(self, schedule_id: str) -> None:
-        await self._change(schedule_id, lambda: self._db.delete_schedule(schedule_id))
+    async def delete(self, schedule_id: str, *, request: AdmittedRequest | None = None,
+                     agent_id: str | None = None) -> None:
+        async def delete_visible() -> None:
+            expected = None
+            if request is not None:
+                expected = await self._db.get_schedule_definition(
+                    schedule_id, user_id=request.reference.user_id, agent_id=agent_id,
+                )
+                if expected is None:
+                    raise ScheduleNotFound
+            await self._db.delete_schedule(schedule_id, expected=expected, request=request)
+
+        await self._change(schedule_id, delete_visible)
 
     async def _change(self, schedule_id: str, write: Callable[[], Awaitable[dict | None]] | None = None) -> dict | None:
         """Take ownership before the first DB/registration wait, until convergence.
@@ -534,7 +547,7 @@ class ScheduleRunner:
         def retired(original: asyncio.Task[dict | None]) -> None:
             if original.cancelled():
                 logger.error("Owned schedule control cancelled schedule=%s", schedule_id)
-            elif (error := original.exception()) is not None and not isinstance(error, (ScheduleChangedError, RequestingWorkClosedError, ScheduleParseError)):
+            elif (error := original.exception()) is not None and not isinstance(error, _CONTROL_REFUSALS):
                 logger.error("Schedule control failed schedule=%s", schedule_id, exc_info=error)
             self._control_tasks.discard(original)
 
@@ -616,15 +629,15 @@ class ScheduleRunner:
                 if registration.agent_id == agent_id:
                     self._remove_job(schedule_id)
 
+    async def _reconcile_agent(self, agent_id: str) -> None:
+        for schedule_id in await self._db.schedule_ids_for_agent(agent_id):
+            await self.reconcile(schedule_id)
+
     async def suspend_agent(self, agent_id: str) -> None:
-        for row in await self._db.load_schedules():
-            if row["agent_id"] == agent_id:
-                await self.reconcile(row["id"])
+        await self._reconcile_agent(agent_id)
 
     async def restore_agent(self, agent_id: str) -> None:
-        for row in await self._db.load_schedules():
-            if row["agent_id"] == agent_id:
-                await self.reconcile(row["id"])
+        await self._reconcile_agent(agent_id)
 
     def drain_blockers(self) -> tuple[str, ...]:
         callbacks = (*getattr(self._executor, "_pending_futures", ()), *(self._shutdown_tasks or ()))
@@ -657,7 +670,7 @@ class ScheduleRunner:
             for task in controls_done:
                 if task.cancelled():
                     raise RuntimeError(f"scheduler control was cancelled: {task.get_name()}")
-                if isinstance(error := task.exception(), Exception) and not isinstance(error, (ScheduleChangedError, RequestingWorkClosedError, ScheduleParseError)):
+                if isinstance(error := task.exception(), Exception) and not isinstance(error, _CONTROL_REFUSALS):
                     errors.append(error)
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)

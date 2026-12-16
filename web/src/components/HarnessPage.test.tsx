@@ -13,6 +13,56 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+async function openDelete(response: Response) {
+  const row = { id: "saved", label: "Saved", backend: "codex", auth_type: "oauth", created_at: "now",
+    status: "active", needs_reconnect: false };
+  vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) =>
+    init?.method === "DELETE" ? response : Response.json([row])));
+  await act(async () => { render(<HarnessPage onToggleSidebar={() => {}} />); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete Saved" })); });
+}
+
+it.each([
+  [JSON.stringify({ code: "exit_pending", detail: "private" }), "Retry after cleanup"],
+  [JSON.stringify({ code: "exit_failed", detail: "private" }), "Contact the administrator"],
+  [JSON.stringify({ detail: "Codex is still closing a model lookup. Retry deletion." }), "Retry deletion"],
+  ["Codex is still closing a model lookup. Retry deletion.", "Retry deletion"],
+  ["<html>private</html>", "HTTP 503"],
+  ["", "HTTP 503"],
+])("shows a safe delete failure and keeps the sign-in for %s", async (body, expected) => {
+  await openDelete(new Response(body, { status: 503 }));
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(expected);
+  expect(alert).not.toHaveTextContent("private");
+  expect(screen.getByRole("button", { name: "Delete Saved" })).toBeEnabled();
+});
+
+it("retains the HTTP status if the deletion error body cannot be read", async () => {
+  const body = new ReadableStream({ start(controller) { controller.error(new Error("private")); } });
+  await openDelete(new Response(body, { status: 502 }));
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 502");
+  expect(screen.getByRole("alert")).not.toHaveTextContent("private");
+});
+
+it("ignores deletion failure decoded after switching away and back to the account", async () => {
+  let finish!: () => void;
+  const response = new Response(new ReadableStream({ start(controller) {
+    finish = () => {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ code: "exit_failed" })));
+      controller.close();
+    };
+  } }), { status: 503 });
+  await openDelete(response);
+  expect(response.bodyUsed).toBe(true);
+  await act(async () => {
+    useSessionStore.getState().setToken("another-account");
+    useSessionStore.getState().setToken("account-token");
+    finish();
+  });
+  expect(useSessionStore.getState().credentialRead.error).toBeNull();
+  expect(screen.queryByText(/administrator|HTTP 503/)).not.toBeInTheDocument();
+});
+
 it.each([false, true])("keeps both independent deletions and confirms unrelated new credentials (reverse=%s)", async (reverse) => {
   const rows: CredentialInfo[] = ["First", "Second", "New"].map((label) => ({
     id: label.toLowerCase(), label, backend: "codex", auth_type: "oauth", created_at: "now", status: "active", needs_reconnect: false,

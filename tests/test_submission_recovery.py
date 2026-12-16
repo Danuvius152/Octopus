@@ -27,7 +27,6 @@ def offline_harness(monkeypatch):
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, build_turn_argv=reject_unexpected_execution,
-        prepare_resume=None, activity_observer=None,
     ))
 
 
@@ -294,6 +293,78 @@ async def test_manual_resubmission_has_new_identity_and_one_recovery_owner(tmp_p
         await db.close()
 
 
+async def test_retired_report_is_read_only_even_before_dismissal_and_after_reopen(tmp_path):
+    path = str(tmp_path / "saved.db")
+    db = Database(path)
+    await db.initialize()
+    await create_account(db, extra_roots=[tmp_path])
+    agent = await db.get_system_agent()
+    _, other = await create_account(db, username="other-owner")
+    manager = SessionManager()
+    await manager.initialize(db)
+    session = await manager.create_session(agent["id"], "Saved report", str(tmp_path), backend="codex")
+    sid = session.id
+    client = "research:research:retired"
+    content = "Saved report"
+    try:
+        # The old producer is gone. Retain its source identity and archived
+        # withdrawal beside a human input with identical text.
+        for key in (client, "human"):
+            reply = await _submit_paused(manager, sid, content, key)
+            assert await manager.cancel_request(sid, reply["request_id"])
+        async with db.transaction(write=True) as tx:
+            await tx.execute(
+                "UPDATE client_submissions SET payload=json_set(payload,'$.source','research',"
+                "'$.delivery_id','research:retired','$.work_id','retired'),reason_code='archived' "
+                "WHERE session_id=? AND client_id=?", (sid, client),
+            )
+        before = await db.get_client_submission(sid, client)
+    finally:
+        await db.close()
+
+    endpoint = f"/api/sessions/{sid}/submissions"
+    detail = f"{endpoint}/{client}"
+    for dismissed in (False, True):
+        db = Database(path)
+        await db.initialize()
+        deps.set_user_manager(UserManager(db))
+        manager = SessionManager()
+        await manager.initialize(db)
+        try:
+            async with session_client(manager, bearer=other) as outsider:
+                assert (await outsider.get(detail)).status_code == 404
+                assert (await outsider.get(endpoint)).status_code == 404
+                assert (await outsider.delete(f"{detail}/recovery")).status_code == 404
+            async with session_client(manager, session) as http, session_socket(manager, session) as send:
+                items = {item["client_request_id"]: item for item in (await http.get(endpoint)).json()["items"]}
+                assert items["human"]["execution"]["recoverable_input"]
+                assert (client not in items) == dismissed
+                if not dismissed:
+                    assert not items[client]["execution"]["recoverable_input"]
+                saved = (await http.get(detail)).json()
+                assert saved["request_id"] == before["request_id"] and saved["accepted"]
+                assert saved["input"]["content"] == content
+                assert saved["execution"]["reason_code"] == "archived"
+                assert not saved["execution"]["recoverable_input"]
+                assert "send it again" not in saved["message"]
+                body = {"expected_backend": "codex", "content": content, "recovery_of_client_id": client}
+                replies = [(await http.post(endpoint, json={**body, "client_request_id": "old-http"})).json(),
+                           await send({**body, "session_id": sid, "client_request_id": "old-ws"})]
+                for denied in replies:
+                    assert not denied["accepted"] and denied["code"] == "recovery_unavailable"
+                    assert await db.get_client_submission(sid, denied["client_request_id"]) is None
+                assert not manager.dispatch_snapshot(sid)["items"]
+                assert not await db.load_messages(sid)
+                if not dismissed:
+                    assert (await http.delete(f"{detail}/recovery")).status_code == 204
+                after = await db.get_client_submission(sid, client)
+                assert after["dismissed"] and after["state_version"] == before["state_version"] + 1
+                assert after["updated_at"] != before["updated_at"]
+                assert after == before | {key: after[key] for key in ("dismissed", "state_version", "updated_at")}
+        finally:
+            await db.close()
+
+
 async def test_input_persistence_failure_never_opens_dispatch(tmp_path, monkeypatch):
     db = Database(":memory:")
     await db.initialize()
@@ -415,7 +486,7 @@ async def runtime(monkeypatch, tmp_path):
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     try:
         yield manager, db, session, None, starts, events
     finally:
@@ -613,6 +684,41 @@ async def test_recovery_attachments_are_bound_to_saved_bytes_and_owner(tmp_path,
             await db.close()
 
 
+async def test_unknown_resubmission_hides_only_its_own_attachment_only_input(runtime, tmp_path):
+    from server.attachments import save_upload
+
+    manager, db, first, _, _, _ = runtime
+    other, _ = await create_account(db, username="other-owner", extra_roots=[tmp_path])
+    agent = await db.get_system_agent(other["id"])
+    second = await manager.create_session(agent["id"], "Other", str(tmp_path), backend="codex")
+    for session in (first, second):
+        file = save_upload(session.id, "source.txt", b"original", user_id=session.user_id)
+        reply = await _submit_paused(manager, session.id, "", "same-id", attachment_ids=[file.id])
+        assert await manager.cancel_request(session.id, reply["request_id"])
+
+    await db.admit_client_submission(
+        first.id, "new-id", "digest", "retry", payload={"content": "Edited", "attachment_ids": []},
+        receipt={"accepted": True}, recovery_of="same-id",
+    )
+    assert await db.claim_client_submission(first.id, "retry", "retry", manager._dispatch_generation)
+    await db.complete_client_submission(first.id, "retry", owner="retry", state="unknown")
+    async with session_client(manager, first) as client:
+        url = f"/api/sessions/{first.id}/submissions"
+        original = (await client.get(f"{url}/same-id")).json()
+        assert original["recovered_by_client_id"] == "new-id"
+        assert not original["execution"]["recoverable_input"]
+        retry, = (await client.get(url)).json()["items"]
+        assert retry["client_request_id"] == "new-id"
+        assert retry["execution"]["state"] == "unknown"
+        assert (await client.get(f"{url}/new-id")).json()["recovery_of_client_id"] == "same-id"
+        assert (await client.get(f"/api/sessions/{second.id}/submissions")).status_code == 404
+    async with session_client(manager, second) as client:
+        saved, = (await client.get(f"/api/sessions/{second.id}/submissions")).json()["items"]
+        assert saved["client_request_id"] == "same-id"
+        assert saved["preview"] == "" and saved["attachment_count"] == 1
+        assert saved["execution"]["recoverable_input"]
+
+
 async def test_current_format_preserves_a_receipt_without_inventing_missing_input(tmp_path):
     import sqlite3
 
@@ -698,6 +804,41 @@ async def test_close_waits_for_the_owned_submission_completion(runtime, monkeypa
         await asyncio.wait_for(waiting, 5)
         await asyncio.wait_for(closing, 5)
         manager.remove_broadcast("completion-close-prefix")
+
+
+async def test_running_steer_notice_survives_its_parents_success_until_dismissed(runtime):
+    from server.sessions.client_submissions import input_digest
+    from server.submission_models import CodexNativeInputEvidence
+
+    manager, db, session, _, starts, _ = runtime
+    payload = {"content": "Correction", "attachment_ids": [], "wiki_mode": None}
+    await db.admit_client_submission(
+        session.id, "correction", input_digest(payload), "steer", payload=payload,
+        receipt={"accepted": True, "disposition": "steered"},
+    )
+    assert await db.claim_client_submission(session.id, "steer", "parent", manager._dispatch_generation)
+    await db.record_native_input(session.id, "steer", CodexNativeInputEvidence(
+        input_id="steer", kind="steer", attempt_id="attempt", connection_generation="connection",
+        thread_id="thread", target_turn_id="turn", rpc_id="rpc", state="unknown",
+    ))
+    await db.record_terminal(
+        request_id="parent", session_id=session.id, seq=0, role="system", type="result",
+        content={"request_id": "parent", "status": "success"}, created_at="2026-10-20T00:00:00Z",
+    )
+    status = await submission_status(manager, session.id, "correction")
+    assert status["execution"]["state"] == "running"
+    assert status["execution"]["delivery_state"] == "unknown"
+    assert not status["execution"]["recoverable_input"]
+    assert await submit_client_message(manager, session.id, "Correction", [], "correction", wiki_mode=None) == status
+    assert starts.empty()
+    async with session_client(manager, session) as client:
+        url = f"/api/sessions/{session.id}/submissions"
+        notice, = (await client.get(url)).json()["items"]
+        assert notice["client_request_id"] == "correction"
+        assert (await client.delete(f"{url}/correction/recovery")).status_code == 204
+        assert not (await client.get(url)).json()["items"]
+        original = (await client.get(f"{url}/correction")).json()
+        assert original["execution"]["delivery_state"] == "unknown"
 
 
 async def test_restart_keeps_uncertain_steer_unknown_even_when_its_parent_has_a_result(tmp_path):
@@ -850,7 +991,6 @@ async def test_uncertain_steer_write_is_owned_saved_and_never_requeued(runtime, 
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, build_turn_argv=argv, new_driver=ClaudeDriver, can_steer=True, reusable=True,
-        prepare_resume=None, activity_observer=None,
     ))
     attempted = []
     write = HarnessRun.write_steering_input

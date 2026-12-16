@@ -33,11 +33,13 @@ async def test_terminal_material_preparation_does_not_wake_archived_parent(work_
         (tmp_path / "release").touch()
         await asyncio.wait_for(reading.wait(), 3)
         assert manager.get_session(parent.id) is None, "Pure return preparation must precede lifecycle wake-up"
+        assert delegations.public_round(rec)["phase"] == "return_pending"
         release_material.set()
         await asyncio.wait_for(delegations.confirm_recording(), 3)
         assert rec.state == "completed" and rec.error is None
         original = await manager.source_receipt("delegation", f"agent-terminal:{rec.work_id}", session_id=parent.id)
         assert original is not None and original[1].accepted
+        assert delegations.public_round(rec).get("phase") is None
         snapshot = manager.dispatch_snapshot(parent.id)
         assert snapshot["paused"] is True
         assert [item["request_id"] for item in snapshot["items"]] == [original[1].request_id]

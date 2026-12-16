@@ -14,7 +14,6 @@
         "ask",
         "bg",
         "ask_agent",
-        "research",
         "schedule"
       ],
       "model": null,
@@ -202,25 +201,6 @@
     "terminal": false,
     "type": "recovery",
     "work_id": null
-  },
-  "research_delivery": {
-    "delivery_receipt": {
-      "error": null,
-      "request_id": "request",
-      "stage": "queued",
-      "version": 1
-    },
-    "injection_status": "delivered",
-    "research_id": "research",
-    "session_id": "session",
-    "type": "research_delivery"
-  },
-  "research_failed": {
-    "error": "Original worker retired",
-    "research_id": "research",
-    "session_id": "session",
-    "status": "interrupted",
-    "type": "research_failed"
   },
   "result": {
     "attempt_id": "attempt",

@@ -90,6 +90,11 @@ def isolated_unit(
     if unset_environment:
         text = text.replace("[Service]\n", "[Service]\nUnsetEnvironment=" + " ".join(unset_environment) + "\n")
     if program is not None:
+        # The claim-window program uses the offline JSONL peer.
+        peers = project / "tests"
+        peers.mkdir()
+        (peers / "__init__.py").touch()
+        (peers / "codex_jsonl.py").symlink_to(REPO / "tests/codex_jsonl.py")
         script = project / "main.py"
         script.write_text(program)
         text = "\n".join(

@@ -216,12 +216,39 @@ function nativeHistory(messages: Message[]): NativeHistory {
   return history;
 }
 
+export function nativeWorkRows(messages: Message[] | undefined, work?: string): Message[] {
+  return messages && work ? nativeHistory(messages).work.get(work) ?? [] : [];
+}
+
+function statusKey(history: NativeHistory, cardId: string, owner?: string, cacheKey?: string) {
+  const keys = history.statusKeys.get(cardId);
+  return owner ?? cacheKey ?? (keys?.size === 1 ? keys.values().next().value : undefined);
+}
+
+/** Keep row references so a shallow subscription survives unrelated appends.
+ * Pending statuses may still carry the parent's source before child binding. */
+export function nativeCardRows(messages: Message[] | undefined, cardId: string | undefined,
+  cached?: SubagentRun, owner?: string, boundWork?: string): Message[] {
+  if (!messages || !cardId) return [];
+  const history = nativeHistory(messages);
+  const key = statusKey(history, cardId, owner, cached && subagentCacheKey(cached));
+  const statuses = key && history.statuses.get(key) || [];
+  const latest = statuses.at(-1);
+  const subject = latest && cardIdentity(latest);
+  const work = boundWork ?? (subject && nativeWorkKey(subject.runtime_metadata, subject.native_thread_id, subject.native_turn_id))
+    ?? (cached && nativeWorkKey(cached.runtime_metadata, cached.native_thread_id, cached.native_turn_id))
+    ?? (cardId.startsWith(OBSERVED_CARD_PREFIX) ? cardId.slice(OBSERVED_CARD_PREFIX.length) : key);
+  const rows = nativeWorkRows(messages, work);
+  if (!statuses.length) return rows;
+  return rows.length ? [...statuses, ...rows.filter((row) => row.type !== "native_subagent")] : statuses;
+}
+
 function nativeAnswerRows(messages: Message[], run: SubagentRun): Message[] | undefined {
   const key = nativeWorkKey(run.runtime_metadata, run.native_thread_id, run.native_turn_id);
   return key ? nativeHistory(messages).answers.get(key) : undefined;
 }
 
-type NativeAnswerPart = { text: string } & (
+type NativeAnswerPart = { text: string; final?: boolean } & (
   { source: "saved"; message: Message } | { source: "preview"; key: string } | { source: "summary" }
 );
 
@@ -230,7 +257,12 @@ const NATIVE_ANSWER_SEPARATOR = "\n\n";
 export function nativeAnswer(run: SubagentRun, workPreviews: StreamingItems | undefined, messages?: Message[]) {
   const collected = messages && nativeAnswerRows(messages, run);
   const parts: NativeAnswerPart[] = collected && (collected.length > 1 || collected[0]?.content)
-    ? collected.map((message) => ({ source: "saved", message, text: message.content ?? "" }))
+    ? collected.map((message) => {
+      const native = message.runtime_metadata?.native;
+      const final = !!(native?.item_id && native.phase === "final_answer" && message.seq != null &&
+        native.thread_id !== native.root_thread_id && message.content?.trim());
+      return { source: "saved" as const, message, text: message.content ?? "", final };
+    }).sort((a, b) => Number(b.final) - Number(a.final))
     : run.summary ? [{ source: "summary", text: run.summary }] : [];
   for (const [key, item] of Object.entries(workPreviews ?? EMPTY_STREAMING_ITEMS)) {
     if (item.content && item.kind !== "thinking") parts.push({ source: "preview", key, text: item.content });
@@ -319,6 +351,46 @@ export function helperParent(row: Message): string | undefined {
   }
 }
 
+/** A dispatch is display evidence only. Keep the real work at its own anchor,
+ * including when the matching tool arrives on an older page. */
+function acpDispatches(rows: Message[], observations: Map<string, Message>, calls: Map<string, Message>) {
+  const children = new Map<string, Message>();
+  for (const row of rows) {
+    const record = row.runtime_metadata?.record;
+    if (row.type !== "native_subagent" || record?.source.kind !== "acp" || !record.work ||
+        record.work.kind || record.source.parent_session_id !== record.source.root_session_id) continue;
+    const key = nativeWorkKey(row.runtime_metadata);
+    if (key) children.set(key, row);
+  }
+  const owners = new Map<Message, Message | null>();
+  if (children.size) for (const invocation of observations.values()) {
+    const ids = invocation.tool_input?.acp_dispatch;
+    const scope = invocation.runtime_metadata;
+    const call = acpInvocationCall(invocation);
+    if (!scope || !call || !Array.isArray(ids) || ids.length > 32) continue;
+    const tool = calls.get(parentHelperKey(scope, call)!);
+    if (tool && !isInvocationParent(tool, invocation)) continue;
+    for (const id of new Set(ids)) {
+      if (typeof id !== "string") continue;
+      const child = children.get(JSON.stringify(["work", scope.request_id, scope.attempt_id, id]));
+      const source = child?.runtime_metadata?.record?.source;
+      if (!child || source?.kind !== "acp" || source.root_session_id !== invocation.tool_input?.acp_root) continue;
+      const witness = observations.get(nativeCardKey(child)!);
+      if (witness?.tool_input?.acp_dispatch_call !== call) continue;
+      owners.set(child, owners.has(child) ? null : invocation);
+    }
+  }
+  return owners;
+}
+
+function isInvocationParent(tool: Message, row: Message) {
+  const source = tool.runtime_metadata?.record?.source;
+  return tool.type === "tool_use" && source?.kind === "acp" && source.session_id === source.root_session_id &&
+    (row.tool_input?.acp_root === undefined || source.root_session_id === row.tool_input.acp_root) &&
+    (tool.tool_name === "invoke_subagent" || tool.tool_name === "run_subagent") &&
+    versionedToolOrigin(tool.runtime_metadata) && tool.seq !== undefined && tool.seq < row.seq!;
+}
+
 /** Associate visible parent evidence while keeping native work in its own row. */
 function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observations: Map<string, Message>): Message[] {
   if (!snapshots.length && !rows.some((row) => row.type === "native_subagent")) return rows;
@@ -331,7 +403,10 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observatio
       calls.set(parent, row);
     }
   }
-  if (!calls.size) return rows;
+  const dispatches = acpDispatches(rows, observations, calls);
+  if (!calls.size && !dispatches.size) return rows;
+  const dispatched = new Set(dispatches.values());
+  const audits = new Map<Message, Message>();
   const attached = new Map<Message, Map<string, Message>>();
   const represented = new Map<string, Message>();
   const hidden = new Set<Message>();
@@ -346,14 +421,11 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observatio
     const parent = helperParent(row);
     const tool = parent && calls.get(parent);
     if (!tool) return;
-    const source = tool.runtime_metadata?.record?.source;
     const native = row.runtime_metadata?.native;
     const toolNative = tool.runtime_metadata?.native;
     if (native && (native.root_thread_id !== toolNative?.root_thread_id ||
         native.root_turn_id !== toolNative.root_turn_id)) return;
-    if (acpInvocationCall(row) && (tool.type !== "tool_use" || source?.kind !== "acp" ||
-        source.session_id !== source.root_session_id || !versionedToolOrigin(tool.runtime_metadata) ||
-        tool.seq === undefined || tool.seq >= row.seq!)) return;
+    if (acpInvocationCall(row) && !isInvocationParent(tool, row)) return;
     return tool;
   };
   for (const row of rows) {
@@ -362,6 +434,19 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observatio
     if (!key) continue;
     represented.set(key, row);
     const latest = observations.get(key);
+    if (latest && acpInvocationCall(latest)) {
+      const parent = visibleParent(latest);
+      if (parent) audits.set(parent, latest);
+      if (dispatched.has(latest)) hidden.add(row);
+      else if (parent) nativeParents.set(row, parent);
+      continue;
+    }
+    const invocation = dispatches.get(row);
+    if (invocation) {
+      const parent = visibleParent(invocation);
+      if (parent) nativeParents.set(row, parent);
+      continue;
+    }
     const tool = visibleParent(latest?.runtime_metadata?.native && nativeCardId(latest) === nativeCardId(row) ? latest : row);
     if (!tool) continue;
     if (row.runtime_metadata?.native) {
@@ -371,7 +456,7 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observatio
       hidden.add(row);
     }
   }
-  for (const run of snapshots) {
+  for (const run of calls.size ? snapshots : []) {
     const work = run.runtime_metadata?.record?.work;
     if (work) continue;
     const parent = run.tool_call_id && parentHelperKey(run.runtime_metadata, run.tool_call_id);
@@ -389,12 +474,17 @@ function attachHelperCards(rows: Message[], snapshots: SubagentRun[], observatio
       }
     } else if (!row) {
       const tool = calls.get(parent);
-      if (tool) attach(tool, card, key);
+      if (tool?.runtime_metadata?.record?.source.kind === "acp" && run.card_id === run.tool_call_id &&
+          run.task_id === run.card_id) {
+        snapshotRows.push({ ...card, helper_parent: tool });
+      } else if (tool) attach(tool, card, key);
     }
   }
-  if (!attached.size && !nativeParents.size && !snapshotRows.length) return rows;
+  if (!attached.size && !nativeParents.size && !snapshotRows.length && !dispatches.size) return rows;
   return rows.flatMap((row) => {
     if (hidden.has(row)) return [];
+    const invocation = dispatches.get(row) ?? audits.get(row);
+    if (invocation) return [{ ...row, helper_invocation: invocation, helper_parent: nativeParents.get(row) }];
     const parent = nativeParents.get(row);
     if (parent) return [{ ...row, helper_parent: parent }];
     const cards = attached.get(row);
@@ -500,7 +590,10 @@ export function nativeChatMessages(messages: Message[], snapshots: SubagentRun[]
       if (!key || !identity || cards.has(identity)) continue;
       cards.add(identity);
       const work = cardWork.get(identity);
-      visible.push(work || key !== message.tool_input?.card_id ? {
+      const latest = known.get(identity);
+      visible.push(latest && latest !== message && acpInvocationCall(latest) ? {
+        ...message, helper_invocation: latest,
+      } : work || key !== message.tool_input?.card_id ? {
         ...message, helper_work: work, tool_input: { ...message.tool_input, card_id: key },
       } : message);
     } else if (isNativeChild(message.runtime_metadata)) {
@@ -546,23 +639,27 @@ function boundHelperRows(rows: Message[]) {
   return workRows;
 }
 
-/** Continue the mounted row as a uniquely bound child gains or loses observations. */
+/** Both successful and failed old exec results can lack their action name. */
+export function unnamedReceipt(row: Message): boolean {
+  return row.type === "tool_result" && row.seq !== undefined && !row.tool_name &&
+    !row.runtime_metadata?.native && !row.runtime_metadata?.record && !row.identity_unavailable &&
+    !!parentHelperKey(row.runtime_metadata);
+}
+
+/** Keep mounted work across history prepends in the same view. */
 export function retainNativeHelperMounts(rows: Message[], previous: Message[]): Message[] {
   const prior = boundHelperRows(previous);
   if (!prior.size) return rows;
+  const replacements = new Map<Message, Message>();
   const logicalKeys = new Set(rows.filter((row) => row.type === "native_subagent").map(nativeCardKey));
-  const replacements = new Map<Message, string>();
   for (const [work, row] of boundHelperRows(rows)) {
     const oldRow = prior.get(work);
     if (!row || !oldRow) continue;
     const mount = nativeCardMountKey(oldRow);
-    if (mount && !logicalKeys.has(mount)) replacements.set(row, mount);
+    if (mount && !logicalKeys.has(mount)) replacements.set(row, { ...row, helper_mount_key: mount });
   }
   if (!replacements.size) return rows;
-  return rows.map((row) => {
-    const key = replacements.get(row);
-    return key ? { ...row, helper_mount_key: key } : row;
-  });
+  return rows.map(row => replacements.get(row) ?? row);
 }
 
 /** An ordered, bound child terminal can supersede an earlier wait observation. */
@@ -597,9 +694,8 @@ export function nativeTerminalAfter(messages: Message[], child: SubagentRun, aft
 export function nativeCardState(messages: Message[], cardId: string, cached?: SubagentRun,
   owner?: string, boundWork?: string): SubagentRun | undefined {
   const history = nativeHistory(messages);
-  const keys = history.statusKeys.get(cardId);
   const cacheKey = cached && subagentCacheKey(cached);
-  const key = owner ?? cacheKey ?? (keys?.size === 1 ? keys.values().next().value : undefined);
+  const key = statusKey(history, cardId, owner, cacheKey);
   let card: SubagentRun | undefined;
   let identity: RuntimeMetadata | undefined;
   let acpInvocation: { identity: RuntimeMetadata; call: string } | undefined;

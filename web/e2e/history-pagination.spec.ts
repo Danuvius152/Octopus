@@ -106,9 +106,9 @@ test(withSpawn ? "App Server card retains the button and selection as parent aud
   await expect.poll(() => pages.length).toBe(1);
   const names = scroller.locator(".subagent-name");
   const summaries = scroller.locator(".subagent-summary");
-  await expect(names).toHaveText(["agent reader", sibling.name]);
+  await expect(names).toHaveText(["sub-agent", sibling.name]);
   await expect(summaries).toHaveText(["Recent reader body", "Sibling body"]);
-  const observedCard = scroller.getByRole("button", { name: /agent reader/ });
+  const observedCard = scroller.getByRole("button", { name: /sub-agent.*unconfirmed/ });
   await observedCard.click();
   await expect.poll(() => [...new Set(detailReads)]).toEqual([200]);
   const original = withSpawn ? await observedCard.elementHandle() : undefined;

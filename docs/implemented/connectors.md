@@ -278,9 +278,59 @@ responses received by the current process; a provider response never received or
 a hard process kill still has unknown remote effects and triggers no automatic
 rotation retry.
 
+## GitHub token rotation
+
+Connect and Reconnect request `offline_access` alongside `repo read:org`.
+The [GitHub OAuth App response](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#refreshing-an-access-token-with-a-refresh-token)
+determines the grant lifetime. Expiring responses require both tokens and
+positive lifetimes for both. A non-expiring grant remains usable and its card
+offers Reconnect. An expired stored grant with missing or malformed refresh
+material requires reconnection on the original installation. When less than
+300 seconds remain, a tool request shares the
+installation's single exchange. No scope is requested during rotation.
+
+The provider allows 15 seconds per HTTP phase and 20 seconds overall for the
+refresh exchange. The GitHub tool allows 40 seconds to read the host's token
+response so local preparation, commit and final grant checks have time to
+finish. A host read timeout leaves the owned operation running. The caller
+can check Connectors for its outcome. If the exchange deadline expires after
+possible transmission, the manager keeps the reservation.
+
+Codex allows 150 seconds per GitHub MCP call. This includes the token callback
+(40 seconds for the read and 10 each for pool, connect and write), the
+30-second resource budget, a possible 401 callback (10 seconds per phase)
+and 10 seconds for MCP delivery. The longer wait preserves the original
+write receipt without authorizing a second write.
+
+Before the POST, a short transaction checks owner, installation, grant stamp
+and rejection state and commits `github_rotation_unconfirmed` in
+`last_refresh_error_code`. Only the original exchange can hide that marker
+from installation lists. Reads spanning a change in rotation ownership repeat
+their observation. After the manager releases that ownership, an account-scoped
+`connector_installations_changed` notice prompts a [new list read](frontend-list-reconciliation.md#connector-安装列表).
+Notification failure leaves the grant outcome intact.
+
+Settlement checks the same owner, stamp and marker. A new pair replaces both
+encrypted tokens, expiry and scopes and clears the marker in one commit.
+Each waiter checks the resulting grant again before delivery. GitHub scopes
+are compared as sets after splitting on commas and whitespace and dropping
+`offline_access`. An omitted refresh scope inherits the prior set. An explicit
+empty scope clears it. A changed set closes steering and denies further use
+under the original Run's authority. A label-only change closes steering while
+preserving tool access.
+
+Local validation precedes the reservation. Failure to establish the sole
+connection permits releasing it for a later call. A clear `bad_refresh_token`
+in a 200 or 4xx response other than 429 requires reconnection. Configuration,
+permission and suspension errors give separate guidance without proving
+non-consumption. Ambiguous transmission, an incomplete pair or a failed save
+leaves the old pair blocked. After storage failure a trusted reopen uses only
+committed facts. Restart and account transfer preserve the block until
+[same-account authorization](#github-identity) replaces the grant.
+
 ## Token failures and delayed rejection
 
-The refresh producer preserves HTTP status and machine error code, including
+For Gmail and custom connectors the refresh producer preserves HTTP status and machine error code, including
 non-JSON error pages. Transport failure, 429 and 5xx are temporary; 5xx remains
 temporary even with an `invalid_grant` body. Only a 400/401 `invalid_grant`
 establishes a permanent grant rejection. Configuration, permission, unavailable
@@ -296,7 +346,10 @@ not a token or execution grant. Gmail, GitHub and custom consumers keep that
 snapshot local to each call. A resource 401 submits its stamp in a JSON rejection
 request. The original DB transaction compares current account, installation and
 material: `applied` marks the current grant, `obsolete` preserves a replacement,
-and `gone` reports its absence/unavailability. Unconfirmed marking has its own
+and `gone` reports its absence/unavailability. A matching GitHub grant with a
+pending marker returns `rotation_unconfirmed` immediately from that transaction,
+even during provider I/O. This records the failed resource call and preserves
+the marker and reconnect state. Unconfirmed marking has its own
 message; none of those latter cases falsely asks the current login to reconnect.
 Only the first applied state change emits the reconnect-needed metric; every
 resource rejection remains a call-failure observation.
@@ -346,7 +399,10 @@ remaining budget, the tool returns the reason without waiting or resending.
 Safe reads otherwise use bounded exponential backoff. GitHub 403/429 rate limits
 also respect the primary reset time; secondary limits without a usable hint
 require at least a minute and thus exceed this budget. Ordinary GitHub permission
-403 remains distinct. HTTP-date/reset conversion uses wall time, separately from
+403 remains distinct. GitHub resource errors expose the status and local
+classification. The retry policy can inspect a rate-limit body before discarding
+it. Raw error bodies and transport exception text stay out of the tool result.
+HTTP-date/reset conversion uses wall time, separately from
 elapsed-time accounting.
 
 Each resource HTTP call has its own budget. Gmail search can make separate list
@@ -537,6 +593,10 @@ They do not prove current external-provider access.
 `tests/test_connector_grant_failures.py` additionally joins the real internal
 routes, Context, three consumers and SQLite across provider HTTP failures,
 authorization replacement, deletion/disable and concurrent calls sharing Context.
+`tests/test_github_rotation.py` covers the GitHub tool, OAuth HTTP, account moves,
+lost acknowledgments and delayed rejections. `tests/test_steer_revocation.py`
+exercises changes to a running Agent's grant.
+
 `tests/test_connector_manager.py` covers owned refresh across cancellation before
 response, at the save lock and during COMMIT, sharing, shutdown and real save
 failures. Refresh ownership survives waiter cancellation; regressions reopen

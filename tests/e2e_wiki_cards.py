@@ -34,14 +34,19 @@ def install(app):
             if (scope["type"] == "http" and scope["method"] == "GET"
                     and scope["path"] == f"/api/sessions/{active.get('session_id')}/wiki-jobs"):
                 active["read_requests"] += 1
-                phase = active.get("read_fault")
+                if active.get("read_fault") != "cancel-headers":
+                    phase = active.get("read_fault")
+            elif (scope["type"] == "http" and scope["method"] == "POST"
+                  and active.get("read_fault") == "cancel-headers" and scope["path"] == active["cancel_path"]):
+                phase = "cancel-headers"
+            if phase:
                 active["read_fault"] = None
             release = active.get("read_release")
             held = False
 
             async def fault_send(message: Message):
                 nonlocal held
-                boundary = "http.response.start" if phase == "headers" else "http.response.body"
+                boundary = "http.response.body" if phase == "body" else "http.response.start"
                 if phase and not held and message["type"] == boundary and (phase != "body" or message.get("body")):
                     held = True
                     if phase == "body":
@@ -104,9 +109,12 @@ def install(app):
     @app.post("/api/_e2e/wiki-cards/{session_id}/read-fault", include_in_schema=False)
     async def read_fault(session_id: str, request: Request, user_id: ScopeUser = None, _: str = Depends(verify_token)):
         require(request, session_id, user_id)
-        phase = (await request.json()).get("phase")
-        if phase not in {None, "headers", "body"}:
-            raise HTTPException(422, "Select headers, body or release")
+        data = await request.json()
+        phase = data.get("phase")
+        if phase == "cancel-headers" and data.get("job_id"):
+            active["cancel_path"] = f"/api/wiki/jobs/{data['job_id']}/cancel"
+        elif phase not in {None, "headers", "body"}:
+            raise HTTPException(422, "Select headers, body, cancel-headers with a job ID, or release")
         active["read_release"].set()
         active.update(read_release=asyncio.Event(), read_fault=phase, read_entered=None)
         return {"armed": phase}

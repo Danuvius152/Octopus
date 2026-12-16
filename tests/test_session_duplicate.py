@@ -707,6 +707,44 @@ async def test_duplicate_copies_dir_and_history(manager, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["claude-code", "antigravity-cli"])
+async def test_duplicate_requires_intact_nonfinal_rows_before_copy(manager, tmp_path, monkeypatch, backend):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    parent = await _seed_parent(manager, _repo(tmp_path), backend=backend)
+    db = manager.db
+    harness = sm_forking.get_harness(backend)
+    assert (harness.profile.fork_copy is None) == (backend == "antigravity-cli")
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE messages SET runtime_metadata='{' WHERE session_id=? AND seq=1", (parent.id,))
+    assert await db.message_sequence_state(parent.id) == (6, 6, 0)
+
+    async def unexpected_copy(**kwargs):
+        pytest.fail("Copy started before validating the original transcript")
+
+    monkeypatch.setattr(harness, "prepare_fork_copy", unexpected_copy)
+    destination = paths_for(parent.user_id).workspace.parent / "fork"
+    with pytest.raises(ForkError, match="invalid_runtime_record"):
+        await manager.duplicate_session(parent.id)
+    assert not await manager.fork_descendant_ids(parent.id)
+    assert not destination.exists() or not list(destination.iterdir())
+    assert manager.get_session(parent.id) is parent
+
+
+@pytest.mark.parametrize("backend", ["claude-code", "antigravity-cli"])
+@pytest.mark.parametrize("sequences", [(), (2, 17)])
+async def test_duplicate_keeps_row_count_separate_from_cutoff(manager, tmp_path, monkeypatch, backend, sequences):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    parent = await _seed_parent(manager, _repo(tmp_path), backend=backend, n_user=0)
+    for seq in sequences:
+        await manager.db.append_message(parent.id, seq, "assistant", "text", "Saved")
+    fork = await manager.duplicate_session(parent.id)
+    assert fork.fork_after_seq == (17 if sequences else -1)
+    assert fork._message_count == len(sequences)
+    assert fork._next_message_seq == (18 if sequences else 0)
+    assert [row["seq"] for row in await manager.db.load_messages(fork.id)] == list(sequences)
+
+
+@pytest.mark.asyncio
 async def test_duplicate_native_copy_when_parent_has_transcript(manager, tmp_path, monkeypatch):
     # When the parent has a real Claude transcript, the fork copies it and
     # resumes natively (no history replay): fork_needs_replay is False and the

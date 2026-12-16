@@ -205,7 +205,7 @@ class ClaudeCodeProvider:
             rejected = (resp.status_code in {400, 401} and isinstance(error_body, dict)
                         and error_body.get("error") == "invalid_grant")
             raise OAuthRefreshError(
-                f"refresh endpoint returned {resp.status_code}: {resp.text[:300]}",
+                f"refresh endpoint returned {resp.status_code}" + (": invalid_grant" if rejected else ""),
                 RefreshErrorCode.refresh_token_invalidated if rejected else RefreshErrorCode.unknown,
                 reconnect=rejected,
             )

@@ -84,7 +84,7 @@ async def _seed_running_round(path: Path, request: str, agents_dir: Path) -> Non
     )
     harness = get_harness("codex")
     harness.profile = process_profile(
-        harness.profile, binary=sys.executable, prepare_resume=None, activity_observer=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True,
         build_turn_argv=lambda context: ([sys.executable, "-u", "-c", code], {"cwd": context.working_dir}),
     )
@@ -157,7 +157,7 @@ async def _crash_scenario(directory: Path, mode: str, applied: bool) -> None:
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    harness.profile = process_profile(harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv), prepare_resume=None, activity_observer=None)
+    harness.profile = process_profile(harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv))
     database = Database(str(path))
     await database.initialize()
     if unfinished is None:

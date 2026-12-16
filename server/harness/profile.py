@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -73,21 +73,6 @@ class McpServerEntry:
         return bool(self.url)
 
 
-@dataclass(frozen=True)
-class WebCapability:
-    """How a backend does web search/fetch, for native deep research
-    (native-deep-research.md §4). A profile with `web = None` has no web tools,
-    so deep research is unavailable on it (gated like `can_fork`).
-
-    `tool_names` are the backend's native web tool identifiers (Claude:
-    WebSearch/WebFetch; Codex: web_search) — used to allow them on a research
-    leaf and to recognize web activity in the event stream. `combined` marks a
-    single search-and-read tool (Codex) vs separate search + fetch (Claude)."""
-
-    tool_names: tuple[str, ...]
-    combined: bool = False
-
-
 @dataclass
 class TurnContext:
     """Fully-assembled, neutral inputs for one turn — what `build_turn_argv`
@@ -105,11 +90,6 @@ class TurnContext:
     credential: HarnessCredential | None
     # Canonical per-Agent Markdown directory, when the session has an Agent.
     memory_dir: str | None = None
-    # Native-deep-research web leaf (native-deep-research.md §4): when True, the
-    # profile renders a scoped turn with web tools and no Octopus MCP. Claude
-    # restricts tools; Codex exec uses its native read-only sandbox, which is
-    # not a strict web-only tool allowlist.
-    web_research: bool = False
     # Sub-agent definitions to register for this turn (native-subagents.md §6).
     # A profile without a surface for them simply doesn't render them.
     subagents: list[dict[str, Any]] = field(default_factory=list)
@@ -219,21 +199,6 @@ class ParseOutput:
     observations: dict[int, ObservationBinding | HostConnection | None] = field(default_factory=dict)
 
 
-class ActivityObserver(Protocol):
-    def observe_stdout(self, obj: dict[str, Any]) -> None: ...
-    def consume_stderr(self, line: str) -> bool: ...
-    async def start(self) -> None: ...
-    def invalidate(self) -> None: ...
-    def set_event_handler(self, handler: Callable[[list[HarnessEvent]], Awaitable[None] | None]) -> None: ...
-    async def drain_observations(self) -> None: ...
-    async def close(self, *, deadline: float | None = None) -> bool: ...
-
-
-class ActivityObserverFactory(Protocol):
-    def __call__(self, env: Mapping[str, str], notify: Callable[[float], None], *,
-                 resume_id: str | None = None) -> ActivityObserver: ...
-
-
 class EventParser(ABC):
     """Per-turn stdout normalizer. A fresh instance is created for each run
     by the stream Driver, so it may hold the small per-turn state
@@ -307,7 +272,7 @@ class RuntimeProfile:
     unavailable_oneshot_isolation: OneshotIsolation | None = None
     display_name: str | None = None
     select_transport: Callable[[RuntimeProfile, str], RuntimeProfile] | None = None
-    # Ordinary invocation selection can differ from the independent leaf/text
+    # Ordinary invocation selection can differ from the isolated text
     # CLI. Discovery calls the same selector without starting a process.
     turn_binary: Callable[[], str] | None = None
     # The Owner saves an original native-input preparation record before the
@@ -332,8 +297,6 @@ class RuntimeProfile:
     can_steer: bool = False
     # A session target must be captured and qualified by the live Run.
     session_scoped_steering: bool = False
-    # A qualified session-scoped writer may also carry ordinary managed returns.
-    managed_return_session_scope: bool = False
     reusable: bool = False
     # Resume a captured conversation with a new continuation input. This
     # neither replays the original input nor guarantees exactly-once effects.
@@ -354,9 +317,6 @@ class RuntimeProfile:
     # Empty tuple disables text matching; typed auth codes still apply.
     auth_error_patterns: tuple[str, ...] = ()
     transient_error_codes: tuple[str, ...] = ()
-    # Web search/fetch capability for native deep research (§4); None = the
-    # backend has no web tools, so research is gated off on it.
-    web: WebCapability | None = None
     # Lowercased substrings that identify a TRANSIENT provider-reliability
     # failure (5xx / overloaded / dropped connection / timeout) in this
     # backend's CLI error output (harness-transient-retry.md §3). A failed
@@ -392,10 +352,6 @@ class RuntimeProfile:
     model_discovery_identity: ModelDiscoveryIdentity | None = None
     capture_execution_binding: Callable[[str, str], ExecutionBinding] | None = None
     # Collaborators (optional features):
-    activity_observer: ActivityObserverFactory | None = None
-    # Deliver current controller instructions before resuming a runtime whose
-    # native history otherwise retains its initial developer message.
-    prepare_resume: Callable[[TurnContext, list[str], dict[str, Any]], Coroutine[Any, Any, None]] | None = None
     login: LoginDriver | None = None
     transcript_codec: TranscriptCodec | None = None
     # Clean native artifacts from incomplete full copies and retained recovery

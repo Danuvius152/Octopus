@@ -56,7 +56,7 @@ async def notification_runtime(tmp_path, monkeypatch, octopus_write_consumers):
         return command, {"cwd": context.working_dir}
 
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, prepare_resume=None, activity_observer=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True, build_turn_argv=session_turn_argv(harness.profile, argv),
     ))
     submit = manager.start_message

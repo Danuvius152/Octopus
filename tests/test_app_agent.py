@@ -32,6 +32,7 @@ from server.app_agent import (
 )
 from server.app_backends import script_env
 from server.applications import (
+    ApplicationError,
     ApplicationManager,
     app_scope_token,
     data_dir_for,
@@ -497,6 +498,55 @@ async def test_deleting_a_conversation_and_deleting_the_app(aam, am, db, turns):
     finally:
         app_agent_mod.app_agent_manager.shutdown()
     assert aam.session_mgr.get_session(second["conversation_id"]) is None
+
+
+async def test_app_cleanup_only_deletes_its_own_live_and_archived_conversations(aam, am, db, mgr, turns):
+    app_row = await _make_app(am, db)
+    other = await _make_app(am, db, name="Other")
+    app_id, agent = app_row["id"], app_row["agent_id"]
+    live = await mgr.create_session(agent, origin="app", app_id=app_id)
+    archived = await mgr.create_session(agent, origin="app", app_id=app_id)
+    await mgr.archive_session(archived.id, replace=False)
+    build = await mgr.create_session(agent, origin="application", app_id=app_id)
+    sibling = await mgr.create_session(other["agent_id"], origin="app", app_id=other["id"])
+    owner, _ = await create_account(db, username="other-owner")
+    foreign_agent = await db.get_system_agent(owner["id"])
+    foreign = await mgr.create_session(foreign_agent["id"], origin="app", app_id=app_id)
+
+    assert await aam.delete_conversations_for_app(app_id) == 2
+    assert await aam.delete_conversations_for_app(app_id) == 0
+    for removed in (live, archived):
+        assert await db.get_session_binding(removed.id) is None
+    for retained in (build, sibling, foreign):
+        assert await db.get_session_owner(retained.id) == retained.user_id
+
+
+async def test_app_cleanup_retries_after_a_concurrent_delete_and_a_failure(aam, am, db, mgr, turns, monkeypatch):
+    row = await _make_app(am, db)
+    first, gone, pending = [
+        await mgr.create_session(row["agent_id"], origin="app", app_id=row["id"]) for _ in range(3)
+    ]
+    monkeypatch.setattr(app_agent_mod, "app_agent_manager", aam)
+    delete = mgr.delete_session
+
+    async def interleave(sid):
+        if sid == first.id:
+            assert await delete(gone.id)
+        if sid == pending.id:
+            raise OSError("cleanup interrupted")
+        return await delete(sid)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(mgr, "delete_session", interleave)
+        with pytest.raises(ApplicationError, match="cleanup interrupted"):
+            await am.delete_application(row["id"])
+    assert (await am.get_application(row["id"]))["deletion"]["phase"] == "retiring"
+    assert await db.application_conversation_ids(row["id"]) == [pending.id]
+    await am.delete_application(row["id"])
+    assert await db.get_session_binding(pending.id) is None
+    with pytest.raises(ApplicationError) as missing:
+        await am.delete_application(row["id"])
+    assert missing.value.status_code == 404
 
 
 # ------------------------------------------------------------------ caps

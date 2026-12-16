@@ -21,7 +21,7 @@
 | [Agent 记忆：原生文件与内容归属](implemented/memory.md) | implemented | 每个 Agent 的持久 Markdown、角色专属偏好与少量项目入口。 |
 | [Agent 配置与所属会话](implemented/agent-refactor.md) | implemented | 账户所属 Agent 配置、会话继承与归档删除生命周期。 |
 | [Codex 性能与 Monitor 观测](implemented/codex-performance-monitor.md) | implemented | 被动用量与 TPS、原生根及子任务范围、Owner 计时与资源退休阶段。 |
-| [Codex：普通交互与无工具文本调用](implemented/codex-backend.md) | implemented | 普通 App Server 回合、有界恢复、独立 Research exec leaf 与订阅文本 worker。 |
+| [Codex：普通交互与无工具文本调用](implemented/codex-backend.md) | implemented | 普通 App Server 回合、有界恢复与订阅文本 worker。 |
 | [Connector：安装、启用与令牌归属](implemented/connectors.md) | implemented | 账户所属 OAuth 安装、Agent 启用范围与类型化 MCP 工具。 |
 | [Harness 凭据刷新与重新授权](implemented/harness-credential-reauth.md) | implemented | 原 owner 负责主动刷新和拒绝处置，重新授权保留凭据身份。 |
 | [Harness 瞬态错误恢复](implemented/harness-transient-retry.md) | implemented | 仅凭准备或续聊证据有界恢复，缺少输出不授权重放输入。 |
@@ -30,10 +30,9 @@
 | [侧栏置顶：可见性、排序与提醒](implemented/sidebar-pins.md) | implemented | 置顶独立于归档，选择和详情刷新在原位置更新会话。 |
 | [共享 Wiki：当前契约与设计理由](implemented/wiki-development-summary.md) | implemented | 当前检索、维护、权限、效果证据及恢复边界；后续产品范围单列。 |
 | [前端交互：表单、草稿与操作寿命](implemented/frontend-interaction-state.md) | implemented | 编辑实例、共享文字、键盘和文件意图、模型弹窗与问题草稿。 |
-| [前端会话：执行观察与辅助任务](implemented/frontend-session-observation.md) | implemented | 会话读取、服务代次、恢复确认、Stop 与 BG/Research/Wiki 观察。 |
+| [前端会话：执行观察与辅助任务](implemented/frontend-session-observation.md) | implemented | 会话读取、服务代次、恢复确认、Stop 与 BG/Wiki 观察。 |
 | [前端列表：读取、推送与操作回执契约](implemented/frontend-list-reconciliation.md) | implemented | 各领域列表、排序、账户观察和写回执的合并边界。 |
 | [前端正文：消息身份、呈现与阅读位置](implemented/frontend-transcript-view.md) | implemented | 持久消息窗口、有界预览、按需全文、首次呈现、跟随与历史锚点。 |
-| [原生 Research：流水线、报告与返回归属](implemented/native-deep-research.md) | implemented | 有界原生 leaf，分别记录报告完成、后续处理与资源退休。 |
 | [原生子任务：观测、卡片与详情](implemented/native-subagents.md) | implemented | 原生 helper 观测、App Server 工作卡片与只读已保存详情，含原资源寿命内晚事件。 |
 | [后台任务：命令结果、返回与资源退休](implemented/background-tasks.md) | implemented | 独立命令身份、持久接纳、有界输出、超时取消及原来源返回。 |
 | [命名 Agent 委派：会话与工作轮次](implemented/agent-collaboration.md) | implemented | 同账户异步协作、原回执完成、独立返回诊断与精确轮次取消。 |
@@ -69,7 +68,6 @@
 | [Codex 自定义原生角色](plans/codex-native-roles.md) | proposed | Codex 尚无与已保存子角色配置对应的原生角色映射。 |
 | [Connector 完整结果与权限](plans/connector-capabilities.md) | proposed | 超长结果取回和写入权限政策的待决范围。 |
 | [DeepSeek 后端支持缺口](plans/deepseek-harness-backend.md) | proposed | DeepSeek 尚未注册为独立 Harness backend。 |
-| [Research 证据、阅读与复现](plans/ai-research-workflow.md) | proposed | 原问点覆盖、来源独立性、完整阅读和可复现实验的缺口。 |
 | [Wiki 与阅读应用的能力边界](plans/wiki-future-plan.md) | proposed | 多 client 授权、标签查询和阅读材料交接的缺口。 |
 | [会话分支与文件还原边界](plans/session-history-and-recovery.md) | proposed | 同路径文件归因和外部效果恢复的缺口。 |
 | [会话输入与配置反馈](plans/session-input-controls.md) | proposed | 活动请求配置、附件及改方向反馈的待决范围。 |
@@ -89,7 +87,6 @@
 | 查询内容 | 入口与适用范围 |
 | --- | --- |
 | Claude stream-JSON | [当前字段与驱动消费](reference/claude-cli-protocol.md)；普通输入、工具、子任务与 compact 的协议入口。 |
-| Research Codex exec | [独立 leaf 协议](reference/codex-exec-protocol.md)；普通 Codex 会话使用 [App Server](implemented/codex-backend.md)。 |
 | Claude 原始 compact/context 帧 | [2.1.319 JSON](reference/claude-context-compact-2.1.319.json)；合成 loopback provider 的固定版本样本，包含失败，不证明真实模型或当前部署。 |
 | Codex 原始 compact/context 帧 | [JSON 取证样本](reference/context-meter-compact-g0.json)；版本、输入、原始回包和适用范围以样本元数据为准。 |
 | App Server schema 与子任务帧 | [0.166 schema](../tests/fixtures/codex-app-server-0.166-contracts.json)、[嵌套子任务样本](../tests/fixtures/codex-app-server-0.166-nested.json)；使用边界见 [fixture 政策](testing.md#native-protocol-fixture-scope)。 |

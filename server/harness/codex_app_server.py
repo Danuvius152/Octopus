@@ -15,7 +15,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..context_models import (
@@ -121,18 +121,33 @@ def build_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
     return argv, {"cwd": ctx.working_dir, "env": env}
 
 
-def profile(base: RuntimeProfile) -> RuntimeProfile:
+def profile() -> RuntimeProfile:
+    from ..backend_metadata import BACKEND_CREDENTIAL_STYLES
+    from .codex import (
+        _DeviceLoginDriver,
+        build_oneshot_argv,
+        discover_models,
+        parse_oneshot_stdout,
+        read_model_settings,
+        select_transport,
+    )
     from .codex_history import fork_cleanup, fork_copy
+    from .profile import OneshotAdapter
 
-    return replace(base, new_driver=AppServerDriver, build_turn_argv=build_argv,
-                   turn_binary=ordinary_binary,
-                   activity_observer=None, prepare_resume=None, can_steer=True,
-                   native_input_transport="codex-app-server", tools_prompt=_OCTOPUS_SYSTEM_PROMPT_CODEX,
-                   injects_memory_prompt=True, can_fork=True,
-                   reusable=False, can_continue=True, can_observe_context=True, can_compact=True, stale_session_patterns=(),
-                   auth_error_patterns=(), transient_error_patterns=_CODEX_TRANSIENT_ERROR_PATTERNS,
-                   transient_error_codes=("server_overloaded", "native_provider_transient"), inline_large_inputs=True,
-                   fork_copy=fork_copy, fork_cleanup=fork_cleanup)
+    return RuntimeProfile(
+        backend="codex", binary="codex", display_name="Codex",
+        model_settings=read_model_settings, discover_model_settings=discover_models,
+        separate_turn_instructions=True, premature_exit_recovery=False,
+        credential_style=BACKEND_CREDENTIAL_STYLES["codex"], login=_DeviceLoginDriver(),
+        oneshot=OneshotAdapter.strict(build_oneshot_argv, parse_oneshot_stdout),
+        new_driver=AppServerDriver, build_turn_argv=build_argv,
+        select_transport=select_transport, turn_binary=ordinary_binary,
+        can_steer=True, native_input_transport="codex-app-server", tools_prompt=_OCTOPUS_SYSTEM_PROMPT_CODEX,
+        injects_memory_prompt=True, can_fork=True, can_continue=True, can_observe_context=True, can_compact=True,
+        transient_error_patterns=_CODEX_TRANSIENT_ERROR_PATTERNS,
+        transient_error_codes=("server_overloaded", "native_provider_transient"), inline_large_inputs=True,
+        fork_copy=fork_copy, fork_cleanup=fork_cleanup,
+    )
 
 
 def _provider_error_code(error: dict[str, Any]) -> str:
@@ -232,7 +247,7 @@ async def initialize_connection(io: DriverHost, scope: BusinessInputScope, worki
         reply = await request("config/read", {"includeLayers": True, "cwd": working_dir})
     except NativeRpcError as error:
         selected = {value.partition("=")[0].split(".")[1] for value in mcp_overrides or [] if value != "-c"}
-        conflicts = selected & set(re.findall(r"mcp_servers\.([\w-]+)", str(error)))
+        conflicts = selected & set(re.findall(r"mcp_servers\.([\w-]+)", json.dumps(error.error)))
         if conflicts:
             raise _mcp_conflict([f"mcp_servers.{key}" for key in sorted(conflicts)]) from error
         raise
@@ -284,6 +299,9 @@ class AppServerDriver(RunDriver):
         self._proof_tail: asyncio.Task[None] | None = None
         self._proofs: set[asyncio.Task[None]] = set()
         self._output: CodexNativeOutput | None = None
+        # Display-only hints can precede the root acknowledgment. They must
+        # never compete with unbound execution frames for buffer capacity.
+        self._child_roles: dict[tuple[str, str], str] = {}
         self._items: dict[tuple[str, str, str], ItemObservation] = {}
         self._items_changed = asyncio.Event()
         self._started_turns: set[tuple[str, str]] = set()
@@ -343,7 +361,7 @@ class AppServerDriver(RunDriver):
                 await record(evidence)
                 completed()
             except Exception as error:
-                io.fail_stream("native_input_recording_failed", io.format_exception(error))
+                io.fail_stream("native_input_recording_failed", error)
                 protected = self._protected_rpc_proofs()
                 if evidence.rpc_id is not None:
                     protected.discard(evidence.rpc_id)
@@ -365,9 +383,10 @@ class AppServerDriver(RunDriver):
             nonlocal complete
             try:
                 await observer.drain_observations()
-            except Exception:
+            except Exception as error:
                 complete = False
-                logger.warning("Native response metadata drain failed", exc_info=True)
+                logger.warning("Native response metadata drain failed\n%s",
+                               self._io.format_exception(error) if self._io else type(error).__name__)
         try:
             async with asyncio.timeout_at(deadline):
                 await asyncio.gather(*(finish(observer) for observer in self._metrics.values()))
@@ -382,9 +401,10 @@ class AppServerDriver(RunDriver):
                     complete &= source_closed
                     if source_closed:
                         self._observe_measurements(observer.finish_metrics())
-                except Exception:
+                except Exception as error:
                     complete = False
-                    logger.warning("Native supplementary observer close failed", exc_info=True)
+                    logger.warning("Native supplementary observer close failed\n%s",
+                                   self._io.format_exception(error) if self._io else type(error).__name__)
         if self._io is None or self._input is None:
             self._metrics.clear()
             self._metrics_env.clear()
@@ -469,8 +489,9 @@ class AppServerDriver(RunDriver):
             if thread_id not in self._metrics:
                 self._metrics_capacity_drops += 1
             return self._metrics.get(thread_id)
-        observer = CodexActivityObserver(self._metrics_env, lambda _: None,
-            native_thread_id=thread_id, rollout_path=path, started_at=self._metrics_started)
+        observer = CodexActivityObserver(
+            self._metrics_env, native_thread_id=thread_id, rollout_path=path, started_at=self._metrics_started,
+        )
         observer.set_event_handler(self._observe_measurements)
         self._metrics[thread_id] = observer
         return observer
@@ -707,8 +728,9 @@ class AppServerDriver(RunDriver):
                                           connection_generation=self._rpc.generation)
         await self._record()
 
-    async def prepare(self, io: DriverHost, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
-        self._metrics_env = {"CODEX_HOME": (kwargs.get("env") or os.environ).get("CODEX_HOME") or ""}
+    def bind_launch(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
+        self._metrics_env = {"CODEX_HOME": env.get("CODEX_HOME") or ""}
+        return ()
 
     async def _model_metadata(self, model: str | None) -> dict[str, Any]:
         """Resolve the current native default or capability across catalog pages."""
@@ -881,7 +903,8 @@ class AppServerDriver(RunDriver):
 
             self._save_proof(self._input, completed)
             assert self._input.thread_id is not None
-            self._output = CodexNativeOutput(self._input.input_id, self._input.attempt_id, self._input.thread_id, turn_id)
+            self._output = CodexNativeOutput(self._input.input_id, self._input.attempt_id, self._input.thread_id,
+                                             turn_id, roles=self._child_roles)
         # Start acceptance and stream integrity are independent. Resolve the
         # accepted start before interpreting its buffered output, so a later
         # malformed item fails through the stream without discarding partials.
@@ -928,13 +951,19 @@ class AppServerDriver(RunDriver):
         except Exception as error:
             return self._protocol_failure(diagnostic_frame(obj), error)
 
+    def _diagnostic_copy(self, obj: dict[str, Any]) -> dict[str, Any]:
+        # Escaped JSON spellings no longer match the Run's original values.
+        assert self._io is not None
+        return self._io.format_provider_error(obj)
+
     def _protocol_failure(self, obj: dict[str, Any], error: Exception) -> ParseOutput:
-        detail = f"{error}; native frame: {json.dumps(obj)}"
+        frame = json.dumps(self._diagnostic_copy(obj))
+        detail = f"{error}; native frame: {frame}"
         if self._input is not None and self._input.state == "unknown":
             detail += f"; unbound observations: {self._unbound_diagnostic()}"
         self._rpc.reject_all(NativeProtocolError(detail), exclude=self._protected_rpc_proofs())
         if self._io is not None:
-            self._io.note_protocol_issue("fatal_protocol_error", json.dumps(obj), error=error)
+            self._io.note_protocol_issue("fatal_protocol_error", frame, error=error)
             self._io.fail_stream("native_protocol_failed", detail)
         return ParseOutput(activity=False)
 
@@ -1016,14 +1045,14 @@ class AppServerDriver(RunDriver):
                         # The pinned server uses InvalidRequest for explicit
                         # NotSubmitted reasons. A generic internal failure
                         # does not prove that no input was accepted.
-                        self._rpc.reject(identifier, NativeProtocolError(json.dumps(obj["error"])))
+                        self._rpc.reject(identifier, NativeProtocolError(json.dumps(self._diagnostic_copy(obj["error"]))))
                         return ParseOutput()
                     updated = steer.model_copy(update={"state": "rejected"})
                     assert self._io is not None
                     self._steers[identifier] = updated
 
                     def rejected() -> None:
-                        self._rpc.reject(identifier, SteerNotAccepted(json.dumps(obj["error"]), submitted=True))
+                        self._rpc.reject(identifier, SteerNotAccepted(json.dumps(self._diagnostic_copy(obj["error"])), submitted=True))
 
                     self._save_proof(updated, rejected)
                 else:
@@ -1037,17 +1066,18 @@ class AppServerDriver(RunDriver):
             output = ParseOutput()
             if "error" in obj:
                 if identifier == self._input.rpc_id and self._input.kind == "compact" and self._input.state == "accepted":
-                    raise NativeProtocolError("Native compaction RPC failed after execution was observed: " + json.dumps(obj["error"]))
+                    raise NativeProtocolError("Native compaction RPC failed after execution was observed: "
+                                              + json.dumps(self._diagnostic_copy(obj["error"])))
                 if (identifier == self._input.rpc_id and self._input.state != "accepted"
                         and (obj["error"] or {}).get("code") in {-32600, -32602}):
                     self._input = self._input.model_copy(update={"state": "rejected"})
 
                     def rejected_start() -> None:
-                        self._rpc.reject(identifier, NativeProtocolError(json.dumps(obj["error"])))
+                        self._rpc.reject(identifier, NativeProtocolError(json.dumps(self._diagnostic_copy(obj["error"]))))
 
                     self._save_proof(self._input, rejected_start)
                 else:
-                    self._rpc.receive(obj)
+                    self._rpc.receive(obj, format_error=self._diagnostic_copy)
             else:
                 result = obj.get("result")
                 if not isinstance(result, dict):
@@ -1067,11 +1097,23 @@ class AppServerDriver(RunDriver):
                     else:
                         output = self._bind(result.get("turn", {}).get("id"), "start_response")
                 else:
-                    self._rpc.receive(obj)
+                    self._rpc.receive(obj, format_error=self._diagnostic_copy)
             return output
         if "id" in obj:
             return self._server_request(obj, identifier)
         params = obj.get("params") or {}
+        if obj["method"] == "thread/started":
+            thread = params.get("thread")
+            if isinstance(thread, dict) and self._input.rpc_id is not None:
+                child, parent, role = thread.get("id"), thread.get("parentThreadId"), thread.get("agentRole")
+                if (isinstance(child, str) and isinstance(parent, str) and isinstance(role, str)
+                        and all(len(v) <= 256 and v.strip() for v in (child, parent, role))
+                        and child not in (self._input.thread_id, parent) and (child, parent) not in self._child_roles
+                        and len(self._child_roles) < 4096):
+                    self._child_roles[child, parent] = role.strip()
+                    if self._output is not None:
+                        return ParseOutput(events=self._output.refresh_role(child, parent), activity=False)
+            return ParseOutput(activity=False)
         if obj["method"] == "model/rerouted":
             if self._input.rpc_id is not None and not self._input.turn_id and params.get("threadId") == self._input.thread_id:
                 self._buffer_frame(obj)
@@ -1224,7 +1266,7 @@ class AppServerDriver(RunDriver):
         self._buffer.append((obj, request))
 
     def _unbound_diagnostic(self) -> str:
-        return json.dumps([frame for frame, _ in self._buffer], ensure_ascii=False)
+        return json.dumps([self._diagnostic_copy(frame) for frame, _ in self._buffer], ensure_ascii=False)
 
     def _resolve_question(self, params: dict[str, Any]) -> None:
         identifier = params.get("requestId")
@@ -1385,6 +1427,7 @@ class AppServerDriver(RunDriver):
         self._buffer.clear()
         self._buffer_bytes = 0
         self._context_items.clear()
+        self._child_roles.clear()
         self._output = None
 
     def _raw_event(self, obj: dict[str, Any]) -> ParseOutput:

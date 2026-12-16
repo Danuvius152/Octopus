@@ -237,7 +237,7 @@ def _input_parts(
 
 def _input_view(
     controls: dict[str, Any] | None, display: dict[str, Any], kind: str, body: Any, *, minimal: bool = False,
-    versioned_tool: bool = False,
+    versioned_tool: bool = False, native_item_id: str | None = None,
 ) -> dict[str, Any] | None:
     if controls is None:
         return None
@@ -247,6 +247,18 @@ def _input_view(
     budget = 512 if minimal else 16 * 1024
     shown = display
     if encoded_size(display) > budget:
+        # Preserve the observed action before dropping oversized arguments.
+        # The full saved record remains the authority for the entire prompt.
+        if native_item_id and kind in ("tool_use", "tool_result"):
+            field = "native_item" if "native_item" in display else "item"
+            item = display.get(field)
+            if (isinstance(item, dict) and item.get("id") == native_item_id
+                    and item.get("type") in ("collabAgentToolCall", "subAgentActivity")):
+                compact = {key: item[key] for key in ("type", "id", "tool", "kind", "senderThreadId",
+                           "receiverThreadIds") if key in item}
+                if isinstance(item.get("prompt"), str):
+                    compact["prompt"] = text_preview(item["prompt"], budget // 4)
+                display = {**display, field: _small_fields(compact, budget // 2)}
         shown = _small_fields(display, budget if versioned_tool else budget - 256)
         if not versioned_tool:
             shown["preview"] = _STRUCTURED
@@ -304,25 +316,34 @@ def _acp_message_input(inputs: dict[str, Any], *, minimal: bool) -> dict[str, An
 
 
 def message_view(session_id: str, message: MessageContent, *, minimal: bool = False) -> BrowserMessageContent:
+    return _project_message(session_id, message, minimal=minimal)[0]
+
+
+def _project_message(
+    session_id: str, message: MessageContent, *, minimal: bool = False,
+) -> tuple[BrowserMessageContent, int | None]:
+    """Return the exact size only when the per-row check encoded the returned view."""
     if message.type == "tool_progress":
         # Keep the sequence for paging and the type for chat filtering. The
         # browser has no display or detail entry point for this observation.
-        return BrowserMessageContent(role=message.role, type=message.type, seq=message.seq, body_state="inline")
+        return BrowserMessageContent(role=message.role, type=message.type, seq=message.seq, body_state="inline"), None
     source = record_view(message).model_dump(mode="json")
     values = dict(source)
     record = message.runtime_metadata.record if message.runtime_metadata else None
     versioned_tool = message.type in _TOOL_TYPES and record is not None
     acp = record is not None and record.source.kind == "acp"
     inputs = source["tool_input"]
+    native = message.runtime_metadata.native if message.runtime_metadata else None
     acp_message = acp and message.type == "text" and isinstance(inputs, dict) and "acp_session_message" in inputs
     if acp_message and inputs is not None:
         values["tool_input"] = _acp_message_input(inputs, minimal=minimal)
         if values["tool_input"] is None:
-            return _unavailable_message(session_id, message)
+            return _unavailable_message(session_id, message), None
     else:
         input_parts = _input_parts(inputs, message.type, acp=acp)
         values["tool_input"] = _input_view(*input_parts, message.type, source["content"],
-                                         minimal=minimal, versioned_tool=versioned_tool)
+                                         minimal=minimal, versioned_tool=versioned_tool,
+                                         native_item_id=native.item_id if native else None)
     values["content"] = _body_view(values["content"], message.type, minimal=minimal)
     if message.type in _TOOL_TYPES and message.tool_name is not None:
         values["tool_name"] = text_preview(message.tool_name, 512 if minimal else 4 * 1024)
@@ -343,7 +364,6 @@ def message_view(session_id: str, message: MessageContent, *, minimal: bool = Fa
         if compared["tool_input"] != source["tool_input"]:
             omitted.append("tool_input")
         values["tool_preview_omitted"] = omitted or None
-    native = message.runtime_metadata.native if message.runtime_metadata else None
     item = message.tool_input.get("native_item") if message.tool_input else None
     if (message.type == "tool_result" and native and native.item_id and isinstance(item, dict)
             and item.get("type") == "fileChange" and item.get("id") == native.item_id):
@@ -353,10 +373,11 @@ def message_view(session_id: str, message: MessageContent, *, minimal: bool = Fa
     if preview and message.seq is not None:
         values["detail_ref"] = f"/api/sessions/{quote(session_id, safe='')}/messages/{message.seq}"
     view = BrowserMessageContent.model_validate(values)
-    if _message_size(view) <= MESSAGE_BYTES:
-        return view
+    size = _message_size(view)
+    if size <= MESSAGE_BYTES:
+        return view, size
     if not minimal:
-        return message_view(session_id, message, minimal=True)
+        return _project_message(session_id, message, minimal=True)
     if acp_message and view.tool_input is not None:
         patch = view.tool_input["acp_session_message"]
         controls = {**view.tool_input, "acp_session_message": {key: item for key, item in patch.items() if key != "blocks"}}
@@ -368,10 +389,10 @@ def message_view(session_id: str, message: MessageContent, *, minimal: bool = Fa
         if remaining >= 0:
             if isinstance(view.content, str) and remaining >= 3:
                 reduced = reduced.model_copy(update={"content": text_preview(view.content, remaining + 2)})
-            return reduced
+            return reduced, None
     reduced = _without_tool_audit_id(session_id, view)
-    if reduced is not view and _message_size(reduced) <= MESSAGE_BYTES:
-        return reduced
+    if reduced is not view and (size := _message_size(reduced)) <= MESSAGE_BYTES:
+        return reduced, size
     if view.type == "tool_result" and versioned_tool and view.seq is not None:
         for candidate in (view, reduced):
             metadata = candidate.runtime_metadata
@@ -379,9 +400,9 @@ def message_view(session_id: str, message: MessageContent, *, minimal: bool = Fa
                 deferred = candidate.model_copy(update={"runtime_metadata": metadata.model_copy(update={"receipt": None}),
                     "tool_receipt_deferred": True, "body_state": "preview",
                     "detail_ref": f"/api/sessions/{quote(session_id, safe='')}/messages/{view.seq}"})
-                if _message_size(deferred) <= MESSAGE_BYTES:
-                    return deferred
-    return _unavailable_message(session_id, message)
+                if (size := _message_size(deferred)) <= MESSAGE_BYTES:
+                    return deferred, size
+    return _unavailable_message(session_id, message), None
 
 
 def _unavailable_message(session_id: str, message: MessageContent) -> BrowserMessageContent:
@@ -494,8 +515,9 @@ def _window(
     candidates: list[tuple[MessageContent, BrowserMessageContent, int]] = []
     size = 1  # One bracket, plus one comma or final bracket per row.
     for message in reversed(messages) if newest else messages:
-        view = message_view(session_id, message)
-        message_size = _message_size(view)
+        view, message_size = _project_message(session_id, message)
+        if message_size is None:
+            message_size = _message_size(view)
         if acp_invocations and view.seq in acp_invocations:
             marked = view.model_copy(update={"acp_subagent_invocation": True})
             marked_size = _message_size(marked)

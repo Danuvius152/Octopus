@@ -5,7 +5,7 @@
 ## Current capability and delivery
 
 Claude declares steering and process reuse. Codex App Server declares
-steering, and the independent Research exec leaf declares neither capability.
+steering within an active native turn.
 Antigravity negotiates human steering on the current ACP connection.
 The Driver opens a root with `session/new` or resumes the original root with
 `session/resume`. History inspection uses `session/load`. Conversation startup
@@ -25,6 +25,12 @@ and is omitted from the ACP list to avoid a second mount. Text sent during
 a question steers the root. Only the original question's answer operation
 settles the waiter. Managed returns and inputs on an attempt with restricted
 MCP access after cold resume stay on the ordinary queue.
+
+On AGY 1.5.31 a new prompt can reach the session after the peer has already
+ended the original turn. The session ID alone cannot prove which turn used
+it. BG results and delegation terminals therefore queue separately, in
+admission order, on both new and resumed sessions. A later correction cannot
+pass an earlier queued result. Codex can target the active root explicitly.
 
 The Run observes the executable, effective user, physical working directory,
 history directories, host settings and login, project instructions, MCP and
@@ -157,7 +163,6 @@ turn. The process's configuration signature controls reuse; changed settings,
 credential, cwd or controller requirements can require replacement. Native resume
 identity survives an eligible replacement. Idle reaping and capacity limits bound
 held resources; original process group and reader retirement still require proof.
-Codex exec does not acquire held-process steering by sharing this public Harness.
 
 Process reuse, within-turn steering, business completion and native descendant
 completion are separate capabilities. In particular, the first parent result does
@@ -290,8 +295,7 @@ request with zero tool executions. Live ACP reported one session ID and
 zero `subagent_update` events. On replay with MCP disabled, the root showed
 only the delegation. The unique new non-root history contained the marker
 added to the failed `bg list` response after the gate decision. The marker
-was absent from the tool input. This identifies the denied call. It leaves
-`research` access and isolation unverified.
+was absent from the tool input. This identifies the denied call.
 
 Isolated AGY 1.5.30 runs with `gemini-4-hydrogen` at `low` exercised new
 roots, cross-process resume and private questions. The live observations

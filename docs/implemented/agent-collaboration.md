@@ -23,6 +23,10 @@ These facts do not prove the model understood or used every returned detail.
 `delegation_id` (new round in the retained child). It returns immediately; results,
 questions and errors return to the caller in later inputs. `answer`, `cancel`
 and `list` operate through the parent-scoped delegation API.
+
+Dispatch independent requests together and continue work that needs no reply.
+Yield if further work depends on a reply. Read each required answer before
+delivery. A dispatch receipt only identifies the accepted round.
 Octo opens a fresh Vera delegation with `purpose="ticket_review"` for each ticket
 and uses [ticket handoff](input-reliability.md#ticket-handoffs) to continue in
 the original chat. New delegations default to consultation. Follow-up inherits
@@ -419,7 +423,7 @@ continues the successful admission order.
 #### Unattended questions
 
 The child inherits its original requesting work's policy, including across
-follow-ups and BG/Research returns. An unattended child can offer the original
+follow-ups and BG returns. An unattended child can offer the original
 question to its actual parent for an answer within existing facts and authority.
 This is one opportunistic admission: busy/capacity or lifecycle-lock refusal
 records the existing stopped-delivery notice and closes the question as
@@ -453,14 +457,13 @@ The owned cancel command captures the selected round and its original work
 branch and synchronously closes every captured work and run lease before the
 first await. Saving an ancestor therefore cannot leave a middle descendant
 authorized to create more work. It then CAS-updates running rounds to cancelled
-and retires their captured session, BG and Research
+and retires their captured session and BG
 resources before reporting cancellation. A completed answer stays completed
 while its residual work retires; a later follow-up's independent work is not
 cancelled. Cancelling the HTTP waiter does not withdraw this owned command.
 Parent deletion and independent cancellation share one retirement command
 per captured round. Each command retires that round's resources and joins
-its nested cancellations before relaying to its caller. It also settles the
-round's accepted Research receipts after its original execution exits.
+its nested cancellations before relaying to its caller.
 Permanent deletion closes every existing child and descendant work ID before
 waiting for the parent Owner. A round that commits during closure inherits its
 parent's closed lease at registration. Deletion joins those startup commands
@@ -495,9 +498,14 @@ root cancellation is injected upward, so the one-hop invariant remains
 true while the chain unwinds.
 
 `mcp__ask_agent__list()` → `GET /api/sessions/{parent_sid}/delegations`,
-returns the live + recently-finished `DelegationRunState` records for
-this parent, capped at 25, most recent first. Symmetric with
-`mcp__bg__list`.
+returns all active rounds and the latest 25 terminal rounds for this parent,
+newest first. The browser and MCP list apply no second limit. Use the same
+parent and `GET …/delegations/{delegation_id}/rounds/{work_id}` to resolve
+a missing round. An omitted row carries no terminal evidence. Cancellation
+from the card targets that exact work. A retained receipt can outlive the
+in-memory round. Show only its known facts when live details are unavailable.
+Progress requires a matching child request and dispatch observation. Other
+work in the same child session cannot supply the phase or answer.
 
 ## Concurrency, rationale and verification
 

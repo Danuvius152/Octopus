@@ -14,6 +14,7 @@ from server import app_backends
 from server.app_backends import FAILED, RUNNING, BackendCapacityError, BackendSupervisor
 from server.routers import applications as route
 from server.wiki import app_bridge
+from tests.app_proxy import paused_observer, write_backend
 
 
 def _app(root: Path, name: str, *, ready: bool = False, hold_stop: bool = False) -> Path:
@@ -312,7 +313,7 @@ async def test_cancelled_late_spawn_keeps_slot_until_original_process_retires(
     first = _app(tmp_path, "first")
     second = _app(tmp_path, "second", ready=True)
     spawned, release = asyncio.Event(), asyncio.Event()
-    real_spawn = asyncio.create_subprocess_exec
+    real_spawn = app_backends._spawn_backend
     processes = []
 
     async def spawn(*args, **kwargs):
@@ -323,7 +324,7 @@ async def test_cancelled_late_spawn_keeps_slot_until_original_process_retires(
             await release.wait()
         return process
 
-    monkeypatch.setattr(app_backends.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(app_backends, "_spawn_backend", spawn)
     supervisor = BackendSupervisor()
     starting = asyncio.create_task(supervisor.ensure_running("first", str(first)))
     try:
@@ -427,7 +428,8 @@ async def test_shutdown_joins_idle_proxy_close(tmp_path, monkeypatch, peer_exits
 
 
 @pytest.mark.parametrize("failure", ["failed", "cancelled", "timed out"])
-async def test_eviction_and_stop_share_original_proxy_close(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("trigger", ["evict", "crash"])
+async def test_eviction_and_stop_share_original_proxy_close(tmp_path, monkeypatch, failure, trigger):
     monkeypatch.setattr(app_backends, "MAX_RUNNING", 1)
     first = _app(tmp_path, "first", ready=True)
     second = _app(tmp_path, "second", ready=True)
@@ -461,8 +463,15 @@ async def test_eviction_and_stop_share_original_proxy_close(tmp_path, monkeypatc
         monkeypatch.setattr(pool, "aclose", close)
         monkeypatch.setattr(app_backends.os, "killpg", signal_group)
         monkeypatch.setattr(app_backends, "_TASK_DRAIN_SECONDS", .15)
+        if trigger == "crash":
+            process.kill()
+            await process.wait()
+        target = first if trigger == "crash" else second
         with pytest.raises(BackendCapacityError, match="retirement unconfirmed"):
-            await asyncio.wait_for(supervisor.ensure_running("second", str(second)), 3)
+            await asyncio.wait_for(supervisor.ensure_running(target.name, str(target)), 3)
+        if trigger == "crash":
+            with pytest.raises(BackendCapacityError):
+                await supervisor.acquire("first", str(first))
         assert process.returncode is not None and signals
         original_signals = signals.copy()
         with pytest.raises(RuntimeError, match=f"proxy pool close {failure}"):
@@ -487,11 +496,159 @@ async def test_eviction_and_stop_share_original_proxy_close(tmp_path, monkeypatc
         await asyncio.gather(supervisor.shutdown(), return_exceptions=True)
 
 
-async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [TimeoutError, asyncio.CancelledError])
+async def test_failed_crash_output_proof_retains_slot_and_group_exit_for_stop(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(app_backends, "MAX_RUNNING", 1)
+    app = _app(tmp_path, "original", ready=True)
+    other = _app(tmp_path, "other", ready=True)
+    supervisor = BackendSupervisor()
+    state = await supervisor.ensure_running("original", str(app))
+    process = state.process
+    signals = []
+    killpg = app_backends.os.killpg
+
+    def record_signal(pid, sig):
+        if sig and pid == process.pid:
+            signals.append(sig)
+        return killpg(pid, sig)
+
+    async def lost_receipt(proc):
+        assert proc is process
+        raise failure()
+
+    monkeypatch.setattr(app_backends.os, "killpg", record_signal)
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(app_backends, "drain_process_pipes", lost_receipt)
+            process.kill()
+            await process.wait()
+            for _ in range(2):
+                with pytest.raises(BackendCapacityError):
+                    await supervisor.acquire("original", str(app))
+            with pytest.raises(BackendCapacityError):
+                await supervisor.ensure_running("other", str(other))
+            assert state.process is process and supervisor.drain_blockers()
+            assert not (other / "started").exists()
+        before_stop = signals.copy()
+        await supervisor.stop("original")
+        assert signals == before_stop
+        assert not supervisor.drain_blockers() and state.process is None
+        assert (await supervisor.ensure_running("other", str(other))).state == RUNNING
+    finally:
+        await supervisor.shutdown()
+
+
+async def test_status_reports_leader_exit_before_inherited_output_pipe_drains(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_backends, "_TERM_TIMEOUT_SECONDS", 1)
+    write_backend(tmp_path, """
+import os, signal, socket, time
+from pathlib import Path
+Path('starts').open('a').write('start\\n')
+listener = socket.socket()
+listener.bind(('127.0.0.1', int(os.environ['PORT'])))
+listener.listen()
+while not Path('exit').exists(): time.sleep(.01)
+if not os.fork():
+    listener.close()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path('inherited').touch()
+    while not Path('release').exists(): time.sleep(.01)
+    print('delayed output')
+    os._exit(0)
+while not Path('inherited').exists(): time.sleep(.01)
+print('known final line')
+os._exit(23)
+""")
+    supervisor = BackendSupervisor()
+
+    def status():
+        return supervisor.describe("app", str(tmp_path))
+
+    try:
+        state = await supervisor.ensure_running("app", str(tmp_path))
+        assert status()["state"] == RUNNING
+        reader, = state._readers
+        (tmp_path / "exit").touch()
+        await _wait(lambda: status()["state"] == FAILED)
+        assert "exited 23" in status()["error"]
+        assert any("known final line" in line for line in status()["log_tail"])
+        assert not reader.done()
+        (tmp_path / "release").touch()
+        await _wait(lambda: not supervisor.drain_blockers())
+        assert any("delayed output" in line for line in status()["log_tail"])
+        assert status()["state"] == FAILED and status()["port"] is None
+        assert (tmp_path / "starts").read_text() == "start\n"
+    finally:
+        (tmp_path / "release").touch()
+        await supervisor.shutdown()
+
+
+async def test_crash_backoff_counts_ready_uptime_and_starts_at_repeated_exit(tmp_path, monkeypatch):
+    app = _app(tmp_path, "retry", ready=True)
+    supervisor = BackendSupervisor()
+    now = 0.0
+
+    class Clock:
+        @staticmethod
+        def monotonic():
+            return now
+
+    monkeypatch.setattr(app_backends, "time", Clock)
+
+    async def start():
+        state = await supervisor.ensure_running("retry", str(app))
+        assert state.state == RUNNING
+        return state.process
+
+    async def crash(process):
+        process.kill()
+        await _wait(lambda: supervisor.describe("retry", str(app))["state"] == FAILED)
+        await _wait(lambda: not supervisor.drain_blockers())
+
+    try:
+        await crash(await start())
+        now = 3600
+        # The process notification precedes the stability boundary. Defer
+        # adjudication until after it, then let request admission see it.
+        with monkeypatch.context() as delay:
+            delay.setattr(supervisor, "_watch_exit", paused_observer)
+            retry = await start()
+            now += 29.98
+            retry.kill()
+            await asyncio.wait_for(retry.wait(), 3)
+            now = 3630.02
+            assert (await supervisor.ensure_running("retry", str(app))).state == FAILED
+        now += 29.5
+        assert (await supervisor.ensure_running("retry", str(app))).state == FAILED
+        assert (app / "started").read_text() == str(retry.pid)
+        script = app / "start.sh"
+        script.chmod(0o600)
+        assert (await supervisor.ensure_running("retry", str(app))).state == app_backends.ABSENT
+        script.chmod(0o700)
+        assert (await supervisor.ensure_running("retry", str(app))).state == FAILED
+        now += .5
+        stable = await start()
+        now += 30
+        await crash(stable)
+        await crash(await start())
+        assert (await supervisor.ensure_running("retry", str(app))).state == FAILED
+        await supervisor.on_rebuild("retry", str(app), target=supervisor.capture_rebuild("retry"))
+        await crash(await start())
+        assert await start() is not stable
+        now += 30
+        await supervisor.stop("retry")
+        await crash(await start())
+        assert await start() is not retry
+    finally:
+        await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("control", ["stop", "rebuild", "delete", "shutdown", "script", "capacity", None])
+async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, monkeypatch, control):
     app = _app(tmp_path, "crash", ready=True)
     supervisor = BackendSupervisor()
     closing, release = asyncio.Event(), asyncio.Event()
-    restart = None
+    waiting = []
 
     async def close():
         closing.set()
@@ -507,18 +664,75 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
         target = supervisor.capture_rebuild("crash")
         process.kill()
         await asyncio.wait_for(process.wait(), 3)
-        restart = asyncio.create_task(supervisor.acquire("crash", str(app)))
+        waiting = [asyncio.create_task(supervisor.acquire("crash", str(app))) for _ in range(3)]
         await asyncio.wait_for(closing.wait(), 3)
         assert supervisor.capture_rebuild("crash") == target
-        restart.cancel()
+        waiting[0].cancel()
         with pytest.raises(asyncio.CancelledError):
-            await restart
+            await waiting[0]
         assert supervisor.drain_blockers()
-        with pytest.raises(BackendCapacityError, match="retiring"):
-            await supervisor.acquire("crash", str(app))
+        assert all(not task.done() for task in waiting[1:])
+        assert not use.state.lock.locked() and not use.state._admission.locked()
+        if control == "capacity":
+            monkeypatch.setattr(app_backends, "MAX_RUNNING", 1)
+            other = _app(tmp_path, "other", ready=True)
+            async with use.state._admission:
+                release.set()
+                await _wait(lambda: use.state.process is None)
+                competing = await supervisor.acquire("other", str(other))
+            try:
+                for task in waiting[1:]:
+                    with pytest.raises(BackendCapacityError, match="capacity is unavailable"):
+                        await task
+                assert supervisor.capture_rebuild("crash") == target
+                assert (app / "started").read_text() == str(process.pid)
+            finally:
+                await competing.finish()
+            replacement = await supervisor.acquire("crash", str(app))
+            try:
+                assert replacement.target.process is not process
+                assert (app / "started").read_text() == str(replacement.target.process.pid)
+            finally:
+                await replacement.finish()
+            return
+        if control == "script":
+            (app / "start.sh").chmod(0o600)
+            release.set()
+            for task in waiting[1:]:
+                with pytest.raises(app_backends.BackendAbsentError):
+                    await task
+            assert use.state.process is None and not supervisor.drain_blockers()
+            assert (app / "started").read_text() == str(process.pid)
+            return
+        if control is None:
+            release.set()
+            first, second = await asyncio.wait_for(asyncio.gather(*waiting[1:]), 3)
+            assert first.target.process is second.target.process is not process
+            await supervisor.on_rebuild("crash", str(app), target=target)
+            assert first.state.process is first.target.process and first.state.state == RUNNING
+            await first.finish()
+            await second.finish()
+            return
+        if control == "delete":
+            supervisor.close_application("crash")
+        if control == "rebuild":
+            stop = supervisor.on_rebuild("crash", str(app), target=target)
+        elif control == "shutdown":
+            stop = supervisor.shutdown()
+        else:
+            stop = supervisor.stop("crash")
+        stopping = asyncio.create_task(stop)
+        await asyncio.sleep(0)
         release.set()
-        await supervisor.on_rebuild("crash", str(app), target=target)
-        assert supervisor.get("crash").state == app_backends.STOPPED
+        await asyncio.wait_for(stopping, 3)
+        for task in waiting[1:]:
+            with pytest.raises(BackendCapacityError):
+                await task
+        assert use.state.process is None
+        if control in ("shutdown", "delete"):
+            return
+        if control == "rebuild":
+            assert use.state.state == app_backends.STOPPED
         replacement = await supervisor.acquire("crash", str(app))
         try:
             assert replacement.target.process is not process
@@ -527,8 +741,33 @@ async def test_lazy_restart_keeps_crashed_instance_until_proxy_closes(tmp_path, 
             await replacement.finish()
     finally:
         release.set()
-        if restart is not None:
-            await asyncio.gather(restart, return_exceptions=True)
+        await asyncio.gather(*waiting, return_exceptions=True)
+        await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("trigger", ["lru", "idle"])
+async def test_reclaim_skips_exited_instance_sealed_for_deletion(tmp_path, monkeypatch, trigger):
+    monkeypatch.setattr(app_backends, "MAX_RUNNING", 2)
+    supervisor = BackendSupervisor()
+    try:
+        sealed = await supervisor.ensure_running("sealed", str(_app(tmp_path, "sealed", ready=True)))
+        idle = await supervisor.ensure_running("idle", str(_app(tmp_path, "idle", ready=True)))
+        original = sealed.process
+        supervisor.close_application("sealed")
+        original.kill()
+        await asyncio.wait_for(original.wait(), 3)
+        if trigger == "lru":
+            other = await supervisor.ensure_running("other", str(_app(tmp_path, "other", ready=True)))
+            assert other.state == RUNNING
+        else:
+            monkeypatch.setattr(app_backends, "IDLE_TIMEOUT_S", 0)
+            assert await supervisor.reap_idle() == 1
+        assert idle.process is None and idle.state == app_backends.STOPPED
+        assert sealed.process is original and id(sealed) in supervisor._slots
+        assert sealed.error is None
+        await supervisor.stop("sealed")
+        assert sealed.state == app_backends.STOPPED and sealed.process is None
+    finally:
         await supervisor.shutdown()
 
 
@@ -565,7 +804,7 @@ async def test_concurrent_lru_admission_never_overlaps_retiring_process_groups(
 
     monkeypatch.setattr(app_backends, "MAX_RUNNING", 2)
     apps = {name: _app(tmp_path, name, ready=True) for name in ("a", "b", "c", "d")}
-    real_spawn = asyncio.create_subprocess_exec
+    real_spawn = app_backends._spawn_backend
     processes, observed_live = [], []
 
     async def spawn(*args, **kwargs):
@@ -574,7 +813,7 @@ async def test_concurrent_lru_admission_never_overlaps_retiring_process_groups(
         observed_live.append(sum(group_has_live_members_after_kill(proc.pid) for proc in processes))
         return process
 
-    monkeypatch.setattr(app_backends.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(app_backends, "_spawn_backend", spawn)
     supervisor = BackendSupervisor()
     try:
         a = await supervisor.ensure_running("a", str(apps["a"]))
@@ -599,7 +838,7 @@ async def test_concurrent_lru_admission_never_overlaps_retiring_process_groups(
 async def test_same_application_shares_one_start(tmp_path, monkeypatch, short_process_shutdown):
     app = _app(tmp_path, "shared")
     supervisor = BackendSupervisor()
-    real_spawn = asyncio.create_subprocess_exec
+    real_spawn = app_backends._spawn_backend
     processes = []
 
     async def spawn(*args, **kwargs):
@@ -607,7 +846,7 @@ async def test_same_application_shares_one_start(tmp_path, monkeypatch, short_pr
         processes.append(process)
         return process
 
-    monkeypatch.setattr(app_backends.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(app_backends, "_spawn_backend", spawn)
     starts = [asyncio.create_task(supervisor.ensure_running("shared", str(app))) for _ in range(5)]
     try:
         await _wait((app / "started").exists)

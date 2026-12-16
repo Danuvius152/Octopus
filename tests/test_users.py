@@ -23,6 +23,7 @@ import pytest
 
 from server import expiry
 from server.database import Database
+from server.db.base import DatabaseBusy
 from server.users import (
     UserError,
     UserManager,
@@ -307,6 +308,33 @@ class TestAccounts:
         with pytest.raises(UserError) as e:
             await mgr.create_user(username="Archer", password="password2")
         assert e.value.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_user_id_collision_is_not_a_taken_username(self, users, monkeypatch):
+        mgr, db = users
+        owner = await mgr.create_user(username="owner", password="password1")
+        prepare = mgr.prepare_user
+
+        def reuse_id(**kwargs):
+            return {**prepare(**kwargs), "user_id": owner["id"]}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mgr, "prepare_user", reuse_id)
+            with pytest.raises(sqlite3.IntegrityError, match=r"users\.id") as failure:
+                await mgr.create_user(username="vera", password="password2")
+        assert failure.value.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
+        assert await db.list_users() == [owner]
+        assert (await mgr.create_user(username="vera", password="password2"))["id"] != owner["id"]
+
+    async def test_busy_account_writer_remains_retryable(self, invite_store):
+        mgr, db, path, _admin = invite_store
+        await db.conn.execute("PRAGMA busy_timeout = 0")
+        async with aiosqlite.connect(path) as writer:
+            await writer.execute("BEGIN IMMEDIATE")
+            with pytest.raises(DatabaseBusy):
+                await mgr.create_user(username="vera", password="password2")
+        assert await db.get_user_by_username("vera") is None
+        assert (await mgr.create_user(username="vera", password="password2"))["username"] == "vera"
 
     @pytest.mark.asyncio
     async def test_login_never_says_which_half_was_wrong(self, users):
@@ -719,20 +747,34 @@ class TestInvites:
             await mgr.register(invite_code=invite["code"], username="chris", password="password2")
         assert (await db.get_invite(invite["code"]))["used_count"] == 2
 
-    async def test_failed_account_insert_keeps_the_committed_invite_use(self, users):
+    @pytest.mark.parametrize(("fault", "cleanup", "code", "message"), [
+        (
+            """CREATE TRIGGER reject_account_insert BEFORE INSERT ON users
+               BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: users.username'); END""",
+            "DROP TRIGGER reject_account_insert", sqlite3.SQLITE_CONSTRAINT_TRIGGER,
+            r"UNIQUE constraint failed: users\.username",
+        ),
+        (
+            "CREATE UNIQUE INDEX reject_second_default ON agents(name)",
+            "DROP INDEX reject_second_default", sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+            r"UNIQUE constraint failed: agents\.name",
+        ),
+    ], ids=["same-message-trigger", "default-agent-unique"])
+    async def test_failed_account_insert_keeps_the_committed_invite_use(self, users, fault, cleanup, code, message):
         mgr, db = users
         admin = await mgr.create_user(username="owner", password="password1", is_admin=True)
         invite = await mgr.create_invite(created_by=admin["id"])
         async with db.transaction(write=True) as tx:
-            await tx.execute("""
-                CREATE TRIGGER reject_account_insert BEFORE INSERT ON users
-                BEGIN SELECT RAISE(ABORT, 'account insert rejected'); END
-            """)
+            await tx.execute(fault)
 
-        with pytest.raises(sqlite3.IntegrityError, match="account insert rejected"):
+        with pytest.raises(sqlite3.IntegrityError, match=message) as failure:
             await mgr.register(invite_code=invite["code"], username="vera", password="password2")
+        assert failure.value.sqlite_errorcode == code
         assert (await db.get_invite(invite["code"]))["used_count"] == 1
         assert await db.get_user_by_username("vera") is None
+        async with db.transaction(write=True) as tx:
+            await tx.execute(cleanup)
+        assert (await mgr.create_user(username="vera", password="password2"))["username"] == "vera"
 
     @pytest.mark.asyncio
     async def test_revoked_and_expired_codes_are_refused(self, users):

@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from ..aio import drain_cancelled
@@ -14,13 +15,14 @@ from ..backend_metadata import CredentialStyle
 from ..credential_bindings import CredentialBindingError
 from ..deps import ScopeUser, SessionMgr
 from ..harness.events import HarnessOneshotError
+from ..harness.managed_process import ProbeExitError
 from ..harness.model_settings import (
     ModelAdmission,
     ModelSettings,
     model_settings_for,
 )
 from ..harness.profile import OneshotIsolation, ToolPolicySupport
-from ..models import BackendKind, IdlePolicySource, SessionUpdate
+from ..models import BackendKind, IdlePolicySource, ModelProbeUnavailable, SessionUpdate
 from ..sessions.configuration import (
     SessionConfigurationError,
 )
@@ -32,6 +34,8 @@ router = APIRouter(prefix="/api/backends", tags=["backends"])
 class BackendIdlePolicy(BaseModel):
     hard_seconds: int = Field(description="Effective idle timeout. Zero disables both idle checks.")
     soft_seconds: int | None = Field(description="Effective soft warning threshold, or null when disabled.")
+    profile_hard_seconds: int | None = Field(description="Idle limit supplied by the runtime profile, if any.")
+    profile_soft_seconds: int | None = Field(description="Warning threshold before applying the effective idle limit.")
     source: IdlePolicySource
     global_below_profile: bool = Field(description="The global setting overrides a larger runtime profile limit.")
 
@@ -75,7 +79,7 @@ async def _observe_catalog(request: Request, read: Coroutine[Any, Any, ModelSett
         await drain_cancelled(closed, "model lookup disconnect")
 
 
-@router.get("/{backend}/models", response_model=ModelSettings)
+@router.get("/{backend}/models", response_model=ModelSettings, responses={503: {"model": ModelProbeUnavailable}})
 async def model_settings(
     request: Request, response: Response, session_manager: SessionMgr, backend: BackendKind,
     credential_id: str | None = None, user_id: ScopeUser = None,
@@ -149,6 +153,8 @@ async def model_settings(
         raise HTTPException(404 if str(error) == "Credential not found" else 400, str(error)) from error
     except WorkspaceError as error:
         raise HTTPException(403, "Check your working directory and account access before retrying.") from error
+    except ProbeExitError as error:
+        return JSONResponse({"detail": str(error), "code": error.code}, status_code=503, headers={"Cache-Control": "no-store"})
     except HarnessOneshotError as error:
         if error.code == "model_scope_changed":
             raise HTTPException(503, {"code": error.code, "message": str(error)}) from error

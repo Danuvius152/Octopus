@@ -298,9 +298,7 @@ def _copy_source(config: Settings, user_id: str, staging: Path, home: Path) -> d
         active = source.execute("""SELECT 1 FROM client_submissions c JOIN sessions s ON s.id=c.session_id
             WHERE s.user_id=? AND c.execution_state='running'
             UNION ALL SELECT 1 FROM bg_tasks b JOIN sessions s ON s.id=b.session_id
-            WHERE s.user_id=? AND b.status IN ('running','pending')
-            UNION ALL SELECT 1 FROM research_jobs r JOIN sessions s ON s.id=r.session_id
-            WHERE s.user_id=? AND r.status='running' LIMIT 1""", (user_id, user_id, user_id)).fetchone()
+            WHERE s.user_id=? AND b.status IN ('running','pending') LIMIT 1""", (user_id, user_id)).fetchone()
         if active:
             raise ValueError("Selected account has unfinished writes; settle them on the source before exporting")
         applications = snapshot_account(source, staging / db_relative, user_id, key=source_key)

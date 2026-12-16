@@ -1,6 +1,7 @@
 """Both schedule PATCH adapters obey one immutable knowledge definition."""
 
 import asyncio
+import uuid
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from server.scheduler import ScheduleRunner
 from server.users import UserManager
 from tests import test_schedule_tool as schedule_api
 from tests.schedule_support import dispatch_schedule
+from tests.sqlite_support import gate_sql
 from tests.test_delegation_work import work_runtime as work_runtime
 
 client = schedule_api.client
@@ -247,11 +249,255 @@ async def test_mcp_edit_without_body_keeps_new_source_limits_in_the_actual_fire(
     assert context["sources"] == ["wiki", "web"]  # The specific limit is preserved verbatim for interpretation.
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("change", ["rename", "complete_fire", "complete_fire_during_patch"])
+async def test_only_definition_changes_conflict_with_an_inflight_edit(plan_runtime, monkeypatch, scoped, change):
+    from server.db.schedules import ScheduleFire
+
+    manager, runner, parent, starts, api = plan_runtime
+    await runner.initialize(paused=True)
+    base = f"/api/sessions/{parent.id}/schedules"
+    created = await api.post(base, json={"prompt": "Original task", "interval_seconds": 3600})
+    schedule_id = created.json()["id"]
+    url = f"{base}/{schedule_id}" if scoped else f"/api/schedules/{schedule_id}"
+    _, headers = await live_caller(manager, parent, starts, work_id=uuid.uuid4().hex)
+    changes = observe_schedule_changes(manager)
+    fire = ScheduleFire.periodic(schedule_id, "2026-01-01T00:00:00+00:00")
+    if change != "rename":
+        async with manager.db.transaction() as tx:
+            await tx.execute(
+                "UPDATE schedules SET active_fire_id=?,active_request_id=?,active_session_id=?,active_fired_at=? WHERE id=?",
+                (fire.fire_id, fire.request_id, parent.id, fire.fired_at, schedule_id),
+            )
+    reading, release = gate_sql(monkeypatch, manager.db, lambda sql: "FROM schedules s" in sql)
+    pending = asyncio.create_task(
+        api.patch(url, headers=headers, json={"name": "New name"}) if change == "complete_fire_during_patch"
+        else api.delete(url, headers=headers)
+    )
+    queued = asyncio.Event()
+
+    async def other_writer():
+        queued.set()
+        if change == "rename":
+            await manager.db.update_schedule(schedule_id, name="Saved while deleting")
+        else:
+            assert await manager.db.settle_schedule_fire(fire, completed_at="2026-01-01T00:00:01+00:00", outcome="success")
+
+    try:
+        await asyncio.wait_for(reading.wait(), 3)
+        edit = asyncio.create_task(other_writer())
+        await asyncio.wait_for(queued.wait(), 3)
+    finally:
+        release.set()
+    await edit
+    response = await pending
+    current = await manager.db.get_schedule_definition(schedule_id)
+    if change == "rename":
+        assert response.status_code == 409, response.text
+        assert current["name"] == "Saved while deleting"
+        assert runner.next_run_at(schedule_id) == created.json()["next_run_at"] is not None
+        assert changes == []
+    elif change == "complete_fire":
+        assert response.status_code == 204 and current is None
+        assert runner.next_run_at(schedule_id) is None and len(changes) == 1
+    else:
+        assert response.status_code == 200 and current["name"] == "New name"
+        assert current["last_completed_fire_id"] == fire.fire_id
+        assert runner.next_run_at(schedule_id) is not None and len(changes) == 1
+
+
+def observe_schedule_changes(manager):
+    changes = []
+
+    async def observe(message):
+        if message["type"] == "schedules_changed":
+            changes.append(message)
+
+    manager.on_broadcast("schedule changes", observe)
+    return changes
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("event", ["close", "disconnect", "hidden_at_shutdown"])
+async def test_runner_owns_scoped_deletion_from_first_read(plan_runtime, monkeypatch, scoped, event):
+    from server.mcp_identity import close_work
+    from tests.accounts import create_account
+
+    manager, runner, parent, starts, api = plan_runtime
+    await runner.initialize(paused=True)
+    base = f"/api/sessions/{parent.id}/schedules"
+    if event == "hidden_at_shutdown":
+        other, token = await create_account(manager.db, username="private-owner")
+        agent = await manager.db.get_system_agent(other["id"])
+        session = await manager.create_session(agent["id"], backend="codex")
+        created = await api.post(f"/api/sessions/{session.id}/schedules", headers={"Authorization": f"Bearer {token}"},
+                                 json={"prompt": "Other task", "interval_seconds": 3600})
+    else:
+        created = await api.post(base, json={"prompt": "Original task", "interval_seconds": 3600})
+    identifier = created.json()["id"]
+    url = f"{base}/{identifier}" if scoped else f"/api/schedules/{identifier}"
+    work_id = uuid.uuid4().hex
+    _, headers = await live_caller(manager, parent, starts, work_id=work_id)
+    changes = observe_schedule_changes(manager)
+    before = await manager.db.get_schedule_definition(identifier)
+    reading, release = gate_sql(monkeypatch, manager.db, lambda sql: "FROM schedules s" in sql)
+    deletion = asyncio.create_task(api.delete(url, headers=headers))
+    try:
+        await asyncio.wait_for(reading.wait(), 3)
+        if event == "hidden_at_shutdown":
+            runner.begin_shutdown()
+        elif event == "disconnect":
+            deletion.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await deletion
+        else:
+            # Queue ahead of the DELETE writer while its read still holds the lock.
+            lock = manager.db._write_lock
+            reader = manager.db._write_owner
+            waiting = asyncio.Event()
+            acquire = lock.acquire
+
+            async def wait_for_write():
+                if asyncio.current_task() is reader:
+                    waiting.set()
+                return await acquire()
+
+            monkeypatch.setattr(lock, "acquire", wait_for_write)
+            asyncio.get_running_loop().call_soon(release.set)
+            async with lock:
+                await asyncio.wait_for(waiting.wait(), 3)
+                close_work(work_id)
+        assert changes == [] and runner.next_run_at(identifier) is not None
+    finally:
+        release.set()
+    if event == "disconnect":
+        async with asyncio.timeout(3):
+            while runner.drain_blockers():
+                await asyncio.sleep(0)
+        assert await manager.db.get_schedule_definition(identifier) is None
+        assert runner.next_run_at(identifier) is None and len(changes) == 1
+    else:
+        assert (await deletion).status_code == (409 if event == "close" else 404)
+        assert await manager.db.get_schedule_definition(identifier) == before
+        assert runner.next_run_at(identifier) == created.json()["next_run_at"] is not None
+        assert changes == []
+        if event == "hidden_at_shutdown":
+            await runner.shutdown()
+
+
+@pytest.mark.parametrize("operation", ["delete", "session-delete", "rename", "pause", "create"])
+@pytest.mark.parametrize("phase", ["cleanup", "before_enqueue", "committing"])
+async def test_original_work_controls_schedule_until_commit_is_queued(plan_runtime, monkeypatch, operation, phase):
+    from server.db.transaction import Transaction
+    from server.mcp_identity import close_work
+
+    manager, runner, parent, starts, api = plan_runtime
+    await runner.initialize(paused=True)
+    base = f"/api/sessions/{parent.id}/schedules"
+    created = await api.post(base, json={"prompt": "Original task", "interval_seconds": 3600})
+    schedule_id = created.json()["id"]
+    before = await manager.db.load_schedules()
+    jobs = {job.id: job for job in runner._scheduler.get_jobs()}
+    assert schedule_id in jobs
+    work_id = uuid.uuid4().hex
+    _, headers = await live_caller(manager, parent, starts, work_id=work_id)
+    changes = observe_schedule_changes(manager)
+    closed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    conn = manager.db.conn
+    execute, commit = conn.execute, Transaction.commit
+    written = False
+
+    def close():
+        close_work(work_id)
+        closed.set()
+
+    async def observe_write(sql, parameters=()):
+        nonlocal written
+        cursor = await execute(sql, parameters)
+        if sql.startswith(("DELETE FROM schedules", "UPDATE schedules SET", "INSERT INTO schedules")):
+            written = True
+            if phase == "cleanup":
+                finish = cursor.close
+
+                async def close_cursor():
+                    close()
+                    await finish()
+
+                monkeypatch.setattr(cursor, "close", close_cursor)
+        return cursor
+
+    async def committing(tx, before_commit):
+        if written and not closed.is_set() and phase == "before_enqueue":
+            # Run after the transaction hands off, ahead of the COMMIT task.
+            loop.call_soon(close)
+        return await commit(tx, before_commit)
+
+    def trace(sql):
+        if written and sql == "COMMIT" and phase == "committing":
+            loop.call_soon_threadsafe(close)
+
+    monkeypatch.setattr(conn, "execute", observe_write)
+    monkeypatch.setattr(Transaction, "commit", committing)
+    await conn.set_trace_callback(trace)
+    url = f"/api/schedules/{schedule_id}"
+    try:
+        if operation == "create":
+            response = await api.post(base, headers=headers, json={"prompt": "New task", "interval_seconds": 3600})
+        elif operation in {"rename", "pause"}:
+            fields = {"name": "Modified"} if operation == "rename" else {"enabled": False}
+            response = await api.patch(url, headers=headers, json=fields)
+        else:
+            response = await api.delete(url if operation == "delete" else f"{base}/{schedule_id}", headers=headers)
+    finally:
+        await conn.set_trace_callback(None)
+    assert closed.is_set()
+    if phase != "committing":
+        assert response.status_code == 409, response.text
+        assert await manager.db.load_schedules() == before
+        assert {job.id for job in runner._scheduler.get_jobs()} == jobs.keys()
+        assert runner._scheduler.get_job(schedule_id) is jobs[schedule_id]
+        assert changes == []
+        return
+    assert len(changes) == 1
+    current = await manager.db.get_schedule_definition(schedule_id)
+    if operation == "create":
+        assert response.status_code == 201
+        assert runner.next_run_at(response.json()["id"]) is not None
+        assert len(await manager.db.load_schedules()) == 2
+    elif operation in {"rename", "pause"}:
+        assert response.status_code == 200
+        assert all(current[key] == value for key, value in fields.items())
+        assert (runner.next_run_at(schedule_id) is None) == (operation == "pause")
+    else:
+        assert response.status_code == 204
+        assert current is None and runner.next_run_at(schedule_id) is None
+
+
+async def test_signed_schedule_request_cannot_switch_to_another_agents_session(plan_runtime):
+    manager, runner, parent, starts, api = plan_runtime
+    await runner.initialize(paused=True)
+    other = await manager.db.get_system_agent(parent.user_id)
+    session = await manager.create_session(other["id"], backend="codex")
+    base = f"/api/sessions/{session.id}/schedules"
+    body = {"prompt": "Private task", "interval_seconds": 600}
+    created = await api.post(base, json=body)
+    identifier = created.json()["id"]
+    before = await manager.db.load_schedules()
+    _, headers = await live_caller(manager, parent, starts)
+    changes = observe_schedule_changes(manager)
+    assert (await api.get(base, headers=headers)).status_code == 404
+    assert (await api.post(base, headers=headers, json=body)).status_code == 404
+    assert (await api.patch(f"{base}/{identifier}", headers=headers, json={"enabled": False})).status_code == 404
+    assert (await api.delete(f"{base}/{identifier}", headers=headers)).status_code == 404
+    assert await manager.db.load_schedules() == before
+    assert runner.next_run_at(identifier) == created.json()["next_run_at"] is not None
+    assert changes == []
+
+
 @pytest.mark.parametrize("operation", ["create", "update"])
 @pytest.mark.parametrize("boundary", ["prepare", "write"])
 async def test_work_closed_during_schedule_preparation_cannot_publish_a_definition(plan_runtime, monkeypatch, operation, boundary):
-    import uuid
-
     from server.mcp_identity import close_work
 
     manager, runner, parent, starts, api = plan_runtime
@@ -273,8 +519,6 @@ async def test_work_closed_during_schedule_preparation_cannot_publish_a_definiti
     if boundary == "prepare":
         monkeypatch.setattr(schedules, "validate_schedule_target", pause_target)
     else:
-        from tests.test_runtime_review_races import gate_sql
-
         verb = "INSERT INTO schedules" if operation == "create" else "UPDATE schedules SET"
         prepared, release = gate_sql(monkeypatch, manager.db, lambda sql: sql.startswith(verb))
     if operation == "create":
@@ -397,8 +641,6 @@ async def test_mcp_control_keeps_registration_after_its_http_waiter_cancels(plan
 @pytest.mark.parametrize("in_session", [False, True])
 @pytest.mark.parametrize("abort", ["close", "cancel"])
 async def test_fire_reads_the_confirmed_definition_after_update_interruption(plan_runtime, monkeypatch, tmp_path, in_session, abort):
-    import uuid
-
     from server.mcp_identity import close_work
 
     manager, runner, parent, starts, api = plan_runtime

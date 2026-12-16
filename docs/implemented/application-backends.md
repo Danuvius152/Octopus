@@ -246,11 +246,22 @@ Process-group exit evidence supplements observable HTTP and backend behavior.
 still executing the old one. On build completion: stop, reinstall if needed,
 and let the next request start it fresh.
 
-**Crash is not retried in a loop.** A process that exits on its own is recorded
-with its exit code and last output, and the app is marked `backend failed`. The
-next request tries once more; repeated failures back off. A crash loop that
-silently eats CPU while the UI says nothing is worse than an app that says it's
-broken.
+**Crash recovery.** The observer and requests identify the same ready instance
+under the lifecycle lock. Record autonomous leader exit once, with its code
+and available log tail, even while descendants hold pipes open. Status alone
+can show the failure and later drain or truncation information. It never
+proxies or restarts. Explicit stops and stale observations cannot report a crash.
+
+Share process and group exit proof with Wiki writes before reconciling file
+effects and releasing locks. Never forward or poll the old port again. While
+uses remain, return 503 without spending a retry. With only retirement left,
+ordinary requests can wait outside the lock without cancelling that work.
+Close the old pool and release its slot once. Failed cleanup retains the
+instance and capacity. Recheck admission, identity, script, capacity and delay
+before sharing one demand-driven restart. A retry that exits within 30 seconds
+of readiness imposes a 30-second delay from crash observation. Stable operation
+for 30 seconds or rebuild resets the streak. Time spent waiting for a request
+does not establish stability.
 
 **Shutdown stops everything**, and stops the process *group* — a backend that
 spawned children (a `git` process, a worker) must not outlive the server, for

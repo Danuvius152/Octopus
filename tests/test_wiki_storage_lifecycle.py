@@ -283,7 +283,7 @@ def test_every_captured_writer_uses_the_registry_health(registered):
     health = registry.health
     metadata = Metadata(registry, None)
     assert store.health is store.events.health is store.events.journal.health is health
-    assert metadata.health is metadata.inbox.health is health
+    assert metadata.health is health
     assert registry.recoveries().health is health
     with pytest.raises(WikiError, match="generation"):
         VaultEvents.acquire(store.root, store.state, health=ServiceHealth())

@@ -32,7 +32,7 @@ async def test_backend_stop_drains_original_output_before_reusing_its_only_slot(
     monkeypatch.setattr(app_backends, "_TERM_TIMEOUT_SECONDS", .1)
     monkeypatch.setattr(app_backends, "_KILL_TIMEOUT_SECONDS", .1)
     monkeypatch.setattr(app_backends, "_TASK_DRAIN_SECONDS", .1)
-    original_spawn = asyncio.create_subprocess_exec
+    original_spawn = app_backends._spawn_backend
     spawned = asyncio.get_running_loop().create_future()
     release_handle = asyncio.Event()
     if phase == "normal_reader":
@@ -45,7 +45,7 @@ async def test_backend_stop_drains_original_output_before_reusing_its_only_slot(
             await release_handle.wait()
         return process
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", held_handle)
+    monkeypatch.setattr(app_backends, "_spawn_backend", held_handle)
     supervisor = BackendSupervisor()
     starting = asyncio.create_task(supervisor.ensure_running("app", str(tmp_path)))
     process = await asyncio.wait_for(spawned, 3)

@@ -22,7 +22,6 @@ from server.sessions import SessionManager
 from server.sessions.runtime_types import SessionMailboxFull
 from tests.accounts import create_account
 from tests.harness_profiles import (
-    oneshot_with_builder,
     process_profile,
     session_turn_argv,
 )
@@ -79,7 +78,7 @@ async def work_runtime(monkeypatch, tmp_path, short_process_shutdown):
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv), prepare_resume=None, activity_observer=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv)))
     try:
         yield manager, delegations, parent, starts
     finally:
@@ -490,12 +489,9 @@ async def test_delete_settles_a_refused_rounds_original_receipt(work_runtime, mo
 async def test_delete_closes_every_delegated_lease_before_waiting_on_cleanup(work_runtime, monkeypatch):
     from server.bg_tasks import BgTaskError
     from server.mcp_identity import work_is_open
-    from server.research.manager import ResearchError, ResearchManager
 
     manager, delegations, parent, starts = work_runtime
     monkeypatch.setattr("server.delegations.delegation_manager", delegations)
-    research = ResearchManager()
-    research.bind(manager, manager.db)
     await AgentManager(manager.db).create_agent(name="Leaf", backend="codex", user_id=parent.user_id)
     first = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held first")
     await wait_live_scope(await starts.get())
@@ -528,9 +524,6 @@ async def test_delete_closes_every_delegated_lease_before_waiting_on_cleanup(wor
         assert all(not work_is_open(rec.work_id) for rec in (first, second, leaf))
         with pytest.raises(BgTaskError):
             await manager.work_test_bg.start_task(session_id=second.delegation_id, command="true", working_dir=parent.working_dir, scope=scope)
-        with pytest.raises(ResearchError) as refused:
-            await research.start(second.delegation_id, "Late delegated research", scope=scope)
-        assert refused.value.status_code == 409
         with pytest.raises(DelegationError) as refused_delegation:
             await delegations.start_delegation(parent_session_id=second.delegation_id, agent_name="Leaf", request="Late child", scope=scope)
         assert refused_delegation.value.status_code == 409
@@ -541,7 +534,6 @@ async def test_delete_closes_every_delegated_lease_before_waiting_on_cleanup(wor
     finally:
         release.set()
         await asyncio.gather(deleting, return_exceptions=True)
-        await research.shutdown()
 
 
 @pytest.mark.parametrize("notice_fails", [False, True])
@@ -595,190 +587,6 @@ async def test_delete_captures_a_delegation_commit_already_in_flight(work_runtim
         await asyncio.gather(*(task for task in (starting, deleting) if task is not None), return_exceptions=True)
 
 
-@pytest.mark.parametrize("control_fails", [False, True], ids=["blocked", "write-fails"])
-async def test_parent_delete_joins_the_childs_public_research_control(work_runtime, monkeypatch, control_fails):
-    from server.research import manager as research_module
-    from server.research.manager import ResearchManager
-    from server.routers import research as research_routes
-    from server.routers import sessions as session_routes
-
-    manager, delegations, parent, starts = work_runtime
-    db = manager.db
-    research = ResearchManager()
-    research.bind(manager, db)
-    manager.work_test_app.include_router(research_routes.router)
-    manager.work_test_app.include_router(session_routes.router)
-    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
-    monkeypatch.setattr("server.delegations.research_manager", research)
-    monkeypatch.setattr(research_routes, "research_manager", research)
-    entered, stopping, control_sql, release = (asyncio.Event() for _ in range(4))
-    confirm = db.confirm_research_outcome
-
-    async def pipeline(*args, **kwargs):
-        entered.set()
-        try:
-            await asyncio.Future()
-        finally:
-            stopping.set()
-
-    async def hold_control(*args, **kwargs):
-        if not control_sql.is_set():
-            control_sql.set()
-            await release.wait()
-            if control_fails:
-                raise OSError("Child cancellation write interrupted")
-        return await confirm(*args, **kwargs)
-
-    monkeypatch.setattr(research_module, "run_research", pipeline)
-    child = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held child Research")
-    scope = await wait_live_scope(await starts.get())
-    job = await research.start(child.delegation_id, "Control belongs to the original work", scope=scope)
-    await asyncio.wait_for(entered.wait(), 3)
-    monkeypatch.setattr(db, "confirm_research_outcome", hold_control)
-    path = f"/api/sessions/{child.delegation_id}/research/{job['id']}/cancel"
-    client = manager.work_test_client
-    cancelling = asyncio.create_task(client.post(path))
-    deleting = None
-    try:
-        await asyncio.wait_for(control_sql.wait(), 3)
-        deleting = asyncio.create_task(client.delete(f"/api/sessions/{parent.id}"))
-        await asyncio.wait_for(stopping.wait(), 3)
-        assert not deleting.done() and await db.get_session_binding(parent.id) is not None
-        release.set()
-        if control_fails:
-            for task in (cancelling, deleting):
-                with pytest.raises(OSError, match="Child cancellation write interrupted"):
-                    await asyncio.wait_for(task, 3)
-            assert await db.get_session_binding(parent.id) is not None
-            assert (await client.delete(f"/api/sessions/{parent.id}")).status_code == 204
-        else:
-            assert (await asyncio.wait_for(cancelling, 3)).status_code == 200
-            assert (await asyncio.wait_for(deleting, 3)).status_code == 204
-        assert (await db.get_research_job(job["id"]))["status"] == "cancelled"
-        assert (await client.post(path)).status_code == 409
-        assert not research.drain_blockers()
-    finally:
-        release.set()
-        await asyncio.gather(*(task for task in (cancelling, deleting) if task is not None), return_exceptions=True)
-        await research.shutdown()
-
-
-@pytest.mark.parametrize("delegated", [False, True], ids=["session", "child-work"])
-async def test_parent_delete_prevents_research_leaf_spawn_during_authorization(work_runtime, monkeypatch, delegated):
-    from dataclasses import replace
-
-    from server.research.manager import ResearchManager
-    from server.routers.sessions import router as sessions_router
-
-    manager, delegations, parent, starts = work_runtime
-    research = ResearchManager()
-    db = manager.db
-    research.bind(manager, db)
-    monkeypatch.setattr("server.research.research_manager", research)
-    monkeypatch.setattr("server.delegations.research_manager", research)
-    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
-    manager.work_test_app.include_router(sessions_router)
-    source, scope = parent, None
-    if delegated:
-        child = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held Research parent")
-        scope = await wait_live_scope(await starts.get())
-        source = manager.get_session(child.delegation_id)
-
-    preparing, authorizing, resume_leaf = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    claimed, resume_delete = asyncio.Event(), asyncio.Event()
-    launch = asyncio.get_running_loop().create_future()
-    authorize, close, spawn = db.require_run_authority, manager._close_original_execution, asyncio.create_subprocess_exec
-    harness = get_harness(source.backend)
-
-    def leaf_argv(ctx):
-        preparing.set()
-        return [sys.executable, "-c", "import time; time.sleep(10)"], {"cwd": ctx.working_dir}
-
-    async def hold_leaf(*args, **kwargs):
-        await authorize(*args, **kwargs)
-        if preparing.is_set():
-            authorizing.set()
-            await resume_leaf.wait()
-
-    async def hold_owner(*args, **kwargs):
-        claimed.set()
-        await resume_delete.wait()
-        return await close(*args, **kwargs)
-
-    async def observe_spawn(*args, **kwargs):
-        if preparing.is_set() and not launch.done():
-            launch.set_result(args)
-        return await spawn(*args, **kwargs)
-
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, oneshot=oneshot_with_builder(harness.profile, leaf_argv)))
-    monkeypatch.setattr(db, "require_run_authority", hold_leaf)
-    monkeypatch.setattr(manager, "_close_original_execution", hold_owner)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
-    job = await research.start(source.id, "A leaf awaiting authorization", scope=scope)
-    pipeline = research._task(job["id"])
-    deleting = None
-    try:
-        await asyncio.wait_for(authorizing.wait(), 3)
-        deleting = asyncio.create_task(manager.work_test_client.delete(f"/api/sessions/{parent.id}"))
-        await asyncio.wait_for(claimed.wait(), 3)
-        resume_leaf.set()
-        done, _ = await asyncio.wait({pipeline, launch}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
-        assert launch not in done and pipeline in done
-        assert (await db.get_research_job(job["id"]))["status"] == "cancelled"
-    finally:
-        resume_leaf.set()
-        resume_delete.set()
-        if deleting is not None:
-            assert (await asyncio.wait_for(deleting, 5)).status_code == 204
-        await research.shutdown()
-
-
-async def test_child_owner_refuses_a_research_return_when_parent_closes_during_preparation(work_runtime, monkeypatch):
-    from server.research import manager as research_module
-    from server.research.manager import ResearchManager
-    from server.research.orchestrator import ResearchReport
-    from server.sessions import owner_runtime
-
-    manager, delegations, parent, starts = work_runtime
-    research = ResearchManager()
-    research.bind(manager, manager.db)
-    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
-    monkeypatch.setattr("server.delegations.research_manager", research)
-    child = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held child")
-    scope = await wait_live_scope(await starts.get())
-    preparing, release = asyncio.Event(), asyncio.Event()
-    check = owner_runtime.require_retired_writers
-
-    async def hold_preparation(original_manager, sid):
-        await check(original_manager, sid)
-        if sid == child.delegation_id:
-            preparing.set()
-            await release.wait()
-
-    async def report(question, **kwargs):
-        return ResearchReport(question=question, report="Saved report", findings=[], sources=[], angles=[], claims_examined=0, cost=0)
-
-    monkeypatch.setattr(owner_runtime, "require_retired_writers", hold_preparation)
-    monkeypatch.setattr(research_module, "run_research", report)
-    job = await research.start(child.delegation_id, "Return through the surviving child Owner", scope=scope)
-    deleting = None
-    try:
-        await asyncio.wait_for(preparing.wait(), 3)
-        deleting = asyncio.create_task(manager.delete_session(parent.id))
-        async with asyncio.timeout(3):
-            while not manager.session_deleting(parent.id):
-                await asyncio.sleep(0)
-        release.set()
-        assert await asyncio.wait_for(deleting, 3)
-        assert (await manager.db.get_research_job(job["id"]))["injection_status"] == "failed"
-        assert await manager.db.get_source_submission("research", f"research:{job['id']}", session_id=child.delegation_id) is None
-    finally:
-        release.set()
-        if deleting is not None:
-            await asyncio.gather(deleting, return_exceptions=True)
-        await research.shutdown()
-
-
 async def test_parent_delete_confirms_the_original_committed_round_cancellation(work_runtime, monkeypatch):
     manager, delegations, parent, starts = work_runtime
     db = manager.db
@@ -803,188 +611,6 @@ async def test_parent_delete_confirms_the_original_committed_round_cancellation(
     assert len(attempts) == 2 and attempts[0][:2] == attempts[1][:2]
     assert [attempt[2] for attempt in attempts] == [True, False]
     assert child.state == "cancelled" and child.error == "User stopped this exact round"
-
-
-async def test_parent_delete_retries_the_original_delegated_research_recording(work_runtime, monkeypatch):
-    from server.research import manager as research_module
-    from server.research.manager import ResearchManager
-
-    manager, delegations, parent, starts = work_runtime
-    db = manager.db
-    research = ResearchManager()
-    research.bind(manager, db)
-    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
-    monkeypatch.setattr("server.delegations.research_manager", research)
-    monkeypatch.setattr("server.research.research_manager", research)
-    entered, retired = asyncio.Event(), asyncio.Event()
-    confirm = db.confirm_research_outcome
-    attempts = []
-
-    async def pipeline(*args, **kwargs):
-        entered.set()
-        try:
-            await asyncio.Future()
-        finally:
-            retired.set()
-
-    async def fail_once(job_id, status, **kwargs):
-        if status == "cancelled":
-            attempts.append(job_id)
-            if len(attempts) == 1:
-                raise OSError("Transient delegated Research recording failure")
-        return await confirm(job_id, status, **kwargs)
-
-    monkeypatch.setattr(research_module, "run_research", pipeline)
-    monkeypatch.setattr(db, "confirm_research_outcome", fail_once)
-    rec = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held research owner")
-    scope = await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
-    try:
-        job = await research.start(rec.delegation_id, "Original delegated research", scope=scope)
-        await asyncio.wait_for(entered.wait(), 3)
-        with pytest.raises(OSError, match="Transient delegated Research recording failure"):
-            await asyncio.wait_for(manager.delete_session(parent.id), 5)
-        assert retired.is_set() and manager.get_session(parent.id) is parent
-        assert (await db.get_research_job(job["id"]))["status"] == "running"
-        assert await asyncio.wait_for(manager.delete_session(parent.id), 5)
-        assert attempts == [job["id"], job["id"]]
-        assert (await db.get_research_job(job["id"]))["status"] == "cancelled"
-        await delegations.confirm_recording()
-    finally:
-        await research.shutdown()
-
-
-@pytest.mark.parametrize("ack_lost", [False, True], ids=["before-commit", "after-commit"])
-async def test_parent_delete_finishes_recovered_child_research_delivery(work_runtime, monkeypatch, ack_lost):
-    from server.research import manager as research_module
-    from server.research.manager import ResearchManager
-    from server.research.orchestrator import ResearchReport
-
-    manager, delegations, parent, starts = work_runtime
-    db = manager.db
-    research = ResearchManager()
-    research.bind(manager, db)
-    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
-    monkeypatch.setattr("server.delegations.research_manager", research)
-    confirm = db.confirm_research_outcome
-    attempts, returns = [], []
-    admit = manager.admit_return
-
-    async def pipeline(question, **kwargs):
-        return ResearchReport(question=question, report="Selected report",
-                              findings=[], sources=[], angles=[], claims_examined=0, cost=0)
-
-    async def fail_once(job_id, status, **kwargs):
-        attempts.append((job_id, status, kwargs))
-        if len(attempts) == 1:
-            if ack_lost:
-                await confirm(job_id, status, **kwargs)
-            raise OSError("Transient completed Research recording error")
-        return await confirm(job_id, status, **kwargs)
-
-    async def observe_return(target, **kwargs):
-        if target.source == "research":
-            returns.append(target.delivery_id)
-        return await admit(target, **kwargs)
-
-    monkeypatch.setattr(research_module, "run_research", pipeline)
-    monkeypatch.setattr(db, "confirm_research_outcome", fail_once)
-    monkeypatch.setattr(manager, "admit_return", observe_return)
-    rec = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held Research owner")
-    scope = await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
-    job = await research.start(rec.delegation_id, "Original completed report", scope=scope)
-    with pytest.raises(OSError, match="Transient completed Research recording error"):
-        await research.wait_for_idle()
-    assert await asyncio.wait_for(manager.delete_session(parent.id), 4)
-    await research.wait_for_idle()
-    assert await db.get_session_binding(rec.delegation_id) is not None
-    row = await db.get_research_job(job["id"])
-    assert len(attempts) == 2 and attempts[0] == attempts[1]
-    assert row["status"] == "completed" and row["injection_status"] == "failed"
-    assert returns == [f"research:{job['id']}"]
-    assert await manager.source_receipt("research", returns[0], session_id=rec.delegation_id) is None
-    await research.shutdown()
-
-
-@pytest.mark.parametrize("write_fails", [False, True])
-async def test_parent_delete_settles_the_accepted_child_research_receipt(work_runtime, monkeypatch, write_fails):
-    from server.research import manager as research_module
-    from server.research.manager import ResearchManager
-    from server.research.orchestrator import ResearchReport
-    from server.routers import sessions as session_routes
-
-    manager, delegations, parent, starts = work_runtime
-    db = manager.db
-    manager.work_test_app.include_router(session_routes.router)
-    research = ResearchManager()
-    research.bind(manager, db)
-    monkeypatch.setattr("server.delegations.delegation_manager", delegations)
-    monkeypatch.setattr("server.delegations.research_manager", research)
-    queued, recording, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    advance, delete = db.advance_research_delivery, db.delete_session
-    writes = []
-
-    async def pipeline(question, **kwargs):
-        return ResearchReport(question=question, report="Selected report",
-                              findings=[], sources=[], angles=[], claims_examined=0, cost=0)
-
-    async def observe_delivery(event):
-        if event["type"] == "research_delivery" and event["delivery_receipt"]["stage"] == "queued":
-            queued.set()
-
-    async def hold_recording(job_id, request_id, stage, **kwargs):
-        if stage in {"failed", "unknown", "recording_unconfirmed"}:
-            writes.append((job_id, request_id, stage))
-            recording.set()
-            await release.wait()
-            if write_fails and len(writes) == 1:
-                raise OSError("Transient accepted Research receipt write failure")
-        return await advance(job_id, request_id, stage, **kwargs)
-
-    async def delete_after_receipt(session_id):
-        if session_id == parent.id:
-            row = await db.get_research_job(job["id"])
-            assert row["delivery_receipt"]["stage"] == "failed"
-        await delete(session_id)
-
-    async def delete_parent():
-        response = await manager.work_test_client.delete(f"/api/sessions/{parent.id}")
-        assert response.status_code == 204, response.text
-
-    monkeypatch.setattr(research_module, "run_research", pipeline)
-    monkeypatch.setattr(db, "advance_research_delivery", hold_recording)
-    monkeypatch.setattr(db, "delete_session", delete_after_receipt)
-    rec = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="held Research owner")
-    scope = await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
-    manager.on_broadcast("observe original Research delivery", observe_delivery)
-    deletion = None
-    try:
-        job = await research.start(rec.delegation_id, "Original Research receipt", scope=scope)
-        await asyncio.wait_for(queued.wait(), 3)
-        original = await manager.source_receipt("research", f"research:{job['id']}", session_id=rec.delegation_id)
-        assert original is not None and original[1].accepted
-        if write_fails:
-            release.set()
-            assert await manager.cancel_request(rec.delegation_id, original[1].request_id)
-            with pytest.raises(OSError, match="Transient accepted Research receipt write failure"):
-                await asyncio.wait_for(research.wait_for_idle(), 3)
-            row = await db.get_research_job(job["id"])
-            assert row["delivery_receipt"]["stage"] == "queued"
-            await asyncio.wait_for(delete_parent(), 3)
-        else:
-            deletion = asyncio.create_task(delete_parent())
-            await asyncio.wait_for(recording.wait(), 3)
-            _, pending = await asyncio.wait({deletion}, timeout=0.1)
-            assert pending and await db.get_session_binding(parent.id) is not None
-            release.set()
-            await asyncio.wait_for(deletion, 3)
-        assert writes == [(job["id"], original[1].request_id, "failed")] * (2 if write_fails else 1)
-        assert await db.get_session_binding(rec.delegation_id) is not None
-        await research.shutdown()
-    finally:
-        release.set()
-        manager.remove_broadcast("observe original Research delivery")
-        if deletion is not None:
-            await asyncio.gather(deletion, return_exceptions=True)
 
 
 async def test_parent_delete_resumes_the_accepted_nested_delegation_write(work_runtime, monkeypatch):
@@ -1220,6 +846,51 @@ async def test_application_delete_retires_direct_and_completed_delegated_writers
         if deletion is not None:
             await asyncio.gather(deletion, return_exceptions=True)
         apps.shutdown()
+
+
+async def test_parent_chat_does_not_answer_or_continue_running_delegation(work_runtime, tmp_path):
+    from server.routers.sessions import router
+
+    manager, delegations, caller, starts = work_runtime
+    manager.work_test_app.include_router(router)
+    client = manager.work_test_client
+    parent = await manager.create_session(caller.agent_id, "Parent", working_dir=str(tmp_path), backend="codex")
+    await manager.interrupt(parent.id)  # Keep the question notice queued while sending fresh human input.
+    original = await delegations.start_delegation(
+        parent_session_id=parent.id, agent_name="Worker", request="controlled first round",
+    )
+    child = original.delegation_id
+    await wait_live_scope(await asyncio.wait_for(starts.get(), 3))
+    question = await manager.create_pending_question(child, [{"question": "Which file?"}])
+    path = f"/api/sessions/{parent.id}"
+    delegation = f"{path}/delegations/{child}"
+    text = "Review the parent transcript"
+    submitted = await client.post(f"{path}/submissions", json={
+        "client_request_id": "parent-only", "content": text, "expected_backend": "codex",
+    })
+    assert submitted.status_code == 200 and submitted.json()["accepted"], submitted.text
+    assert (await asyncio.wait_for(starts.get(), 3)).prompt == text
+    await manager.await_session_execution(parent.id, timeout=5)
+    saved = (await client.get(f"{path}/submissions/parent-only")).json()
+    assert saved["execution"]["execution_owner_request_id"] == submitted.json()["request_id"]
+    assert saved["execution"]["state"] == "done"
+    assert (await client.get(f"/api/sessions/{child}/submissions/parent-only")).status_code == 404
+    assert manager.dispatch_snapshot(child)["items"] == []
+    assert [item.question_id for item in manager.get_pending_questions(child)] == [question]
+    assert (await client.post(f"{delegation}/follow-up", json={"request": "too soon"})).status_code == 409
+    answer = await client.post(f"{delegation}/answer", json={"question_id": question, "answers": [{"text": "README.md"}]})
+    assert answer.status_code == 200 and not manager.get_pending_questions(child), answer.text
+    (tmp_path / "release").touch()
+    await wait_state(delegations, child, "completed")
+    renewed = await client.post(f"{delegation}/follow-up", json={"request": "second round"})
+    assert renewed.status_code == 200
+    assert renewed.json()["delegation_id"] == child and renewed.json()["work_id"] != original.work_id
+    await wait_state(delegations, child, "completed")
+    messages = await manager.db.load_messages(child)
+    prompts = [row["content"] for row in messages if row["role"] == "user" and row["type"] == "text"]
+    assert len(prompts) == 2 and all(text not in content for content in prompts)
+    resolved, = [row for row in messages if row["type"] == "question_answer"]
+    assert resolved["tool_input"]["question_resolution"]["question_id"] == question
 
 
 async def test_follow_up_has_new_work_and_stale_cancel_cannot_stop_it(work_runtime):
@@ -1624,7 +1295,7 @@ async def test_held_claude_reuses_actual_lease_until_work_changes(work_runtime, 
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("claude-code")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None, activity_observer=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     finished = asyncio.Queue()
 
     async def capture(event):

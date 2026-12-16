@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from server.agent_manager import AgentManager
+from server.config import settings
 from server.delegations import DelegationError
 from server.mcp_identity import revoke_run
 from tests.delegation_runtime import notification_runtime as notification_runtime
@@ -14,6 +15,63 @@ from tests.delegation_runtime import (
     starts,
     wait_round_finished,
 )
+
+
+async def test_single_slot_fanout_releases_to_children_and_reads_both_replies(notification_runtime, monkeypatch):
+    runtime = notification_runtime
+    runtime.controls.enabled = False
+    monkeypatch.setattr(settings, "max_concurrent_turns_per_user", 1)
+    dm = runtime.delegations
+    await AgentManager(runtime.manager.db).create_agent(name="Leaf", backend="codex", user_id=runtime.parent.user_id)
+    outer = await dm.start_delegation(parent_session_id=runtime.parent.id,
+                                      agent_name="Notification worker", request="Read both replies")
+    await starts(runtime, outer.delegation_id, 1)
+    caller = runtime.starts[0][0]
+    children = [await dm.start_delegation(parent_session_id=outer.delegation_id, scope=caller,
+                                           agent_name="Leaf", request=brief) for brief in ("one", "two")]
+    assert len(runtime.starts) == 1
+    assert [dm.public_round(child)["phase"] for child in children] == ["queued_quota"] * 2
+    assert dm.public_round(outer)["phase"] == "executing"
+    pending = {child.delegation_id: child for child in children}
+    claimed, proceed = asyncio.Event(), asyncio.Event()
+
+    async def observe_start(event):
+        if event["type"] == "dequeued" and event["session_id"] in pending:
+            claimed.set()
+            await proceed.wait()
+
+    runtime.manager.on_broadcast("observe-claimed-child", observe_start, required=True)
+    await release_model(runtime, outer)
+    try:
+        await asyncio.wait_for(claimed.wait(), 4)
+        assert sorted(dm.public_round(child)["phase"] for child in children) == ["queued_quota", "starting"]
+        assert len(runtime.starts) == 1
+    finally:
+        proceed.set()
+    replies = set()
+    for index in range(1, 5):
+        async with asyncio.timeout(4):
+            while len(runtime.starts) <= index:
+                await asyncio.sleep(.005)
+            scope, _ = runtime.starts[index]
+            path = runtime.root / f"{scope.run_lease_id}.input"
+            while not path.exists() or not path.stat().st_size:
+                await asyncio.sleep(.005)
+        assert len(runtime.starts) == index + 1
+        if scope.session_id == outer.delegation_id:
+            assert scope.work_id == outer.work_id and outer.state == "running"
+            body = path.read_text()
+            assert "[agent-reply:Leaf" in body
+            replies.add(next(c.work_id for c in children if f"Original body from {c.delegation_id}" in body))
+        else:
+            child = pending.pop(scope.session_id)
+            assert child.work_id == scope.work_id
+        (runtime.root / f"{scope.run_lease_id}.result").touch()
+    await wait_round_finished(runtime, outer)
+    assert not pending and replies == {child.work_id for child in children}
+    assert outer.state == "completed" and dm.public_round(outer)["terminal_disposition"] == "accepted"
+    assert runtime.manager.dispatch_snapshot(runtime.parent.id)["paused"]
+    assert len(runtime.starts) == 5
 
 
 @pytest.mark.parametrize("reuse_leaf", [False, True])
@@ -177,6 +235,7 @@ async def test_withdrawing_unadmitted_child_rechecks_the_already_successful_pare
             while outer._candidate_request_id is None:
                 await asyncio.sleep(.005)
         assert outer.state == "running" and len(outer._child_work_ids) == 1
+        assert runtime.delegations.public_round(outer)["phase"] == "waiting_children"
         if setups == 2:
             entered.clear()
             second_go.set()

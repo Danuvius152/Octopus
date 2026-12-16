@@ -26,6 +26,7 @@ from ..delegations import (
     DelegationError,
     DelegationPurpose,
     DelegationResponse,
+    DelegationRunState,
     delegation_manager,
 )
 from ..deps import ScopeUser, SessionMgr, resolve_principal
@@ -125,7 +126,7 @@ async def start_delegation(
     except DelegationError as e:
         raise _admission_error(e) from e
     _bind_admission_response(request, response)
-    return rec.to_public_dict()
+    return delegation_manager.public_round(rec)
 
 
 @router.get("/{session_id}/delegations", response_model=list[DelegationResponse])
@@ -135,9 +136,7 @@ async def list_delegations(
     user_id: ScopeUser = None,
     _: str = Depends(verify_token),
 ) -> list[dict[str, Any]]:
-    """Recent delegations spawned by this session, newest first. The
-    list includes finished ones so the model can see what it's
-    asked recently. Currently capped at 25 inside the manager."""
+    """All running rounds and the most recent 25 terminal rounds, newest first."""
     # Not `_require_session`: a parent session may have been archived while a
     # delegation is still in our in-memory registry, and we still want list to
     # work for inspection. Ownership is checked either way —
@@ -145,7 +144,27 @@ async def list_delegations(
     if not await session_manager.session_belongs_to(session_id, user_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
     rows = delegation_manager.list_delegations(session_id)
-    return [r.to_public_dict() for r in rows]
+    return [delegation_manager.public_round(r) for r in rows]
+
+
+async def _owned_round(
+    manager: SessionMgr, session_id: str, user_id: ScopeUser, delegation_id: str, work_id: str | None,
+) -> DelegationRunState:
+    # Capture the legacy caller's current round before ownership lookup can yield.
+    rec = delegation_manager.get_delegation(delegation_id, work_id=work_id)
+    if (rec is None or rec.parent_session_id != session_id
+            or not await manager.session_belongs_to(session_id, user_id)):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Delegation not found")
+    return rec
+
+
+@router.get("/{session_id}/delegations/{delegation_id}/rounds/{work_id}", response_model=DelegationResponse)
+async def get_delegation_round(
+    session_manager: SessionMgr, session_id: str, delegation_id: str, work_id: str,
+    user_id: ScopeUser = None, _: str = Depends(verify_token),
+) -> dict[str, Any]:
+    rec = await _owned_round(session_manager, session_id, user_id, delegation_id, work_id)
+    return delegation_manager.public_round(rec)
 
 
 @router.post("/{session_id}/delegations/{delegation_id}/cancel", response_model=DelegationResponse)
@@ -162,24 +181,17 @@ async def cancel_delegation(
     up that round's remaining background work and descendants. The parent
     gets an `[agent-error:…]` injection on the
     transition from running → cancelled."""
-    rec = delegation_manager.get_delegation(delegation_id)
-    captured_work_id = req.work_id if req and req.work_id is not None else (rec.work_id if rec else None)
-    if (
-        rec is None
-        or rec.parent_session_id != session_id
-        or not await session_manager.session_belongs_to(session_id, user_id)
-    ):
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, "Delegation not found"
-        )
+    if req and "work_id" in req.model_fields_set and req.work_id is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Delegation not found")
+    rec = await _owned_round(session_manager, session_id, user_id, delegation_id, req.work_id if req else None)
     try:
         updated = await delegation_manager.cancel_delegation(
             delegation_id, reason=(req.reason if req else None),
-            work_id=captured_work_id, scope=verify(_),
+            work_id=rec.work_id, scope=verify(_),
         )
     except DelegationError as e:
         raise HTTPException(e.status_code, str(e))
-    return updated.to_public_dict()
+    return delegation_manager.public_round(updated)
 
 
 @router.post("/{session_id}/delegations/{delegation_id}/follow-up", response_model=DelegationResponse)
@@ -220,7 +232,7 @@ async def follow_up_delegation(
     except DelegationError as e:
         raise _admission_error(e, follow_up=True) from e
     _bind_admission_response(request, response)
-    return rec.to_public_dict()
+    return delegation_manager.public_round(rec)
 
 
 @router.post("/{session_id}/delegations/{delegation_id}/answer")

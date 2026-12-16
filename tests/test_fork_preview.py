@@ -1,5 +1,6 @@
 """Authenticated rewind previews read stored history and preflight the real worktree."""
 
+import asyncio
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from server.deps import get_session_manager
 from server.main import app
 from server.sessions import SessionManager
 from tests.accounts import create_account
+from tests.fake_run import capture_model_runs
 
 
 @pytest.fixture
@@ -104,6 +106,97 @@ async def test_invalid_preview_validates_the_saved_history(preview_runtime, seq,
         response = await client.get(url, params={"rewind_to_msg_seq": target})
         assert response.status_code == 409, response.text
         assert response.json()["detail"] == {"code": "invalid_runtime_record"}
+
+
+async def test_rewind_reads_one_target_before_classifying_the_history(preview_runtime):
+    db, parent, client, url = preview_runtime
+    for index in range(32):
+        await db.append_message(parent.id, index, "user", "text", f"Prompt {index}")
+    statements = []
+    await db.conn.set_trace_callback(statements.append)
+    try:
+        response = await client.post(url.removesuffix("-preview"), json={"rewind_to_msg_seq": 0})
+    finally:
+        await db.conn.set_trace_callback(None)
+    assert response.status_code == 201, response.text
+    assert response.json()["fork_prefilled_prompt"] == "Prompt 0"
+    reads = [sql for sql in statements if sql.startswith("SELECT seq, role, type, content,") and "FROM messages" in sql]
+    assert "seq=0" in reads[0]
+    assert sum("ORDER BY seq" in sql for sql in reads) == 1
+
+
+@pytest.mark.parametrize("state", ["idle", "executing", "paused"])
+async def test_rewind_history_damage_precedes_reservation_refusal(preview_runtime, state, monkeypatch):
+    db, parent, client, url = preview_runtime
+    manager = app.dependency_overrides[get_session_manager]()
+    runs = capture_model_runs(manager, monkeypatch, hold=True)
+    receipt = None
+    if state == "executing":
+        receipt = await manager.start_message(parent.id, "In progress")
+        async with asyncio.timeout(3):
+            while not runs:
+                await asyncio.sleep(.01)
+    elif state == "paused":
+        await manager.interrupt(parent.id)
+    try:
+        assert manager.session_is_executing(parent) == (state == "executing")
+        await db.append_message(parent.id, 11, "assistant", "text", "Damaged")
+        await db.append_message(parent.id, 12, "user", "text", "Intact")
+        if state != "idle":
+            refused = await client.post(url.removesuffix("-preview"), json={"rewind_to_msg_seq": 12})
+            assert refused.status_code == 409
+            assert refused.json()["detail"]["reason"] == "fork_blocked_parent_turn_active"
+        async with db.transaction() as tx:
+            await tx.execute("UPDATE messages SET runtime_metadata='{' WHERE session_id=? AND seq=11", (parent.id,))
+        before = set(Path(parent.working_dir).iterdir())
+        for target in (12, 11, 13):
+            response = await client.post(url.removesuffix("-preview"),
+                                         json={"rewind_to_msg_seq": target, "revert_files": True})
+            assert response.status_code == 409, response.text
+            # POST wraps ValueError in the existing ForkError envelope.
+            assert response.json()["detail"] == {
+                "reason": "agent_admission_closed", "message": "invalid_runtime_record",
+            }
+        assert manager.get_session(parent.id) is parent
+        assert not await manager.fork_descendant_ids(parent.id)
+        assert set(Path(parent.working_dir).iterdir()) == before
+    finally:
+        if receipt:
+            runs[0].release.set()
+            await asyncio.wait_for(receipt.wait(), 3)
+
+
+async def test_rewind_keeps_whole_history_error_order_when_the_target_is_also_damaged(preview_runtime):
+    db, parent, client, url = preview_runtime
+    manager = app.dependency_overrides[get_session_manager]()
+    await db.append_message(parent.id, 0, "assistant", "text", "Bad metadata")
+    await db.append_message(parent.id, 1, "user", "text", "Wrong backend", tool_input={
+        "acp_history_observation": {
+            "kind": "antigravity_history_installation", "version": 1, "state": "confirmed",
+            "source_session_id": parent.id, "request_id": "request", "attempt_id": "attempt",
+        },
+    })
+    async with db.transaction() as tx:
+        await tx.execute("UPDATE messages SET runtime_metadata='{' WHERE session_id=? AND seq=0", (parent.id,))
+    preview = await client.get(url, params={"rewind_to_msg_seq": 1})
+    assert preview.status_code == 409
+    assert preview.json()["detail"] == {"code": "invalid_acp_history_observation"}
+
+    before = set(Path(parent.working_dir).iterdir())
+    statements = []
+    await db.conn.set_trace_callback(statements.append)
+    try:
+        result = await client.post(url.removesuffix("-preview"), json={"rewind_to_msg_seq": 1, "revert_files": True})
+    finally:
+        await db.conn.set_trace_callback(None)
+    assert result.status_code == 409
+    assert result.json()["detail"] == {"reason": "agent_admission_closed", "message": "invalid_runtime_record"}
+    target, history = [i for i, sql in enumerate(statements) if sql.startswith("SELECT seq, role, type, content,")]
+    assert "seq=1" in statements[target] and "ORDER BY seq" in statements[history]
+    assert not {"COMMIT", "ROLLBACK", "BEGIN"}.intersection(statements[target + 1:history])
+    assert manager.get_session(parent.id) is parent
+    assert not await manager.fork_descendant_ids(parent.id)
+    assert set(Path(parent.working_dir).iterdir()) == before
 
 
 async def test_preview_refuses_another_account_and_duplicates_outside_the_target(preview_runtime):

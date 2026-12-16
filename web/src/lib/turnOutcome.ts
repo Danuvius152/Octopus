@@ -2,8 +2,10 @@ import type { Message } from "../stores/sessionStore";
 import type { components } from "../api/contracts";
 import { isAcpCompactionPatch } from "./acpCompaction";
 import { isToolPatchShape } from "./toolPatch";
+import { readActivity, type AttemptActivity } from "./sessionDispatch";
 
 export interface TurnOutcome {
+  activity?: AttemptActivity;
   operation?: "message" | "compact";
   status: "success" | "failed" | "interrupted" | "unknown";
   request_id?: string;
@@ -22,6 +24,7 @@ export interface TurnOutcome {
 }
 
 export interface TurnRecovery {
+  activity?: AttemptActivity;
   phase: "diagnostic" | "retrying" | "recovered";
   request_id?: string;
   code?: string;
@@ -95,6 +98,7 @@ export function normalizeMessage(message: MessageInput): Message {
     const outcome: TurnOutcome = message.outcome ?? {
       operation: data.operation === "compact" ? "compact" : "message",
       status: valid ? data.status as TurnOutcome["status"] : message.is_error ? "failed" : "unknown",
+      activity: valid ? readActivity(data.activity) : undefined,
       request_id: text(data.request_id),
       message: text(data.message) ?? text(message.content),
       code: text(data.code), provider_code: text(data.provider_code), recovery,
@@ -115,6 +119,7 @@ export function normalizeMessage(message: MessageInput): Message {
   if (message.type === "recovery") {
     const recovery: TurnRecovery = message.recovery ?? {
       phase: data.phase === "retrying" || data.phase === "recovered" ? data.phase : "diagnostic",
+      activity: readActivity(data.activity),
       request_id: text(data.request_id), code: text(data.code),
       message: text(data.message) ?? text(message.content) ?? "Backend notification",
       attempt: typeof data.attempt === "number" ? data.attempt : undefined,

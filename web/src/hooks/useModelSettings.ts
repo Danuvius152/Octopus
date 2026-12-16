@@ -1,4 +1,5 @@
 import { accountFetch as fetch } from "../lib/accountFetch";
+import { probeExitMessage } from "../lib/modelProbe";
 import { useEffect, useEffectEvent, useState } from "react";
 import type { ModelSettings, SessionUpdate } from "../api";
 import { useSessionStore } from "../stores/sessionStore";
@@ -42,7 +43,7 @@ function readCatalog(key: string, url: string, token: string, backend: string) {
         headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, cache: "no-store",
       });
       if (!reply.ok) {
-        const detail = await reply.json().catch(() => ({}));
+        const detail = await reply.json().catch(() => null) ?? {};
         if (reply.status === 409 && ["configuration_version_conflict", "engine_changed", "conversation_started"].includes(detail.detail?.code)) {
           throw new ModelConfigurationConflict(detail.detail.message, detail.detail.code);
         }
@@ -52,8 +53,9 @@ function readCatalog(key: string, url: string, token: string, backend: string) {
         if (backend === "antigravity-cli" && [401, 403].includes(reply.status)) {
           throw new InvalidModelScope("Access changed. Check your sign-in and working directory before retrying.");
         }
-        const message = typeof detail.detail === "string"
-          ? `${backend}: ${detail.detail}` : `Could not load model settings (HTTP ${reply.status}).`;
+        const reason = probeExitMessage(detail) ?? detail.detail;
+        const message = typeof reason === "string"
+          ? `${backend}: ${reason}` : `Could not load model settings (HTTP ${reply.status}).`;
         if (backend === "antigravity-cli" && reply.status === 503) throw new ModelProbeUnavailable(message);
         if ([400, 404, 409].includes(reply.status)) throw new InvalidModelScope(message);
         throw new Error(message);

@@ -15,10 +15,7 @@ from typing import Any
 from ..config import settings
 from ..diagnostics import diagnostic_text
 from .codex import _cleanup_legacy_fork, _codex_sessions_dir
-from .codex_app_server import (
-    _REQUIRED_FEATURES,
-    profile,
-)
+from .codex_app_server import _REQUIRED_FEATURES
 from .codex_history_driver import HistoryDriver
 from .codex_rpc import NativeProtocolError, NativeRpcError
 from .events import HarnessCredential
@@ -32,7 +29,7 @@ logger = logging.getLogger(__name__)
 async def _operate(working_dir: str, credential: HarnessCredential | None, hooks: ForkHooks,
                    operation: Callable[[HistoryDriver], Awaitable[dict[str, Any]]],
                    artifact: ForkCheckpoint, *, config_cwd: str | None = None) -> dict[str, Any]:
-    selected = profile(get_harness("codex").profile)
+    selected = get_harness("codex").profile
     driver = HistoryDriver(selected, config_cwd or working_dir, operation)
     run = HarnessRun(replace(selected, new_driver=lambda _: driver), RunConfig(
         session_id=hooks.session_id, user_id=hooks.user_id, mcp_servers=[],

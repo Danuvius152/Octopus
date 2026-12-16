@@ -343,14 +343,48 @@ test("an older card lacking provenance cannot hide a trusted ACP card or supply 
   const proved: Message = { role: "system", type: "native_subagent", seq: 3, runtime_metadata,
     acp_subagent_invocation: true, tool_input: { card_id: "call", task_id: "call", tool_call_id: "call", status: "unknown" } };
   const messages = [opening, old, proved];
-  const [tool, local] = nativeChatMessages(messages);
-  const [attached] = tool.helper_cards ?? [];
-  expect(attached).toBe(proved);
+  const [tool, local, attached] = nativeChatMessages(messages);
+  expect(attached.helper_parent?.seq).toBe(tool.seq);
   expect(local).toBe(old);
   expect(nativeCardState(messages, "call", undefined, nativeCardKey(attached))).toMatchObject({ status: "unknown", summary: "" });
   expect(nativeCardState(messages, "call", undefined, nativeCardKey(local))).toMatchObject({
     status: "completed", summary: "Old local summary",
   });
+});
+
+test("only an explicitly dispatched ACP work replaces its invocation, regardless of arrival order", () => {
+  const attempt = { request_id: "request", attempt_id: "attempt" };
+  const child = (seq: number, id: string, session: string): Message => ({
+    seq, role: "system", type: "native_subagent", runtime_metadata: { ...attempt, record: {
+      version: 1, source: { kind: "acp", session_id: session, parent_session_id: "root", root_session_id: "root" },
+      work: { card_id: id },
+    } }, tool_input: { card_id: id, task_id: session, name: "Reader", status: "running",
+      acp_dispatch_call: id === "another" ? "different-call" : "dispatch" },
+  });
+  const call = (seq: number, id: string, dispatch: string[]): Message => ({
+    seq, role: "system", type: "native_subagent", runtime_metadata: attempt, acp_subagent_invocation: true,
+    tool_input: { task_id: id, card_id: id, tool_call_id: id, name: "Reader", acp_dispatch: dispatch,
+      acp_root: "root", description: "Read both", status: "unknown" },
+  });
+  const rows = [child(1, "one", "a"), call(2, "dispatch", []), call(3, "wait", []), child(4, "two", "b"),
+    call(5, "dispatch", ["one", "two"]), child(6, "another", "a")];
+  const ids = (messages: Message[]) => nativeChatMessages(messages).map(row => row.tool_input?.card_id);
+  expect(ids(rows.slice(0, 4))).toEqual(["one", "dispatch", "wait", "two"]);
+  expect(ids(rows)).toEqual(["one", "wait", "two", "another"]);
+  expect(ids(rows.slice(4))).toEqual(["dispatch", "another"]);
+  expect(ids([call(5, "dispatch", ["another"]), rows[5]])).toEqual(["dispatch", "another"]);
+  const source = { kind: "acp" as const, session_id: "root", root_session_id: "root" };
+  const runtime_metadata = { ...attempt, tool_call_id: "dispatch", record: { version: 1 as const, source } };
+  const opening: Message = { type: "tool_use", role: "assistant", seq: 0, tool_name: "invoke_subagent", runtime_metadata };
+  const correction: Message = { type: "tool_patch", role: "tool", seq: 7, runtime_metadata,
+    tool_patch: { mode: "update", name: "read" } };
+  const corrected = nativeChatMessages([opening, ...rows, correction]);
+  expect(corrected[0].tool_name).toBe("read");
+  expect(corrected[0].helper_invocation).toBeUndefined();
+  expect(corrected.slice(1).map(row => row.tool_input?.card_id)).toEqual(["one", "dispatch", "wait", "two", "another"]);
+  expect(ids([rows[0], { ...rows[4], runtime_metadata: { ...attempt, attempt_id: "other" } }])).toEqual(["one", "dispatch"]);
+  expect(ids([rows[0], { ...rows[4], tool_input: { ...rows[4].tool_input, acp_root: "other" } }])).toEqual(["one", "dispatch"]);
+  expect(ids([rows[0], { ...rows[4], acp_subagent_invocation: undefined }])).toEqual(["one", "dispatch"]);
 });
 
 test("a history window containing child text without its older status row still exposes the captured body as unconfirmed", () => {

@@ -5,7 +5,7 @@ import { wikiJob } from "../lib/wikiJobs.fixture";
 import { useSessionStore } from "../stores/sessionStore";
 
 const unavailable = vi.fn();
-const close = () => {};
+const dialogProps = { close: vi.fn(), setUnavailable: unavailable, check: vi.fn() };
 const detail = (overrides: Record<string, unknown> = {}) => ({
   job_id: "job-1", vault_id: "vault-1", state_version: 1,
   attempt: 1, current_attempt: 1, attempts: [1], status: "running",
@@ -34,8 +34,8 @@ it("refreshes open details at the card version boundary and ignores an older res
     actions: { verify: true, retry: false, readmit: false, blocked_reason: null },
   })));
   vi.stubGlobal("fetch", fetcher);
-  const view = render(<WikiJobDetails card={wikiJob({ state_version: 1 })} sessionId="s" close={close} setUnavailable={unavailable} />);
-  view.rerender(<WikiJobDetails card={wikiJob({ status: "completed", state_version: 2 })} sessionId="s" close={close} setUnavailable={unavailable} />);
+  const view = render(<WikiJobDetails card={wikiJob({ state_version: 1 })} sessionId="s" {...dialogProps} />);
+  view.rerender(<WikiJobDetails card={wikiJob({ status: "completed", state_version: 2 })} sessionId="s" {...dialogProps} />);
   await screen.findByText("Historical output");
   expect(screen.getByText("Verify saved result and index")).toBeTruthy();
   await act(async () => old.resolve(Response.json(detail({ error: "stale failure" }))));
@@ -49,13 +49,13 @@ it("follows the latest attempt until the user explicitly selects a historical at
     attempt: Number(new URL(url).searchParams.get("attempt")), current_attempt: 3, attempts: [1, 2, 3],
   })));
   vi.stubGlobal("fetch", fetcher);
-  const view = render(<WikiJobDetails card={wikiJob({ attempt: 1 })} sessionId="s" close={close} setUnavailable={unavailable} />);
+  const view = render(<WikiJobDetails card={wikiJob({ attempt: 1 })} sessionId="s" {...dialogProps} />);
   await screen.findByLabelText("Maintenance attempt");
-  view.rerender(<WikiJobDetails card={wikiJob({ attempt: 2, state_version: 2 })} sessionId="s" close={close} setUnavailable={unavailable} />);
+  view.rerender(<WikiJobDetails card={wikiJob({ attempt: 2, state_version: 2 })} sessionId="s" {...dialogProps} />);
   await waitFor(() => expect(screen.getByLabelText("Maintenance attempt")).toHaveValue("2"));
   fireEvent.change(screen.getByLabelText("Maintenance attempt"), { target: { value: "1" } });
   await waitFor(() => expect(screen.getByLabelText("Maintenance attempt")).toHaveValue("1"));
-  view.rerender(<WikiJobDetails card={wikiJob({ attempt: 3, state_version: 3 })} sessionId="s" close={close} setUnavailable={unavailable} />);
+  view.rerender(<WikiJobDetails card={wikiJob({ attempt: 3, state_version: 3 })} sessionId="s" {...dialogProps} />);
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(4));
   await waitFor(() => expect(screen.getByLabelText("Maintenance attempt")).toHaveValue("1"));
   expect(new URL(fetcher.mock.calls[3][0]).searchParams.get("attempt")).toBe("1");
@@ -68,10 +68,10 @@ it("does not let an old evidence page replace refreshed details or mark them una
     return Response.json(detail({ next_offset: 1 }));
   });
   vi.stubGlobal("fetch", fetcher);
-  const view = render(<WikiJobDetails card={wikiJob()} sessionId="s" close={close} setUnavailable={unavailable} />);
+  const view = render(<WikiJobDetails card={wikiJob()} sessionId="s" {...dialogProps} />);
   fireEvent.click(await screen.findByText("More task evidence"));
   fetcher.mockImplementation(async () => Response.json(detail({ state_version: 2, outputs: [saved] })));
-  view.rerender(<WikiJobDetails card={wikiJob({ state_version: 2 })} sessionId="s" close={close} setUnavailable={unavailable} />);
+  view.rerender(<WikiJobDetails card={wikiJob({ state_version: 2 })} sessionId="s" {...dialogProps} />);
   await screen.findByText("Historical output");
   await act(async () => page.resolve(Response.json({ detail: "gone" }, { status: 404 })));
   expect(screen.getByText("Historical output")).toBeTruthy();
@@ -103,10 +103,10 @@ it.each([
     }));
     return Response.json([card]);
   }));
-  const dialog = <WikiJobDetails card={card} sessionId="s" close={close} setUnavailable={unavailable} />;
+  const dialog = <WikiJobDetails card={card} sessionId="s" {...dialogProps} />;
   const view = render(dialog);
   fireEvent.click(await screen.findByText(button));
-  await screen.findByText("lost response");
+  await screen.findByText(/lost response.*Acceptance is unconfirmed/);
   view.unmount();
   render(dialog);
   const retry = await screen.findByText(button);
@@ -117,6 +117,33 @@ it.each([
   expect(paths.every((path) => path.endsWith(`/${action}`))).toBe(true);
   expect(posts[0].operation_id).toMatch(/^[a-f\d-]{36}$/);
   expect(random).toHaveBeenCalledTimes(1);
+});
+
+it.each(["history", "current", "error"])("finishes the %s output read after confirmation refreshes details", async (kind) => {
+  const confirmation = deferred(), result = deferred();
+  const card = wikiJob();
+  let details = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") return Response.json({});
+    if (url.includes("/outputs/")) return result.promise;
+    if (url.includes("/details")) {
+      details++;
+      return Response.json(detail({ outputs: [{ ...saved, current_path: saved.path }], actions: { verify: true } }));
+    }
+    return confirmation.promise;
+  }));
+  render(<WikiJobDetails card={card} sessionId="s" {...dialogProps} />);
+  fireEvent.click(await screen.findByText("Verify saved result and index"));
+  await screen.findByText(/Verification request accepted/);
+  const button = screen.getByText(kind === "current" ? "Open current text" : "Historical output");
+  fireEvent.click(button);
+  await act(async () => confirmation.resolve(Response.json([card])));
+  expect(details).toBe(2);
+  expect(button).toBeDisabled();
+  await act(async () => result.resolve(kind === "error" ? Response.json({ detail: "Output unavailable" }, { status: 503 })
+    : Response.json({ view: kind, content: "Read after confirmation", next_start: null })));
+  expect(screen.getByText(kind === "error" ? "Output unavailable" : "Read after confirmation")).toBeVisible();
+  expect(button).toBeEnabled();
 });
 
 it("recovers detail evidence with GET alone and starts a fresh verification after acceptance", async () => {
@@ -133,7 +160,7 @@ it("recovers detail evidence with GET alone and starts a fresh verification afte
     if (++details === 2) return Response.json({ detail: "Readback failed" }, { status: 503 });
     return Response.json(detail({ outputs: [saved], actions: { verify: true, retry: false, readmit: false, blocked_reason: null } }));
   }));
-  render(<WikiJobDetails card={wikiJob()} sessionId="s" close={close} setUnavailable={unavailable} />);
+  render(<WikiJobDetails card={wikiJob()} sessionId="s" {...dialogProps} />);
   const verify = await screen.findByText("Verify saved result and index");
   fireEvent.click(verify);
   await screen.findByText("Readback failed");
@@ -158,7 +185,7 @@ it("shows operation ID failures in the dialog", async () => {
     actions: { verify: true, retry: false, readmit: false, blocked_reason: null },
   })));
   vi.stubGlobal("fetch", fetcher);
-  render(<WikiJobDetails card={wikiJob()} sessionId="s" close={close} setUnavailable={unavailable} />);
+  render(<WikiJobDetails card={wikiJob()} sessionId="s" {...dialogProps} />);
   fireEvent.click(await screen.findByText("Verify saved result and index"));
   expect((await screen.findByRole("alert")).textContent).toContain("Secure randomness is unavailable");
   expect(fetcher).toHaveBeenCalledTimes(1);

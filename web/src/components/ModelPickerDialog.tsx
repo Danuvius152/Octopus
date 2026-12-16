@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { SessionUpdate } from "../api";
 import { accountFetch } from "../lib/accountFetch";
+import { signInLabel } from "../lib/modelCredentials";
 import { readConversationHandoff, type ConversationHandoffDraft, type ConversationHandoffSelection } from "../lib/conversationHandoff";
 import { loadSessionSnapshots } from "../lib/hydrateSession";
 import { selectSession } from "../lib/selectSession";
@@ -56,10 +57,11 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
   const [edits, setEdits] = useState<EngineEdits>({});
   const [clearChoices, setClearChoices] = useState<{ backend: BackendKind; fields: DraftField[] }>();
   const [engineEdited, setEngineEdited] = useState(false);
-  const [conflict, setConflict] = useState<"reload" | "review" | null>(null);
+  const [conflict, setConflict] = useState<"unknown" | "reload" | "review" | null>(null);
   const [started, setStarted] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [unconfirmed, setUnconfirmed] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
+  const busy = progress !== null;
+  const [creationNotice, setCreationNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [handoffDraft, setHandoffDraft] = useState<ConversationHandoffDraft>();
   const [handoffLoading, setHandoffLoading] = useState(false);
@@ -209,6 +211,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
   const options = ([...new Set([initialBackend, ...knownEngines])] as BackendKind[]).sort();
 
   const refreshConflict = async (observation: SessionObservation, deadline: ArchiveDeadline) => {
+    setProgress("Reading current settings…");
     const current = await deadline.wait((async () => {
       const reply = await accountFetch(`/api/sessions/${encodeURIComponent(session.id)}/info`, {
         headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: deadline.signal,
@@ -259,15 +262,16 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
     setConflict("review");
   };
 
-  const apply = async () => {
-    if (!foreground.current || write.current || unconfirmed || handoffLoading || (!needsReload && !canApply)) return;
-    if (!needsReload && antigravity && requiresModelVerification && !current()) return;
+  const apply = async (checkOnly = false) => {
+    let reloading = checkOnly || needsReload;
+    if (!foreground.current || write.current || handoffLoading) return;
+    if (!reloading && (creationNotice || !canApply)) return;
+    if (!reloading && antigravity && requiresModelVerification && !current()) return;
     const observation = sessionList.capture();
     const deadline = new ArchiveDeadline();
     write.current = true;
-    setBusy(true);
+    setProgress(startNew ? "Creating conversation…" : "Saving settings…");
     setError(null);
-    let reloading = needsReload;
     let created: SessionInfo | null = null;
     try {
       if (reloading) {
@@ -285,10 +289,12 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
             : { ...changes, ...precondition }),
         });
         if (!res.ok) {
-          const unknown = res.status >= 500 || res.status === 408;
-          if (startNew && unknown) throw new Error("Creation could not be confirmed.");
+          if (res.status >= 500 || res.status === 408) {
+            if (startNew) throw new Error("Creation could not be confirmed.");
+            throw new Error(`Could not confirm the save (HTTP ${res.status}).`);
+          }
           const detail = (await res.json().catch(() => ({}))).detail;
-          return { ok: false as const, detail, status: res.status, unknown };
+          return { ok: false as const, detail, status: res.status };
         }
         const row = await res.json() as SessionInfo;
         if (!row?.id || (!startNew && row.id !== session.id) || !Number.isSafeInteger(row.configuration_version)) {
@@ -302,7 +308,6 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
         if (!foreground.current || !sessionList.current(observation)) return;
         const { detail } = updated;
         const message = typeof detail === "string" ? detail : detail?.message ?? `Could not save settings (HTTP ${updated.status}).`;
-        if (updated.unknown) throw new Error(message);
         if (detail?.code === "conversation_started") setStarted(true);
         if (updated.status === 409 && (detail?.code === "configuration_version_conflict" || detail?.code === "engine_changed")) {
           reloading = true;
@@ -323,8 +328,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
         } finally { confirmation.finish(); }
         if (!foreground.current || !sessionList.accountCurrent(observation)) return;
         if (!accepted || !sessionList.current(observation)) {
-          setUnconfirmed(true);
-          setError("The new conversation was saved. Open it from the session list.");
+          setCreationNotice("The new conversation was saved. Open it from the session list.");
           return;
         }
         if (!antigravity && knowsModelDefault) onModelDefault?.({
@@ -348,21 +352,21 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
       if (reloading) {
         if (sessionList.current(observation)) setError(cause instanceof Error ? cause.message : "Could not read current settings.");
       } else if (startNew) {
-        setUnconfirmed(true);
-        setError(created ? "The new conversation was saved. Check the session list."
+        setCreationNotice(created ? "The new conversation was saved. Check the session list."
           : "Creation could not be confirmed. Check the session list before creating another conversation.");
       } else if (sessionList.current(observation)) {
         void loadSessionSnapshots(session.id, { fresh: true }).catch(() => {});
+        setConflict("unknown");
         setError(cause instanceof Error ? cause.message : "Could not change conversation settings.");
       }
     } finally {
       deadline.finish();
       write.current = false;
-      if (foreground.current) setBusy(false);
+      if (foreground.current) setProgress(null);
     }
   };
 
-  const canEdit = !busy && !unconfirmed && !needsReload;
+  const canEdit = !busy && !creationNotice && !needsReload;
   const savedDefault = initial.defaults_source === "backend" ? "Engine default" : "Agent default";
   const savedAntigravity = initialBackend === "antigravity-cli";
   const savedCatalog = useModelSettings(initialBackend, null, conflict === "review" && savedAntigravity, [],
@@ -373,7 +377,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
   const displayValue = (field: DraftField, value: Draft[DraftField], empty: string) => {
     if (!value) return empty;
     if (field === "service_tier") return value === "fast" ? "Fast" : "Normal";
-    if (field === "credential_id") return credentials.find((item) => item.id === value)?.label ?? "Selected sign-in";
+    if (field === "credential_id") return signInLabel(credentials, value);
     return value;
   };
   const displaySaved = (field: DraftField) => {
@@ -442,7 +446,7 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
                   <dt>{fieldLabels[field]}</dt><dd>{displaySaved(field)}</dd>
                 </div>)}
               </dl>
-              <p role="status">Review your changes before applying them.</p>
+              {!creationNotice && <p role="status">Review your changes before applying them.</p>}
             </section>}
             {conflict === "review" && (saveEngine || sourceEdit || readyFields.length > 0) && (
               <section aria-label="Changes to apply" className="space-y-1 rounded-lg border border-border p-3 text-sm">
@@ -468,8 +472,8 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
                     <dt>{fieldLabels[field]}</dt><dd>{displayValue(field, values[field] ?? null, "Use default")}</dd>
                   </div>)}
                 </dl>
-                <p>{canSwitch ? `Select ${label} to continue editing this draft.` : `${label} is currently unavailable for switching.`}
-                  {" Applying the current changes discards these edits."}</p>
+                {!creationNotice && <p>{canSwitch ? `Select ${label} to continue editing this draft.` : `${label} is currently unavailable for switching.`}
+                  {" Applying the current changes discards these edits."}</p>}
               </section>;
             })}
             {conflict === "review" && unresolved.map((field) => (
@@ -554,22 +558,26 @@ function SessionModelPickerDialog({ session, open, createInSameDirectory, handof
                 <select id="session-credential" value={draft.credential_id ?? ""} className="h-9 w-full rounded-lg border border-border bg-card px-3 text-sm"
                   onChange={(event) => setDraft("credential_id", event.target.value || null)}>
                   <option value="">{useAgentDefaults ? inherited(defaults?.credential_id
-                    ? credentials.find((item) => item.id === defaults.credential_id)?.label || "selected credential"
+                    ? signInLabel(credentials, defaults.credential_id, "selected credential")
                     : "host sign-in") : "Host default sign-in"}</option>
                   {draft.credential_id && !usableCredentials.some((item) => item.id === draft.credential_id) &&
                     <option value={draft.credential_id}>Selected sign-in (unavailable)</option>}
                   {usableCredentials.map((item) => <option key={item.id} value={item.id}>
-                    {item.label} · {item.auth_type === "oauth" ? "OAuth" : "API key"}{item.needs_reconnect ? " · reconnect required" : ""}
+                    {signInLabel(credentials, item.id)} · {item.auth_type === "oauth" ? "OAuth" : "API key"}{item.needs_reconnect ? " · reconnect required" : ""}
                   </option>)}
                 </select>
                 {signInProblem && <p className="text-xs text-destructive">Choose a compatible sign-in.</p>}
               </div>
             </details>}
           </fieldset>
+          {creationNotice && <p role="alert" className="model-error text-xs text-destructive">{creationNotice}</p>}
           {error && <p role="alert" className="model-error text-xs text-destructive">{error}</p>}
-          {busy && <p role="status" className="text-xs text-muted-foreground">
-            {needsReload ? "Reading current settings…" : startNew ? "Creating conversation…" : "Saving settings…"}
-          </p>}
+          {conflict === "unknown" && <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Save result unknown. Your draft is still here.</span>
+            <Button type="button" size="sm" variant="outline" disabled={busy}
+              onClick={() => void apply(true)}>Check saved values</Button>
+          </div>}
+          {busy && <p role="status" className="text-xs text-muted-foreground">{progress}</p>}
           <div className="flex shrink-0 justify-end gap-2 border-t border-border pt-3">
             <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
             <Button type="submit" className="btn-apply-model-settings"

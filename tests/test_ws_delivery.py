@@ -456,6 +456,69 @@ async def test_blocked_asgi_send_does_not_hold_bus_or_other_browser(runtime):
                 await publish
 
 
+@pytest.mark.parametrize("warning", ["none", "active", "cleared"])
+async def test_blocked_browser_keeps_latest_attempt_activity_and_control_order(runtime, warning):
+    from server.models import AttemptActivity, IdleWarning
+    from server.sessions.runtime_types import _Settlement
+
+    manager, db, bearer = runtime
+    agent = await db.get_system_agent()
+    session = await manager.create_session(agent["id"], "Activity backlog")
+    owner = manager._session_owner(session)
+    release = asyncio.Event()
+    session._dispatch_projection = {
+        **manager.dispatch_snapshot(session.id), "active_request_id": "r", "active_operation": "message",
+        "items": [{"request_id": str(i), "operation": "message", "summary": "🟢" * 975,
+                   "source": "user", "priority": False} for i in range(64)],
+    }
+    session._run.settlement = settlement = _Settlement(request_id="r", attempt_id="a")
+    session._run.question_attempt_id = "a"
+    if warning != "none":
+        session._run.idle_warning = IdleWarning(attempt_id="a", after_seconds=300, idle_seconds=301,
+                                               idle_limit_seconds=1800, idle_policy_source="profile", in_flight=None)
+    try:
+        async with connection(manager, bearer, release=release) as browser:
+            async def progress(n):
+                settlement.activity = AttemptActivity(attempt_id="a", idle_limit_seconds=1800, warning_seconds=300,
+                    idle_policy_source="profile", overall_limit_seconds=0, coverage="root", unconfirmed_calls=n)
+                snapshot = owner.runtime._publish_activity()
+                async with asyncio.timeout(2):
+                    while not owner.publisher.idle:
+                        await asyncio.sleep(0)
+                return snapshot
+
+            first = await progress(0)
+            await asyncio.wait_for(browser[3].wait(), 1)
+            for index in range(1, 10):
+                await progress(index)
+            notice = {"type": "delivery_notice", "session_id": session.id, "content": "Still connected"}
+            await manager._broadcast(notice)
+            latest = await progress(10)
+            if warning == "cleared":
+                owner.runtime.clear_idle_warning("a")
+                async with asyncio.timeout(2):
+                    while not owner.publisher.idle:
+                        await asyncio.sleep(0)
+                clearance = manager.dispatch_snapshot(session.id)
+                assert "idle_warning" not in clearance and clearance["activity"]["unconfirmed_calls"] == 10
+            end = {"type": "result", "session_id": session.id, "content": "Done"}
+            await manager._broadcast(end)
+            release.set()
+            assert (await frame(browser[1]))["dispatch_state"] == first
+            assert await frame(browser[1]) == notice
+            if warning == "cleared":
+                # The queued warning uses the committed clearance when authorized.
+                assert (await frame(browser[1]))["dispatch_state"] == clearance
+                assert (await frame(browser[1]))["dispatch_state"] == clearance
+            else:
+                assert (await frame(browser[1]))["dispatch_state"] == latest
+            terminal = await frame(browser[1])
+            assert {key: terminal[key] for key in end} == end
+    finally:
+        session._run.question_attempt_id = session._run.settlement = session._run.idle_warning = None
+        await owner.close()
+
+
 async def test_direct_receipts_obey_single_frame_capacity(runtime):
     manager, _, bearer = runtime
     async with connection(manager, bearer) as browser:
@@ -806,7 +869,7 @@ async def test_slow_browser_does_not_delay_stop_or_the_committed_result(runtime,
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     release = asyncio.Event()
     async with connection(manager, bearer, release=release) as slow:
         async with connection(manager, bearer) as healthy:

@@ -90,6 +90,7 @@ from ..harness.run import AttemptSeal
 from ..large_prompts import spill_if_large
 from ..models import (
     AttachmentMetadata,
+    AttemptActivity,
     IdleWarning,
     InputAction,
     MessageContent,
@@ -378,8 +379,16 @@ class IdlePublication:
 
 
 @dataclass(frozen=True)
-class ExecutionPublication:
+class PublicationOrigin:
+    """Delivery belongs to the request, diagnostics to the producing attempt."""
+
     execution: Execution
+    diagnostic: PreparationDiagnostic | HarnessRun
+
+
+@dataclass(frozen=True)
+class ExecutionPublication:
+    origin: PublicationOrigin
     frame: dict[str, Any]
     stream_bytes: int | None = None
 
@@ -441,15 +450,35 @@ class _PreparedRun:
     prompt: str
     context_binding: ContextBinding
 
+    def matches_settings(self, session: Session, agent: dict[str, Any] | None) -> bool:
+        return (
+            session.backend == self.configured.backend
+            and session.defaults_source == self.configured.defaults_source
+            and settings_with_sources(session, agent) == settings_with_sources(self.configured, self.agent)
+        )
+
 
 @dataclass
 class PreparationDiagnostic:
     """The original preparation retains its own credential, even on failure."""
 
-    credential: HarnessCredential | None = None
+    credential: HarnessCredential | None = field(default=None, repr=False)
+    installation: str = field(default_factory=lambda: settings.auth_token, repr=False)
+    backend: HarnessRun | None = None
+
+    def bind(self, backend: HarnessRun) -> None:
+        backend.bind_diagnostic_credential(self.credential)
+        self.backend = backend
 
     def format_exception(self, error: BaseException) -> str:
-        return exception_diagnostic(error, secrets=(settings.auth_token, self.credential.secret if self.credential else ""))
+        if self.backend is not None:
+            return self.backend.format_exception(error)
+        return exception_diagnostic(error, secrets=(self.installation, self.credential.secret if self.credential else ""))
+
+    def message(self, error: BaseException) -> str | None:
+        if self.backend is not None:
+            return self.backend.exception_message(error)
+        return diagnostic_text(str(error), secrets=(self.installation, self.credential.secret if self.credential else ""))
 
 
 @dataclass
@@ -527,7 +556,7 @@ class Execution:
     # A commit can race the interval between Agent capture and preparation returning.
     agent_during_prepare: dict[str, Any] | None = field(default=None, repr=False)
     deferred_return_input: _PreparedInput | None = None
-    preparation_diagnostic: PreparationDiagnostic | None = None
+    diagnostic: PreparationDiagnostic = field(default_factory=PreparationDiagnostic)
     reader: RuntimeReader | None = None
     activity_token: int | None = None
     deadline: RuntimeDeadline | None = None
@@ -567,11 +596,7 @@ class Execution:
             self.note_inline_dispatch(*self.committed_inline_proofs.popleft())
 
     def format_exception(self, error: BaseException) -> str:
-        backend = self.attempt.backend if self.attempt is not None else None
-        diagnostic = self.preparation_diagnostic
-        detail = backend.format_exception(error) if backend is not None else exception_diagnostic(error)
-        credential = self.prepared.credential if self.prepared is not None else diagnostic.credential if diagnostic is not None else None
-        return diagnostic_text(detail, secrets=(settings.auth_token, credential.secret if credential else ""))
+        return self.diagnostic.format_exception(error)
 
     def has_unwritten_batch_return(self) -> bool:
         return self.request.batch_return and (
@@ -1404,6 +1429,12 @@ class OwnerRuntime:
         if command.return_parent is not None:
             assert request.operation == "message"
             parent_binding = command.return_parent
+            if parent_binding.work_id is not None:
+                # A parent cancellation can revoke work while SQLite is busy.
+                def require_live() -> None:
+                    if not work_is_open(parent_binding.work_id):
+                        raise SessionAdmissionClosed("The calling work closed before return admission")
+
             if not await database.request_in_model_history(session.id, parent_binding.reference.request_id,
                                                            parent_binding.captured_after_seq):
                 raise SessionAdmissionClosed("The calling ticket has handed off its model context")
@@ -1497,7 +1528,7 @@ class OwnerRuntime:
         supersedes_handoff = human_message and unconfirmed_handoff
         current = self.current
         backend = current.attempt.backend if current is not None and current.attempt is not None else None
-        managed_target = self._managed_return_target(backend, backend.active_input_target) if backend is not None else None
+        managed_target = backend.managed_return_target if backend is not None else None
         return_binding = command.return_parent
         managed_steer = (
             current is not None and current.phase == "stream" and not current.interrupted
@@ -1619,6 +1650,8 @@ class OwnerRuntime:
         session._dispatch_order = request.order
         queue_entry = self._pending_input(request, reason_code=reason_code)
         if steering:
+            if managed_steer:
+                queue_entry.return_target = managed_target
             session._steer_queue.append(queue_entry)
         else:
             session._pending_queue.append(queue_entry)
@@ -1706,9 +1739,7 @@ class OwnerRuntime:
         if execution is None or execution.prepared is None:
             return False
         prepared = execution.prepared
-        if session.backend != prepared.configured.backend or not prepared.tools.can_steer:
-            return False
-        if settings_with_sources(session, agent) != settings_with_sources(prepared.configured, prepared.agent):
+        if not prepared.tools.can_steer or not prepared.matches_settings(session, agent):
             return False
         try:
             config = self.owner.manager._run_config(session, agent, prepared.tools.connectors)
@@ -1762,7 +1793,8 @@ class OwnerRuntime:
             request_id=settlement.request_id, status=status, operation=execution.request.operation,
             message=safe_diagnostic(message), code=code,
             watchdog=metadata.get("watchdog") if metadata else None,
-            provider_code=getattr(result, "error_code", None) or provider_code,
+            activity=settlement.activity,
+            provider_code=provider_code,
             error_details=error_details,
             recovery=dict(settlement.recovery),
             recording_integrity="incomplete" if settlement.protocol_issues else "complete",
@@ -2179,7 +2211,8 @@ class OwnerRuntime:
         backend.invalidate_activity()
         frames = manager._forget_backend(session, backend, reason=reason, defer_legacy_cards=defer_legacy_cards)
         if self.current is not None:
-            self._queue_publications(self.current, frames)
+            for frame in frames:
+                self._queue_publication(self.current, frame, backend=backend)
         session_id = session.id
         async def retire_original() -> None:
             try:
@@ -2187,7 +2220,12 @@ class OwnerRuntime:
             except Exception as error:
                 logger.warning("Backend interrupt failed session=%s error=%s\n%s",
                                session_id, type(error).__name__, backend.format_exception(error))
-            await backend.stop()
+            try:
+                await backend.stop()
+            except Exception as error:
+                # The Run retains the original exit proof and logs its chain.
+                # Cross-session waiters only own this retirement task.
+                raise RuntimeError(backend.exception_message(error)) from None
         task = self.task(retire_original(), f"backend-retirement-{session.id}")
         session._run.retirements[id(backend)] = BackendRetirement(
             backend, task, deque(frames if self.current is None else ()), session.user_id,
@@ -2640,8 +2678,10 @@ class OwnerRuntime:
             pending.reply.set_result(True)
         return True
 
-    def _queue_publication(self, execution: Execution, frame: dict[str, Any], *, stream_bytes: int | None = None) -> None:
-        self._publications.append(ExecutionPublication(execution, frame, stream_bytes))
+    def _queue_publication(self, execution: Execution, frame: dict[str, Any], *, stream_bytes: int | None = None,
+                           backend: HarnessRun | None = None) -> None:
+        origin = PublicationOrigin(execution, backend or execution.diagnostic.backend or execution.diagnostic)
+        self._publications.append(ExecutionPublication(origin, frame, stream_bytes))
         execution.pending_publications += 1
 
     def _queue_publications(self, execution: Execution, frames: Iterable[dict[str, Any]]) -> None:
@@ -2682,7 +2722,7 @@ class OwnerRuntime:
                     return False
                 self._publications.popleft()
                 continue
-            execution, event = pending.execution, pending.frame
+            execution, event = pending.origin.execution, pending.frame
             if event.get("terminal"):
                 prefix = (*execution.settlement.question_prefix,
                           *self.owner.questions.capture_prefix(execution.request.request_id))
@@ -2697,7 +2737,7 @@ class OwnerRuntime:
                         and outcome.compact.effect == "unknown" and not self._offer_notice("context_notice")):
                     return False
             if not (event.get("terminal") and execution.publication_failed):
-                publication = self.owner.publisher.offer(event, self.owner.session.user_id, marker=execution)
+                publication = self.owner.publisher.offer(event, self.owner.session.user_id, marker=pending.origin)
                 if publication is None:
                     return False
                 execution.prefix.append(publication)
@@ -3031,7 +3071,9 @@ class OwnerRuntime:
             assert execution.prepared is not None and execution.turn is not None
             configured = capture_configuration(execution.prepared.configured)
             configured.claude_session_id = session.claude_session_id
-            execution.operation = self.task(self._prepare_retry(configured, execution.prepared, execution.turn.current_prompt),
+            execution.diagnostic = PreparationDiagnostic(execution.prepared.credential)
+            execution.operation = self.task(self._prepare_retry(configured, execution.prepared, execution.turn.current_prompt,
+                                                                execution.diagnostic),
                                             f"request-retry-{execution.request.request_id}")
             execution.phase = "prepare"
             return
@@ -3158,8 +3200,7 @@ class OwnerRuntime:
         session, manager, request = self.owner.session, self.owner.manager, execution.request
         if request.operation == "compact":
             self.notify_status(SessionStatus.running)
-            diagnostic = execution.preparation_diagnostic = PreparationDiagnostic()
-            execution.operation = self.task(self._prepare_run(capture_configuration(session), "", diagnostic,
+            execution.operation = self.task(self._prepare_run(capture_configuration(session), "", execution.diagnostic,
                 request_id=request.request_id, compact=True), f"request-prepare-{request.request_id}")
             execution.phase = "prepare"
             self.owner.wake()
@@ -3214,8 +3255,7 @@ class OwnerRuntime:
         configured = capture_configuration(session)
         if await self._overall_expired(execution):
             return
-        diagnostic = execution.preparation_diagnostic = PreparationDiagnostic()
-        execution.operation = self.task(self._prepare_run(configured, prompt, diagnostic, request_id=request.request_id),
+        execution.operation = self.task(self._prepare_run(configured, prompt, execution.diagnostic, request_id=request.request_id),
                                         f"request-prepare-{request.request_id}")
         self.owner.wake()
 
@@ -3310,7 +3350,7 @@ class OwnerRuntime:
         database = manager.input_database()
         generation = manager._dispatch_generation
         tools = ToolGrant(database, configured.agent_id, configured.user_id,
-                          available_builtins(profile), self.owner.wake,
+                          available_builtins(), self.owner.wake,
                           lambda: manager.db is database and manager._dispatch_generation == generation)
         configured, agent = await manager.capture_request_configuration(configured, tools=tools)
         harness = get_harness(configured.backend)
@@ -3336,6 +3376,7 @@ class OwnerRuntime:
         if configured.user_id is None:
             raise ValueError("The session has no file owner")
         backend = manager._make_run(configured, agent, tools.connectors)
+        diagnostic.bind(backend)
         prompt = await self._prepare_backend_input(configured, backend, prompt, compact=compact)
         return _PreparedRun(configured, agent, credential, tools, backend, prompt,
                             context_binding(context_target(configured, agent), configured.context_state))
@@ -3367,8 +3408,10 @@ class OwnerRuntime:
         if unverified is not None:
             await db.record_handoff_history_observation(source.id, request_id, root, unverified, require_current=require_current)
 
-    async def _prepare_retry(self, captured: Session, prepared: _PreparedRun, prompt: str) -> _PreparedRun:
+    async def _prepare_retry(self, captured: Session, prepared: _PreparedRun, prompt: str,
+                             diagnostic: PreparationDiagnostic) -> _PreparedRun:
         backend = self.owner.manager._make_run(captured, prepared.agent, prepared.tools.connectors)
+        diagnostic.bind(backend)
         backend.continue_configuration(prepared.backend)
         prompt = await self._prepare_backend_input(captured, backend, prompt)
         return replace(prepared, configured=captured, backend=backend, prompt=prompt)
@@ -3464,7 +3507,12 @@ class OwnerRuntime:
         # Any previous retirement was joined before preparing this attempt.
         execution.retirement = None
         execution.attempt = attempt
+        execution.diagnostic.backend = backend
         backend.bind_tools(prepared.tools)
+        # A session PATCH can commit during preparation or resume before there
+        # is an attempt to revoke. Keep the captured launch, but close steering.
+        if execution.request.operation == "message" and not prepared.matches_settings(session, prepared.agent):
+            backend.invalidate_steering()
         backend.bind_turn_deadline(execution.settlement.overall_deadline)
         database = self.owner.manager.input_database()
         input_changed, wake = execution.input_changed, self.owner.wake
@@ -3573,7 +3621,12 @@ class OwnerRuntime:
                         or session._run.backend is not backend or self.owner.manager.db is not database
                         or execution.interrupted or self.owner.stop_waiting or not session._steer_open
                         or not work_is_open(steer.request.work_id) or not backend.tools_current
-                        or (steer.request.source == "human" and self._has_predecessor(backend, order=steer.request.order))
+                        or self._has_predecessor(backend, order=steer.request.order)
+                        or (steer.request.return_attempt_id is not None and (
+                            session._dispatch_paused or steer.request.work_id != execution.request.work_id
+                            or session._run.knowledge_context is not steer.previous
+                            or backend.managed_return_target != steer.target
+                        ))
                         or steer.write is None or steer.write.cancelling()
                     ):
                         raise SteerNotAccepted("The original steer admission closed")
@@ -3755,12 +3808,37 @@ class OwnerRuntime:
         backend.set_observation_handler(observation_writer(request_id, attempt_id, work_id),
                                         connection_handler=observation_writer(None, None, None))
 
+        settlement = execution.settlement
+        initial_calls = backend.unconfirmed_calls
+        settlement.activity = (AttemptActivity(
+            attempt_id=attempt_id, idle_limit_seconds=clock.policy.hard, warning_seconds=clock.policy.soft,
+            idle_policy_source=clock.policy.source, overall_limit_seconds=settlement.overall_limit,
+            coverage="root", unconfirmed_calls=initial_calls,
+        ) if initial_calls is not None else None)
+
         def observe_activity(timestamp: float | None) -> None:
-            if clock.advance(timestamp, backend.activity_scope):
-                self.clear_idle_warning(attempt_id)
-                wake()
+            at = time.monotonic() if timestamp is None else timestamp
+            scope = backend.activity_scope
+            if (execution.attempt is not attempt or settlement.outcome is not None or clock.timeout is not None
+                    or settlement.overall_expired_at(at) or not clock.advance(at, scope)):
+                return
+            previous = settlement.activity
+            if previous is not None and scope in ("root", "child"):
+                children = scope == "child" or previous.coverage == "root_and_child"
+                calls = None if children else backend.unconfirmed_calls
+                settlement.activity = previous.model_copy(update={
+                    "coverage": "root_and_child" if children else "root", "unconfirmed_calls": calls,
+                    "last_activity_scope": scope, "last_activity_at": datetime.now(UTC).isoformat(),
+                })
+                if session._run.idle_warning is None:
+                    self._publish_activity()
+            self.clear_idle_warning(attempt_id)
+            wake()
 
         def end_activity(closure: AttemptSeal) -> None:
+            if (execution.attempt is attempt and settlement.outcome is None and clock.timeout is None
+                    and not settlement.overall_expired_at(closure.at) and not clock.idle_expired_at(closure.at)):
+                self._refresh_call_count(execution, attempt)
             clock.seal(closure)
             self.clear_idle_warning(attempt_id)
             wake()
@@ -3776,8 +3854,13 @@ class OwnerRuntime:
             "idle_limit_ms": clock.policy.hard * 1000 or None,
             "idle_suspended": bool(clock.waiting_questions),
         })
-        self._queue_publication(execution, {"type": "attempt_started", "session_id": session.id,
-                                 "request_id": execution.request.request_id, "attempt_id": attempt.attempt_id})
+        start: dict[str, Any] = {"type": "attempt_started", "session_id": session.id,
+                                 "request_id": execution.request.request_id, "attempt_id": attempt.attempt_id}
+        if settlement.activity is not None:
+            # Attempt identity must fit even when the queue fills a browser frame.
+            snapshot = self._publish_activity()
+            start["dispatch_order"] = {"generation": snapshot["generation"], "revision": snapshot["revision"]}
+        self._queue_publication(execution, start)
         execution.start_ended, execution.stream_ended = False, False
         if reused:
             backend.prepare_turn_stream()
@@ -3903,10 +3986,27 @@ class OwnerRuntime:
         elif attempt.clock.idle_expired_at(now):
             reason = ("idle", attempt.clock.policy.hard)
         else:
+            self._refresh_call_count(execution, attempt)
             self._refresh_idle_warning(attempt, now)
             self._arm_deadline(execution)
             return
         await self._stop_timed_out_attempt(execution, reason)
+
+    def _refresh_call_count(self, execution: Execution, attempt: _Attempt) -> None:
+        # A tool name can arrive without progress, even just before the seal.
+        # Preserve the warning, last activity time and original deadline.
+        activity = execution.settlement.activity
+        if activity is not None and activity.coverage == "root":
+            calls = attempt.backend.unconfirmed_calls
+            if calls != activity.unconfirmed_calls:
+                execution.settlement.activity = activity.model_copy(update={"unconfirmed_calls": calls})
+                self._publish_activity()
+
+    def _publish_activity(self) -> dict[str, Any]:
+        session = self.owner.session
+        event = self.owner.manager._dispatch_event(session, observation="activity")
+        self.owner.publisher.offer_dispatch_observation(event, session.user_id)
+        return event["dispatch_state"]
 
     def _set_idle_warning(self, warning: IdleWarning | None) -> None:
         session = self.owner.session
@@ -3998,6 +4098,8 @@ class OwnerRuntime:
                     await self._failed(execution, error, error.error_code)
                     return
                 attempt.preparation_failed = True
+                logger.warning("Backend preparation failed session=%s request=%s attempt=%s\n%s",
+                               session.id, execution.request.request_id, attempt.attempt_id, attempt.backend.format_exception(error))
                 attempt.pre_send_refusal = isinstance(error, HarnessPreSendError)
                 preparation_event = HarnessEvent(type="error", content=str(error), error_code=error.error_code,
                                                  error_details=error.error_details)
@@ -4236,7 +4338,7 @@ class OwnerRuntime:
             status = "interrupted"
         await self.settle(execution, status=status,
                                    message=reason, code=detail.get("code"), result=attempt.result,
-                                   metadata=detail, provider_code=attempt.failure_code,
+                                   metadata=detail, provider_code=attempt.public_failure_code,
                                    error_details={"phase": "pre_send"} if attempt.pre_send_refusal else None)
         execution.phase = "terminal"
         self.owner.wake()
@@ -4296,12 +4398,8 @@ class OwnerRuntime:
             execution.deadline.cancel()
         if self.steer is not None and self.steer.execution is execution and self.steer.write is not None:
             self.steer.write.cancel()
-        credential = execution.prepared.credential if execution.prepared is not None else None
-        if credential is None and execution.preparation_diagnostic is not None:
-            credential = execution.preparation_diagnostic.credential
-        detail = (backend.format_exception(error) if backend is not None else
-                  execution.preparation_diagnostic.format_exception(error) if execution.preparation_diagnostic is not None else
-                  exception_diagnostic(error, secrets=(settings.auth_token, credential.secret if credential else "")))
+        detail = execution.format_exception(error)
+        message = execution.diagnostic.message(error)
         logger.error("Request failed session=%s request=%s error=%s\n%s", session.id,
                      execution.request.request_id, type(error).__name__, detail)
         if backend is not None:
@@ -4315,7 +4413,7 @@ class OwnerRuntime:
                 rejected_input["client_request_id"] = request.handoff_client_id
         await self.settle(
             execution, status="failed",
-            message=diagnostic_text(str(error), secrets=(settings.auth_token, credential.secret if credential else "")),
+            message=message,
             code=error.code if isinstance(error, AttachmentUnavailable) else code,
             rejected_input=rejected_input,
             defer_recording=native,
@@ -4345,8 +4443,14 @@ class OwnerRuntime:
             if task is not None and not task.cancelled():
                 try:
                     result = task.result()
-                except Exception:
-                    pass  # The interrupted resource remains explicitly retired below.
+                except Exception as error:
+                    if task is execution.operation and execution.phase in {"input", "prepare", "resume"}:
+                        # Stop already selected the outcome. Consume the original
+                        # operation once, even if retirement takes more turns.
+                        execution.operation = None
+                        logger.error("Late preparation failed session=%s request=%s phase=%s\n%s",
+                                     self.owner.session.id, execution.request.request_id, execution.phase,
+                                     execution.format_exception(error))
                 else:
                     if isinstance(result, _PreparedRun):
                         execution.retirement = self.retire(result.backend, "late_preparation")
@@ -4475,7 +4579,7 @@ class OwnerRuntime:
         if outcome is not None:
             error = outcome.code or outcome.provider_code
         else:
-            error = "turn_timeout" if reason is not None else attempt.failure_code
+            error = "turn_timeout" if reason is not None else attempt.public_failure_code
         if error is None and owner_failed:
             error = "native_retirement_failed" if resource_state == "failed" else "session_owner_failed"
         end_reason = reason if error == "turn_timeout" else error
@@ -4571,7 +4675,13 @@ class OwnerRuntime:
                 target = backend.active_input_target
             else:
                 return
-            request = await load_pending_input(manager, session.id, session._steer_queue[0])
+            pending = session._steer_queue[0]
+            if pending.return_target is not None:
+                if backend.managed_return_target != pending.return_target:
+                    await self._requeue_waiting_steers()
+                    return
+                target = pending.return_target
+            request = await load_pending_input(manager, session.id, pending)
             if not session._steer_open:
                 return
             assert request.operation == "message"
@@ -4829,12 +4939,14 @@ class OwnerRuntime:
         session = self.owner.session
         if not session._pending_queue:
             return False
-        managed = self._managed_return_target(backend, backend.active_input_target) is not None
+        # Even when only a human can steer this target, an earlier queued
+        # result keeps its place until Stop explicitly pauses the backlog.
+        ordered_target = backend.active_input_target is not None
         return any(
             (order is None or item.order < order) and (
                 item.operation == "compact" or (
                     (not session._dispatch_paused or item.priority) and (
-                        item.source == "human" or managed and is_managed_terminal_return(item.source, item.delivery_id)
+                        item.source == "human" or ordered_target and is_managed_terminal_return(item.source, item.delivery_id)
                     )
                 )
             ) for item in session._pending_queue
@@ -4911,7 +5023,7 @@ class OwnerRuntime:
         else:
             assert execution.attempt is not None
             if (request.return_attempt_id is None or target is None
-                    or self._managed_return_target(execution.attempt.backend, target) is None
+                    or execution.attempt.backend.managed_return_target != target
                     or target.attempt_id != request.return_attempt_id
                     or target.owner_request_id != execution.request.request_id
                     or not self._return_context_fits(previous, request.knowledge_context)):
@@ -4927,14 +5039,6 @@ class OwnerRuntime:
         head, clean, ignored = await self._capture_input_git_anchor(configured, execution)
         anchor = QueuedGitAnchor(identity, repository, head, clean, ignored)
         return merged, _PreparedInput((), (), head, clean, ignored, anchor)
-
-    @staticmethod
-    def _managed_return_target(backend: HarnessRun, target: InputTarget | None) -> InputTarget | None:
-        if target is not None and (target.guarantee == "active_turn_checked" or (
-            target.guarantee == "session_scoped" and backend.profile.managed_return_session_scope
-        )):
-            return target
-        return None
 
     @staticmethod
     def _return_context_fits(live: KnowledgeContext | None, original: KnowledgeContext | None) -> bool:
@@ -5024,8 +5128,8 @@ class OwnerRuntime:
                 pending.reply.set_exception(error)
 
     def published(self, publication: Publication) -> None:
-        execution = publication.marker
-        if isinstance(execution, Execution):
+        if isinstance(publication.marker, PublicationOrigin):
+            execution = publication.marker.execution
             if publication.error is not None:
                 execution.publication_failed = True
             execution.prefix[:] = [item for item in execution.prefix if item is not publication]

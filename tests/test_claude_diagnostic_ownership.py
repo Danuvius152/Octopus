@@ -439,7 +439,7 @@ for index, line in enumerate(sys.stdin):
         print(json.dumps({"type":"result", "is_error":True,"errors":["unrelated failure"]}), flush=True)
 ''')
     harness = get_harness("claude-code")
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, activity_observer=None,
+    monkeypatch.setattr(harness, "profile", replace(harness.profile,
         build_turn_argv=lambda ctx: ([sys.executable, str(peer), timing, old_error], {"cwd": ctx.working_dir})))
     first = await manager.start_message(session.id, "first")
     assert (await asyncio.wait_for(first.wait(), 4)).outcome.status == "success"

@@ -19,8 +19,9 @@ from server.session_manager import session_manager
 from server.users import UserManager
 from tests import test_auth_routes as auth_api
 from tests.accounts import create_account
-from tests.harness_profiles import process_profile
+from tests.harness_profiles import process_profile, session_turn_argv
 from tests.test_service_shutdown import synthetic_cli
+from tests.websocket_client import connection, frame
 
 auth_client = auth_api.client
 
@@ -31,6 +32,60 @@ async def client(auth_client, tmp_path):
     _, bearer = await create_account(db, extra_roots=[tmp_path])
     http.headers.update({"Authorization": f"Bearer {bearer}"})
     yield http, users, db
+
+
+@pytest.mark.parametrize("typed", [False, True])
+async def test_exec_provider_codes_reach_socket_result_and_exports_safely(client, monkeypatch, tmp_path, caplog, typed):
+    caplog.set_level(logging.INFO, logger="server")
+    http, _, db = client
+    owner = (await db.get_system_agent())["user_id"]
+    agent = await AgentManager(db).create_agent(name="Exec diagnostics", backend="codex", user_id=owner)
+    marker = "synthetic-exec-route"
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kwargs: marker)
+    harness = get_harness("codex")
+
+    def argv(context):
+        assert any(entry.credential == marker for entry in context.mcp_servers)
+        code = "server_overloaded" if typed else marker
+        detail = json.dumps({"status": "Bearer '", "Cookie": "name='private-cookie",
+                             "detail": 'Authorization: Bearer\t"private-auth" visible suffix', "region": "visible-west"})
+        lines = [
+            {"type": "error", "code": marker, "message": f"First refusal {marker} {detail}"},
+            {"type": "turn.failed", "error": {"codex_error_info": {code: {}}, "message": f"Final refusal {detail}"}},
+        ]
+        wire = "\n".join(json.dumps(line) for line in lines)
+        (tmp_path / "exec-output.jsonl").write_text(wire)
+        return [sys.executable, "-u", "-c", "from pathlib import Path; print(Path('exec-output.jsonl').read_text())"], {
+            "cwd": context.working_dir,
+        }
+
+    monkeypatch.setattr(harness, "profile", process_profile(
+        harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv),
+    ))
+    session = await session_manager.create_session(agent["id"], "Exec error", str(tmp_path), backend="codex")
+    async with connection(session_manager, http.headers["Authorization"].split()[1]) as (_, outgoing, *_):
+        receipt = await session_manager.start_message(session.id, "Keep the refusal")
+        completion = await asyncio.wait_for(receipt.wait(), 5)
+        await session_manager.drain_turns()
+        frames = []
+        async with asyncio.timeout(3):
+            while not frames or not frames[-1].get("terminal"):
+                frames.append(await frame(outgoing))
+    outcome = completion.outcome
+    assert outcome.status == "failed"
+    if typed:
+        assert outcome.code == "transient_exhausted"
+    assert outcome.provider_code == ("server_overloaded" if typed else "[redacted]")
+    assert any(event["type"] == "recovery" and event["code"] == "[redacted]" for event in frames)
+    assert "visible-west" in str(frames) and "visible-west" in outcome.message
+    assert "visible suffix" in str(frames) and "visible suffix" in outcome.message
+    for copy in (frames, await db.load_messages(session.id), outcome, caplog.text):
+        assert not any(value in str(copy) for value in (marker, "private-auth", "private-cookie"))
+    for path in ("message-export", "transcript-export"):
+        response = await http.get(f"/api/sessions/{session.id}/{path}")
+        assert response.status_code == 200
+        assert "First refusal" in response.text and marker not in response.text
+        assert "visible-west" in response.text and "private-auth" not in response.text and "private-cookie" not in response.text
 
 
 async def test_spawn_failure_keeps_local_traceback_and_details_without_credentials(client, monkeypatch, caplog):
@@ -184,6 +239,8 @@ async def test_failed_retirement_keeps_its_original_credential_diagnostics_after
         assert proof["session_id"] in diagnostic and proof["original_request_id"] in diagnostic
         assert "Traceback (most recent call last)" in diagnostic
         assert "input history recording failed while confirming retirement" in diagnostic
+        assert "Session-owned task backend-retirement-" in diagnostic
+        assert "synthetic-original-mcp-retirement" not in diagnostic
         assert "environment inspection" in diagnostic
         assert "OSError" in diagnostic and "RuntimeError" in diagnostic
         assert "retiredmarble46originalvalue" not in diagnostic
@@ -237,11 +294,13 @@ async def _retirement_diagnostic_child(tmp_path, tmp_path_factory, monkeypatch):
     application.include_router(router)
     application.dependency_overrides[get_session_manager] = lambda: manager
     token = "synthetic-installation-retirement-key-46"
+    route = "synthetic-original-mcp-retirement"
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kwargs: route)
     original_secret = "retiredmarble46originalvalue"
     replacement_secret = "newmarble46replacementvalue"
     detail = "input history recording failed while confirming retirement"
     failure = OSError(errno.EIO, f"{detail}; {original_secret}")
-    cause = RuntimeError(f"environment inspection: {original_secret}")
+    cause = RuntimeError(f"environment inspection: {original_secret} {route}")
     entered, release = asyncio.Event(), asyncio.Event()
     launched_credentials = []
     monkeypatch.setattr(settings, "auth_token", token)
@@ -297,7 +356,7 @@ async def _retirement_diagnostic_child(tmp_path, tmp_path_factory, monkeypatch):
                     failure.errno == errno.EIO and failure.__cause__ is cause
                     and original_secret in str(failure) and original_secret in str(cause)
                     and failure.args == (errno.EIO, f"{detail}; {original_secret}")
-                    and cause.args == (f"environment inspection: {original_secret}",)
+                    and cause.args == (f"environment inspection: {original_secret} {route}",)
                 )
                 (artifacts / "proof.json").write_text(json.dumps(proof))
 
@@ -325,6 +384,9 @@ async def _retirement_diagnostic_child(tmp_path, tmp_path_factory, monkeypatch):
         assert [item["request_id"] for item in manager.dispatch_snapshot(session.id)["items"]] == [second.request_id]
         (artifacts / "launches.json").write_text(json.dumps(launched_credentials))
         (artifacts / "proof.json").write_text(json.dumps(proof))
+        # A generic task observer has no access to the retired Run's credentials.
+        retirement, = session._run.retirements.values()
+        manager._own_task(retirement.task)
         release.set()
         # A definite launch refusal proves no process; the original input
         # history recording failure still fails retirement. No manual map/task

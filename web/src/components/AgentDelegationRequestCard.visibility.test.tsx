@@ -102,7 +102,8 @@ it("lets the original cancellation and its explicit confirmation settle while th
   act(() => { fireEvent.click(screen.getByText("Refresh status")); });
   await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
   expect(gets).toBe(2);
-  await act(async () => { confirmReply(Response.json([{ ...round, state: "cancelled" }])); });
+  expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("/delegations/child/rounds/round"), expect.anything());
+  await act(async () => { confirmReply(Response.json({ ...round, state: "cancelled" })); });
   expect(screen.getByText("cancelled")).toBeTruthy();
   expect(screen.getByText("Current status refreshed.")).toBeTruthy();
   expect(posts).toBe(1);

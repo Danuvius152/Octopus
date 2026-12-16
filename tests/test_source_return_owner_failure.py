@@ -9,8 +9,6 @@ import pytest
 
 from server.bg_tasks import BgTaskManager
 from server.knowledge import AdmittedRequest, decode_context, derive
-from server.research import manager as research_module
-from server.research.manager import ResearchManager
 from server.sessions.runtime_types import SessionOwnerUnavailable
 from server.sessions.submission import (
     ReturnRefused,
@@ -19,41 +17,7 @@ from server.sessions.submission import (
 from tests.session_runtime import fail_destination_owner
 from tests.test_delegation_work import wait_state
 from tests.test_delegation_work import work_runtime as work_runtime
-from tests.test_research_manager import _fake_report
 from tests.test_submission_recovery import runtime as runtime
-
-
-async def test_research_retains_report_and_reports_failed_delivery_when_its_destination_owner_has_ended(runtime, monkeypatch):
-    manager, db, session, _, _, events = runtime
-    reports = []
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def report(*args, **kwargs):
-        started.set()
-        await release.wait()
-        reports.append("one report")
-        return _fake_report()
-
-    monkeypatch.setattr(research_module, "run_research", report)
-    research = ResearchManager()
-    research.bind(manager, db)
-    try:
-        job = await research.start(session.id, "Retain this completed report")
-        await asyncio.wait_for(started.wait(), 2)
-        owner = await fail_destination_owner(manager, session, monkeypatch)
-        release.set()
-        await asyncio.wait_for(asyncio.shield(research._task(job["id"])), 2)
-        row = await db.get_research_job(job["id"])
-        assert row["status"] == "completed" and row["injection_status"] == "failed"
-        assert "owner is unavailable" in row["error"]
-        assert "Final report" in Path(row["report_path"]).read_text()
-        assert reports == ["one report"]
-        assert await db.get_source_submission("research", f"research:{job['id']}", session_id=session.id) is None
-        assert any(event.get("type") == "research_delivery" and event.get("injection_status") == "failed" for event in events)
-        assert manager._session_owners[id(session)] is owner and owner.failed
-    finally:
-        release.set()
-        await asyncio.gather(research.shutdown(), return_exceptions=True)
 
 
 @pytest.mark.parametrize("accepted_before_failure", [False, True])

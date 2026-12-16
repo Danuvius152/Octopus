@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.accounts import create_account
-from tests.browser_message_samples import control_sample
+from tests.browser_message_samples import control_sample, message_array_bytes
 from tests.fake_run import FakeRunBase, model_run_factory
 from tests.message_export_runtime import export_runtime as export_runtime
 from tests.websocket_client import connection, frame
@@ -570,7 +570,10 @@ async def test_saved_card_externalizes_display_text_before_original_identity(exp
     assert (await client.get(shown["detail_ref"])).json()["tool_input"] == details
 
 
-@pytest.mark.parametrize(("spare_bytes", "shows_provenance"), [(0, False), (64, True)])
+@pytest.mark.parametrize(("spare_bytes", "shows_provenance"), [
+    (len(b',"acp_subagent_invocation":true') - 1, False),
+    (len(b',"acp_subagent_invocation":true'), True),
+])
 def test_acp_invocation_provenance_uses_the_message_budget(spare_bytes, shows_provenance):
     from server.browser_messages import MESSAGE_BYTES, page_view
     from server.models import LegacyMessageContent, MessagePage
@@ -647,6 +650,47 @@ async def test_browser_full_tool_detail_preserves_business_payload_and_unproven_
         preview = (await client.get(f"/api/sessions/{session.id}?view=browser")).json()["messages"][0]
         assert preview["body_state"] == "preview" and preview["detail_ref"] == url
     assert (await client.get(url)).json() == original
+
+
+async def test_browser_page_rebudgets_an_evicted_opener_at_the_exact_wire_limit(export_runtime, monkeypatch):
+    from server import browser_messages
+
+    db, _, session, client, _, _ = export_runtime
+    await db.update_session_field(session.id, backend="antigravity-cli")
+    source = {"kind": "acp", "session_id": "root", "root_session_id": "root"}
+    calls = [{"request_id": "request", "attempt_id": "attempt", "tool_call_id": name,
+              "record": {"version": 1, "source": source}} for name in ("first", "second")]
+    inputs = [{"nested": [{"name": '中文"\\\n' * 300, "value": None}]}, {"nested": [{}]}]
+    for seq, call in enumerate(calls):
+        await db.append_message(session.id, seq, "assistant", "tool_use", None, tool_name="read",
+                                tool_input=inputs[seq], runtime_metadata=call)
+    await db.append_message(session.id, 2, "assistant", "text", "legacy" * 100)
+    for seq, call in enumerate(calls, 3):
+        await db.append_message(session.id, seq, "tool", "tool_result", {"values": [1e-5, None]}, runtime_metadata=call)
+
+    async def read(before, limit):
+        response = await client.get(f"/api/sessions/{session.id}/messages", params={
+            "view": "browser", "before_seq": before, "limit": limit,
+        })
+        assert response.status_code == 200, response.text
+        return response.json(), len(message_array_bytes(response.content))
+
+    # Four bare rows fit. Adding the first opener as context displaces
+    # the second opener, which now needs to be included as context too.
+    expected, budget = await read(5, 2)
+    assert [row["seq"] for row in expected["messages"]] == [3, 4]
+    for seq, message in enumerate(expected["messages"]):
+        opening, = message["tool_context"]
+        assert (opening["seq"], opening["tool_input"]) == (seq, inputs[seq])
+    monkeypatch.setattr(browser_messages, "COLLECTION_BYTES", budget)
+    assert await read(5, 4) == (expected, budget)
+    older, size = await read(expected["oldest_loaded_seq"], 4)
+    assert size <= budget and not older["has_more_messages"]
+    assert [row["seq"] for row in older["messages"]] == [0, 1, 2]
+    monkeypatch.setattr(browser_messages, "COLLECTION_BYTES", budget - 1)
+    smaller, size = await read(5, 4)
+    assert size < budget and smaller["oldest_loaded_seq"] == 4
+    assert smaller["messages"] == expected["messages"][1:]
 
 
 @pytest.mark.parametrize("archived", [False, True], ids=["active", "archived"])

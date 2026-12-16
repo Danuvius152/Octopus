@@ -57,8 +57,8 @@ async def test_disabling_owner_during_steer_git_anchor_prevents_frame_delivery(
 
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=argv, prepare_resume=None,
-        activity_observer=None, new_driver=ClaudeDriver, can_steer=True, reusable=True,
+        harness.profile, build_turn_argv=argv,
+        new_driver=ClaudeDriver, can_steer=True, reusable=True,
     ))
     owner = accounts["owner"]["id"]
     workspace = paths_for(owner).workspace

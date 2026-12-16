@@ -46,7 +46,7 @@ async def test_idle_native_parent_retires_original_process_and_delivers_its_endi
 
     harness = get_harness("claude-code")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=argv, prepare_resume=None, activity_observer=None,
+        harness.profile, build_turn_argv=argv,
     ))
     receipt = await manager.start_message(session.id, "Keep the original native transport")
     completion = await asyncio.wait_for(receipt.wait(), 3)
@@ -149,7 +149,7 @@ def native_cli(monkeypatch, *, hold=False, child_status="running", parent_error=
 
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=argv, prepare_resume=None, activity_observer=None,
+        harness.profile, build_turn_argv=argv,
     ))
     return starts
 

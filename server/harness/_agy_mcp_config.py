@@ -31,6 +31,15 @@ def _require_migrated(directory: Path) -> None:
         raise NativeConfigMigrationRequired
 
 
+def parse_mcp_config(data: str | bytes) -> dict:
+    # AGY creates a zero-byte file before the first native server is added.
+    # Only that exact representation is equivalent to an absent mapping.
+    config = json.loads(data) if data else {}
+    if not isinstance(config, dict) or not isinstance(config.get("mcpServers", {}), dict):
+        raise ValueError("the MCP settings must contain a server mapping")
+    return config
+
+
 def inspect_config() -> tuple[str, dict]:
     native_dir = (Path.home() / ".gemini/config").resolve(strict=True)
     _require_migrated(native_dir)
@@ -42,9 +51,7 @@ def inspect_config() -> tuple[str, dict]:
         with os.fdopen(fd, encoding="utf-8") as stream:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("the MCP settings source must be a regular file")
-            config = json.load(stream)
-    if not isinstance(config, dict) or not isinstance(config.get("mcpServers", {}), dict):
-        raise ValueError("the MCP settings must contain a server mapping")
+            config = parse_mcp_config(stream.read())
     return str(native_dir), config
 
 

@@ -79,7 +79,7 @@ def test_broken_database_alias_is_preserved_and_refused(tmp_path):
 
 
 @pytest.mark.parametrize("resource", ["users_root", "agents_dir", "applications_dir", "wiki_dir",
-                                     "attachments_dir", "large_prompts_dir", "codex_home_dir", "research_dir"])
+                                     "attachments_dir", "large_prompts_dir", "codex_home_dir"])
 def test_empty_database_with_retained_resource_is_refused_before_key_creation(tmp_path, resource):
     config, configuration = installation_settings(tmp_path)
     root = Path(getattr(config, resource))

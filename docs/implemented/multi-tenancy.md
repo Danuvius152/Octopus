@@ -20,7 +20,9 @@ use and checks its expiry against the current time as the statement executes.
 The precheck and the write use the same deadline interpretation. A refused
 claim leaves usage untouched and ends registration before account creation.
 The invitation use commits before account creation, so a later registration
-failure leaves that use spent. [SQLite registration tests](../../tests/test_users.py)
+failure leaves that use spent. The username uniqueness constraint decides
+concurrent registrations, including equivalent case variants. Only that
+collision maps to HTTP 409. Other write failures retain their original errors. [SQLite registration tests](../../tests/test_users.py)
 
 The browser's Login, Setup and Register actions share one synchronous POST
 admission before the first await. Enter and button activation cannot issue a
@@ -243,7 +245,7 @@ resolver. Additional account policies belong to
 ## Files and workspace
 
 `workspace.paths_for(user_id)` gives the account's workspace, agents, applications,
-attachments, large prompts and research roots. A new session without an explicit
+attachments and large prompts. A new session without an explicit
 directory uses the account workspace. Relative paths resolve there; absolute
 paths are validated against the account root and granted extra roots after
 symlink resolution. Account application directories and new full-copy fork
@@ -389,8 +391,7 @@ design. Application code, durable data and rebuildable dependencies have distinc
 退休且内容与引用核验完成后才清旧位置，删除会话不证明文件无人使用。正常写入
 遵守安装资源声明，不能补 marker、删有效 marker 或关闭检查绕过归属。
 
-普通 Codex 大输入沿业务 RPC inline；Research exec leaf 保留自己的 argv 字节
-预算与长输入路径，one-shot 使用无工具 worker。各传输核验真实输入边界，不按
+普通 Codex 大输入沿业务 RPC inline，one-shot 使用无工具 worker。各传输核验真实输入边界，不按
 backend 名猜 argv 限制。诊断保留可读上下文，仅掩码秘密；显示裁剪、原文可取、
 实际历史重读和真正丢弃字节分别判断。凭据 home 的发布和清理归
 [凭据合同](harness-credential-reauth.md#codex-device-operation-ownership)。

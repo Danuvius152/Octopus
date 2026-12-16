@@ -16,7 +16,9 @@ it("resumes exact-round polling after a real reconnect invalidates its in-flight
   const result = { role: "tool", type: "tool_result", seq: 1, tool_use_id: "provider", runtime_metadata: { ...metadata,
     receipt: { kind: "delegation", delegation_id: "child", work_id: "round" } } } as Message;
   const row = { id: "parent", archived: false } as SessionInfo;
-  const round = { delegation_id: "child", work_id: "round", parent_session_id: "parent", state: "running" } as Delegation;
+  const round: Delegation = { delegation_id: "child", work_id: "round", parent_session_id: "parent", state: "running",
+    sub_session_id: "child", target_agent_id: "vera", target_agent_name: "Vera", request: "Original request",
+    created_at: "now", finished_at: null, error: null };
   const dispatch = { generation: "service", revision: 0, paused: false, active_request_id: null, active_operation: null, items: [] };
   useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "existing-account", dispatchGeneration: "service",
     activeSessionId: "parent", sessions: [row], messages: { parent: [tool, result] }, delegations: { parent: [round] } }, true);

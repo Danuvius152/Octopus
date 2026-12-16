@@ -181,6 +181,45 @@ class VaultEvents:
             self._changes = FileChanges()
             self.journal = journal
 
+    def collect_recovery(self) -> None:
+        with self._lock:
+            self.queued.merge(self.drain())
+            # The recovery permit records loss before drain returns.
+            self._uncertain_reason = None
+
+    def begin_recovery_tail(self, watches: dict[int, Path]) -> None:
+        """The locked plan snapshot owns every receipt through its cutoff.
+
+        The inbox keeps the prefix until mapping commits. Keep subsequent
+        notifications live, including move timers and directory watches, so
+        a retry never needs to reconstruct them from kernel records.
+        """
+        with self._lock:
+            if any(self._directories.get(wd) != path for wd, path in watches.items()):
+                raise WikiError("Recovery directory watch changed; review a new plan", 409)
+            # MOVED_FROM keeps the old pathname until it pairs or expires.
+            # A scanned descriptor there may follow the departing directory
+            # or already belong to its replacement. Ask the same inotify FD.
+            moving = {wd for event, _ in self._moves.values() for wd in event.watches}
+            for wd in moving.intersection(watches):
+                current = self._add_watch(watches[wd])
+                if current != wd:
+                    if current is not None and current >= 0 and current not in self._directories and self._libc is not None:
+                        self._libc.inotify_rm_watch(self._fd, current)
+                    raise WikiError("Recovery directory moved during observation; review a new plan", 409)
+            self.drop_watches(moving.difference(watches))
+            self._moves.clear()
+            self.queued = FileChanges()
+            self._changes = FileChanges()
+
+    def check_recovery_tail(self, pending):
+        with self._lock:
+            sequences = self.queued.receipts + self._changes.receipts
+            if (sequences != [row["seq"] for row, _ in pending]
+                    or any(row["observer_epoch"] != self.epoch or row["root_generation"] != self.root_generation
+                           for row, _ in pending)):
+                raise WikiError("Filesystem recovery observation changed; replan required", 409)
+
     def reconcile_applied(self):
         if self.journal is not None and self.journal.applied(self.queued.receipts):
             self.journal.acknowledge(self.queued.receipts)
@@ -196,25 +235,31 @@ class VaultEvents:
     def mode(self) -> str:
         return "inotify" if self._fd >= 0 else "periodic"
 
-    def watch(self, directory: Path) -> None:
+    def _add_watch(self, directory: Path) -> int | None:
+        if self._fd < 0 or self._libc is None:
+            return None
+        return self._libc.inotify_add_watch(
+            self._fd, os.fsencode(directory),
+            _MODIFICATIONS | _ONLY_DIRECTORY | _NO_SYMLINKS,
+        )
+
+    def watch(self, directory: Path) -> int | None:
         with self._lock:
-            if self._fd < 0 or self._libc is None:
-                return
-            descriptor = self._libc.inotify_add_watch(
-                self._fd, os.fsencode(directory),
-                _MODIFICATIONS | _ONLY_DIRECTORY | _NO_SYMLINKS,
-            )
+            descriptor = self._add_watch(directory)
+            if descriptor is None:
+                return None
             if descriptor < 0:
                 self.needs_reconciliation = True
                 self.error = os.strerror(ctypes.get_errno())
                 self._uncertain_reason = "Filesystem directory watch unavailable: " + self.error
                 if self.journal is not None:
                     raise ObservationUnavailable(self._uncertain_reason)
-            else:
-                self._directories[descriptor] = directory
-                if directory == self.root:
-                    stat = directory.stat()
-                    self.root_generation = f"{stat.st_dev}:{stat.st_ino}"
+                return None
+            self._directories[descriptor] = directory
+            if directory == self.root:
+                stat = directory.stat()
+                self.root_generation = f"{stat.st_dev}:{stat.st_ino}"
+            return descriptor
 
     def drop_watches(self, descriptors) -> None:
         for descriptor in descriptors:

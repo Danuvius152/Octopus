@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 _STREAM_LIMIT = 64
 # Bound identity and fixed-size content hashes separately from retained details.
 _ACTIVITY_LIMIT = 4 * _STREAM_LIMIT
+# Participant-only frames need identity space independent of body activity.
+_OWNER_LIMIT = _ACTIVITY_LIMIT + _STREAM_LIMIT
 _PATCH_BYTES = EVENT_BUFFER_BYTES // _STREAM_LIMIT
 _PARTICIPANTS = {
     "senderSessionId": "sender_session_id", "recipientSessionId": "recipient_session_id",
@@ -66,6 +68,7 @@ class _MessageProgress:
 class _MessageProjection:
     source: AcpRecordSource
     redactor: AcpOutputRedactor | None
+    work: NativeWorkRef | None
 
     def break_continuity(self) -> list[HarnessEvent]:
         redactor, self.redactor = self.redactor, None
@@ -76,6 +79,7 @@ class _MessageProjection:
 class AcpMessageFrame:
     identifier: str
     source: AcpRecordSource
+    work: NativeWorkRef | None
     mode: Literal["append", "replace", "patch"]
     blocks: list[Any]
     activity: bool
@@ -91,6 +95,10 @@ class AcpSessionMessages:
         self._secrets = secrets
         self._progress: dict[tuple[str, str], _MessageProgress] = {}
         self._projected: dict[tuple[str, str], _MessageProjection] = {}
+        # The first child source owns activity even without a display card.
+        # Keep it through promotion and never evict it for a later segment.
+        self._owners: dict[tuple[str, str], tuple[AcpRecordSource, NativeWorkRef | None]] = {}
+        self.owner_limit_reached = False
         # An overflow means there may be a gap in any stream. A full snapshot
         # can establish continuity for any individual projected stream again.
         self._staging_gaps: set[tuple[str, str]] | None = set()
@@ -103,6 +111,7 @@ class AcpSessionMessages:
 
     def observe(
         self, update: dict[str, Any], source: AcpRecordSource, mask: Callable[[str], str],
+        work: NativeWorkRef | None = None,
     ) -> AcpMessageFrame | None:
         identifier = update.get("messageId")
         if not isinstance(identifier, str) or not identifier or len(identifier) > 1024 or identifier != mask(identifier):
@@ -125,11 +134,18 @@ class AcpSessionMessages:
             return None
 
         key = source.session_id, identifier
-        progress, projection = self._progress.get(key), self._projected.get(key)
-        if progress is not None:
-            source = progress.source
-        elif projection is not None:
-            source = projection.source
+        progress = self._progress.get(key)
+        if key in self._owners:
+            source, work = self._owners[key]
+        elif source.session_id != source.root_session_id:
+            if len(self._owners) >= _OWNER_LIMIT:
+                # An unknown ID could be a continuation dropped on any
+                # earlier work. Neither display nor count it as new activity.
+                self.owner_limit_reached = True
+                return None
+            self._owners[key] = source, work
+        elif origin := self._projected.get(key) or progress:
+            source = origin.source
         content = [body for body in bodies if body is not None and body[1]]
         if progress is None and content and len(self._progress) < _ACTIVITY_LIMIT:
             progress = self._progress[key] = _MessageProgress(source)
@@ -143,7 +159,7 @@ class AcpSessionMessages:
                 replacement.append(content)
                 activity = bool(content) and replacement.digest() != progress.body.digest()
                 progress.body = replacement
-        return AcpMessageFrame(identifier, source, mode, blocks, activity, bool(content) and progress is None)
+        return AcpMessageFrame(identifier, source, work, mode, blocks, activity, bool(content) and progress is None)
 
     def discard_staged_frame(self, frame: AcpMessageFrame) -> None:
         gaps = self._staging_gaps
@@ -162,13 +178,15 @@ class AcpSessionMessages:
         if (stream := self._projected.get(frame.key)) is not None:
             stream.redactor = None
 
-    def finish_staging(self, *, truncated_sessions: Collection[str] = ()) -> Iterator[tuple[AcpRecordSource, list[HarnessEvent]]]:
+    def finish_staging(
+        self, *, truncated_cards: Collection[str | None] = (),
+    ) -> Iterator[tuple[NativeWorkRef | None, list[HarnessEvent]]]:
         for key, stream in self._projected.items():
-            if key[0] in truncated_sessions or self._has_staging_gap(key):
-                yield stream.source, stream.break_continuity()
+            if (stream.work and stream.work.card_id in truncated_cards) or self._has_staging_gap(key):
+                yield stream.work, stream.break_continuity()
 
     def project(
-        self, update: dict[str, Any], frame: AcpMessageFrame, work: NativeWorkRef | None, *,
+        self, update: dict[str, Any], frame: AcpMessageFrame, *,
         position: NativeFramePosition, staged: bool,
         mask: Callable[[str], str], redact: Callable[[Any], Any],
     ) -> tuple[list[HarnessEvent], bool]:
@@ -181,7 +199,7 @@ class AcpSessionMessages:
             if gapped and append:
                 return [], False
             redactor = None if gapped else AcpOutputRedactor(self._secrets, max_events=16, max_bytes=_PATCH_BYTES)
-            stream = self._projected[frame.key] = _MessageProjection(frame.source, redactor)
+            stream = self._projected[frame.key] = _MessageProjection(frame.source, redactor, frame.work)
         if append and stream.redactor is None:
             return [], False
         prefix: list[HarnessEvent] = []
@@ -208,7 +226,7 @@ class AcpSessionMessages:
             patch["blocks"] = other
         text = "".join(content)
         event = HarnessEvent(type="text_delta" if text else "text", content=text, text_purpose="child",
-                            observation_source=stream.source, observation_work=work, tool_input={"acp_session_message": patch},
+                            observation_source=stream.source, observation_work=stream.work, tool_input={"acp_session_message": patch},
                             frame_position=position)
         redactor = stream.redactor
         if event_payload_size(event) > _PATCH_BYTES:
@@ -225,12 +243,14 @@ class AcpSessionMessages:
             return [*prefix, *stream.break_continuity()], True
         return [*prefix, *_message_text(events)], False
 
-    def finish(self, *, complete: Callable[[AcpRecordSource], bool]) -> Iterator[tuple[AcpRecordSource, list[HarnessEvent]]]:
+    def finish(self, *, complete: Callable[[NativeWorkRef | None], bool]) -> Iterator[tuple[NativeWorkRef | None, list[HarnessEvent]]]:
         for stream in self._projected.values():
             if stream.redactor is not None:
-                events = stream.redactor.finish(complete=complete(stream.source))
+                events = stream.redactor.finish(complete=complete(stream.work))
                 if events:
-                    yield stream.source, _message_text(events)
+                    yield stream.work, _message_text(events)
         self._progress.clear()
         self._projected.clear()
+        self._owners.clear()
+        self.owner_limit_reached = False
         self._staging_gaps = set()

@@ -1,5 +1,6 @@
 """Safe dispatch reproduction and out-of-process offline guard regressions."""
 
+import asyncio
 import json
 import os
 import subprocess
@@ -11,8 +12,7 @@ import pytest
 @pytest.mark.parametrize("backend", ["claude-code", "codex"])
 async def test_original_harness_path_would_dispatch_before_attachment_interrupt(monkeypatch, tmp_path, backend):
     """Old pure UI used this real run path; stop at a spy, never launch a CLI."""
-    from server.harness import RunConfig, get_harness
-    from server.harness import run as module
+    from server.harness import RunConfig, get_harness, spawn
     from tests.harness_profiles import native_submission
 
     attempted = []
@@ -22,8 +22,8 @@ async def test_original_harness_path_would_dispatch_before_attachment_interrupt(
         raise RuntimeError("safe dispatch spy")
 
     # Keep real launch preparation and supply a deterministic binary path.
-    monkeypatch.setattr(module, "_which_with_fallback", lambda binary: str(tmp_path / binary))
-    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", refuse)
+    monkeypatch.setattr(spawn, "which_with_fallback", lambda binary: str(tmp_path / binary))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", refuse)
     run = get_harness(backend).create_run(RunConfig(mcp_servers=[]))
     if backend == "codex":
         native_submission(run, "dispatch-probe", "dispatch-attempt")
@@ -106,25 +106,34 @@ def test_offline_backend_refuses_real_mode_before_installing_any_substitute(tmp_
     assert "requires OCTOPUS_E2E_MODE=offline" in child.stderr
 
 
-def test_offline_entrypoint_only_allows_the_selected_fake_agy_commands(tmp_path):
+def test_offline_entrypoint_only_allows_the_selected_peer_commands(tmp_path):
     audit = tmp_path / "audit.jsonl"
     code = """
-import asyncio, os
+import asyncio, os, shutil
+from pathlib import Path
+host = Path.home()
 import tests.e2e_backend
 from server.config import settings
 
 async def main():
+    assert Path.home() != host and not (Path.home() / '.gemini').exists()
+    assert shutil.which('bwrap', path=os.defpath) is None
     binary = os.environ['OCTOPUS_ANTIGRAVITY_CLI_BINARY']
     assert binary == settings.antigravity_cli_binary
     child = await asyncio.create_subprocess_exec(binary, '--version', stdout=asyncio.subprocess.PIPE)
     stdout, _ = await child.communicate()
     assert child.returncode == 0 and stdout.strip() == b'1.5.20'
-    try:
-        await asyncio.create_subprocess_exec(binary, '-p', 'disallowed')
-    except RuntimeError as error:
-        assert 'process_dispatch' in str(error)
-    else:
-        raise AssertionError('boundary accepted unlisted agy arguments')
+    codex = os.environ['OCTOPUS_CODEX_APP_SERVER_BINARY']
+    assert codex == settings.codex_app_server_binary
+    assert os.path.dirname(codex) == os.path.dirname(binary) and codex != binary
+    for command in [(binary, '-p', 'disallowed'), (codex, 'exec'), (codex, 'app-server', '--listen', 'stdio://'),
+                    ('/usr/bin/bwrap', '--version')]:
+        try:
+            await asyncio.create_subprocess_exec(*command)
+        except RuntimeError as error:
+            assert 'process_dispatch' in str(error)
+        else:
+            raise AssertionError('boundary accepted unlisted peer arguments')
 
 asyncio.run(main())
 """
@@ -136,7 +145,7 @@ asyncio.run(main())
     assert child.returncode == 0, child.stderr
     assert [json.loads(line) for line in audit.read_text().splitlines()] == [
         {"kind": "guard_installed"}, {"kind": "offline_ready"}, {"kind": "offline_dispatch"},
-        {"kind": "violation", "reason": "process_dispatch"},
+        *[{"kind": "violation", "reason": "process_dispatch"}] * 4,
     ]
 
 
@@ -160,6 +169,9 @@ async def main():
     finally:
         os.close(fd)
     run = harness.create_run(RunConfig(mcp_servers=[]))
+    if {backend!r} == "codex":
+        from tests.harness_profiles import native_submission
+        native_submission(run, "offline-request", "offline-attempt")
     try:
         await run.start('offline', {str(tmp_path)!r})
         events = [event async for event in run.stream()]

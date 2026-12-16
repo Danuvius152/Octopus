@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from server.config import settings
-from server.diagnostics import DiagnosticStream, diagnostic_text
+from server.diagnostics import DiagnosticStream, compose_diagnostic, diagnostic_text
 from server.harness import (
     EventParser,
     Harness,
@@ -30,14 +30,107 @@ from server.harness import (
     get_harness,
 )
 from server.harness.claude_code import ClaudeEventParser
-from server.harness.codex import CodexExecDriver
+from server.harness.codex import CODEX
 from server.harness.driver import ArgvDriver
-from tests.harness_profiles import process_profile
+from tests.codex_jsonl import CODEX_JSONL, JsonlDriver
+from tests.harness_profiles import native_submission, process_profile
 
 PRIVATE_PROMPT = "PRIVATE-PROMPT-46-原始输入\n第二行"
 PRIVATE_PERSONA = "PRIVATE-PERSONA-46-私有指令"
 PRIVATE_TOKEN = "PRIVATE-TOKEN-46-credential"
 PRIVATE_TAIL = "PRIVATE-TAIL-46-原生后续"
+
+
+def test_signature_protects_mcp_credentials_before_assembly_returns(tmp_path, monkeypatch):
+    marker = "synthetic-assembly-route"
+    credential = HarnessCredential("claude-code", "api_key", PRIVATE_TOKEN)
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kwargs: marker)
+
+    def rejected(**entry):
+        raise ValueError(f"Invalid route {entry['credential']} for {credential.secret}")
+
+    monkeypatch.setattr("server.harness.assembly.McpServerEntry", rejected)
+    run = get_harness("claude-code").create_run(RunConfig(session_id="original", mcp_servers=["bg"]))
+    with pytest.raises(ValueError, match="Invalid route") as caught:
+        run.spawn_signature(str(tmp_path), credential)
+    detail = run.format_exception(caught.value)
+    assert "Invalid route [redacted] for [redacted]" in detail
+    assert marker not in detail and credential.secret not in detail
+
+
+@pytest.mark.parametrize("profile", [CODEX, CODEX_JSONL], ids=["app-server", "exec"])
+@pytest.mark.parametrize("phase", ["argv", "prepare"])
+async def test_codex_preparation_masks_assembled_credentials(profile, phase, tmp_path, monkeypatch):
+    marker = "synthetic-mcp-route-identity"
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kwargs: marker)
+    monkeypatch.setattr(settings, "auth_token", "synthetic-installation-identity")
+
+    def fail(context):
+        entry, = context.mcp_servers
+        raise ValueError(f"{phase} refused {entry.credential} {settings.auth_token} {context.credential.secret}")
+
+    async def authorize():
+        fail(assembled)
+
+    def render(context):
+        nonlocal assembled
+        if phase == "argv":
+            fail(context)
+        assembled = context
+        return [sys.executable], {"cwd": context.working_dir, "env": dict(os.environ)}
+
+    assembled = None
+    run = Harness(replace(profile, build_turn_argv=render)).create_run(
+        RunConfig(session_id="original", mcp_servers=["bg"], authorize_spawn=authorize)
+    )
+    native_submission(run, "original-request", "original-attempt")
+    try:
+        with pytest.raises(Exception, match=phase + " refused") as caught:
+            await run.start("test", str(tmp_path), credential=HarnessCredential("codex", "api_key", PRIVATE_TOKEN))
+        detail = run.format_exception(caught.value)
+        assert phase + " refused" in detail
+        for value in (marker, settings.auth_token, PRIVATE_TOKEN):
+            assert value in str(caught.value) and value not in detail
+    finally:
+        await run.stop()
+
+
+def _diagnostic_outputs(text, *chunk_sizes):
+    yield diagnostic_text(text)
+    yield compose_diagnostic([text], secrets=())
+    for widths in ((len(text),), (1,), (7, 349, 3, 1, 11), *((size,) for size in chunk_sizes)):
+        stream = DiagnosticStream()
+        logged = []
+        offset = 0
+        while offset < len(text):
+            for width in widths:
+                if offset >= len(text):
+                    break
+                logged.extend(stream.feed(text[offset:offset + width]))
+                offset += width
+        logged.extend(stream.feed("", final=True))
+        yield "".join(logged)
+
+
+def test_nested_diagnostic_values_end_only_at_unescaped_quotes():
+    text = json.dumps({"outer": {
+        "token": "x" * 350 + '\\' * 3 + '"hidden-tail' + '\\' * 2,
+        "Authorization": "Basic hidden-auth",
+        "region": "east",
+    }})
+    for detail in _diagnostic_outputs(text):
+        assert "hidden-tail" not in detail and "hidden-auth" not in detail
+        assert "xxxx" not in detail and '"region": "east"' in detail
+
+
+def test_empty_credential_during_diagnostic_stream_preserves_later_matches():
+    stream = DiagnosticStream()
+    output = stream.feed("Region east\n")
+    stream.add_secret("")
+    stream.add_secret("later-marker")
+    output += stream.feed("later-")
+    output += stream.feed("marker\nRegion west", final=True)
+    assert "".join(output) == "Region east\n[redacted]\nRegion west"
 
 
 def test_known_values_cannot_disable_log_credential_detection():
@@ -94,12 +187,33 @@ def test_continuous_stderr_overlaps_do_not_republish_consumed_text():
     assert "".join(logged) == "[redacted]\nRegion east"
 
 
-def test_stderr_overlapping_authorization_waits_for_the_bearer_scheme():
+@pytest.mark.parametrize("prefix", ["token=", "token"])
+def test_split_token_value_is_not_an_authorization_scheme(prefix):
+    first = prefix + " " * 300
+    last = ("" if prefix.endswith("=") else "=") + "Basic context-stays-visible\n"
+    stream = DiagnosticStream()
+    for detail in (diagnostic_text(first + last), "".join(stream.feed(first) + stream.feed(last, final=True))):
+        assert "Basic" not in detail and "context-stays-visible" in detail
+
+
+@pytest.mark.parametrize("prefix", ["Authorization: Basic", "Authorization: Bearer", "token=Bearer", "Bearer"])
+def test_quoted_authorization_handles_escapes_and_split_scheme(prefix):
+    secret = 'hidden-start' + 'x' * 310 + '\\"hidden-tail' + '\\' * 2
+    for gap in (" ", " " * 310):
+        text = prefix.replace(": ", ":" + gap).replace("=", "=" + gap) + gap + f'"{secret}" region-east'
+        for detail in _diagnostic_outputs(text, 19, 307):
+            assert "hidden-" not in detail and "xxxx" not in detail
+            assert "region-east" in detail and "[redacted]" in detail
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Basic"])
+def test_stderr_overlapping_authorization_waits_for_the_scheme(scheme):
     secret = "a" * 253 + "X"
-    for split in range(1, len("Bearer") + 1):
+    assert diagnostic_text(f"Authorization: {scheme} opaque-private-value") == f"Authorization: {scheme} [redacted]"
+    for split in range(1, len(scheme) + 1):
         stream = DiagnosticStream((secret, "X-Auth"))
-        first = stream.feed(secret + "-Authorization: " + "Bearer"[:split])
-        tail = stream.feed("Bearer"[split:] + " opaque-private-value\nRegion east", final=True)
+        first = stream.feed(secret + "-Authorization: " + scheme[:split])
+        tail = stream.feed(scheme[split:] + " opaque-private-value\nRegion east", final=True)
         logged = "".join(first + tail)
         assert "opaque-private-value" not in logged and "Region east" in logged
         assert "a" * 10 not in logged and "X-Auth" not in logged
@@ -151,6 +265,75 @@ def test_cookie_json_field_keeps_its_identity_and_escape_state_between_reads(nam
     assert json.loads(diagnostic_text("".join(parts))) == json.loads(logged)
 
 
+@pytest.mark.parametrize("suffix", ["Bearer ", "Bearer '", 'Bearer "', pytest.param("Bearer" + " " * 360, id="long-gap"),
+                                    pytest.param("Bearer" + " " * 300 + "'", id="long-gap-apostrophe"),
+                                    "Authorization: Basic ", "token="])
+@pytest.mark.parametrize("padding", ["", 'normal\\"' + "x" * 400], ids=["short", "split-string"])
+def test_json_string_end_cannot_open_a_credential(suffix, padding):
+    status = padding + " " + suffix if padding else suffix
+    source = json.dumps({"status": status, "Cookie": "name='SYNTHETIC", "region": "east"}, separators=(",", ":"))
+    expected = {"Cookie": "[redacted]", "region": "east"}
+    for result in _diagnostic_outputs(source, 67, 267):
+        assert "SYNTHETIC" not in result
+        fields = json.loads(result)
+        assert {key: fields[key] for key in expected} == expected
+        if suffix.startswith("Bearer"):
+            assert fields["status"] == status
+
+
+@pytest.mark.parametrize("prefix", ["Authorization: Basic", "Authorization: Bearer", "Bearer", "token="])
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_nested_credential_stops_at_its_own_quote_or_the_json_boundary(prefix, quote):
+    for gap in (" ", " " * (256 - len(prefix)), " " * 300):
+        for closed in (True, False):
+            value = "SYNTHETIC-" + "x" * 320 + "\\" + quote + "private-tail" + "\\" * 2
+            detail = prefix + gap + quote + value + (quote + " visible suffix" if closed else "")
+            raw = json.dumps({"detail": detail, "Cookie": "name='private-cookie", "region": "east"})
+            for result in _diagnostic_outputs(raw, 17, 257):
+                assert "SYNTHETIC" not in result and "private-" not in result and "xxxx" not in result
+                fields = json.loads(result)
+                assert fields["region"] == "east" and fields["Cookie"] == "[redacted]"
+                if closed:
+                    assert fields["detail"].endswith(" visible suffix")
+
+
+@pytest.mark.parametrize("label", ["Authorization: Basic", "Authorization: Bearer", "Bearer", "token="])
+@pytest.mark.parametrize("gap", ["\t", "\r\n\f", "\t" * 160, "\u2003"], ids=["tab", "mixed", "long", "unicode"])
+def test_encoded_whitespace_and_quotes_in_json_diagnostics(label, gap):
+    context = "east\t" + r"cache\temp\notes"
+    for value in ('"SYNTHETIC private-tail"', "'SYNTHETIC private-tail'", "SYNTHETIC"):
+        detail = label.replace(": ", ":" + gap) + gap + value + " visible suffix"
+        raw = json.dumps({"detail": detail, "Cookie": "name=private-cookie", "region": context})
+        for result in _diagnostic_outputs(raw, 13, 257):
+            assert "SYNTHETIC" not in result and "private-" not in result
+            fields = json.loads(result)
+            assert fields["detail"].endswith(" visible suffix")
+            assert fields["Cookie"] == "[redacted]" and fields["region"] == context
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+def test_escaped_delimiter_preserves_same_line_and_next_diagnostic(scalar):
+    for gap in (" ", " " * 300):
+        detail = 'Authorization: Basic' + gap + '"SYNTHETIC ' + 'x' * 320 + '" visible suffix'
+        encoded = json.dumps(detail)
+        raw = encoded if scalar else encoded[1:-1] + "\nnext diagnostic"
+        for result in _diagnostic_outputs(raw, 31, 257):
+            assert "SYNTHETIC" not in result and "xxxx" not in result
+            if scalar:
+                assert json.loads(result).endswith(" visible suffix")
+            else:
+                assert result.endswith(" visible suffix\nnext diagnostic")
+
+
+def test_bearer_in_json_with_a_late_value_still_masks_the_credential():
+    stream = DiagnosticStream()
+    output = stream.feed('{"status":"Bearer' + " " * 300)
+    output += stream.feed(" " * 500)
+    output += stream.feed('SYNTHETIC","region":"east"}', final=True)
+    data = json.loads("".join(output))
+    assert data["status"].split() == ["Bearer", "[redacted]"] and data["region"] == "east"
+
+
 def test_credential_like_text_inside_cookie_preserves_following_fields():
     source = '{"Set-Cookie":"https://private-cookie-host","Cookie":"private-cookie","status":"visible"}'
     stream = DiagnosticStream()
@@ -192,8 +375,9 @@ async def test_success_diagnostics_preserve_input_stderr_and_native_tail(
     tmp_path, caplog, monkeypatch
 ):
     caplog.set_level(logging.DEBUG)
-    installation_token = "installation-credential-46-success"
+    installation_token = 'installation"credential\\hidden-argv-suffix'
     monkeypatch.setattr(settings, "auth_token", installation_token)
+    prompt = f"{PRIVATE_PROMPT} {installation_token}"
     stderr = f"native stderr detail {PRIVATE_TOKEN} {installation_token}\n{'x' * 2500}{PRIVATE_TAIL}"
     script = (
         "import json,os,sys; "
@@ -217,7 +401,7 @@ async def test_success_diagnostics_preserve_input_stderr_and_native_tail(
     run.set_idle_handler(receive_native_tail)
     try:
         await run.start(
-            PRIVATE_PROMPT,
+            prompt,
             str(tmp_path),
             credential=HarnessCredential("synthetic", "api_key", PRIVATE_TOKEN),
         )
@@ -227,13 +411,14 @@ async def test_success_diagnostics_preserve_input_stderr_and_native_tail(
         await run.stop()
 
     assert [event.type for event in events] == ["receipt", "result"]
-    assert events[0].raw["prompt"] == PRIVATE_PROMPT
+    assert events[0].raw["prompt"] == prompt
     assert PRIVATE_PERSONA in events[0].raw["persona"]
     assert events[0].raw["credential"] == PRIVATE_TOKEN
     assert [event.raw for event in tail] == [{"type": "native.tail", "content": PRIVATE_TAIL}]
     assert run.stderr_text == diagnostic_text(stderr, secrets=(PRIVATE_TOKEN, installation_token))
+    assert run.format_diagnostic((json.dumps({"detail": installation_token}),)) == '{"detail": "[redacted]"}'
     assert "PRIVATE-PROMPT-46" in caplog.text and PRIVATE_PERSONA in caplog.text
-    assert PRIVATE_TOKEN not in caplog.text and installation_token not in caplog.text
+    assert PRIVATE_TOKEN not in caplog.text and "hidden-argv-suffix" not in caplog.text
     assert "argv=" in caplog.text and f"cwd={tmp_path}" in caplog.text
     stderr_messages = [record.message for record in caplog.records if "CLI stderr" in record.message]
     assert any("native stderr detail" in message for message in stderr_messages)
@@ -299,10 +484,56 @@ async def test_long_url_credentials_are_masked_across_stderr_chunks(tmp_path, ca
     assert "[redacted]" in logged and "@host/path" in logged and "后续诊断" in logged
 
 
+@pytest.mark.parametrize("literal", [r"\t", r"\n", r"\r", r"\f", r"\u0020"])
+def test_unquoted_json_value_distinguishes_literal_backslashes_from_spaces(literal):
+    # The first read has already started draining the long value. Split
+    # the next escape across reads, then terminate with a real JSON tab.
+    source = json.dumps({"detail": "token=" + "x" * 600 + literal + "private-tail\tvisible"})
+    split = source.index("\\")
+    for end in range(split, split + len(literal) + 2):
+        stream = DiagnosticStream()
+        logged = stream.feed(source[:320]) + stream.feed(source[320:end]) + stream.feed(source[end:], final=True)
+        result = "".join(logged)
+        assert "private-tail" not in result and "xxxx" not in result
+        assert json.loads(result)["detail"].endswith("[redacted]\tvisible")
+
+
+async def test_stderr_drains_literal_json_escape_at_reader_boundary(tmp_path, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    prefix = '{"detail": "Authorization: Basic '
+    diagnostic = prefix.ljust(2 * 8192 - 2, "x") + r'\\tprivate-tail\tvisible", "region": "east"}'
+    assert diagnostic[16382:16385] == r"\\t"
+    spawn = asyncio.create_subprocess_exec
+
+    async def with_buffered_stderr(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        # Preload the pipe so read(8192) is independent of OS scheduling.
+        process.stderr = asyncio.StreamReader()
+        process.stderr.feed_data(diagnostic.encode())
+        process.stderr.feed_eof()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", with_buffered_stderr)
+    run = Harness(_profile("""print('{"type":"result"}')""")).create_run(RunConfig(mcp_servers=[]))
+    try:
+        await run.start("stream diagnostic", str(tmp_path))
+        await asyncio.wait_for(_collect(run), 3)
+    finally:
+        await run.stop()
+    logged = "".join(record.getMessage().split(": ", 1)[1] for record in caplog.records
+                     if record.getMessage().startswith("Harness CLI stderr "))
+    for output in (logged, run.stderr_text):
+        assert "private-tail" not in output and "xxxx" not in output
+        fields = json.loads(output)
+        assert fields["detail"].endswith("[redacted]\tvisible") and fields["region"] == "east"
+
+
 async def test_cookie_json_credentials_never_reach_stderr_logs_or_tail(tmp_path, caplog):
     caplog.set_level(logging.INFO)
-    value = "opaque-cookie-first-" * 1000 + '"opaque-cookie-tail'
-    diagnostic = '{"Cookie"' + " " * 18000 + ": " + json.dumps(value) + ', "status": "still visible"}\n'
+    value = "name='opaque-cookie-first-" * 1000 + '"opaque-cookie-tail'
+    detail = json.dumps('Authorization: Basic\t"' + "opaque-auth-" * 2000 + '" visible')
+    diagnostic = ('{"status":"Bearer \'","Cookie"' + " " * 18000 + ": " + json.dumps(value)
+                  + ', "detail": ' + detail + ', "region": "east"}\n')
     (tmp_path / "diagnostic.txt").write_text(diagnostic)
     script = ('import sys; from pathlib import Path; sys.stderr.write(Path("diagnostic.txt").read_text()); '
               'print(\'{"type":"result"}\', flush=True)')
@@ -315,14 +546,20 @@ async def test_cookie_json_credentials_never_reach_stderr_logs_or_tail(tmp_path,
     logged = "".join(record.getMessage().split(": ", 1)[1] for record in caplog.records
                      if record.getMessage().startswith("Harness CLI stderr "))
     for output in (logged, run.stderr_text):
-        assert "opaque-cookie-" not in output
-        assert json.loads(output) == {"Cookie": "[redacted]", "status": "still visible"}
+        assert "opaque-" not in output
+        data = json.loads(output)
+        assert data["status"] == "Bearer '" and data["Cookie"] == "[redacted]"
+        assert data["region"] == "east" and data["detail"].endswith(" visible")
 
 
-@pytest.mark.parametrize("prefix", ["refresh_token=", "refresh_token", "Authorization: Bearer", "client_secret="])
+@pytest.mark.parametrize("prefix", ["refresh_token=", "refresh_token", "Authorization: Bearer", "Authorization: Basic", "client_secret=", "token="])
 async def test_secret_fields_wait_for_values_across_arbitrary_whitespace(tmp_path, caplog, prefix):
     caplog.set_level(logging.INFO)
     suffix = "=unknown-private-value" if prefix == "refresh_token" else "unknown-private-value"
+    if prefix == "token=":
+        suffix = "Bearer " + suffix
+        for detail in (diagnostic_text(prefix + suffix), compose_diagnostic([prefix, suffix], secrets=())):
+            assert "unknown-private-value" not in detail
     script = ('import os,sys,time; os.write(2, sys.argv[1].encode()+b" "*20000); time.sleep(.05); '
               f'os.write(2, {suffix!r}.encode()+b"\\nfollowing diagnostic\\n")')
     run = Harness(_profile(script)).create_run(RunConfig(mcp_servers=[]))
@@ -369,8 +606,7 @@ async def test_stream_diagnostics_keep_protocol_context_and_mask_credentials(
     profile = process_profile(
         get_harness(backend).profile,
         build_turn_argv=_profile(script).build_turn_argv,
-        new_driver=(lambda runtime: ArgvDriver(runtime, ClaudeEventParser())) if backend == "claude-code" else CodexExecDriver,
-        activity_observer=None,
+        new_driver=(lambda runtime: ArgvDriver(runtime, ClaudeEventParser())) if backend == "claude-code" else JsonlDriver,
     )
     run = Harness(profile).create_run(RunConfig(mcp_servers=[]))
     run.bind_tool_context("request-stream-46", "attempt-stream-46")
@@ -535,31 +771,17 @@ async def test_cancelled_waiter_keeps_late_failure_diagnostics_with_the_run(
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", refused)
     else:
-        class ClosingObserver:
-            def set_event_handler(self, handler):
-                pass
+        from server.harness import run as run_module
 
-            async def drain_observations(self):
-                pass
+        drain = run_module.drain_process_pipes
 
-            def observe_stdout(self, obj):
-                pass
+        async def failed_drain(process):
+            await drain(process)
+            entered.set()
+            await release.wait()
+            raise failure
 
-            def consume_stderr(self, line):
-                return False
-
-            async def start(self):
-                pass
-
-            def invalidate(self):
-                pass
-
-            async def close(self, *, deadline=None):
-                entered.set()
-                await release.wait()
-                raise failure
-
-        profile = replace(profile, activity_observer=lambda *args, **kwargs: ClosingObserver())
+        monkeypatch.setattr(run_module, "drain_process_pipes", failed_drain)
 
     run = Harness(profile).create_run(RunConfig(mcp_servers=[]))
     run.bind_activity(lambda timestamp: None)
@@ -587,8 +809,10 @@ async def test_cancelled_waiter_keeps_late_failure_diagnostics_with_the_run(
             with pytest.raises(OSError) as raised:
                 await asyncio.wait_for(run.stop(), 2)
             assert raised.value is failure
+            assert run.retirement_state == "failed"
         assert credential not in caplog.text
-        assert detail in caplog.text and "Traceback (most recent call last):" in caplog.text
+        assert any(run.run_lease_id in record.message and detail in record.message
+                   and "Traceback (most recent call last):" in record.message for record in caplog.records)
         assert credential in str(failure) and failure.errno == errno.EIO
     finally:
         release.set()

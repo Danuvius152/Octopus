@@ -8,8 +8,7 @@ changed.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -28,6 +27,10 @@ if TYPE_CHECKING:
 
 class ScheduleChangedError(ValueError):
     """The definition changed after this edit was prepared."""
+
+
+class ScheduleNotFound(Exception):
+    """The requested schedule was not visible at the initial lookup."""
 
 
 class ScheduleCancellationBusy(ValueError):
@@ -129,30 +132,36 @@ def _schedule_row(row: tuple[Any, ...]) -> dict[str, Any]:
     return schedule
 
 
+async def _read_for_edit(tx: Transaction, schedule_id: str, expected: dict | None) -> dict | None:
+    """BEGIN IMMEDIATE keeps this comparison valid through the write."""
+    row = await tx.fetch_one(
+        f"SELECT {','.join(SCHEDULE_DEFINITION_FIELDS)} FROM schedules WHERE id=?", (schedule_id,),
+    )
+    current = dict(zip(SCHEDULE_DEFINITION_FIELDS, row, strict=True)) if row is not None else None
+    if expected is not None and (current is None or any(current[k] != expected[k] for k in current)):
+        raise ScheduleChangedError("Schedule changed during this edit; reload and retry")
+    return current
+
+
+@dataclass
+class _DefinitionGuard:
+    """Validate the effective timing and original work again in the COMMIT task."""
+
+    request: AdmittedRequest | None
+    run_at: str | None = None
+    timezone: str | None = None
+    check_interval: bool = False
+    interval_seconds: object = None
+
+    def validate(self) -> None:
+        require_open(self.request)
+        if self.check_interval:
+            interval_trigger(self.interval_seconds, now=datetime.now(UTC), tz=self.timezone or local_timezone())
+        if self.run_at is not None:
+            validate_run_at(self.run_at, tz=self.timezone)
+
+
 class SchedulesMixin(DatabaseBase):
-
-    @asynccontextmanager
-    async def _definition_write(
-        self, tx: Transaction, request: AdmittedRequest | None, *,
-        run_at: str | None = None, timezone: str | None = None,
-        check_interval: bool = False, interval_seconds: object = None,
-    ) -> AsyncIterator[None]:
-        """Keep requesting authority and timing representable at admission."""
-        def validate() -> None:
-            if check_interval:
-                interval_trigger(interval_seconds, now=datetime.now(UTC), tz=timezone or local_timezone())
-            if run_at is not None:
-                validate_run_at(run_at, tz=timezone)
-
-        require_open(request)
-        validate()
-        yield
-        if run_at is not None or check_interval:
-            # Cursor cleanup can wait too. The final domain decision is made
-            # after it, immediately before the transaction issues COMMIT.
-            await tx.finish()
-            validate()
-        require_open(request)
 
     async def save_schedule(
         self,
@@ -177,45 +186,53 @@ class SchedulesMixin(DatabaseBase):
         (with `timezone`), or `run_at` (ISO datetime, fires once then auto-deletes).
         `origin_session_id`, when set, is the session the `/schedule` command was
         typed in — fires append into it instead of a throwaway session."""
-        async with self.transaction(write=True) as tx:
+        guard = _DefinitionGuard(
+            request, run_at=run_at if require_future else None, timezone=timezone,
+            check_interval=interval_seconds is not None or not (cron or run_at), interval_seconds=interval_seconds,
+        )
+        async with self.transaction(write=True, before_commit=guard.validate) as tx:
             await require_agent_not_deleting(tx, agent_id)
-            async with self._definition_write(
-                tx, request, run_at=run_at if require_future else None, timezone=timezone,
-                check_interval=interval_seconds is not None or not (cron or run_at), interval_seconds=interval_seconds,
-            ):
-                await tx.execute(
-                    "INSERT INTO schedules (id, agent_id, origin_session_id, name, prompt, "
-                    "interval_seconds, cron, timezone, recurrence_label, enabled, "
-                    "created_at, run_at, wiki_mode, knowledge_context) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        schedule_id,
-                        agent_id,
-                        origin_session_id,
-                        name,
-                        prompt,
-                        interval_seconds,
-                        cron,
-                        timezone,
-                        recurrence_label,
-                        int(enabled),
-                        created_at,
-                        run_at,
-                        wiki_mode,
-                        knowledge_context,
-                    ),
-                )
+            guard.validate()
+            await tx.execute(
+                "INSERT INTO schedules (id, agent_id, origin_session_id, name, prompt, "
+                "interval_seconds, cron, timezone, recurrence_label, enabled, "
+                "created_at, run_at, wiki_mode, knowledge_context) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    schedule_id,
+                    agent_id,
+                    origin_session_id,
+                    name,
+                    prompt,
+                    interval_seconds,
+                    cron,
+                    timezone,
+                    recurrence_label,
+                    int(enabled),
+                    created_at,
+                    run_at,
+                    wiki_mode,
+                    knowledge_context,
+                ),
+            )
 
-    async def get_schedule_definition(self, schedule_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+    async def get_schedule_definition(
+        self, schedule_id: str, *, user_id: str | None = None, agent_id: str | None = None,
+    ) -> dict[str, Any] | None:
         """Return the current definition; registration belongs to the runner."""
         async with self.transaction(write=False) as tx:
-            rows = await self._load_schedules(tx, user_id, schedule_id=schedule_id)
+            rows = await self._load_schedules(tx, user_id, schedule_id=schedule_id, agent_id=agent_id)
             return rows[0] if rows else None
 
+    async def schedule_ids_for_agent(self, agent_id: str) -> list[str]:
+        async with self.transaction(write=False) as tx:
+            cursor = await tx.execute("SELECT id FROM schedules WHERE agent_id = ?", (agent_id,))
+            return [row[0] for row in await cursor.fetchall()]
+
     async def load_schedules(
-        self, user_id: str | None = None
+        self, user_id: str | None = None, *, agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Every schedule, or only the ones an account owns.
+        """Definitions for the selected account and/or agent, or all on startup.
 
         `schedules` carries no `user_id` of its own: a schedule belongs to an
         agent, and the agent has the owner (multi-tenancy.md §5). Joining is
@@ -227,11 +244,11 @@ class SchedulesMixin(DatabaseBase):
         wants: it fires everybody's jobs from one process.
         """
         async with self.transaction(write=False) as tx:
-            return await self._load_schedules(tx, user_id)
+            return await self._load_schedules(tx, user_id, agent_id=agent_id)
 
     async def _load_schedules(
         self, tx: Transaction, user_id: str | None = None, *, schedule_id: str | None = None,
-        active_session_id: str | None = None,
+        active_session_id: str | None = None, agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         columns = [f"s.{field}" for field in _SCHEDULE_COLUMNS]
         columns.extend(
@@ -247,6 +264,9 @@ class SchedulesMixin(DatabaseBase):
             sql += " JOIN agents a ON a.id = s.agent_id"
             clauses.append("a.user_id = ?")
             params.append(user_id)
+        if agent_id is not None:
+            clauses.append("s.agent_id = ?")
+            params.append(agent_id)
         if schedule_id is not None:
             clauses.append("s.id = ?")
             params.append(schedule_id)
@@ -287,8 +307,13 @@ class SchedulesMixin(DatabaseBase):
             )
             return cursor.rowcount == 1
 
-    async def delete_schedule(self, schedule_id: str) -> None:
-        async with self.transaction(write=True) as tx:
+    async def delete_schedule(self, schedule_id: str, *, expected: dict | None = None,
+                              request: AdmittedRequest | None = None) -> None:
+        guard = _DefinitionGuard(request)
+        async with self.transaction(write=True, before_commit=guard.validate) as tx:
+            guard.validate()
+            if expected is not None:
+                await _read_for_edit(tx, schedule_id, expected)
             await tx.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
 
     async def repoint_schedules_origin(
@@ -316,41 +341,26 @@ class SchedulesMixin(DatabaseBase):
     async def update_schedule(self, schedule_id: str, *, expected: dict | None = None,
                               request: AdmittedRequest | None = None,
                               require_future: bool = False, **fields: Any) -> dict[str, Any] | None:
-        async with self.transaction(write=True) as tx:
-            updates = {k: v for k, v in fields.items() if k in _EDITABLE_DEFINITION}
-            if not updates:
+        updates = {k: v for k, v in fields.items() if k in _EDITABLE_DEFINITION}
+        if not updates:
+            return None
+        guard = _DefinitionGuard(request, run_at=updates.get("run_at") if require_future else None)
+        async with self.transaction(write=True, before_commit=guard.validate) as tx:
+            require_open(request)
+            current = await _read_for_edit(tx, schedule_id, expected)
+            if current is None:
                 return None
             if "enabled" in updates:
                 updates["enabled"] = int(updates["enabled"])
                 if updates["enabled"]:
-                    target = await tx.fetch_one("SELECT agent_id FROM schedules WHERE id=?", (schedule_id,))
-                    if target is not None:
-                        await require_agent_not_deleting(tx, target[0])
-            check_interval, interval_seconds, timezone = False, None, updates.get("timezone")
+                    await require_agent_not_deleting(tx, current["agent_id"])
             if updates.keys() & {"interval_seconds", "cron", "run_at", "timezone"} or updates.get("enabled"):
-                raw = await tx.fetch_one("SELECT interval_seconds,cron,run_at,timezone FROM schedules WHERE id=?", (schedule_id,))
-                if raw is None:
-                    if expected is not None:
-                        raise ScheduleChangedError("Schedule changed during this edit; reload and retry")
-                    return None
-                effective = {**dict(zip(("interval_seconds", "cron", "run_at", "timezone"), raw, strict=True)), **updates}
-                interval_seconds, timezone = effective["interval_seconds"], effective["timezone"]
-                check_interval = interval_seconds is not None or not (effective["cron"] or effective["run_at"])
+                effective = {**current, **updates}
+                guard.timezone = effective["timezone"]
+                guard.interval_seconds = effective["interval_seconds"]
+                guard.check_interval = guard.interval_seconds is not None or not (effective["cron"] or effective["run_at"])
+            guard.validate()
             set_clause = ", ".join(f"{k} = ?" for k in updates)
-            values = list(updates.values()) + [schedule_id]
-            compare = {key: expected.get(key) for key in SCHEDULE_DEFINITION_FIELDS} if expected is not None else {}
-            where = " AND ".join(f"{key} IS ?" for key in compare)
-            values.extend(compare.values())
-            async with self._definition_write(
-                tx, request, run_at=updates.get("run_at") if require_future else None,
-                timezone=timezone, check_interval=check_interval, interval_seconds=interval_seconds,
-            ):
-                updated = await tx.fetch_one(
-                    f"UPDATE schedules SET {set_clause} WHERE id = ?" + (f" AND {where}" if where else "")
-                    + " RETURNING id",
-                    values,
-                )
-                if expected is not None and updated is None:
-                    raise ScheduleChangedError("Schedule changed during this edit; reload and retry")
-                rows = await self._load_schedules(tx, schedule_id=schedule_id) if updated is not None else []
-            return rows[0] if rows else None
+            await tx.execute(f"UPDATE schedules SET {set_clause} WHERE id = ?", [*updates.values(), schedule_id])
+            rows = await self._load_schedules(tx, schedule_id=schedule_id)
+            return rows[0]

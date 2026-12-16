@@ -1378,9 +1378,7 @@ export interface paths {
         };
         /**
          * List Delegations
-         * @description Recent delegations spawned by this session, newest first. The
-         *     list includes finished ones so the model can see what it's
-         *     asked recently. Currently capped at 25 inside the manager.
+         * @description All running rounds and the most recent 25 terminal rounds, newest first.
          */
         get: operations["list_delegations_api_sessions__session_id__delegations_get"];
         put?: never;
@@ -1397,6 +1395,23 @@ export interface paths {
          *     - 409 on cycle, depth, self-delegation, or ambiguous name
          */
         post: operations["start_delegation_api_sessions__session_id__delegations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sessions/{session_id}/delegations/{delegation_id}/rounds/{work_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Delegation Round */
+        get: operations["get_delegation_round_api_sessions__session_id__delegations__delegation_id__rounds__work_id__get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1482,96 +1497,6 @@ export interface paths {
          *     - 409 if there's no pending question, or the human UI raced us
          */
         post: operations["answer_delegation_question_api_sessions__session_id__delegations__delegation_id__answer_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/sessions/{session_id}/research": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Research */
-        get: operations["list_research_api_sessions__session_id__research_get"];
-        put?: never;
-        /**
-         * Start Research
-         * @description Launch a deep-research job. Returns immediately with the job row; the
-         *     final report is injected into the session as a turn when it finishes.
-         */
-        post: operations["start_research_api_sessions__session_id__research_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/sessions/{session_id}/research/{research_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Research */
-        get: operations["get_research_api_sessions__session_id__research__research_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/sessions/{session_id}/research/{research_id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cancel Research */
-        post: operations["cancel_research_api_sessions__session_id__research__research_id__cancel_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/sessions/{session_id}/research/{research_id}/report": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Download Research Report */
-        get: operations["download_research_report_api_sessions__session_id__research__research_id__report_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/sessions/{session_id}/research/{research_id}/seen": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Acknowledge Research */
-        post: operations["acknowledge_research_api_sessions__session_id__research__research_id__seen_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4144,6 +4069,36 @@ export interface components {
             mime_type: string;
         };
         /**
+         * AttemptActivity
+         * @description An observation of one attempt. Parent calls do not establish child status.
+         */
+        AttemptActivity: {
+            /** Attempt Id */
+            attempt_id: string;
+            /** Idle Limit Seconds */
+            idle_limit_seconds: number;
+            /** Warning Seconds */
+            warning_seconds: number | null;
+            /**
+             * Idle Policy Source
+             * @enum {string}
+             */
+            idle_policy_source: "backend" | "global" | "profile" | "default";
+            /** Overall Limit Seconds */
+            overall_limit_seconds: number;
+            /**
+             * Coverage
+             * @enum {string}
+             */
+            coverage: "root" | "root_and_child";
+            /** Unconfirmed Calls */
+            unconfirmed_calls: number | null;
+            /** Last Activity Scope */
+            last_activity_scope?: ("root" | "child") | null;
+            /** Last Activity At */
+            last_activity_at?: string | null;
+        };
+        /**
          * AuthStateResponse
          * @description Which era this install is in, for the sign-in screen.
          *
@@ -4224,6 +4179,16 @@ export interface components {
              * @description Effective soft warning threshold, or null when disabled.
              */
             soft_seconds: number | null;
+            /**
+             * Profile Hard Seconds
+             * @description Idle limit supplied by the runtime profile, if any.
+             */
+            profile_hard_seconds: number | null;
+            /**
+             * Profile Soft Seconds
+             * @description Warning threshold before applying the effective idle limit.
+             */
+            profile_soft_seconds: number | null;
             /**
              * Source
              * @enum {string}
@@ -5294,7 +5259,7 @@ export interface components {
              * Disposition
              * @enum {string}
              */
-            disposition: "applied" | "obsolete" | "gone";
+            disposition: "applied" | "obsolete" | "gone" | "rotation_unconfirmed";
         };
         /**
          * ConnectorTokenResponse
@@ -5655,6 +5620,8 @@ export interface components {
              * @constant
              */
             recording_state: "committed";
+            /** Phase */
+            phase?: ("queued" | "queued_quota" | "queued_paused" | "queued_busy" | "starting" | "executing" | "waiting_answer" | "finishing") | ("waiting_children" | "return_pending" | "unconfirmed") | null;
         };
         /** DispatchQueueItem */
         DispatchQueueItem: {
@@ -5702,6 +5669,7 @@ export interface components {
             /** Active Operation */
             active_operation?: ("message" | "compact") | null;
             idle_warning?: components["schemas"]["IdleWarning"] | null;
+            activity?: components["schemas"]["AttemptActivity"] | null;
             /**
              * Items
              * @default []
@@ -6517,6 +6485,18 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /**
+         * ModelProbeUnavailable
+         * @description Exit errors retain a text detail. Existing scope conflicts have structured details.
+         */
+        ModelProbeUnavailable: {
+            /** Code */
+            code?: ("exit_pending" | "exit_failed") | null;
+            /** Detail */
+            detail: string | {
+                [key: string]: string;
+            };
+        };
         /** ModelSettings */
         ModelSettings: {
             /** Models */
@@ -6980,13 +6960,6 @@ export interface components {
             location: string;
             /** Explanation */
             explanation: string;
-        };
-        /** ResearchSeenRequest */
-        ResearchSeenRequest: {
-            /** Request Id */
-            request_id: string;
-            /** Version */
-            version: number;
         };
         /** ReserveAgentConnectorRequest */
         ReserveAgentConnectorRequest: {
@@ -8299,11 +8272,6 @@ export interface components {
             /** Caller Request Id */
             caller_request_id?: string | null;
         };
-        /** StartResearchRequest */
-        StartResearchRequest: {
-            /** Question */
-            question: string;
-        };
         /**
          * SubagentDefinition
          * @description One sub-agent an Octopus agent can hand to the CLI.
@@ -8635,6 +8603,7 @@ export interface components {
             /** Code */
             code?: string | null;
             watchdog?: components["schemas"]["TurnWatchdogTimeout"] | null;
+            activity?: components["schemas"]["AttemptActivity"] | null;
             /** Provider Code */
             provider_code?: string | null;
             /** Error Details */
@@ -8824,6 +8793,7 @@ export interface components {
             /** Code */
             code?: string | null;
             watchdog?: components["schemas"]["TurnWatchdogTimeout"] | null;
+            activity?: components["schemas"]["AttemptActivity"] | null;
             /** Provider Code */
             provider_code?: string | null;
             /** Error Details */
@@ -12014,6 +11984,41 @@ export interface operations {
             };
         };
     };
+    get_delegation_round_api_sessions__session_id__delegations__delegation_id__rounds__work_id__get: {
+        parameters: {
+            query?: {
+                token?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                delegation_id: string;
+                work_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DelegationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     cancel_delegation_api_sessions__session_id__delegations__delegation_id__cancel_post: {
         parameters: {
             query?: {
@@ -12117,224 +12122,6 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_research_api_sessions__session_id__research_get: {
-        parameters: {
-            query?: {
-                token?: string | null;
-            };
-            header?: never;
-            path: {
-                session_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    }[];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    start_research_api_sessions__session_id__research_post: {
-        parameters: {
-            query?: {
-                token?: string | null;
-            };
-            header?: never;
-            path: {
-                session_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["StartResearchRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_research_api_sessions__session_id__research__research_id__get: {
-        parameters: {
-            query?: {
-                token?: string | null;
-            };
-            header?: never;
-            path: {
-                session_id: string;
-                research_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    cancel_research_api_sessions__session_id__research__research_id__cancel_post: {
-        parameters: {
-            query?: {
-                token?: string | null;
-            };
-            header?: never;
-            path: {
-                session_id: string;
-                research_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    download_research_report_api_sessions__session_id__research__research_id__report_get: {
-        parameters: {
-            query?: {
-                token?: string | null;
-            };
-            header?: never;
-            path: {
-                session_id: string;
-                research_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    acknowledge_research_api_sessions__session_id__research__research_id__seen_post: {
-        parameters: {
-            query?: {
-                token?: string | null;
-            };
-            header?: never;
-            path: {
-                session_id: string;
-                research_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ResearchSeenRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -14416,6 +14203,15 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelProbeUnavailable"];
+                };
+            };
         };
     };
     update_credential_api_credentials__credential_id__patch: {
@@ -15886,6 +15682,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelProbeUnavailable"];
                 };
             };
         };

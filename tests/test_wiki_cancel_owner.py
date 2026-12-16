@@ -187,7 +187,6 @@ async def test_cancel_during_ingest_joins_original_file_thread_before_settlement
 
 async def test_failed_bg_cleanup_still_cancels_and_joins_every_original_resource(jobs, monkeypatch):
     from server.bg_tasks import bg_task_manager
-    from server.research import research_manager
     from server.wiki.history import WikiHistory
 
     for path in ("Library/first.md", "Library/second.md"):
@@ -196,29 +195,24 @@ async def test_failed_bg_cleanup_still_cancels_and_joins_every_original_resource
     job = jobs.update(job["id"], status="running")
     first = job_execution.prepare(jobs, job, job["items"][:1], "first-session", "first-request")
     job = jobs.get(job["id"])
-    second = job_execution.prepare(jobs, job, job["items"][1:], "second-session", "second-request")
+    job_execution.prepare(jobs, job, job["items"][1:], "second-session", "second-request")
     entered, release = asyncio.Event(), asyncio.Event()
-    research, stopped, backend = set(), set(), []
+    stopped, backend = set(), []
 
     async def bg_cleanup(work_id):
         if work_id == first["work_id"]:
             raise RuntimeError("Original BG cleanup failed")
-
-    async def research_cleanup(work_id):
-        research.add(work_id)
-        entered.set()
-        await release.wait()
 
     class Captured(Curator):
         async def cancel_request(self, session_id, request_id):
             stopped.add((session_id, request_id))
 
         async def finish_work_cancellation(self, affected):
+            entered.set()
             await release.wait()
             backend.append(affected)
 
     monkeypatch.setattr(bg_task_manager, "cancel_work", bg_cleanup)
-    monkeypatch.setattr(research_manager, "cancel_work", research_cleanup)
     manager = Captured(jobs)
     cancelling = asyncio.create_task(jobs.cancel(job["id"], manager))
     try:
@@ -227,7 +221,6 @@ async def test_failed_bg_cleanup_still_cancels_and_joins_every_original_resource
         release.set()
         with pytest.raises(RuntimeError, match="Original BG cleanup failed"):
             await jobs.cancel(job["id"], manager)
-        assert research == {first["work_id"], second["work_id"]}
         assert stopped == {("first-session", "first-request"), ("second-session", "second-request")}
         assert len(backend) == 2
         assert jobs.get(job["id"])["settlement_phase"] != "confirmed"

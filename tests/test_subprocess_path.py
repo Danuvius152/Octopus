@@ -8,7 +8,7 @@ import os
 
 import pytest
 
-from server.harness.run import _fallback_path_dirs, augmented_path
+from server.harness.spawn import augmented_path, fallback_path_dirs
 
 
 @pytest.mark.tmpfs_safe
@@ -29,5 +29,5 @@ def test_augmented_path_defaults_base_to_environ(monkeypatch):
 def test_fallback_dirs_include_nvm_glob_shape():
     # The nvm bin (where node + npm-global codex live) is the dir the service
     # PATH misses; the fallback list reaches for it explicitly.
-    dirs = _fallback_path_dirs()
+    dirs = fallback_path_dirs()
     assert any(".local/bin" in d for d in dirs)

@@ -35,7 +35,7 @@ from ..harness import (
     RunConfig,
     get_harness,
 )
-from ..harness.driver import MAX_PENDING_STEERS
+from ..harness.driver import MAX_PENDING_STEERS, InputTarget
 from ..models import (
     IdlePolicySource,
     IdleWarning,
@@ -322,6 +322,7 @@ class PendingInput:
     reason_code: str | None = None
     delivery_id: str | None = None
     git_anchor: QueuedGitAnchor | None = None
+    return_target: InputTarget | None = None
 
     @property
     def started(self) -> bool:
@@ -1204,7 +1205,7 @@ class SessionManagerBase:
             except (asyncio.CancelledError, Exception) as error:
                 # A subscriber's cancellation is a delivery fact. A new cancel
                 # of the task invoking this bus still belongs to its original
-                # operation (for example Research shutdown), not the observer.
+                # operation, not the observer.
                 is_cancellation = isinstance(error, asyncio.CancelledError)
                 if is_cancellation and caller is not None and caller.cancelling() > cancellations:
                     raise

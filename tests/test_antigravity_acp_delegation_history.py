@@ -471,7 +471,17 @@ async def test_legacy_acp_resume_uses_original_child_settlement(acp_installation
         prompt = "fixture child directory scope" if child_state == "unknown" else "fixture child communication"
         frames = await _turn(address, sid, "child", prompt)
         assert frames[-1]["content"]["status"] == "success"
-        observations = [frame["runtime_metadata"]["record"]["observation"] for frame in frames if frame["type"] == "subagent"]
+        # Invocation progress and the child's own settlement share the event type.
+        cards = [frame for frame in frames if frame["type"] == "subagent"]
+        children = [card for card in cards if not card.get("acp_subagent_invocation")]
+        if child_state != "unknown":
+            invocation, = [card for card in cards if card.get("acp_subagent_invocation")]
+            tool, = [frame for frame in frames if frame["type"] == "tool_use" and frame["tool"] == "invoke_subagent"]
+            assert invocation["card_id"] == tool["runtime_metadata"]["tool_call_id"]
+            assert invocation["status"] == "unknown"
+            assert {card["task_id"] for card in children} == {"message-child"}
+        observations = [card["runtime_metadata"]["record"]["observation"] for card in children]
+        assert any(row["observation_status"] == "closed" for row in observations)
         assert any(row["status"] == "unknown" and row["observation_status"] == "closed" for row in observations) is (child_state == "unknown")
         assert any(row.get("truncated") for row in observations) is (child_state == "truncated")
         async with db.transaction(write=True) as tx:

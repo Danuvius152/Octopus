@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ConnectorInstallationInfo } from "../api";
 import { useSessionStore } from "../stores/sessionStore";
+import { handleWsMessage } from "../hooks/useWebSocket";
 import { ConnectorsPage } from "./ConnectorsPage";
 import { SidebarAgents } from "./SidebarAgents";
 import { SidebarManage } from "./SidebarManage";
@@ -328,4 +329,53 @@ it("an uncontested connection uses a post-login GET instead of the pending pre-l
   expect(screen.queryByText("old account")).toBeNull();
   expect(screen.getByText("new account")).toBeVisible();
   expect(reads).toBe(2);
+});
+
+it("confirms GitHub rotation across both open views and reconnects the original installation", async () => {
+  const legacy = installed("legacy", "github");
+  const warning = { ...legacy, last_refresh_error_code: "github_rotation_unconfirmed" };
+  const old = deferred();
+  let reads = 0;
+  let target: unknown;
+  vi.spyOn(window, "open").mockReturnValue(null);
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/connectors") {
+      reads++;
+      if (reads === 1) return old.promise;
+      if (reads === 2) return new Response("", { status: 503 });
+      return Response.json([reads === 3 ? warning : { ...legacy, token_expires_at: "2030-01-01" }]);
+    }
+    if (path === "/api/connectors/oauth/start") {
+      target = JSON.parse(String(init?.body));
+      return Response.json({ login_id: "test", authorize_url: "https://github.com/login/oauth/authorize" });
+    }
+    if (path.includes("/oauth/status/")) return Response.json({ status: "success", installation_id: legacy.id });
+    return otherRequest(path);
+  }));
+  const view = page();
+  const sidebar = view.container.querySelector(".btn-manage-connectors")!;
+  await waitFor(() => expect(reads).toBe(1));
+  act(() => handleWsMessage({ type: "connector_installations_changed" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Refresh connections" }));
+  await screen.findByText(/rotation unconfirmed/i, { selector: ".connector-item span" });
+  await act(async () => old.resolve(Response.json([legacy])));
+  expect(sidebar).toHaveTextContent(/rotation unconfirmed.*reconnect/i);
+  expect(screen.queryByText("needs reconnect")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /^Reconnect →/ }));
+  await waitFor(() => expect(target).toMatchObject({ kind: "github", installation_id: "legacy" }));
+  await waitFor(() => expect(screen.queryAllByText(/rotation unconfirmed/i)).toHaveLength(0), { timeout: 2500 });
+  expect(screen.getByText("connected")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Reconnect →/ })).toBeNull();
+  expect(reads).toBe(4);
+});
+
+it("offers in-place reconnection for a healthy non-expiring GitHub grant", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    const path = new URL(url).pathname;
+    return path === "/api/connectors" ? Response.json([installed("legacy", "github")]) : otherRequest(path);
+  }));
+  page();
+  expect(await screen.findByRole("button", { name: /^Reconnect →/ })).toBeVisible();
+  expect(screen.getByText("connected")).toBeVisible();
 });

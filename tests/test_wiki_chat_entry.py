@@ -146,8 +146,7 @@ async def test_raw_question_real_websocket_identity_and_terminal_control(tmp_pat
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv,
-                                                 prepare_resume=None, activity_observer=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
 
     async def start_message(session_id, question, **kwargs):
         if outcome == "rejected":

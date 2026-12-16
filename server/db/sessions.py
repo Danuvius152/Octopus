@@ -1453,8 +1453,8 @@ async def can_follow_carrier(
 
 
 class SessionsMixin(DatabaseBase):
-    async def read_fork_preview_target(self, session_id: str, seq: int) -> dict[str, Any] | None:
-        """Read the internal target after the session's integrity check."""
+    async def read_rewind_target(self, session_id: str, seq: int, *, preview: bool) -> dict[str, Any] | None:
+        """Preview checks the target first. Rewind preserves whole-history error order."""
         async with self.transaction(write=False) as tx:
             if await has_duplicate_message_sequences(tx, session_id):
                 raise DuplicateMessageSequences("duplicate_message_sequences")
@@ -1464,10 +1464,14 @@ class SessionsMixin(DatabaseBase):
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id=? AND seq=?", (session_id, seq),
                 )
                 if row is not None and row[1] == "user":
-                    return (await _read_history_rows(tx, session_id, [row]))[0]
+                    try:
+                        return (await _read_history_rows(tx, session_id, [row]))[0]
+                    except RuntimeRecordError:
+                        if preview:
+                            raise
 
-            # Invalid targets never reach classification. Preserve the history
-            # error that can outrank a bad target while this snapshot is open.
+            # Missing, ineligible or damaged targets can hide an earlier
+            # decoding failure. Let the original read decide in this snapshot.
             rows = await tx.fetch_all(
                 f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE session_id = ? ORDER BY seq", (session_id,),
             )
@@ -1918,6 +1922,34 @@ class SessionsMixin(DatabaseBase):
                     ((fork_id, *row) for row in message_snapshot.rows),
                 )
         return app_id
+
+    async def fork_ancestor_links(self, session_id: str) -> dict[str, str]:
+        """Keep dangling parent IDs. UNION stops cycles even in damaged chains."""
+        async with self.transaction(write=False) as tx:
+            return dict(await tx.fetch_all("""
+                WITH RECURSIVE ancestors(id, parent) AS (
+                    SELECT id, forked_from_session_id FROM sessions WHERE id=?
+                    UNION
+                    SELECT s.id, s.forked_from_session_id FROM ancestors a JOIN sessions s ON s.id=a.parent
+                    WHERE a.parent!=''
+                )
+                SELECT id, parent FROM ancestors WHERE parent IS NOT NULL
+            """, (session_id,)))
+
+    async def fork_descendant_links(self, session_id: str) -> list[tuple[str, str]]:
+        """Only the reachable edges, including archived and conflicting owners."""
+        async with self.transaction(write=False) as tx:
+            return await tx.fetch_all("""
+                WITH RECURSIVE descendants(parent, id, position) AS (
+                    SELECT forked_from_session_id, id, rowid FROM sessions
+                    WHERE forked_from_session_id=? AND forked_from_session_id!=''
+                    UNION
+                    SELECT s.forked_from_session_id, s.id, s.rowid
+                    FROM descendants d JOIN sessions s ON s.forked_from_session_id=d.id
+                    WHERE d.id!=''
+                )
+                SELECT parent, id FROM descendants ORDER BY position
+            """, (session_id,))
 
     async def load_sessions(
         self, *, include_archived: bool = False, user_id: str | None = None, session_id: str | None = None,
@@ -2959,15 +2991,3 @@ class SessionsMixin(DatabaseBase):
             )
             rows = await cursor.fetchall()
             return [self._row_to_bg_task(r) for r in rows]
-
-    async def list_research_jobs_for_session(
-        self, session_id: str, *, limit: int = 200
-    ) -> list[dict[str, Any]]:
-        async with self.transaction(write=False) as tx:
-            cursor = await tx.execute(
-                f"SELECT {self._RESEARCH_COLS} FROM research_jobs "
-                "WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
-                (session_id, limit),
-            )
-            rows = await cursor.fetchall()
-            return [self._row_to_research_job(r) for r in rows]

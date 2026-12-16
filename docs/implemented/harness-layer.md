@@ -13,7 +13,7 @@ Antigravity CLI (`antigravity-cli`). Unknown kinds fail explicitly. Availability
 reports whether the native executable resolves. Authentication and model
 capabilities are verified separately.
 
-One public boundary keeps schedules, research and sessions from each choosing
+One public boundary keeps schedules and sessions from each choosing
 binaries, constructing credentials or interpreting native protocol events.
 Profiles compose the real differences without a hierarchy of backend-specific
 SessionManagers or public Harness subclasses. Fork/transcript capabilities derive
@@ -50,7 +50,6 @@ MCP configuration is specific to each execution mode:
 | Claude ordinary interaction | Selected invocation config with `--strict-mcp-config`; native extra MCP entries are not inherited. |
 | Codex ordinary App Server | Per-invocation field overrides; native home/project entries can remain visible. Detected selected-namespace conflicts fail preparation before business input. |
 | Antigravity CLI ordinary ACP | Selected entries in `session/new` or `session/resume` `mcpServers`. A materialized [native ask bridge](#antigravity-的长-ask) supplies its entry through run-private settings and removes it from `mcpServers`. |
-| Codex Research exec leaf | No Octopus MCP injection or ordinary resume/fork; `mcp_servers={}` does not prove native entries were removed. |
 | Text worker | API request uses `tools=[]` and `tool_choice="none"`; it does not launch an ordinary CLI host. |
 
 The [Codex contract](codex-backend.md#native-mcp-configuration) owns merge and
@@ -77,12 +76,26 @@ Claude Code renders the composed instructions into its native invocation and
 can retain a compatible host. Ordinary Codex applies controller instructions at
 thread start/resume and may update a resumed thread. Antigravity CLI appends the
 instructions in ACP session creation or resume. Their Agent memory inputs are
-defined in [memory wiring](memory.md#per-harness-wiring). The Codex Research exec
-leaf uses `assemble_turn` with constrained inputs, including an empty Octopus
-MCP selection and no Agent memory instructions. The tool-free text worker
+defined in [memory wiring](memory.md#per-harness-wiring). The tool-free text worker
 assembles a separate one-shot request.
 
 ### Execution and resources
+
+[Spawn preparation](../../server/harness/spawn.py) centralizes executable
+lookup, child environment and working-directory identity checks. Each caller
+retains the original process, readers, cancellation and retirement obligations.
+App Server owns its direct observation stream. The shared Run handles bounded
+delivery and backpressure without an auxiliary observer queue.
+
+SessionOwner retains credential context during preparation. Each producer
+protects values until the Run takes ownership. Register launch secrets and
+the initial input challenge before use, actual MCP secrets on assembly and
+later challenges with active stream readers. Use original errors in memory
+for classification and attribution to that attempt. Apply [diagnostic
+filtering](../../server/diagnostics.py) before logging, publishing or saving
+results, including nested provider data, late failures and cleanup errors.
+Recovery and exports must preserve the same protection. Keep useful context
+within the existing size limits and discard private protocol material.
 
 MCP ask retains the original SDK Request, accepted creation command and waiter
 through [confirmed original-call cleanup](#mcp-question-retirement).
@@ -93,7 +106,7 @@ same profile selector as invocation construction. Codex reads
 path does not fall back to another PATH entry. Preparation validates the
 native protocol and required effective configuration, not an exact version or
 binary digest. Availability proves resolvability/executability, not
-authentication, model access or readiness of the separate Research exec leaf,
+authentication, model access or readiness of the
 tool-free worker and device-login commands.
 
 SessionOwner owns mutable execution state. For each attempt it binds the
@@ -131,8 +144,7 @@ retirement futures. Reopening cannot discard unresolved resources.
 `RunDriver` owns protocol state. The profile selects a driver for each recipe.
 Claude Code's driver parses stream-JSON and encodes native input. The ordinary
 Codex App Server and Antigravity CLI drivers handle their own RPC requests,
-responses and notifications. The Codex exec and history drivers serve their
-respective auxiliary paths. `DriverHost` exposes scoped input, control and
+responses and notifications. Native history reads have separate entry points. `DriverHost` exposes scoped input, control and
 recording operations. The shared run checks authority immediately before spawn
 and business writes, and owns readers, backpressure, process groups and
 retirement. The session Owner decides and commits the product outcome.
@@ -154,8 +166,8 @@ according to the recorded format.
 
 `can_observe_context` and `can_compact` are independent profile declarations.
 Ordinary Codex and Claude declare both. Antigravity declares compaction and
-checks the current session's command advertisement before writing. Exec leaves
-and one-shot calls use their own profiles. `HarnessRun.start_compact` requires exact
+checks the current session's command advertisement before writing. One-shot calls
+use their own profiles. `HarnessRun.start_compact` requires exact
 resumable history, reusing preparation, authorization, readers and retirement.
 Unsupported drivers refuse it. Compact skips message/attachment/Wiki/replay and
 automatic continuation paths. Driver history effects remain distinct from the
@@ -248,8 +260,7 @@ input or reopen success. Driver-resolved controls carry across attempts within
 the original request's configuration. Explicit subsequent requests can still
 resume the same native history under the
 [native recovery contract](codex-backend.md#error-source-and-recovery).
-The independent Research exec leaf declares steering, reuse and continuation
-false. It has no ordinary conversation or resume entry. Runtime profiles also
+Runtime profiles also
 declare `native_input_evidence`: Owner uses that actual driver contract for
 pre-recording input facts. Synthetic process peers declare their own capabilities;
 backend spelling or a stdin pipe cannot grant native evidence.
@@ -546,7 +557,7 @@ ordinary command retention and omitted previews create no recording issue.
 Provider terminal facts remain separate. After confirmed retirement, stream
 delivery reconciles final helper observations from the same bounded projection;
 no extra output/completion ledger, replacement attempt or automatic rerun is
-created. Claude and Codex exec keep the ordered stream for active output. Claude
+created. Claude keeps the ordered stream for active output and
 offers observations tied to a previous attempt to the original session writer's
 bounded mailbox. The writer can save this prefix while publication is blocked,
 and Stop can retire the process independently. Unattributed legacy output
@@ -604,8 +615,7 @@ generation invalidation and retirement; consumers call declared methods rather
 than discovering extensions with `getattr`. `close(*, deadline=None) -> bool`
 reports whether observation completed within the shared deadline. A false result
 keeps metrics incomplete; it is not evidence of process retirement. App Server's
-native metrics can confirm a thread before a turn exists and remain separate
-from exec's turn-based initialization. Startup failure/cancellation, old
+native metrics can confirm a thread before a turn exists. Startup failure/cancellation, old
 generations, observations after close and native lazy-turn regressions retain
 these lifecycle boundaries.
 
@@ -811,8 +821,7 @@ account. Each attempt owns its ACP process and resumes using the saved provider
 session ID. Antigravity's headless settings leave project hooks and MCP
 discovery reachable, so Schedule and Showme report `isolation_unavailable` for
 model-assisted parsing. Explicit schedule syntax and direct file paths remain
-available. Research requires its own web-search adapter and returns 409
-before admission on Antigravity.
+available.
 
 Login is exposed through profile login drivers rather than routed independently
 by every feature. Claude OAuth and Codex native device login keep their actual

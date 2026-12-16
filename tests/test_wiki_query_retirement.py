@@ -54,7 +54,7 @@ def controlled_query_cli(monkeypatch, tmp_path, short_process_shutdown):
 
     monkeypatch.setattr(harness, 'profile', process_profile(
         harness.profile, binary=sys.executable,
-        build_turn_argv=session_turn_argv(harness.profile, argv), prepare_resume=None, activity_observer=None,
+        build_turn_argv=session_turn_argv(harness.profile, argv),
     ))
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', observe_spawn)
     return SimpleNamespace(processes=processes, script=script, spawned=spawned)

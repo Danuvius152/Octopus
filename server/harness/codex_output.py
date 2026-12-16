@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -47,11 +48,14 @@ class _Spawns:
 
 
 class CodexNativeOutput:
-    def __init__(self, request_id: str, attempt_id: str, thread_id: str, turn_id: str) -> None:
+    def __init__(self, request_id: str, attempt_id: str, thread_id: str, turn_id: str, *,
+                 roles: Mapping[tuple[str, str], str] | None = None) -> None:
         self.request_id, self.attempt_id = request_id, attempt_id
         self.thread_id, self.turn_id = thread_id, turn_id
         self.parents: dict[str, str | None] = {}
-        self.names: dict[str, str] = {}
+        # A thread announcement can precede creation. These display hints
+        # never establish ancestry or admit work, even when the ID matches.
+        self._roles = roles if roles is not None else {}
         self._work: dict[tuple[str, str], _Work] = {}
         self._pending: dict[str, _Work] = {}
         self._first: dict[str, _Work] = {}
@@ -100,8 +104,18 @@ class CodexNativeOutput:
         metadata = self.metadata(work.source)
         if work.update.tool_call_id is not None:
             metadata["tool_call_id"] = work.update.tool_call_id
-        return HarnessEvent(type="subagent", subagent=replace(work.update, runtime_metadata=metadata),
-            runtime_metadata=metadata, identity_checked=True)
+        update = replace(work.update, runtime_metadata=metadata)
+        if update.parent_thread_id and (role := self._roles.get((update.task_id, update.parent_thread_id))):
+            update.description, update.name = update.name, role
+        elif not update.name and (first := self._first.get(update.task_id)):
+            update.name = first.update.name
+        return HarnessEvent(type="subagent", subagent=update, runtime_metadata=metadata, identity_checked=True)
+
+    def refresh_role(self, child: str, parent: str) -> list[HarnessEvent]:
+        work = self._current.get(child) or self._pending.get(child)
+        if not work or work.update.parent_thread_id != parent:
+            return []
+        return [self._event(work)]
 
     def _observe_wait(self, method: str, source: tuple[str, str, str], item: dict[str, Any],
                       interrupt_reason: str) -> list[HarnessEvent]:
@@ -210,15 +224,14 @@ class CodexNativeOutput:
                 or call and original.update.tool_call_id not in {None, call}):
             return []
         self.parents[child] = thread
-        if name:
-            self.names[child] = name
         early = self._unbound_waits.pop((thread, source.turn_id, child), None)
         opening = original is None
         if original is None:
             self._check_capacity(1)
             card = json.dumps([self.request_id, self.attempt_id, child, thread, source.turn_id, source.item_id])
             update = SubagentUpdate(task_id=child, card_id=card, native_thread_id=child, parent_thread_id=thread,
-                name=self.names.get(child, ""), prompt=prompt, tool_call_id=call, status="unknown" if unsuccessful else "running")
+                name=name or "", prompt=prompt,
+                tool_call_id=call, status="unknown" if unsuccessful else "running")
             original = self._pending[child] = _Work(update, source, source.turn_id)
 
         # Only this creation can identify waits opened without a work.
@@ -235,7 +248,7 @@ class CodexNativeOutput:
         original.parent_turn = source.turn_id
         update = original.waits.settle(original.update)
         status = "unknown" if unsuccessful and update.native_turn_id is None else update.status
-        update = replace(update, name=self.names.get(child, update.name),
+        update = replace(update, name=name or update.name,
                          parent_thread_id=thread, tool_call_id=call or original.update.tool_call_id,
                          prompt=prompt or original.update.prompt, status=status)
         if update == original.update:
@@ -274,12 +287,6 @@ class CodexNativeOutput:
                     # An interaction can be mailbox-only. Only a real child
                     # turn starts another round.
                     self.parents.setdefault(child, None)
-                    if name:
-                        self.names[child] = name
-                        current = self._current.get(child) or self._pending.get(child)
-                        if current is not None:
-                            current.update = replace(current.update, name=name)
-                            events.append(self._event(current))
         if thread != self.thread_id and method in {"turn/started", "turn/completed"}:
             identifier = turn.get("id")
             if not isinstance(identifier, str) or not identifier:
@@ -294,8 +301,7 @@ class CodexNativeOutput:
                     self._check_capacity(1)
                     work = _Work(SubagentUpdate(task_id=thread,
                         card_id=json.dumps([self.request_id, self.attempt_id, thread, identifier]),
-                        native_thread_id=thread, native_turn_id=identifier, parent_thread_id=self.parents.get(thread),
-                        name=self.names.get(thread, "")), source)
+                        native_thread_id=thread, native_turn_id=identifier, parent_thread_id=self.parents.get(thread)), source)
                 else:
                     # A wait may already hold this pending work. Bind the same
                     # object so its eventual result reaches this original turn.

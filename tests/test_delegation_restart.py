@@ -52,7 +52,7 @@ async def runtime(tmp_path, monkeypatch, short_process_shutdown):
 
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv), prepare_resume=None, activity_observer=None,
+        harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv),
     ))
 
     async def boot(path=None):

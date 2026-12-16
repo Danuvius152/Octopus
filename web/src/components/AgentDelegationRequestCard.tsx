@@ -1,5 +1,6 @@
 import { selectSession } from "../lib/selectSession";
-import { refreshDelegations, watchDelegation } from "../lib/delegationReads";
+import { phaseLabel } from "../lib/delegationState";
+import { delegationControlFinished, refreshDelegations, watchDelegation } from "../lib/delegationReads";
 /**
  * Inline card rendered next to a `mcp__ask_agent__ask` tool_use. The
  * tool_use itself shows the model's call shape (target agent name,
@@ -16,7 +17,8 @@ import { refreshDelegations, watchDelegation } from "../lib/delegationReads";
  * Every association uses the canonical call and its exact round receipt.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   IconCheck,
   IconExclamationCircle,
@@ -80,18 +82,34 @@ export function AgentDelegationRequestCard({
   files: string[] | undefined;
   continued?: boolean;
 }) {
+  const projection = useSessionStore(useShallow((s) => projectToolCall(message, s.messages[sessionId])));
+  const receipt = projection.receipt?.kind === "delegation" ? projection.receipt : undefined;
+  return <DelegationRoundCard sessionId={sessionId} identity={receipt} agentName={agentName}
+    request={request} files={files} continued={continued} failed={projection.failed} hasResult={!!projection.result} />;
+}
+
+export function DelegationRoundCard({
+  sessionId, identity, agentName, request, files, continued, failed, hasResult, listed,
+}: {
+  sessionId: string;
+  identity?: Pick<Delegation, "delegation_id" | "work_id">;
+  agentName: string;
+  request: string;
+  files?: string[];
+  continued?: boolean;
+  failed?: boolean;
+  hasResult?: boolean;
+  listed?: boolean;
+}) {
   const token = useSessionStore((s) => s.token);
   const account = useSessionStore((s) => s.accountGeneration);
   const connected = useSessionStore((s) => s.connected);
   const generation = useSessionStore((s) => s.dispatchGeneration);
-  const messages = useSessionStore((s) => s.messages[sessionId]);
-  const projection = useMemo(() => projectToolCall(message, messages), [message, messages]);
-  const receipt = projection.receipt?.kind === "delegation" ? projection.receipt : undefined;
-  const delegationId = receipt?.delegation_id;
-  const workId = receipt?.work_id;
-  const match = useSessionStore((s) => (s.delegations[sessionId] || []).find((delegation) =>
+  const delegationId = identity?.delegation_id;
+  const workId = identity?.work_id;
+  const match = useSessionStore(useShallow((s) => (s.delegations[sessionId] || []).find((delegation) =>
     Boolean(delegationId && workId) && delegation.delegation_id === delegationId && delegation.work_id === workId
-  ));
+  )));
   const control = useTaskControl(sessionId, JSON.stringify([delegationId, workId]));
   const state = match?.state;
   const displayName = match?.target_agent_name || agentName || "agent";
@@ -99,6 +117,7 @@ export function AgentDelegationRequestCard({
   const terminal = Boolean(state && state !== "running");
   const observationKey = JSON.stringify([sessionId, delegationId, workId, account, token, connected, generation]);
   const [unavailable, setUnavailable] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
   // The session coordinator owns transport and retry budget; this card owns
   // only demand for its exact receipt and its publication lifetime.
   useEffect(() => {
@@ -107,7 +126,8 @@ export function AgentDelegationRequestCard({
     const update = () => {
       // Visibility owns only this continuous consumer. Hydration and command
       // confirmations retain their independent shared-read lifetimes.
-      if (document.hidden || useSessionStore.getState().mainView !== "chat") {
+      const view = useSessionStore.getState();
+      if (document.hidden || view.mainView !== "chat" || (view.activeSessionId && view.activeSessionId !== sessionId)) {
         observation?.cancel(); observation = undefined;
       } else if (!observation) {
         observation = watchDelegation(sessionId, { delegation_id: delegationId, work_id: workId },
@@ -115,7 +135,7 @@ export function AgentDelegationRequestCard({
       }
     };
     const unsubscribe = useSessionStore.subscribe((state, previous) => {
-      if (state.mainView !== previous.mainView) update();
+      if (state.mainView !== previous.mainView || state.activeSessionId !== previous.activeSessionId) update();
     });
     document.addEventListener("visibilitychange", update);
     update();
@@ -123,7 +143,21 @@ export function AgentDelegationRequestCard({
       unsubscribe(); document.removeEventListener("visibilitychange", update);
       observation?.cancel();
     };
-  }, [delegationId, workId, terminal, sessionId, observationKey]);
+  }, [delegationId, workId, terminal, sessionId, observationKey, retry]);
+
+  const refresh = () => {
+    if (!delegationId || !workId) return;
+    void control.refresh(() => {
+      const read = refreshDelegations(sessionId, { delegation_id: delegationId, work_id: workId });
+      return { ...read, done: read.done.then((rows) => {
+        if (rows && !match) {
+          setUnavailable(null);
+          setRetry((count) => count + 1);
+        }
+        return rows;
+      }) };
+    });
+  };
 
   const openChild = async () => {
     if (!delegationId) return;
@@ -136,9 +170,10 @@ export function AgentDelegationRequestCard({
       sessionId
     )}/delegations/${encodeURIComponent(match.delegation_id)}/cancel`;
     await control.cancel(url, { reason: "cancelled from UI", work_id: match.work_id });
+    delegationControlFinished(sessionId, match);
   };
 
-  const label = state ? STATUS_LABEL[state] : projection.failed ? "failed to start" : receipt ? "status unavailable" : projection.result ? "receipt unavailable" : "awaiting receipt";
+  const label = state ? STATUS_LABEL[state] : failed ? "failed to start" : identity ? "status unavailable" : hasResult ? "receipt unavailable" : "awaiting receipt";
   const returnLabel = match?.terminal_disposition ? RETURN_LABEL[match.terminal_disposition] : null;
 
   return (
@@ -146,19 +181,19 @@ export function AgentDelegationRequestCard({
       className={`agent-delegation-request inline-flex max-w-full items-start gap-2 rounded-md border px-2.5 py-1.5 text-xs [overflow-wrap:anywhere] ${
         state === "completed"
           ? "border-primary/40 bg-primary/5"
-          : state === "running" || (!state && !projection.failed)
+          : state === "running" || (!state && !failed)
           ? "border-border bg-card"
           : state === "cancelled" || state === "interrupted"
           ? "border-border bg-muted/40 text-muted-foreground"
           : "border-destructive/40 bg-destructive/5"
       }`}
-      data-delegation-state={state ?? (projection.failed ? "failed" : receipt ? "unavailable" : "pending")}
+      data-delegation-state={state ?? (failed ? "failed" : identity ? "unavailable" : "pending")}
     >
       <IconSubtask size={14} className="text-primary mt-0.5 shrink-0" />
       <div className="flex-1 min-w-0 space-y-0.5">
         <div className="flex items-center gap-2 flex-wrap">
           <span className="font-medium truncate">
-            {request ? continued ? "Continued" : "Asked" : "Delegation to"} {displayName}
+            {request && !listed ? continued ? "Continued" : "Asked" : "Delegation to"} {displayName}
           </span>
           <span className="inline-flex items-center gap-1 text-muted-foreground">
             {state && <StatusIcon state={state} />}
@@ -168,12 +203,16 @@ export function AgentDelegationRequestCard({
         {request && <div className="text-muted-foreground truncate" title={request}>
           “{request}”
         </div>}
-        <TaskControlFeedback control={control} onRefresh={() => { void control.refresh(() => refreshDelegations(sessionId)); }} />
+        {listed && <div className="font-mono text-[11px]">Delegation {delegationId} · Work {workId}</div>}
+        {match?.phase && <div>{phaseLabel[match.phase]}</div>}
+        {!match && identity && !listed && <div>Accepted delegation {delegationId}, work {workId}. Round details unavailable.</div>}
+        <TaskControlFeedback control={control} onRefresh={refresh} />
         {unavailable === observationKey && !terminal && <div className="mt-1">
           <div role="alert">Delegation status could not be confirmed.</div>
-          {!control.result && <button type="button" className="text-primary underline disabled:opacity-50" disabled={control.pending}
-            onClick={() => { void control.refresh(() => refreshDelegations(sessionId)); }}>Refresh status</button>}
         </div>}
+        {!control.result && (terminal || unavailable === observationKey) &&
+          <button type="button" className="text-primary underline disabled:opacity-50" disabled={control.pending}
+            onClick={refresh}>Refresh status</button>}
         {returnLabel && (
           <div className="text-muted-foreground">
             <div>{returnLabel}</div>

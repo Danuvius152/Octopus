@@ -10,6 +10,17 @@ adopted authorization, surface it (chat error + sidebar badge), and let the user
 re-authorize **in place** (same credential id, so all agent/session
 bindings survive) which clears the flag.
 
+### Model discovery and deletion
+
+Discovery and Codex credential deletion observe the probe manager's original
+process exit. HTTP 503 keeps a readable `detail` and distinguishes
+`exit_pending` (retry when cleanup completes) from `exit_failed` (administrator
+verification required). Failed or cancelled proof keeps the login directory,
+bindings and retirement obligation intact. Only confirmed retirement permits
+deletion to finish with 204. A cancelled observer cannot cancel cleanup.
+Keep edits after a pre-save refusal. A server failure during save leaves
+the outcome unknown.
+
 ### Explicit Claude credentials
 
 For direct Claude/Anthropic-compatible CLI calls, an explicit credential fixes

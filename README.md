@@ -24,7 +24,7 @@ Phone / Browser
   → REST + WebSocket → FastAPI (web UI + API on one port)
       → Agent  (prompt · model · optional credential binding · tool policy · connectors)
           → backend: Claude stream-JSON, Codex App Server or Antigravity ACP
-          → MCP tools: bg · ask · ask_agent · schedule · research · connectors
+          → MCP tools: bg · ask · ask_agent · schedule · connectors
                        (served in-process at /mcp/<name>, not spawned per session)
 ```
 
@@ -58,10 +58,7 @@ Phone / Browser
   can reuse the delegated session. See [background work](docs/implemented/background-tasks.md),
   [schedules](docs/implemented/scheduled-runs.md) and
   [collaboration](docs/implemented/agent-collaboration.md) for delivery and cancellation.
-- On Claude Code and Codex, `/research` and the research tool produce cited
-  reports using parallel native web research, verification and synthesis. The
-  [research contract](docs/implemented/native-deep-research.md) owns its phases,
-  cancellation and persistence. [Native helper cards](docs/implemented/native-subagents.md)
+- [Native helper cards](docs/implemented/native-subagents.md)
   expose status and token observations from the model runtime.
 - Applications render browser-loadable static pages and can use a supervised
   backend for server work. Rebuilds preserve their separate data directory;

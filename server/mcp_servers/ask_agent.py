@@ -14,8 +14,9 @@ the short forms ``ask`` / ``cancel`` / ``answer`` / ``list``.
     delegation in the SAME child session (so the other agent keeps
     her in-session transcript across rounds — review iterations,
     "now apply that same review to file Y"). Exactly one of the two
-    ids must be set. Returns a `delegation_id` immediately and ends
-    the current turn; when the other agent finishes, Octopus
+    ids must be set. Returns a `delegation_id` and `work_id` immediately.
+    Dispatch independent work before yielding the slot to wait for
+    required replies. When the other agent finishes, Octopus
     auto-fires a follow-up turn into this session prefixed
     `[agent-reply:<name> delegation=<id>]` carrying the other
     agent's reply. The two modes were originally separate `ask` and
@@ -30,8 +31,8 @@ the short forms ``ask`` / ``cancel`` / ``answer`` / ``list``.
     drained with the parent's chosen label and the other agent
     resumes (agent-collaboration.md §5.5).
 
-  - `list` — recent delegations from this session (most-recent
-    first). Useful on a resumed turn to disambiguate multiple
+  - `list` — all active rounds and the latest 25 terminal rounds
+    from this session, newest first. Use it to disambiguate multiple
     concurrent delegations by id.
 
 Channel: the tool body runs inside Octopus's own FastAPI process, served over
@@ -252,24 +253,20 @@ def _delegation_receipt(data: DelegationResponse, *, follow_up: bool) -> str:
     receipt = f"{action} delegation `{did}`. work_id={work_id}. Work state: `{state}`. Agent: {target}."
 
     if state == "running":
-        reply = f"The reply will arrive as a follow-up turn prefixed `[agent-reply:{target} delegation={did}]`."
-        if not follow_up:
-            return (
-                f"{receipt} They are working in the background. Tell the user briefly what you asked, then end your turn. "
-                f"{reply} An error arrives as `[agent-error:…]`."
-            )
-        return (
-            f"{receipt} In the same session — they have the previous round in their transcript. "
-            f"Tell the user briefly what you asked, then end your turn. {reply}"
-        )
-
+        if follow_up:
+            receipt += " The child retains the previous round in its transcript."
+        receipt += f" Expect `[agent-reply:{target} delegation={did}]` or `[agent-error:…]`."
     if error := data.error:
         receipt += f" Reason: {error}"
     if disposition := data.terminal_disposition:
         receipt += f" Return delivery: `{disposition}`."
     if delivery_error := data.terminal_delivery_error:
         receipt += f" Delivery issue: {delivery_error}"
-    return receipt
+    return (
+        f"{receipt} Dispatch independent tasks and continue unrelated work. "
+        "When waiting, update the user and end the turn to release your slot. "
+        "Before delivery, read each required reply. This receipt only confirms the work record."
+    )
 
 
 @mcp.tool(name="ask")
@@ -311,8 +308,10 @@ async def ask_agent(
     use it to offload work you can do yourself in this turn — the
     cross-turn round-trip costs latency and tokens.
 
-    After calling, briefly tell the user what you asked and end your
-    turn. When the follow-up arrives, relay or build on the reply.
+    Dispatch independent tasks first and continue work that needs no reply.
+    When waiting, update the user and end your turn to release your slot.
+    Before delivery read each required reply, even for a completed receipt.
+    End the turn immediately after registering a ticket handoff.
 
     Args:
         request: What you want the other agent to do. For mode 1
@@ -552,8 +551,8 @@ def list_agent_tasks() -> str:
 
     Use this when a follow-up turn references a delegation id the
     chat history is too long to scroll for, or when the user asks
-    "what agents are working for you right now?". The list is capped
-    server-side (25 entries).
+    "what agents are working for you right now?". Includes every running
+    round and the latest 25 terminal rounds.
 
     Returns:
         A short text summary. For programmatic detail, the user can
@@ -575,12 +574,14 @@ def list_agent_tasks() -> str:
     if not items:
         return "No delegations from this session yet."
     lines = [f"{len(items)} delegation work round(s) — most recent first:"]
-    for item in items[:25]:
+    for item in items:
         line = (
             f"  • {item['delegation_id']}  work_id={item['work_id']}  → "
             f"{item.get('target_agent_name', '?')}  "
             f"[{item.get('state', '?')}]"
         )
+        if item.get("phase"):
+            line += f"  phase={item['phase']}"
         if item.get("error"):
             line += f"  (error={item['error'][:60]})"
         if item.get("terminal_disposition"):

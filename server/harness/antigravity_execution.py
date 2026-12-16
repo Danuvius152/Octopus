@@ -4,7 +4,6 @@ import asyncio
 import ctypes
 import fcntl
 import hashlib
-import json
 import os
 import shutil
 import stat
@@ -12,11 +11,12 @@ import struct
 import sys
 from collections import deque
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from ._agy_mcp_config import LAUNCH_PERMIT, file_revision
+from ._agy_mcp_config import LAUNCH_PERMIT, file_revision, parse_mcp_config
 from .events import HarnessDeadlineExceeded, HarnessPreparationError
 from .profile import ExecutionBinding, PreparedExecutable
 
@@ -510,11 +510,10 @@ class AcpExecutionObservation(AcpConfigObservation):
         # targets. Only the private host overlay can resolve collisions.
         if reserved := self._unmerged_mcp.get(path):
             try:
-                config = json.loads(data)
+                config = parse_mcp_config(data)
             except RecursionError as error:
                 raise ValueError from error
-            servers = config.get("mcpServers", {}) if isinstance(config, dict) else None
-            if not isinstance(servers, dict) or not reserved.isdisjoint(servers):
+            if not reserved.isdisjoint(config.get("mcpServers", {})):
                 raise ValueError("Ambiguous Antigravity MCP configuration")
         digest = hashlib.sha256(data).digest()
         for destination in destinations:
@@ -524,8 +523,10 @@ class AcpExecutionObservation(AcpConfigObservation):
             options.extend(("--perms", f"{expected.mode & 0o777:o}", "--ro-bind-data", str(fd), str(destination)))
 
     def finish_spawn(self) -> None:
-        while self.spawn_fds:
-            os.close(self.spawn_fds.pop())
+        with ExitStack() as cleanup:
+            for fd in self.spawn_fds:
+                cleanup.callback(os.close, fd)
+            self.spawn_fds.clear()
 
     def _bind(self, pid: int) -> None:
         root = Path(f"/proc/{pid}/root")

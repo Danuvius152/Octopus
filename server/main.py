@@ -47,7 +47,6 @@ from .monitor import MetricsStore
 from .monitor import record as _mon_record
 from .monitor import sampler as metrics_sampler
 from .notifiers import notifier_manager
-from .research import research_manager
 from .routers import (
     agents,
     attachments,
@@ -66,7 +65,6 @@ from .routers import auth as auth_router
 from .routers import bg_tasks as bg_tasks_router
 from .routers import delegations as delegations_router
 from .routers import monitor as monitor_router
-from .routers import research as research_router
 from .routers import wiki as wiki_router
 from .runtime_record_reads import RuntimeRecordError
 from .scheduler import ScheduleRegistrationError, ScheduleRunner
@@ -75,10 +73,7 @@ from .service_installation import InstallationOwner, read_service_profile
 from .session_manager import session_manager
 from .sessions.owner import SessionOwnerUnavailable
 from .sessions.runtime_types import IdlePolicy
-from .storage_verification import (
-    verify_publication_recovery,
-    verify_publication_storage,
-)
+from .storage_verification import verify_publication_storage
 from .submission_models import InputAdmissionNotReady
 from .transport_logging import protect_request_logs
 from .tunnel import CloudflareTunnel
@@ -102,8 +97,11 @@ def _log_turn_watchdogs() -> None:
         logger.info("Turn watchdog backend=%s idle_limit_seconds=%d idle_warning_seconds=%s "
                     "idle_policy_source=%s overall_limit_seconds=%d",
                     profile.backend, policy.hard, policy.soft, policy.source, settings.effective_turn_max_seconds)
-        if policy.global_below_profile:
-            logger.warning("OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS=%d overrides the %ss idle profile for %s",
+        if policy.hard == 0:
+            logger.warning("Idle checks and warnings disabled for %s (source=%s)", profile.backend, policy.source)
+        elif policy.global_below_profile:
+            logger.warning("OCTOPUS_TURN_IDLE_TIMEOUT_SECONDS=%d overrides the %ss idle profile for %s "
+                           "and shortens the idle window",
                            policy.hard, profile.idle_timeout_seconds, profile.backend)
 
 
@@ -138,9 +136,7 @@ async def lifespan(app: FastAPI):
         from .wiki.registry import registry as wiki_registry
         wiki_registry.bind_health(service_health)
         try:
-            publication = installation.confirm_publication_start()
-            if publication is not None:
-                await asyncio.to_thread(verify_publication_recovery, settings, publication)
+            publication = await asyncio.to_thread(installation.confirm_publication_start)
             await db.inspect()
             await asyncio.to_thread(require_account_installation, settings)
             master_key()
@@ -220,11 +216,6 @@ async def lifespan(app: FastAPI):
             session_mgr=session_manager, db=db, app_mgr=application_manager
         )
 
-        # Native deep research (native-deep-research.md). Tracks research jobs as
-        # async tasks; injects the final report back into the session.
-        started.add("research")
-        research_manager.bind(session_mgr=session_manager, db=db)
-        await research_manager.recover_interrupted(previous_writers_retired=installation.profile is not None)
 
         # The MCP tool namespaces are served from this app rather than spawned per
         # session (polish-2026-09.md §4 B1). Each one's session manager has to be
@@ -340,7 +331,6 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
     wiki_worker.begin_shutdown()
     if schedule_runner is not None:
         schedule_runner.begin_shutdown()
-    research_manager.begin_shutdown()
     bg_task_manager.begin_shutdown()
     backend_supervisor.begin_shutdown()
     codex_login_manager.begin_shutdown()
@@ -362,7 +352,6 @@ async def _shutdown_service(db, started, schedule_runner, metrics, sampler_task,
     for flag, name, stop in (
         ("wiki_worker", "Wiki curator", wiki_worker.stop),
         ("scheduler", "scheduler", schedule_runner.shutdown if schedule_runner else None),
-        ("research", "research", research_manager.shutdown),
         ("background", "background tasks", bg_task_manager.shutdown),
         ("backends", "application processes", backend_supervisor.shutdown),
     ):
@@ -492,8 +481,6 @@ async def _schedule_registration_unconfirmed(_request: Request, exc: ScheduleReg
     })
 
 
-
-
 @app.exception_handler(WikiError)
 async def _wiki_error(_request: Request, exc: WikiError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content={"detail": str(exc), **getattr(exc, "response", {})})
@@ -620,7 +607,6 @@ app.include_router(attachments.router)
 app.include_router(files.router)
 app.include_router(bg_tasks_router.router)
 app.include_router(delegations_router.router)
-app.include_router(research_router.router)
 app.include_router(wiki_router.router)
 app.include_router(questions.router)
 app.include_router(schedules.router)
@@ -650,7 +636,6 @@ def _installation_blockers(request: Request) -> tuple[str, ...]:
         ("requests", () if gate is not None and gate.idle else ("HTTP response or WebSocket input",)),
         ("sessions", session_manager.drain_blockers()),
         ("background", bg_task_manager.drain_blockers()),
-        ("research", research_manager.drain_blockers()),
         ("delegations", delegation_manager.drain_blockers()),
         ("wiki worker", worker.drain_blockers()),
         ("wiki notifications", job_notifications.drain_blockers()),
@@ -715,7 +700,6 @@ async def quiesce_installation(request: Request, user: deps.CurrentUser):
             runner = getattr(request.app.state, "schedule_runner", None)
             if runner is not None:
                 runner.begin_shutdown()
-            research_manager.begin_shutdown()
             bg_task_manager.begin_shutdown()
             backend_supervisor.begin_shutdown()
             codex_login_manager.begin_shutdown()
@@ -751,7 +735,9 @@ async def list_backends(_: str = Depends(verify_token)):
         oneshot_isolation={kind: harness.oneshot_isolation for kind, harness in harnesses.items()},
         display_name={kind: profile.display_name or kind for kind, profile in profiles.items()},
         idle_policy={kind: backends.BackendIdlePolicy(hard_seconds=policy.hard, soft_seconds=policy.soft,
-            source=policy.source, global_below_profile=policy.global_below_profile) for kind, policy in idle_policy.items()},
+            source=policy.source, global_below_profile=policy.global_below_profile,
+            profile_hard_seconds=profiles[kind].idle_timeout_seconds,
+            profile_soft_seconds=profiles[kind].idle_warning_seconds) for kind, policy in idle_policy.items()},
         overall_limit_seconds=settings.effective_turn_max_seconds,
     )
 

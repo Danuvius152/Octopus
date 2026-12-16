@@ -5,7 +5,6 @@ import asyncio
 import sys
 import threading
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 
@@ -26,7 +25,6 @@ from server.harness import get_harness
 from server.harness.claude_code import ClaudeDriver
 from server.mcp_http import build_servers, mount_all
 from server.mcp_http import lifespan as mcp_lifespan
-from server.research.manager import ResearchManager
 from server.sessions import SessionManager
 from server.wiki import jobs as wiki_jobs
 from server.wiki.registry import registry
@@ -45,7 +43,7 @@ async def service(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "app", application)
     monkeypatch.setattr(main, "mcp_lifespan", partial(mcp_lifespan, servers=servers))
     for name in ("agents_dir", "applications_dir", "users_root", "wiki_dir",
-                 "research_dir", "large_prompts_dir", "default_working_dir"):
+                 "large_prompts_dir", "default_working_dir"):
         monkeypatch.setattr(settings, name, str(tmp_path / name))
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "service.db"))
     monkeypatch.setattr(settings, "metrics_db_path", str(tmp_path / "metrics.db"))
@@ -66,8 +64,7 @@ async def service(tmp_path, monkeypatch):
                           ("delegation_manager", DelegationManager),
                           ("application_manager", ApplicationManager),
                           ("app_agent_manager", AppAgentManager),
-                          ("backend_supervisor", BackendSupervisor),
-                          ("research_manager", ResearchManager)):
+                          ("backend_supervisor", BackendSupervisor)):
         monkeypatch.setattr(main, name, factory())
     monkeypatch.setattr(wiki_jobs, "worker", type(wiki_jobs.worker)())
     monkeypatch.setattr(codex_login, "codex_login_manager", codex_login.CodexLoginManager())
@@ -77,7 +74,6 @@ async def service(tmp_path, monkeypatch):
     await manager.drain_turns()
     await main.bg_task_manager.shutdown()
     await wiki_jobs.worker.stop()
-    await main.research_manager.shutdown()
     await main.backend_supervisor.shutdown()
     await codex_login.codex_login_manager.shutdown()
     for task in asyncio.all_tasks():
@@ -401,7 +397,6 @@ def synthetic_cli(monkeypatch, starts, code=None):
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv), new_driver=ClaudeDriver, can_steer=True, reusable=True,
-        activity_observer=None,
     ))
 
 
@@ -723,35 +718,22 @@ async def test_lifespan_retires_failed_writer_without_inventing_an_unconfirmed_r
 async def test_lifespan_joins_retirement_already_started_by_held_reaper(
     service, tmp_path, monkeypatch,
 ):
+    from server.harness import run as run_module
     from server.sessions import processes
 
     entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    class CapturedObserver:
-        def set_event_handler(self, handler):
-            pass
+    drain = run_module.drain_process_pipes
+    drained = []
 
-        async def drain_observations(self):
-            pass
+    async def delayed_drain(process):
+        await drain(process)
+        drained.append(process.pid)
+        entered.set()
+        await release.wait()
+        finished.set()
 
-        def observe_stdout(self, obj):
-            pass
-
-        def consume_stderr(self, line):
-            return False
-
-        async def start(self):
-            pass
-
-        def invalidate(self):
-            pass
-
-        async def close(self, *, deadline=None):
-            entered.set()
-            await release.wait()
-            finished.set()
-            return True
-
+    monkeypatch.setattr(run_module, "drain_process_pipes", delayed_drain)
     starts = []
     synthetic_cli(monkeypatch, starts, (
         "import json,sys\n"
@@ -759,12 +741,10 @@ async def test_lifespan_joins_retirement_already_started_by_held_reaper(
         "print(json.dumps({'type':'turn.completed','usage':{}}),flush=True)\n"
         "for line in sys.stdin: pass\n"
     ))
-    harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", replace(
-        harness.profile, activity_observer=lambda *args, **kwargs: CapturedObserver(),
-    ))
     monkeypatch.setattr(processes, "_REAPER_INTERVAL_SECONDS", .01)
     monkeypatch.setattr(processes, "_HELD_PROCESS_IDLE_SECONDS", 0)
+    # Both shutdown joins must expire before the Run's independent pipe deadline.
+    monkeypatch.setattr(processes, "_HELD_STOP_TIMEOUT", .05)
     monkeypatch.setattr(service, "drain_turns", partial(service.drain_turns, timeout=.03))
     try:
         with pytest.raises(Exception) as failure:
@@ -782,5 +762,6 @@ async def test_lifespan_joins_retirement_already_started_by_held_reaper(
     finally:
         release.set()
         await asyncio.wait_for(finished.wait(), 5)
-    await service.drain_turns()
+    await service.drain_turns(timeout=5)
+    assert len(drained) == 1
     assert starts == ["finish and hold"]

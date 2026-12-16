@@ -180,7 +180,7 @@ test("Wiki cards persist, cancel their displayed attempt, and catch up after rec
   }
 });
 
-for (const [phase, recovery] of [["body", "timeout"], ["headers", "reconnect"]] as const) {
+for (const [phase, recovery] of [["body", "timeout"], ["headers", "reconnect"], ["cancel-headers", "timeout"]] as const) {
   test(`Wiki accepted control survives stalled ${phase} and recovers by ${recovery}`, async ({ page, request }) => {
     const created = await request.post(`${API}/sessions`, {
       headers, data: { agent_id: await systemAgentId(request, `${API}/sessions`, headers), name: `Wiki ${phase} ${recovery}` },
@@ -217,7 +217,37 @@ for (const [phase, recovery] of [["body", "timeout"], ["headers", "reconnect"]] 
       const generation = (await (await request.get(`${API}/sessions/${session.id}`, { headers })).json()).dispatch_state.generation;
       expect(typeof generation).toBe("string");
       await page.clock.install();
-      expect((await request.post(`${fixture}/read-fault`, { headers, data: { phase } })).ok()).toBeTruthy();
+      expect((await request.post(`${fixture}/read-fault`, { headers, data: { phase, job_id: jobId } })).ok()).toBeTruthy();
+      const entered = () => expect.poll(async () => (await (await request.get(`${fixture}/read-fault`, { headers })).json()).entered).toBe(phase);
+      if (phase === "cancel-headers") {
+        const cancel = card.getByRole("button", { name: "Cancel maintenance" });
+        const sent = page.waitForRequest((value) => value.url().endsWith(`/wiki/jobs/${jobId}/cancel`));
+        await cancel.click();
+        const original = await sent;
+        expect(original.postDataJSON()).toEqual({
+          expected_attempt: 0, expected_vault_id: scope.vault_id, operation_id: expect.stringMatching(/^[a-f\d-]{36}$/),
+        });
+        await entered();
+        await expect(cancel).toBeDisabled();
+        await page.clock.fastForward(30_001);
+        await expect(card.getByText(/Acceptance is unconfirmed/)).toBeVisible();
+        await expect(cancel).toBeEnabled();
+        const check = page.waitForRequest((value) => isCards(value.url()) && value.method() === "GET");
+        await card.getByRole("button", { name: "Check task state" }).click();
+        await check;
+        await expect(card).toHaveAttribute("data-status", "cancelled");
+        await expect(card.getByText(/Acceptance is unconfirmed/)).toBeVisible();
+        expect(posts).toBe(1);
+        const accepted = page.waitForResponse((value) => value.request() === original);
+        const confirm = page.waitForRequest((value) => isCards(value.url()) && value.method() === "GET");
+        expect((await request.post(`${fixture}/read-fault`, { headers, data: { phase: null } })).ok()).toBeTruthy();
+        expect((await accepted).status()).toBe(200);
+        await confirm;
+        await expect(card.getByText("Cancellation request accepted for attempt 0.")).toBeVisible();
+        await expect(page.getByRole("button", { name: "Refresh task state" })).toHaveCount(0);
+        expect(posts).toBe(1);
+        return;
+      }
       const bodyHeaders = phase === "body" ? page.waitForResponse((value) => isCards(value.url()), { timeout: 5_000 }) : null;
       const accepted = page.waitForResponse((value) => value.url().endsWith(`/wiki/jobs/${jobId}/cancel`));
       await card.getByRole("button", { name: "Cancel maintenance" }).click();
@@ -227,7 +257,7 @@ for (const [phase, recovery] of [["body", "timeout"], ["headers", "reconnect"]] 
         expected_attempt: 0, expected_vault_id: scope.vault_id, operation_id: expect.stringMatching(/^[a-f\d-]{36}$/),
       });
       await expect(card.getByText("Cancellation request accepted for attempt 0.")).toBeVisible();
-      await expect.poll(async () => (await (await request.get(`${fixture}/read-fault`, { headers })).json()).entered).toBe(phase);
+      await entered();
       if (bodyHeaders) {
         // Browser received actual HTTP 200 headers, but response.json() is
         // has only one byte; the outer ASGI barrier holds the rest of JSON.

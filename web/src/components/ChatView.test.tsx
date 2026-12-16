@@ -395,14 +395,20 @@ it("shows the current attempt's idle warning in the heading and preserves a late
     idle_limit_seconds: 1800, idle_policy_source: "profile", in_flight: "Tool · inspect" };
   const dispatch = { generation: "service-ui", revision: 1, paused: false, active_request_id: request.request_id,
     active_operation: "message", items: [], idle_warning: warning };
-  const snapshot = { status: "running", messages: [], dispatch_state: dispatch, active_attempt: request };
+  const activity = { attempt_id: request.attempt_id, idle_limit_seconds: 1800, idle_policy_source: "profile",
+    warning_seconds: 300, overall_limit_seconds: 0, coverage: "root", unconfirmed_calls: 2,
+    last_activity_scope: "root", last_activity_at: "2026-12-15T12:30:00+00:00" };
+  const snapshot = { status: "running", messages: [], dispatch_state: { ...dispatch, activity }, active_attempt: request };
   act(() => { applySessionSnapshot(session.id, snapshot); });
   renderChat();
-  const label = "No validated activity for 303s. Idle limit 1800s (profile).";
+  const label = "No validated activity for 303s.";
+  expect(screen.getByText(/Idle limit 1800s \(profile\)/)).toBeVisible();
   const notice = screen.getByText(label);
   expect(notice).toBeVisible();
   expect(notice.closest('[role="status"]')).toBeTruthy();
   expect(screen.getByText("Last observed in progress: Tool · inspect.")).toBeVisible();
+  expect(screen.getByText(/Root session only/)).toHaveTextContent("2 calls with unknown child status");
+  expect(screen.getByText(/Last root activity/)).toBeVisible();
   expect(screen.getByText("You can keep waiting or use Stop.")).toBeVisible();
   expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
   expect(screen.getAllByText(label)).toHaveLength(1);
@@ -704,11 +710,13 @@ describe("shared Wiki without a composer switch", () => {
       expect(screen.getByRole("button", { name: mode === "maintain" ? "Queue message" : "Send to running turn" })).toBeVisible();
     }
     for (const [revision, input_action, reason] of [
-      [5, "steer_pending_limit", /eight/i], [6, "steer_retention_limit", /256/],
+      [5, "configuration_changed", /running configuration changed/i],
+      [6, "steer_pending_limit", /eight/i], [7, "steer_retention_limit", /256/],
     ] as const) {
       act(() => handleWsMessage({ type: "dispatch_state", session_id: session.id,
         dispatch_state: { ...snapshot, items: [], revision, input_action } }));
       expect(screen.getByRole("button", { name: "Queue message" })).toHaveAttribute("title", expect.stringMatching(reason));
+      expect(screen.getByText(reason, { selector: ".chat-input-bar p" })).toBeVisible();
     }
     act(() => {
       handleWsMessage({ type: "status", session_id: session.id, status: "running",
@@ -718,7 +726,7 @@ describe("shared Wiki without a composer switch", () => {
     });
     expect(screen.getByRole("button", { name: "Queue message" }).title).toMatch(/256/);
     act(() => handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: {
-      ...snapshot, revision: 7, input_action: "queued", active_request_id: null, active_operation: null,
+      ...snapshot, revision: 8, input_action: "queued", active_request_id: null, active_operation: null,
       items: [{ request_id: "earlier", operation: "message", source: "human", summary: "Earlier", priority: true }],
     } }));
     expect(screen.queryByText(/Your next message takes priority/)).toBeNull();
@@ -1013,6 +1021,13 @@ describe("session-owned attachment drafts", () => {
 
   it.each(["uploading", "ready"])("compacts without sending or clearing %s attachments", async (phase) => {
     const { input, send, sendMessage } = setup();
+    act(() => {
+      useSessionStore.setState({ sessions: [{ ...session, status: "running" }] });
+      handleWsMessage({ type: "dispatch_state", session_id: session.id, dispatch_state: {
+        generation: "service", revision: 4, active_request_id: "original", active_operation: "message",
+        items: [], paused: false, input_action: "steer",
+      } });
+    });
     pick();
     if (phase === "ready") await complete(0, "keep-file");
     const upload = globalThis.fetch;
@@ -1025,7 +1040,11 @@ describe("session-owned attachment drafts", () => {
       }
       return upload(url, init);
     }));
+    fireEvent.change(input, { target: { value: "/compact extra" } });
+    expect(send).toHaveAttribute("title", "Usage: /compact (no arguments).");
     fireEvent.change(input, { target: { value: "/compact" } });
+    expect(send).toHaveAttribute("title", "Queue compaction.");
+    expect(screen.getByText("Queue compaction.")).toBeVisible();
     expect(send).not.toBeDisabled();
     fireEvent.click(send);
     await waitFor(() => expect(input).toHaveValue(""));
@@ -1034,6 +1053,7 @@ describe("session-owned attachment drafts", () => {
     expect(screen.getByText("evidence.txt")).toBeVisible();
     if (phase === "uploading") await complete(0, "keep-file");
     fireEvent.change(input, { target: { value: "Read preserved file" } });
+    expect(screen.getByText("Queue attachments for a separate turn.")).toBeVisible();
     fireEvent.click(send);
     expect(sendMessage).toHaveBeenCalledWith(session.id, "Read preserved file", ["keep-file"], undefined, expect.any(String), undefined, session.backend);
   });

@@ -34,7 +34,7 @@ print(json.dumps({"type":"result", "is_error":True, "errors":["API Error: 401 In
         return [sys.executable, str(peer)], kwargs
 
     harness = get_harness("claude-code")
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, build_turn_argv=render, activity_observer=None))
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, build_turn_argv=render))
     receipt = await manager.start_message(session.id, "original")
     receipts = [receipt]
     if parallel:

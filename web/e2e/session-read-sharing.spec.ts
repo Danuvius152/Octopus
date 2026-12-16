@@ -1,18 +1,22 @@
 import { isEmptyChatCollection, mockChatHttp, mockChatSocket, mockChatTest as test } from "./mock-chat";
 import { backendCatalogFixture } from "../src/test-support/backendCatalog";
+import events from "../src/lib/wsProducerFixtures.json" with { type: "json" };
 import { enterAccountCredentials } from "./current-account";
-import { expect } from "./test";
+import { expect, type WebSocketRoute } from "./test";
 
-test("returning to a session shares its pending detail, BG, Research and delegation GETs", async ({ page }) => {
-  const agent = { id: "navigation-agent", name: "Octo", backend: "codex", pinned: true, is_system: true };
+test("returning to a session shares its pending detail, BG and delegation GETs", async ({ page }) => {
+  const agent = { ...events.agent_updated.agent, id: "navigation-agent", backend: "codex" };
   const sessions = ["a", "b"].map((id) => ({ id, agent_id: agent.id, name: `Session ${id.toUpperCase()}`,
     backend: "codex", status: "idle", archived: false, working_dir: "/tmp", created_at: "2026-11-02T00:00:00Z" }));
-  const suffixes = ["", "/bg-task-summaries", "/research", "/delegations"];
+  const suffixes = ["", "/bg-task-summaries", "/delegations"];
   const counts = new Map<string, number>();
   const sessionReads = (id: string) => suffixes.map((suffix) => counts.get(`/api/sessions/${id}${suffix}`) ?? 0);
   let releaseA!: () => void;
   const holdA = new Promise<void>((resolve) => { releaseA = resolve; });
-  const research = { id: "saved-research", session_id: "a", status: "running", phase: "search", question: "Research from the shared response" };
+  const retiredRequests: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/sessions\/[^/]+\/research(?:\/|$)/.test(new URL(request.url()).pathname)) retiredRequests.push(request.url());
+  });
   await mockChatHttp(page, (url) => url.pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
@@ -35,15 +39,29 @@ test("returning to a session shares its pending detail, BG, Research and delegat
           dispatch_state: { generation: "navigation-service", revision: 1, paused: false,
             active_request_id: null, active_operation: null, items: [] },
         };
-        if (path === "/api/sessions/a/research") data = [research];
-        else if (isEmptyChatCollection(path, [session.id])) data = [];
+        if (isEmptyChatCollection(path, [session.id])) data = [];
       }
     }
     if (sessions.some(({ id }) => path === `/api/sessions/${id}/submissions`)) data = { items: [], next_cursor: null };
     if (data === undefined && isEmptyChatCollection(path, sessions.map(({ id }) => id))) data = [];
     return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
-  await mockChatSocket(page, "navigation-token", () => {});
+  const sockets: WebSocketRoute[] = [];
+  await mockChatSocket(page, "navigation-token", (socket) => { sockets.push(socket); });
+  const lateFrames = async (phase: string) => {
+    const socket = sockets[sockets.length - 1];
+    const original = { session_id: "a", research_id: "old-job" };
+    socket.send(JSON.stringify({ ...original, type: "research_started", question: "Retired report question" }));
+    socket.send(JSON.stringify({ ...original, type: "research_failed", status: "interrupted", error: "Original worker retired" }));
+    // The active connection must process a subsequent ordinary frame.
+    const name = `Octo ${phase}`;
+    socket.send(JSON.stringify({ ...events.agent_updated, agent_id: agent.id, agent: { ...agent, name } }));
+    await expect(page.locator(".agent-item", { hasText: name })).toBeVisible();
+    await expect(page.getByText(/Retired report question|Original worker retired/)).toHaveCount(0);
+    await expect(transcriptHistory()).toBeVisible();
+    expect(retiredRequests).toEqual([]);
+  };
+  const transcriptHistory = () => page.locator(".chat-messages").getByText("Session A saved history");
   try {
     await page.goto("/");
     await enterAccountCredentials(page, { username: "reader", password: "mock-password" });
@@ -61,17 +79,28 @@ test("returning to a session shares its pending detail, BG, Research and delegat
     await warmReads;
     counts.clear();
     await entry("a").click();
-    await expect.poll(() => sessionReads("a")).toEqual([1, 1, 1, 1]);
+    await expect.poll(() => sessionReads("a")).toEqual([1, 1, 1]);
     await entry("b").click();
     await expect(transcript.getByText("Session B saved history")).toBeVisible();
-    await expect.poll(() => sessionReads("b")).toEqual([1, 1, 1, 1]);
+    await expect.poll(() => sessionReads("b")).toEqual([1, 1, 1]);
     await entry("a").click();
     await expect(entry("a")).toHaveClass(/\bactive\b/);
 
     releaseA();
     await expect(transcript.getByText("Session A saved history")).toBeVisible();
-    await expect(page.getByText(research.question, { exact: true })).toBeVisible();
-    expect(sessionReads("a")).toEqual([1, 1, 1, 1]);
+    expect(retiredRequests).toEqual([]);
+    expect(sessionReads("a")).toEqual([1, 1, 1]);
+    const connected = sockets.length;
+    await sockets[connected - 1].close({ code: 1012, reason: "Reconnect" });
+    await expect.poll(() => sockets.length).toBeGreaterThan(connected);
+    await lateFrames("reconnected");
+    const reconnected = sockets.length;
+    await page.reload();
+    await expect.poll(() => sockets.length).toBeGreaterThan(reconnected);
+    await page.locator(".agent-item", { hasText: agent.name }).click();
+    await entry("a").click();
+    await expect(transcriptHistory()).toBeVisible();
+    await lateFrames("refreshed");
   } finally {
     releaseA();
   }

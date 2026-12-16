@@ -2,6 +2,22 @@ import type { IdleWarning } from "../api";
 import type { components } from "../api/contracts";
 
 export type InputAction = components["schemas"]["DispatchState"]["input_action"];
+export type AttemptActivity = components["schemas"]["AttemptActivity"];
+
+export function readActivity(value: unknown): AttemptActivity | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const a = value as AttemptActivity;
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (typeof a.attempt_id !== "string" || !a.attempt_id ||
+      !count(a.idle_limit_seconds) || !count(a.overall_limit_seconds) ||
+      !["backend", "global", "profile", "default"].includes(a.idle_policy_source) ||
+      !(a.warning_seconds === null || (count(a.warning_seconds) && a.warning_seconds > 0 && a.warning_seconds < a.idle_limit_seconds)) ||
+      !(a.coverage === "root" && count(a.unconfirmed_calls) || a.coverage === "root_and_child" && a.unconfirmed_calls === null) ||
+      !(a.last_activity_at == null && a.last_activity_scope == null ||
+        typeof a.last_activity_at === "string" && Number.isFinite(Date.parse(a.last_activity_at)) &&
+        (a.last_activity_scope === "root" || a.last_activity_scope === "child" && a.coverage === "root_and_child"))) return undefined;
+  return a;
+}
 
 export const inputHints: Record<InputAction, string> = {
   send: "Send message",
@@ -33,6 +49,7 @@ export interface DispatchState {
   active_request_id: string | null;
   active_operation: "message" | "compact" | null;
   idle_warning?: IdleWarning | null;
+  activity?: AttemptActivity | null;
   items: components["schemas"]["DispatchQueueItem"][];
 }
 
@@ -40,11 +57,12 @@ export interface ActiveAttempt { request_id: string; attempt_id: string }
 
 /** Undefined means incomplete/invalid; only explicit null confirms absence. */
 export function readActiveAttempt(value: unknown, dispatch: DispatchState): ActiveAttempt | null | undefined {
-  if (value === null) return null;
+  if (value === null) return dispatch.activity ? undefined : null;
   if (!value || typeof value !== "object" || !("request_id" in value) || !("attempt_id" in value) ||
       typeof value.request_id !== "string" || !value.request_id ||
       typeof value.attempt_id !== "string" || !value.attempt_id ||
-      value.request_id !== dispatch.active_request_id) return undefined;
+      value.request_id !== dispatch.active_request_id ||
+      (dispatch.activity && value.attempt_id !== dispatch.activity.attempt_id)) return undefined;
   return { request_id: value.request_id, attempt_id: value.attempt_id };
 }
 
@@ -52,6 +70,8 @@ export function readDispatchState(value: unknown): DispatchState | null {
   if (!value || typeof value !== "object") return null;
   const data = value as DispatchState;
   const warning = data.idle_warning;
+  if (data.activity != null && (!readActivity(data.activity) || !data.active_request_id ||
+      (warning != null && warning.attempt_id !== data.activity.attempt_id))) return null;
   if (typeof data.generation !== "string" || !data.generation ||
       (data.input_action !== undefined && !isInputAction(data.input_action)) ||
       !Number.isInteger(data.revision) || data.revision < 0 ||

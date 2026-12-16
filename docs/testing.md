@@ -14,17 +14,17 @@ Run affected checks during development and the full gate at the delivery batch's
 
 Fixtures preserve the business assertion and the boundary that owns it. Fault injection must reach that boundary; refusal during unrelated setup is not evidence for rollback or retirement. Isolated installation tests bind the real producer identity and restore only their own copies.
 
-The transport matrix covers Claude stream-JSON, Codex App Server, the Codex exec leaf/text worker, and Antigravity ACP. Choose each test's fixture from what it proves:
+The transport matrix covers Claude stream-JSON, Codex App Server, the Codex text worker, and Antigravity ACP. Choose each test's fixture from what it proves:
 
 | Test intent | Adaptation and evidence |
 |---|---|
 | Shared request, Owner, persistence, notification or retirement | Keep original public assertions. Synthetic profiles isolate capability/ownership combinations but do not establish wire behavior; App Server adds controlled-stdio cases through the original Run, Owner and SQLite. |
-| Claude or exec wire behavior | Keep original wire fixtures; replace retired Harness setup (`StdinMode`, old helper names) with the actual driver and public operation. Preserve acceptance, UUID, no-send and cleanup assertions ([Harness core](../tests/test_harness_core.py), [Claude](../tests/test_harness_claude.py), [Codex](../tests/test_harness_codex.py)). |
+| Claude wire behavior | Keep original wire fixtures; replace retired Harness setup (`StdinMode`, old helper names) with the actual driver and public operation. Preserve acceptance, UUID, no-send and cleanup assertions ([Harness core](../tests/test_harness_core.py), [Claude](../tests/test_harness_claude.py), [Codex](../tests/test_harness_codex.py)). |
 | Native App Server RPC and races | Use [native submission](../tests/test_codex_app_server_submission.py), steering, questions, output and completion peers covering acceptance vs processing, original target/generation, late proof/items, blocked storage, budgets, complete-item integrity and process-group cleanup. Never substitute an exec event parser. |
 | Stored/wire shape | Update additive fields or declared format only with validity and old-record coverage. Keep byte/association/integrity checks; [recording replay](../web/src/lib/recordingReplay.json) checks backend snapshots against frontend replay. |
 | Reply consumers and UI | Preserve legacy rendering, then check root/child interleaving, commentary vs final, empty/bad references and reload. [Native result consumers](../tests/test_codex_app_server_results.py) hit actual App and named-delegation entry points. |
 
-Move timing barriers with their owning boundary without skipping or globally converting old tests to App Server; keep exec leaf/text worker coverage. Synthetic peers declare real driver/capabilities via `tests/harness_profiles.py::process_profile` (replacing argv alone cannot turn a native profile into an argv peer).
+Move timing barriers with their owning boundary without skipping or globally converting old tests to App Server; keep text worker coverage. Synthetic peers declare real driver/capabilities via `tests/harness_profiles.py::process_profile` (replacing argv alone cannot turn a native profile into an argv peer).
 
 Manual compact regressions (`tests/test_codex_compact.py`, `tests/test_claude_compact.py`, `tests/test_queued_compact.py`) use public session/admission/control APIs, authenticated HTTP/WS and the original Owner, SQLite and Harness with controlled stdio peers. They distinguish ACK/root/effect/terminal (including a Codex root outliving lost-ACK RPC deadline, pre-write proof, late Stop effects, recording failure and non-replay after restart) as offline protocol checks, not live-provider evidence. Composer/result tests verify original-ID GET confirmation, account/session/draft protection and attachments without duplicating server state. Claude fixtures consume saved 2.1.319 frame shapes (documented successful no-op is conditional synthetic evidence); `tests/claude_runtime.py` keeps the real `ClaudeDriver`. Terminal/EOF-before-Owner barriers verify Stop saves the finite boundary, invalidation and effect under the original input. Shared queue cases cover steer, native rejection, human questions, process retirement, independent BG returns, claim/cancel and paused quota. `queued-compaction.spec.ts` checks browser reconciliation against a mocked authoritative server, not provider I/O.
 
@@ -86,6 +86,7 @@ their own inputs.
 **Backend coverage.** The runner checks native phases, JUnit, worker exits, cleanup and timing. A verified pass in `backend.json` can satisfy the next staged check. Keep the original reports. Missing or changed evidence puts the affected files back in the selection.
 
 - A failure inside a test or its helper can leave other files reusable. The runner excludes the failing file, consumers of shared writes and subsequent work on a worker whose state was not restored. Unknown write scope, setup errors or unexpected teardown failures prevent partial reuse. A private directory can contain links to shared files, so the observer resolves write destinations during execution.
+- The controller reports the first failure immediately. After teardown, check the failing node's `write_reason` and `consumers` in the execution detail. An empty list adds no readers. A list of files identifies affected readers. A null value means the scope is unknown, even if the writer restored the original value. Reasons distinguish an unknown path, command mismatch, active callback, long-lived fixture, shared write and other unknown effects. The terminal summary and `results.json` gate's `write_effects` identify test-body failures with affected or unknown readers. A consumer outside the backend snapshot also makes the scope unknown. Use the [backend plan](#completing-the-hermetic-backend-gate) for the next selection.
 - The next matching check repeats whole failed files. Closing a parallel failure requires the original worker count and passing the original failing nodes. A successful retest on unchanged inputs reports `⚠ FLAKY` and links the original failures.
 - Collection snapshots guard against missing or duplicate cases in unchanged files. Failures for the same file version and shared inputs retain the same expected nodes across worker counts, even if the run cannot publish coverage. When collections conflict, the active ledger takes precedence among matching records. Only verified passes count toward coverage. A capability gap fails the gate unless a declared platform restriction accounts for the skip.
 
@@ -146,6 +147,28 @@ If a parallel check fails during review, preserve candidate and evidence and wai
 
 ### Test evidence and remaining coverage
 
+For live Codex pytest, run `.venv/bin/python scripts/codex_live_evidence.py
+<original-results.json> [<follow-up-results.json> ...]` on the original
+selection and its targeted follow-ups. Keep the native reports, node results,
+network audits and wrapper receipts together. Verify selection, CLI identities,
+login, source and environment stability and process retirement. Only proven
+nodes from a fully recorded run can count. Missing, failed or unexecuted nodes
+require matching evidence. Browser results remain separate. Release and CI
+run their selected scopes cold.
+
+The regular offline files `tests/test_main_format_19.py` and
+`tests/test_publication_19.py` check settled returns, preserved rows,
+report archives, writer evidence and allowed publication order.
+Select [the handoff rehearsal](../tests/rehearse_publication_19.py) explicitly
+for real source and candidate processes, first start, interrupted publication,
+boot changes and final receipt retirement. Set `OCTOPUS_TEST_FORMAT_18_SOURCE`
+to an isolated format 18 source checkout and `OCTOPUS_TEST_STANDALONE_18_SOURCE`
+to a separate copy prepared with [the standalone patch](../scripts/standalone-18-quiesce.patch).
+Use matching dependencies for both, then run
+`.venv/bin/python -m pytest -q tests/rehearse_publication_19.py`.
+Record the local publisher exercise separately from this rehearsal and
+[managed-service validation](#release-and-documentation-checks).
+
 Evidence mode emits JUnit for pytest and native JSON for Vitest in the same run. Release pytest records workers started, failed nodes and worker IDs; worker crashes, empty selection, or missing/invalid reports fail the gate even if pytest exits 0.
 
 Direct diagnostic commands (separate from formal fixed-input evidence):
@@ -178,11 +201,13 @@ Headless main projects share one runner-owned Vite server while each native phas
 
 ## Full checks before code commits
 
-Run [`scripts/check.sh`](../scripts/check.sh) once on the final candidate before the delivery batch's code commit (add `--e2e` for Playwright). Frontend checks, generated contracts and documentation indexes run before the full backend suite. Choose one executor (combined script or hook + uncovered checks) and reuse still-valid results under the policy above.
+Complete formal acceptance and commit in the same worktree. Run [`scripts/check.sh`](../scripts/check.sh) once on the final candidate before the delivery batch's code commit (add `--e2e` for Playwright). Frontend checks, generated contracts and documentation indexes run before the full backend suite. Assign one executor per check and [reuse applicable evidence](#selecting-checks-and-reusing-evidence). If you must change worktrees, preview the destination with `./scripts/check.sh --gate pytest --plan`. Use the selection recomputed under the execution lock. Never copy ledgers between worktrees.
 
-To skip hook commands that already have valid passing evidence for the exact candidate, use `LEFTHOOK_EXCLUDE=<comma-separated-command-names> git commit ...` (names from [`lefthook.yml`](../lefthook.yml)) and link that evidence in the acceptance record. Leave uncovered commands and `backend-evidence` enabled so active-index coverage stays verified.
+Keep `contracts`, `vitest-evidence` and `backend-evidence` enabled at commit, even after a passing run. The [contract trigger](../scripts/contract_inputs.py) checks staged changes across the entire server package, including removals and both sides of renames. When triggered, it regenerates types from the staged snapshot and compares them with staged `contracts.ts`. The [Vitest](#completing-the-vitest-project-gates) and [backend](#verifying-staged-backend-coverage) hooks check the active index. A complete evidence hit starts zero test processes.
 
-Install hooks via `./scripts/setup-hooks.sh` (`--check` verifies without modifying). Hooks source `scripts/toolchain-env.sh`. Python edits under `scripts/` trigger backend lint, tests and import checks; frontend checks cover E2E/tooling tests, imported JSON fixtures, root config and cross-directory inputs. The `python-pins` gate checks runtime + `test` + `dev` against `constraints-python.txt` (for runtime-only installs, run from the verification venv with `--python <service-python>`; dependency rebuilds belong to [environment recovery](local-wsl.md#环境重建)).
+For other [hook commands](../lefthook.yml), use `LEFTHOOK_EXCLUDE` with comma-separated names only when you can link passing evidence for their actual inputs. Keep uncovered checks enabled. In the acceptance record distinguish commands excluded by name, conditions that did not apply, checks executed and passed, and verified evidence hits (`action=reuse`). For any user-directed exception, record the exact instruction, the remaining verification gap and its impact.
+
+Install hooks via `./scripts/setup-hooks.sh` (`--check` verifies without modifying). Hooks source `scripts/toolchain-env.sh`. Python edits under `scripts/` trigger Ruff and backend coverage verification. The backend checks test imports before dispatching pytest. Frontend checks cover E2E/tooling tests, imported JSON fixtures, root config and cross-directory inputs. The `python-pins` gate checks runtime + `test` + `dev` against `constraints-python.txt`. For runtime-only installs, run from the verification venv with `--python <service-python>`. Dependency rebuilds belong to [environment recovery](local-wsl.md#环境重建).
 
 ### Verifying staged backend coverage
 
@@ -198,7 +223,7 @@ Set `OCTOPUS_PYTEST_OUTPUT` to retain evidence at a chosen path. The native gate
 | Documentation only | Affected links, index and diff checks; follow [repository action policy](../AGENTS.md#repository-and-upstream-maintenance). |
 
 With the [selected Codex login](local-wsl.md#live-凭据与网络) configured, run `./scripts/check.sh --release --output <new-directory>`:
-- Add `--codex-live-target <file-or-node>` for affected provider-dependent capabilities (native questions, app generation, research, image output, history migration, long MCP waits); each target must match at least one case.
+- Add `--codex-live-target <file-or-node>` for affected provider-dependent capabilities (native questions, app generation, image output, history migration, long MCP waits); each target must match at least one case.
 - Add `--codex-live-full` for Codex CLI/model changes, shared protocol changes, uncertain impact, or full compatibility checks.
 - Add `--supervisor` for managed-service changes (`real and supervisor`, >=1 passed case).
 - For scoped reruns reusing prior passing evidence, select release `--gate` IDs (`pytest`, `offline-e2e`, `codex-live-pytest`, `codex-live-browser`; selecting `codex-live-pytest` with no targets runs the full live matrix).
@@ -253,7 +278,7 @@ Select the smallest check that can disprove the changed behavior; domain contrac
 | Wiki HTTP lifecycle and effect recovery | [Wiki](implemented/wiki-development-summary.md#恢复与效果核验) | `test_wiki_test_runtime.py` and the changed operation's API/job tests |
 | Wiki byte refusal and stale projections | [Resource policy](implemented/wiki-development-summary.md#文档字节支持与资源拒绝) | `test_wiki_document_budget.py`, `test_wiki_search_resource_state.py` |
 | Return admission, original work and installation drain | [Returns](implemented/input-reliability.md#公共返回接管), [BG](implemented/background-tasks.md), [installation](implemented/installation-lifecycle.md) | `test_return_admission.py`, `test_installation_drain.py` |
-| Permanent deletion, source publication and question settlement | [Delegation](implemented/agent-collaboration.md#reply-delivery-the-original-request-completion), [Research](implemented/native-deep-research.md#researchmanager-async-job-like-bgdelegationsscheduler) | `test_work_publication.py`, `test_return_admission_lifecycle.py`, `test_research_manager.py`, `test_delegation_return_retry.py`, `test_unattended_parent_questions.py` |
+| Permanent deletion, source publication and question settlement | [Delegation](implemented/agent-collaboration.md#reply-delivery-the-original-request-completion) | `test_work_publication.py`, `test_return_admission_lifecycle.py`, `test_delegation_return_retry.py`, `test_unattended_parent_questions.py` |
 
 Controlled peers/fixtures prove only the boundary they exercise (not live providers, deployment, or real 300s waits). Keep initial failures and targeted passes distinct when composing evidence.
 

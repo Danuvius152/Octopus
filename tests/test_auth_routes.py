@@ -902,6 +902,70 @@ async def test_registration_needs_an_invite_and_signs_you_in(client):
     ).status_code == 403
 
 
+@pytest.fixture
+async def competing_accounts(client, monkeypatch):
+    c, users, db = client
+    admin = await users.create_user(username="operator", password="password1", is_admin=True)
+    lookup = db.get_user_by_username
+    readers = asyncio.Barrier(2)
+    prechecks = []
+
+    async def check_together(username):
+        existing = await lookup(username)
+        if username == "vera":
+            # Wait outside the read transaction so both callers see the free name.
+            prechecks.append(existing)
+            await asyncio.wait_for(readers.wait(), 5)
+        return existing
+
+    monkeypatch.setattr(db, "get_user_by_username", check_together)
+    return c, users, db, admin, prechecks
+
+
+@pytest.mark.parametrize(("other_name", "uses", "status", "detail"), [
+    ("vera", 2, 409, "That username is taken"),
+    ("VeRa", 2, 409, "That username is taken"),
+    ("vera", 1, 403, "That invite code has been used"),
+])
+async def test_concurrent_registration_for_one_name(competing_accounts, other_name, uses, status, detail):
+    c, users, db, admin, prechecks = competing_accounts
+    invite = await users.create_invite(created_by=admin["id"], max_uses=uses)
+    responses = await asyncio.gather(*(
+        c.post("/api/auth/register", json={
+            "invite_code": invite["code"], "username": name, "password": "password2",
+        }) for name in ("vera", other_name)
+    ), return_exceptions=True)
+    for response in responses:
+        if isinstance(response, BaseException):
+            raise response
+    assert prechecks == [None, None]
+    joined, refused = sorted(responses, key=lambda response: response.status_code)
+    assert (joined.status_code, refused.status_code) == (200, status)
+    assert refused.json()["detail"] == detail
+    assert (await db.get_invite(invite["code"]))["used_count"] == uses
+    assert {(row["id"], row["username"]) for row in await db.list_users()} == {
+        (admin["id"], "operator"), (joined.json()["user_id"], "vera"),
+    }
+    identity = await c.get("/api/auth/identity", headers=_bearer(joined.json()["token"]))
+    assert identity.json()["label"] == "vera"
+
+
+@pytest.mark.parametrize("other_name", ["vera", "VeRa"])
+async def test_concurrent_create_user_for_one_name(competing_accounts, other_name):
+    _c, users, db, admin, prechecks = competing_accounts
+    results = await asyncio.gather(*(
+        users.create_user(username=name, password="password2") for name in ("vera", other_name)
+    ), return_exceptions=True)
+    assert prechecks == [None, None]
+    winner, = [result for result in results if isinstance(result, dict)]
+    refused, = [result for result in results if isinstance(result, UserError)]
+    assert (refused.status_code, refused.message) == (409, "That username is taken")
+    assert {(row["id"], row["username"]) for row in await db.list_users()} == {
+        (admin["id"], "operator"), (winner["id"], "vera"),
+    }
+    assert (await users.create_user(username="pete", password="password3"))["username"] == "pete"
+
+
 @pytest.mark.parametrize("entry", ["setup", "register"])
 async def test_account_disabled_between_creation_and_issuance_returns_explicit_refusal(client, monkeypatch, entry):
     from server.config import settings

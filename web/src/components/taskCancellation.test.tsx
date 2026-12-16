@@ -1,37 +1,35 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { handleWsMessage } from "../hooks/useWebSocket";
+import { refreshDelegations } from "../lib/delegationReads";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { ResearchCard } from "./ResearchCard";
 import { BgTaskChip } from "./BgTaskChip";
 import { AgentDelegationRequestCard } from "./AgentDelegationRequestCard";
 import { SessionAuxiliaryNotice } from "./SessionAuxiliaryNotice";
-import { useSessionStore, type BgTask, type Delegation, type Message, type ResearchJob } from "../stores/sessionStore";
-import { deferred } from "../test-support/deferred";
+import { useSessionStore, type BgTask, type Delegation, type Message } from "../stores/sessionStore";
 
-const research: ResearchJob = { id: "task", session_id: "s1", question: "Original research", status: "running", phase: "search" };
 const background = { id: "task", session_id: "s1", status: "running", command: "original", description: null, started_at: "start", completed_at: null,
   output_preview: "", has_output: false, preview_truncated: false, exit_code: null } satisfies BgTask;
-const delegation = { delegation_id: "child", parent_session_id: "s1", work_id: "task", state: "running", target_agent_name: "Vera" } as Delegation;
+const delegation: Delegation = { delegation_id: "child", parent_session_id: "s1", work_id: "task", state: "running",
+  sub_session_id: "child", target_agent_id: "vera", target_agent_name: "Vera", request: "Original delegation",
+  created_at: "now", finished_at: null, error: null };
 const request: Message = { role: "assistant", type: "tool_use", tool_name: "mcp__ask_agent__ask", tool_use_id: "call",
   runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "call" } };
 const receipt = (work: string): Message => ({ role: "tool", type: "tool_result", tool_use_id: "call",
   runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "call",
     receipt: { kind: "delegation", delegation_id: "child", work_id: work } } });
-const kinds = ["research", "background", "delegation"] as const;
+const kinds = ["background", "delegation"] as const;
 type Kind = typeof kinds[number];
-const card = (kind: Kind, identity = "task") => kind === "research" ? <ResearchCard sessionId="s1" foreground />
-  : kind === "background" ? <BgTaskChip sessionId="s1" taskId={identity} />
+const card = (kind: Kind, identity = "task") => kind === "background" ? <BgTaskChip sessionId="s1" taskId={identity} />
   : <AgentDelegationRequestCard sessionId="s1" message={request} agentName="Vera" request="Original delegation" files={undefined} />;
-const cancelButton = (kind: Kind) => screen.getByTitle(kind === "research" ? "Cancel research" : kind === "background" ? "Cancel this background task" : "Cancel delegation");
+const cancelButton = (kind: Kind) => screen.getByTitle(kind === "background" ? "Cancel this background task" : "Cancel delegation");
 const state = (kind: Kind) => {
   const store = useSessionStore.getState();
-  return kind === "research" ? store.research.s1[0].status : kind === "background" ? store.bgTasks.s1[0].status : store.delegations.s1[0].state;
+  return kind === "background" ? store.bgTasks.s1[0].status : store.delegations.s1[0].state;
 };
 
 beforeEach(() => {
   useSessionStore.setState(useSessionStore.getInitialState(), true);
   useSessionStore.setState({ token: "token", activeSessionId: "s1", dispatchGeneration: "service",
-    research: { s1: [research] }, bgTasks: { s1: [background] }, delegations: { s1: [delegation] }, messages: { s1: [request, receipt("task")] } });
+    bgTasks: { s1: [background] }, delegations: { s1: [delegation] }, messages: { s1: [request, receipt("task")] } });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -40,9 +38,9 @@ it.each(kinds)("%s shows an unknown network result and confirms through a read w
   const fetcher = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     if (init?.method === "POST") throw new TypeError("Connection lost after the server may have cancelled");
     const path = String(url);
-    if (path.endsWith(`/research/${research.id}`)) return Response.json({ ...research, status: completed ? "cancelled" : "running" });
     if (path.includes("/bg-task-summaries")) return Response.json({ ...background, status: completed ? "cancelled" : "running" });
-    return Response.json([{ ...delegation, state: completed ? "cancelled" : "running" }]);
+    if (path.endsWith("/delegations/child/rounds/task")) return Response.json({ ...delegation, state: completed ? "cancelled" : "running" });
+    return Response.json([delegation]);
   });
   vi.stubGlobal("fetch", fetcher);
   render(card(kind));
@@ -66,11 +64,7 @@ it.each(kinds)("%s suppresses duplicate clicks and keeps a newer terminal after 
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
   await act(async () => {
     const store = useSessionStore.getState();
-    if (kind === "research") {
-      handleWsMessage({ type: "research_completed", session_id: "s1", research_id: "task" });
-      handleWsMessage({ type: "research_delivery", session_id: "s1", research_id: "task", injection_status: "failed", error: "Original delivery error" });
-    }
-    else if (kind === "background") store.upsertBgTask("s1", { ...background, status: "completed", delivery_disposition: "unknown", delivery_error: "Original delivery error" });
+    if (kind === "background") store.upsertBgTask("s1", { ...background, status: "completed", delivery_disposition: "unknown", delivery_error: "Original delivery error" });
     else store.upsertDelegation("s1", { ...delegation, state: "completed", terminal_disposition: "unknown", terminal_delivery_error: "Original delivery error" });
     reply(Response.json({ detail: "Control failed after completion" }, { status: 503 }));
   });
@@ -79,37 +73,9 @@ it.each(kinds)("%s suppresses duplicate clicks and keeps a newer terminal after 
   expect(screen.getByText(/Original delivery error/)).toBeTruthy();
 });
 
-it.each([[200, false], [503, false], [200, true], [503, true]] as const)(
-  "retires a Research status read when chat is hidden (HTTP %s, returned before reply=%s)", async (status, returned) => {
-    const response = deferred<Response>();
-    const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
-      if (init?.method === "POST") throw new TypeError("Cancellation response lost");
-      return response.promise;
-    });
-    vi.stubGlobal("fetch", fetcher);
-    render(<>{card("research")}<SessionAuxiliaryNotice sessionId="s1" /></>);
-    fireEvent.click(cancelButton("research"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("result is unconfirmed");
-    fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
-
-    // The App keeps chat mounted behind Schedules. Leaving and returning in
-    // one update still retires the original read.
-    act(() => {
-      const store = useSessionStore.getState();
-      store.openManage("schedules");
-      if (returned) store.showChat();
-    });
-    await act(async () => response.resolve(Response.json({ ...research, status: "cancelled" }, { status })));
-    expect(state("research")).toBe("running");
-    if (!returned) act(() => useSessionStore.getState().showChat());
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByText("Current status refreshed.")).toBeNull();
-    expect(fetcher.mock.calls[1][1]?.signal?.aborted).toBe(true);
-  },
-);
-
 for (const kind of kinds) {
-  it.each([[200, "unmount"], [503, "unmount"], [200, "selection"], [503, "selection"]] as const)(
+  it.each([[200, "unmount"], [503, "unmount"], [200, "selection"], [503, "selection"],
+    ...kind === "delegation" ? [[200, "selection with reader"], [503, "selection with reader"]] as const : []] as const)(
     `${kind} retires its control observation after %s / %s while retaining independent readers`, async (status, change) => {
       let refreshing = false;
       let reply!: (response: Response) => void;
@@ -126,18 +92,22 @@ for (const kind of kinds) {
       expect(await screen.findByRole("alert")).toHaveTextContent("Initial control failure");
       refreshing = true;
       fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+      // A mounted card stops observing when its page exits. Only a separate
+      // reader can retain this exact request after the selection changes.
+      const reader = change === "selection with reader" ? refreshDelegations("s1", delegation) : undefined;
+      if (reader) expect(fetch).toHaveBeenCalledTimes(3);
       await act(async () => {
         if (change === "unmount") view.unmount();
         else useSessionStore.setState({ activeSessionId: "s2" });
       });
-      // Selection retires the control's view, but this test leaves the card
-      // mounted. Its independent exact-work demand still needs the shared GET.
-      // Unmount removes both demands and must abort the transport.
-      const shared = kind === "delegation" && change === "selection";
+      const shared = !!reader;
       expect(signal?.aborted).toBe(!shared);
-      const data = kind === "research" ? { ...research, status: "completed" }
-        : kind === "background" ? { ...background, status: "completed" } : [{ ...delegation, state: "completed" }];
-      await act(async () => reply(status === 200 ? Response.json(data) : new Response("Old read failed", { status })));
+      const data = kind === "background" ? { ...background, status: "completed" } : { ...delegation, state: "completed" };
+      await act(async () => {
+        reply(status === 200 ? Response.json(data) : new Response("Old read failed", { status }));
+        if (reader && status === 200) await expect(reader.done).resolves.toEqual([data]);
+        if (reader && status === 503) await expect(reader.done).rejects.toThrow("HTTP 503");
+      });
       expect(state(kind)).toBe(shared && status === 200 ? "completed" : "running");
       expect(screen.queryByRole("alert")).toBeNull();
       if (!shared) expect(signal?.aborted).toBe(true);
@@ -162,12 +132,12 @@ for (const kind of kinds) {
       expect(screen.queryByRole("alert")).toBeNull();
       fireEvent.click(cancelButton(kind));
       expect(replies).toHaveLength(2);
-      await act(async () => replies[1](Response.json(research)));
+      await act(async () => replies[1](Response.json({})));
       await act(async () => replies[0](Response.json({ detail: "Late old error" }, { status: 503 })));
       expect(screen.queryByRole("alert")).toBeNull();
       expect(screen.getByRole("status")).toHaveTextContent("Cancellation requested");
     } finally {
-      await act(async () => replies.forEach((reply) => reply(Response.json(research))));
+      await act(async () => replies.forEach((reply) => reply(Response.json({}))));
     }
   });
 
@@ -182,7 +152,7 @@ for (const kind of kinds) {
       if (change === "service") useSessionStore.setState({ dispatchGeneration: "new-service" });
       if (change === "session") useSessionStore.setState({ activeSessionId: "s2" });
       if (change === "identity") {
-        useSessionStore.setState({ research: { s1: [{ ...research, id: "new-task" }] }, bgTasks: { s1: [{ ...background, id: "new-task" }] },
+        useSessionStore.setState({ bgTasks: { s1: [{ ...background, id: "new-task" }] },
           delegations: { s1: [{ ...delegation, work_id: "new-task" }] }, messages: { s1: [request, receipt("new-task")] } });
         view.rerender(card(kind, "new-task"));
       }

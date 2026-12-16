@@ -42,13 +42,19 @@ test.describe("Agents", () => {
       await expect(names).toHaveCount(3);
       const order = await names.allTextContents();
 
-      for (const name of [order[0], order[1], order[0]]) {
+      for (const [visit, name] of [order[0], order[1], order[0]].entries()) {
         const selected = sessions.find((session) => session.name === name)!;
-        // Research is requested after the selected detail has been applied,
-        // so the assertion cannot pass before the list update that used to move it.
-        const applied = page.waitForRequest((request) => request.url().endsWith(`/api/sessions/${selected.id}/research`));
+        // Wait for the selected detail to render before checking sidebar order.
+        const marker = `Loaded ${selected.name} on visit ${visit}`;
+        await page.route((url) => url.pathname === "/api/sessions/" + selected.id, async (route) => {
+          const response = await route.fetch();
+          const detail = await response.json();
+          await route.fulfill({ response, json: { ...detail, messages: [
+            { role: "assistant", type: "text", seq: visit, content: marker },
+          ], oldest_loaded_seq: visit, next_message_seq: visit + 1, message_count: 1 } });
+        }, { times: 1 });
         await rail.locator(".session-item", { hasText: name }).click();
-        await applied;
+        await expect(page.locator(".chat-messages").getByText(marker, { exact: true })).toBeVisible();
         await expect(page.locator(".chat-header .crumb-current")).toHaveText(name);
         await expect(names).toHaveText(order);
       }
@@ -202,6 +208,17 @@ test.describe("Agents", () => {
     await page.locator(".btn-agent-add").click();
     await page.locator("#agent-name").fill("E2E Codex Agent");
     await expect(page.locator(".agent-backend-select")).toBeVisible();
+    await page.locator(".btn-agent-backend-claude-code").click();
+    await page.locator(".btn-subagent-add").click();
+    await page.locator(".subagent-name").fill("reviewer");
+    await page.getByPlaceholder(/when to use it/).fill("Review changes");
+    const brief = page.getByPlaceholder("its own system prompt");
+    await brief.fill("Inspect the patch");
+    await page.locator(".btn-agent-backend-codex").click();
+    await expect(brief).toHaveCount(0);
+    await expect(page.getByText(/Claude Code sub-agents do not apply/)).toBeVisible();
+    await page.locator(".btn-agent-backend-claude-code").click();
+    await expect(brief).toHaveValue("Inspect the patch");
     await page.locator(".btn-agent-backend-codex").click();
     await expect(page.locator(".btn-agent-backend-codex")).toHaveAttribute(
       "aria-checked",
@@ -216,11 +233,15 @@ test.describe("Agents", () => {
     // Reopen settings — the Codex default persisted.
     await openAgentSettings(page);
     await expect(page.locator("#agent-name")).toHaveValue("E2E Codex Agent");
+    await expect(brief).toHaveCount(0);
     await expect(page.locator(".btn-agent-backend-codex")).toHaveAttribute(
       "aria-checked",
       "true"
     );
 
+    await page.locator(".btn-agent-backend-claude-code").click();
+    await expect(brief).toHaveValue("Inspect the patch");
+    await page.locator(".btn-agent-backend-codex").click();
     await page.locator(".btn-agent-cancel").click();
     const form = page.getByRole("group", { name: "New session" });
     const openSessionForm = async () => {

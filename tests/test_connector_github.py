@@ -55,7 +55,7 @@ def test_build_authorize_url():
     assert url.startswith("https://github.com/login/oauth/authorize?")
     assert "client_id=cid" in url
     assert "state=lid%3Arnd" in url
-    assert "scope=repo+read%3Aorg" in url
+    assert "scope=repo+read%3Aorg+offline_access" in url
 
 
 @pytest.mark.asyncio
@@ -95,7 +95,7 @@ async def test_exchange_code_surfaces_error(monkeypatch):
             {"error": "bad_verification_code", "error_description": "expired"}
         ),
     )
-    with pytest.raises(RuntimeError, match="expired"):
+    with pytest.raises(gh.ConnectorTokenError, match="expired"):
         await gh.GitHubOAuthProvider().exchange_code(
             client_id="cid",
             client_secret="csec",

@@ -292,7 +292,9 @@ def test_gate():
 
 
 @pytest.mark.parametrize("fault", ["skip", "lost-junit", "missing-count"])
-def test_combined_release_codex_fault_revokes_failed_backend_pass(pytest_checkout, tmp_path, monkeypatch, fault):
+def test_combined_release_codex_fault_revokes_failed_backend_pass(
+    pytest_checkout, tmp_path, monkeypatch, fault, _hermetic_execution_boundary,
+):
     root, env = pytest_checkout
     fail = tmp_path / "fail"
     (root / "tests/test_gate.py").write_text(
@@ -333,6 +335,7 @@ raise SystemExit(code)
     login.mkdir()
     (login / "auth.json").write_text("fixture")
     (login / "codex").symlink_to(sys.executable)
+    _hermetic_execution_boundary.allow_fake_executable(login / "codex")
     monkeypatch.setenv("CODEX_HOME", str(login))
     monkeypatch.setenv("PATH", str(login), prepend=os.pathsep)
     monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "1")

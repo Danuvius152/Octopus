@@ -76,7 +76,7 @@ async def test_default_agent_present(client):
     # shell) + ask_agent (delegate to another agent —
     # agent-collaboration.md §5.1). These are creation defaults; saved
     # agent configurations remain under the user's control.
-    assert system[0]["mcp_servers"] == ["ask", "bg", "ask_agent", "research", "schedule"]
+    assert system[0]["mcp_servers"] == ["ask", "bg", "ask_agent", "schedule"]
 
 
 @pytest.mark.asyncio
@@ -110,9 +110,10 @@ async def test_agent_reads_isolate_bad_saved_configuration(client, field, invali
 
 @pytest.mark.parametrize(("field", "value"), [
     ("name", "\ud800"), ("mcp_servers", ["\ud800"]),
+    ("mcp_servers", ["research"]), ("mcp_servers", ["ask", "research"]),
     ("subagents", [{"name": "valid", "tools": ["\ud800"]}]),
 ])
-async def test_unpaired_surrogate_in_agent_configuration_is_refused_without_a_write(client, field, value):
+async def test_invalid_agent_configuration_is_refused_without_a_write(client, field, value):
     existing = await _create_agent(client, name="Valid settings", mcp_servers=["工具🙂"])
     assert existing["mcp_servers"] == ["工具🙂"]
     existing_url = f"/api/agents/{existing['id']}"
@@ -124,6 +125,19 @@ async def test_unpaired_surrogate_in_agent_configuration_is_refused_without_a_wr
         assert field in response.text.lower()
     assert (await client.get(existing_url)).json() == existing
     assert "Invalid settings" not in [entry["name"] for entry in (await client.get("/api/agents")).json()]
+
+
+async def test_old_session_report_endpoints_are_unavailable(client):
+    agent = await _create_agent(client)
+    session = await client.post(f"/api/agents/{agent['id']}/sessions", json={"name": "Retained chat"})
+    assert session.status_code == 201
+    url = f"/api/sessions/{session.json()['id']}/research"
+    for method, suffix in (
+        ("POST", ""), ("GET", ""), ("GET", "/job"), ("POST", "/job/cancel"),
+        ("GET", "/job/report"), ("POST", "/job/seen"),
+    ):
+        response = await client.request(method, url + suffix, json={"question": "unavailable"})
+        assert response.status_code == 404, (method, suffix, response.status_code)
 
 
 async def test_archive_with_bad_agent_configuration_refuses_before_retirement(client):
@@ -270,11 +284,11 @@ async def test_backend_catalog_separates_support_discovery_and_deployment_defaul
     client, monkeypatch, tmp_path, discovered,
 ):
     from server.config import settings
-    from server.harness import run
+    from server.harness import spawn
 
     monkeypatch.setattr(settings, "default_backend", "codex")
     monkeypatch.setattr(settings, "codex_app_server_binary", str(tmp_path / "missing-codex"))
-    monkeypatch.setattr(run, "_fallback_path_dirs", lambda: [])
+    monkeypatch.setattr(spawn, "fallback_path_dirs", lambda: [])
     monkeypatch.setenv("PATH", str(tmp_path))
     if discovered:
         claude = tmp_path / "claude"
@@ -1324,14 +1338,14 @@ async def _agent_archive_fault_child(tmp_path, tmp_path_factory, monkeypatch):
 
         harness = get_harness("codex")
         monkeypatch.setattr(harness, "profile", process_profile(
-            harness.profile, build_turn_argv=argv, prepare_resume=None, activity_observer=None,
+            harness.profile, build_turn_argv=argv,
         ))
 
     async with AsyncClient(transport=ASGITransport(application), base_url="http://test",
                            headers={"Authorization": f"Bearer {token}"}) as http:
         agent = await _create_agent(
             http, name="Original archive owner", backend="codex",
-            mcp_servers=["ask", "bg", "ask_agent", "research", "schedule"],
+            mcp_servers=["ask", "bg", "ask_agent", "schedule"],
         )
         created = await http.post(
             f"/api/agents/{agent['id']}/sessions", headers=http.headers,
@@ -1489,6 +1503,42 @@ async def test_agent_scoped_schedule_crud(client):
 
     listed = await client.get(f"/api/agents/{agent['id']}/schedules", headers=client.headers)
     assert [s["id"] for s in listed.json()] == [sched["id"]]
+
+
+async def test_schedule_reads_stay_with_the_selected_account_and_agent(client):
+    db = session_manager.db
+    agent = await _create_agent(client, name="Selected")
+    other = await _create_agent(client, name="Other")
+    second, token = await create_account(db, username="second-planner")
+    foreign = await db.get_system_agent(second["id"])
+    base = f"/api/agents/{agent['id']}/schedules"
+    sid = (await client.post(f"/api/agents/{agent['id']}/sessions", json={})).json()["id"]
+    session_base = f"/api/sessions/{sid}/schedules"
+    assert (await client.get(base)).json() == []
+    body = {"name": "Daily", "prompt": "Check", "interval_seconds": 600}
+    own = (await client.post(base, json=body)).json()["id"]
+    sibling = (await client.post(f"/api/agents/{other['id']}/schedules", json=body)).json()["id"]
+    foreign_base = f"/api/agents/{foreign['id']}/schedules"
+    theirs = (await client.post(foreign_base, json=body, headers={"Authorization": f"Bearer {token}"})).json()["id"]
+    reads = []
+    await db.conn.set_trace_callback(reads.append)
+    try:
+        assert (await client.get(foreign_base)).status_code == 404
+        for path in (base, session_base):
+            assert [row["id"] for row in (await client.get(path)).json()] == [own]
+        for path in (f"/api/schedules/{theirs}", f"{session_base}/{theirs}", f"{session_base}/{sibling}"):
+            assert (await client.patch(path, json={"enabled": False})).status_code == 404
+            assert (await client.delete(path)).status_code == 404
+        for path in (f"/api/schedules/{own}", f"{session_base}/{own}"):
+            assert (await client.patch(path, json={"name": "Selected task"})).status_code == 200
+    finally:
+        await db.conn.set_trace_callback(None)
+    projections = [sql for sql in reads if "FROM schedules s" in sql]
+    assert projections
+    for sql in projections:
+        assert any(value in sql for value in (agent["id"], own, sibling, theirs)), sql
+    assert (await db.get_schedule_definition(theirs))["enabled"]
+    assert (await db.get_schedule_definition(sibling))["enabled"]
 
 
 # --- natural-language /schedule (from_text) ---

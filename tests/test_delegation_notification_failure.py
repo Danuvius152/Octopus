@@ -16,6 +16,7 @@ from tests.delegation_runtime import release_model, wait_round_finished
 
 async def unavailable_after_commit(runtime, rec):
     await asyncio.wait_for(runtime.entered.wait(), 2)
+    assert runtime.delegations.public_round(rec)["phase"] == "waiting_answer"
     original = next(receipt for sid, work, receipt in reversed(runtime.receipts)
                     if sid == rec.delegation_id and work == rec.work_id)
     waiting = asyncio.create_task(original.wait())

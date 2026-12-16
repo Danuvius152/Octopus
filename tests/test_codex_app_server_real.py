@@ -101,6 +101,23 @@ async def test_live_app_build_uses_the_host_client_and_retains_original_request_
         apps.shutdown()
 
 
+async def test_live_native_web_search_retains_ordinary_tool_result(live_product):
+    manager, database, session, _ = live_product
+    receipt, run = await live_run(manager, session,
+        "Use the native web search tool to search for 'IANA example domains example.com'. "
+        "Do not use shell commands, files, MCP, or delegation. Briefly summarize the result.")
+    completion = await asyncio.wait_for(receipt.wait(), 180)
+    assert completion.outcome.status == "success", completion
+    await assert_retired(receipt)
+    assert run.retirement_state == "proven"
+    rows = await database.load_messages(session.id)
+    results = [(row.get("tool_input") or {}).get("native_item") or {} for row in rows
+               if row["type"] == "tool_result" and not row["is_error"]]
+    searches = [item for item in results if item.get("type") == "webSearch"]
+    assert any(item["query"].strip() and (item.get("action") or {}).get("type") == "search"
+               for item in searches), searches
+
+
 async def test_live_native_image_generation_preserves_the_original_local_path(live_product):
     manager, database, session, _ = live_product
     receipt, run = await live_run(manager, session,
@@ -387,7 +404,7 @@ async def test_live_root_final_freezes_input_and_retires_optional_helper(live_pr
     assert report["end_reason"] == "parent_done" and report["resource_state"] == "proven"
 
 
-@pytest.mark.parametrize("first_transport", ["exec", "app-server"])
+@pytest.mark.parametrize("first_transport", [pytest.param("exec", marks=pytest.mark.codex_bin), "app-server"])
 async def test_live_native_start_and_precise_resume(tmp_path, monkeypatch, first_transport):
     if first_transport == "exec" and not await asyncio.to_thread(codex_cli_works):
         pytest.skip(live_reason("history-seeder", "The independent exec history seeder requires a usable PATH Codex"))
@@ -458,7 +475,7 @@ async def test_live_native_start_and_precise_resume(tmp_path, monkeypatch, first
         await database.close()
 
 
-@pytest.mark.parametrize("first_transport", ["exec", "app-server"])
+@pytest.mark.parametrize("first_transport", [pytest.param("exec", marks=pytest.mark.codex_bin), "app-server"])
 async def test_live_old_and_native_history_fork_continue_independently(tmp_path, first_transport):
     if first_transport == "exec" and not await asyncio.to_thread(codex_cli_works):
         pytest.skip(live_reason("history-seeder", "The independent exec history seeder requires a usable PATH Codex"))

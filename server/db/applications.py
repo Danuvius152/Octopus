@@ -132,6 +132,16 @@ class ApplicationsMixin(DatabaseBase):
             )
             return [row[0] for row in rows]
 
+    async def application_conversation_ids(self, app_id: str) -> list[str]:
+        """Include archived conversations, excluding builders and foreign bindings."""
+        async with self.transaction(write=False) as tx:
+            rows = await tx.fetch_all(
+                "SELECT s.id FROM sessions s JOIN applications a ON s.app_id=a.id AND s.user_id IS a.user_id "
+                "WHERE a.id=? AND s.origin='app' ORDER BY s.rowid",
+                (app_id,),
+            )
+            return [row[0] for row in rows]
+
     async def retain_application_session_owner(self, session_id: str) -> str | None:
         """Keep a legacy builder's known relationship before replacing it."""
         async with self.transaction(write=True) as tx:

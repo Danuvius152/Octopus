@@ -6,18 +6,80 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
 from server.applications import ApplicationManager
 from server.db.base import DatabaseBusy
+from server.deps import get_session_manager, get_user_manager
 from server.harness import HarnessRun
 from server.mcp_identity import McpScope
+from server.routers import sessions
 from server.sessions.client_submissions import submission_status, submit_client_message
 from server.sessions.handoff import begin_ticket_batch
 from tests import native_app_server as native_tests
 from tests.native_app_server import active_root, wait_until
 from tests.session_runtime import wait_dispatch_idle
+from tests.websocket_client import connection, receipt_frame
 
 native_runtime = native_tests.native_runtime
+
+
+async def test_model_change_during_preparation_queues_corrections_on_the_original_root(
+    native_runtime, tmp_path, monkeypatch,
+):
+    manager, _, session, mode, starts, events = native_runtime
+    app = FastAPI()
+    app.include_router(sessions.router)
+    app.dependency_overrides[get_session_manager] = lambda: manager
+    token = await get_user_manager().issue_token(session.user_id)
+    url = f"/api/sessions/{session.id}"
+    captured, release = asyncio.Event(), asyncio.Event()
+    resolve = manager._resolve_credential
+
+    async def after_capture(configured, agent, harness):
+        captured.set()
+        await release.wait()
+        return await resolve(configured, agent, harness)
+
+    monkeypatch.setattr(manager, "_resolve_credential", after_capture)
+    mode[0] = "steer_wait"
+    async with AsyncClient(transport=ASGITransport(app), base_url="http://test",
+                           headers={"Authorization": "Bearer " + token}) as client, connection(manager, token) as socket:
+        root = await submit_client_message(manager, session.id, "Wait for the helper", [], "root", wiki_mode=None)
+        try:
+            await asyncio.wait_for(captured.wait(), 3)
+            updated = await client.patch(url, json={"expected_backend": "codex",
+                "expected_configuration_version": session.configuration_version, "model": "next-model"})
+            assert updated.status_code == 200, updated.text
+        finally:
+            release.set()
+        await native_tests.until(lambda: any(e["type"] == "tool_use" for e in events))
+        assert len(starts) == 1 and starts[0].model is None
+        assert json.loads((tmp_path / "native-selected.json").read_text())["model"] == "fixture"
+        detail = (await client.get(url)).json()
+        snapshot = detail["dispatch_state"]
+        assert snapshot["active_request_id"] == root["request_id"]
+        assert snapshot["input_action"] == detail["input_action"] == "configuration_changed"
+        assert not detail["can_steer"]
+        async with asyncio.timeout(3):
+            while True:
+                state = (await receipt_frame(socket[1], "dispatch_state"))["dispatch_state"]
+                assert state["input_action"] != "steer"
+                if state["input_action"] == "configuration_changed":
+                    assert state["active_request_id"] == root["request_id"]
+                    break
+        queued = (await client.post(f"{url}/submissions", json={
+            "content": "Apply the new model", "expected_backend": "codex", "client_request_id": "correction",
+        })).json()
+        assert queued["disposition"] == "accepted"
+        waiting = (await client.get(url)).json()["dispatch_state"]
+        assert [item["request_id"] for item in waiting["items"]] == [queued["request_id"]]
+        mode[0] = "normal"
+        (tmp_path / "native-finish").touch()
+        await wait_dispatch_idle(manager, session.id)
+        assert [start.model for start in starts] == [None, "next-model"]
+        assert not (tmp_path / "native-steers.jsonl").exists()
 
 
 async def test_agent_prompt_commit_revokes_idle_native_wait(native_runtime, tmp_path):

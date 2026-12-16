@@ -89,7 +89,7 @@ def require_account_database(db_path: str) -> None:
 def require_empty_account_resources(config: Settings) -> None:
     """Setup and startup use the same retained-resource boundary."""
     for name in ("users_root", "agents_dir", "applications_dir", "wiki_dir", "attachments_dir",
-                 "large_prompts_dir", "codex_home_dir", "research_dir"):
+                 "large_prompts_dir", "codex_home_dir"):
         root = Path(getattr(config, name)).expanduser()
         try:
             retained = any(path.name != ".octopus-installation" for path in root.iterdir())

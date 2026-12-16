@@ -30,6 +30,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
+from server.connectors.github import GITHUB_REFRESH_SECONDS  # noqa: E402
 from server.mcp_servers.connectors._shared import (  # noqa: E402
     ConnectorContext,
     ConnectorTokenError,
@@ -57,7 +58,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP("octopus-github")
-ctx = ConnectorContext()
+# Allow the full exchange plus local preparation, commit and grant recheck.
+ctx = ConnectorContext(token_read_timeout=GITHUB_REFRESH_SECONDS + 20.0)
 
 _API = "https://api.github.com"
 _GH_HEADERS = {
@@ -109,7 +111,7 @@ async def _gh(
         operation = operation or f"{method} {url}"
         r, failure = await request_with_retry(
             method, url, retry_safe=retry_safe, operation=operation,
-            check=check, delay_for_response=_github_retry_delay, headers=headers, **kw,
+            check=check, delay_for_response=_github_retry_delay, include_error_detail=False, headers=headers, **kw,
         )
         if failure:
             result.error_code = failure.code

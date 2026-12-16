@@ -1,8 +1,9 @@
-import { backendCatalogFixture } from "../src/test-support/backendCatalog";
+import { antigravityCatalogFixture, backendCatalogFixture } from "../src/test-support/backendCatalog";
 import { expect, type Page, type WebSocketRoute } from "./test";
 import { isEmptyChatCollection, mockChatGet, mockChatHttp, mockChatTest as test, mockChatSocket, type MockSubmission } from "./mock-chat";
 import { enterAccountCredentials } from "./current-account";
 import type { Message, PendingQuestion } from "../src/stores/sessionStore";
+import type { MessageInput } from "../src/lib/turnOutcome";
 import type { RuntimeMetadata } from "../src/api";
 import type { Locator, Route } from "@playwright/test";
 import { capturePaint } from "./paint-capture";
@@ -186,21 +187,31 @@ function holdNativeScroll(scroller: Locator) {
 }
 
 interface ChatSnapshot {
-  messages: Message[];
+  messages: MessageInput[];
+  active_attempt?: { request_id: string; attempt_id: string } | null;
   next_message_seq: number;
   oldest_loaded_seq: number | null;
   has_more_messages: boolean;
 }
 
+function dispatchFor(snapshot: ChatSnapshot) {
+  const active = snapshot.active_attempt === undefined ? { request_id: "request", attempt_id: "attempt" } : snapshot.active_attempt;
+  return { status: active ? "running" : "idle", active_attempt: active, dispatch_state: {
+    generation: "follow-service", revision: snapshot.active_attempt === undefined ? 1 : snapshot.next_message_seq,
+    paused: false, active_request_id: active?.request_id ?? null, active_operation: active ? "message" : null, items: [],
+  } };
+}
+
 interface OpenChatOptions {
+  backend?: "codex" | "antigravity-cli";
   beforeSelect?: () => Promise<void>;
   content?: (index: number) => string;
   submit?: (message: MockSubmission) => void;
 }
 
 async function openChat(page: Page, history: number | ChatSnapshot = 40, pending: PendingQuestion[] = [],
-  { beforeSelect, content = (index) => `Saved row ${index + 1}`, submit }: OpenChatOptions = {}) {
-  const session = { id: "follow-output", agent_id: "follow-agent", name: "Following output", backend: "codex",
+  { beforeSelect, content = (index) => `Saved row ${index + 1}`, submit, backend = "codex" }: OpenChatOptions = {}) {
+  const session = { id: "follow-output", agent_id: "follow-agent", name: "Following output", backend,
     status: "running", archived: false, working_dir: "/tmp", created_at: "2026-11-12T00:00:00Z" };
   const count = typeof history === "number" ? history : history.messages.length;
   let snapshot: ChatSnapshot = typeof history === "number" ? {
@@ -218,15 +229,16 @@ async function openChat(page: Page, history: number | ChatSnapshot = 40, pending
     else if (request.method() !== "GET") return route.fallback();
     else if (path === "/api/auth/state") data = { accounts_exist: true };
     else if (path === "/api/auth/identity") data = { user_id: "follow-user", label: "Reader", is_admin: false };
-    else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend: "codex", pinned: true, is_system: true }];
-    else if (path === "/api/backends") data = backendCatalogFixture(["codex"], "codex");
-    else if (path === "/api/sessions") data = [session];
+    else if (path === "/api/agents") data = [{ id: session.agent_id, name: "Octo", backend, pinned: true, is_system: true }];
+    else if (path === "/api/backends") data = backend === "antigravity-cli"
+      ? { ...antigravityCatalogFixture(), available: [backend], default: backend } : backendCatalogFixture([backend], backend);
+    else if (backend === "antigravity-cli" && path === "/api/backends/antigravity-cli/models")
+      data = { models: [], reasoning_efforts: [], service_tiers: [] };
+    else if (path === "/api/sessions") data = [{ ...session, status: dispatchFor(snapshot).status }];
     else if (isEmptyChatCollection(path, [session.id])) data = [];
     else if (path === `/api/sessions/${session.id}/submissions`) data = { items: [], next_cursor: null };
     else if (path === `/api/sessions/${session.id}`) data = { ...session,
-      active_attempt: { request_id: "request", attempt_id: "attempt" },
-      ...snapshot, pending_questions: pending, subagents: [],
-      dispatch_state: { generation: "follow-service", revision: 1, paused: false, active_request_id: "request", active_operation: "message", items: [] },
+      ...snapshot, ...dispatchFor(snapshot), pending_questions: pending, subagents: [],
     };
     return data === undefined ? route.fallback() : route.fulfill({ json: data });
   });
@@ -636,6 +648,85 @@ test("return to latest consumes an unchanged tail measurement after detail refre
   await expect.poll(gap).toBeLessThanOrEqual(1);
   await expectFooterMarkerInViewport(scroller);
 });
+
+test("a history prepend preserves the selected helper between two newly identified receipts", async ({ page }) => {
+  const pages = await mockHistoryPages(page);
+  const receipt = (seq: number): Message => ({ role: "tool", type: "tool_result", seq, content: `Receipt ${seq}`,
+    runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: `call-${seq}` } });
+  const call = (seq: number, result: number): Message => ({ role: "assistant", type: "tool_use", seq,
+    tool_name: "subagent:wait_agent", runtime_metadata: receipt(result).runtime_metadata });
+  const card: Message = { role: "system", type: "native_subagent", seq: 201,
+    runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: "child" },
+    tool_input: { task_id: "task", card_id: "card", tool_call_id: "child", name: "Explore",
+      status: "completed", summary: "Selected answer", prompt: "", description: "", steps: [] } };
+  const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Tail ${seq}` });
+  const { scroller } = await openChat(page, {
+    messages: [receipt(200), card, receipt(202), ...Array.from({ length: 57 }, (_, i) => row(i + 203))],
+    next_message_seq: 260, oldest_loaded_seq: 200, has_more_messages: true,
+  });
+  await expect(scroller.getByText("Tail 259")).toBeInViewport();
+  await scroller.press("Home");
+  await expect.poll(() => pages.length).toBe(1);
+  const toggle = scroller.getByRole("button", { name: /Explore/ });
+  await toggle.click();
+  const answer = scroller.locator(".subagent-detail .subagent-summary");
+  await expect(answer).toBeInViewport();
+  await observeFrames(scroller);
+  const selected = await selectLiveWords(answer, /Selected/);
+  await pages[0].fulfill({ json: {
+    messages: [...Array.from({ length: 198 }, (_, i) => row(i)), call(198, 200), call(199, 202)],
+    oldest_loaded_seq: 0, has_more_messages: false,
+  } });
+  await expect(scroller.locator(".assistant-activity-toggle, .subagent-summary-row"))
+    .toHaveText([/Assistant activity/, /Explore/, /Assistant activity/]);
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expectSavedSelection(answer, selected);
+});
+
+for (const standalone of [false, true]) {
+test(`a history prepend keeps the selected assistant activity open at its reading position (${standalone ? "unnamed receipt" : "group"})`, async ({ page }) => {
+  const pages = await mockHistoryPages(page);
+  const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Tail ${seq}` });
+  const receipt = (seq: number): Message => ({ role: "tool", type: "tool_result", seq,
+    tool_name: "subagent:wait_agent", content: `Waiting receipt ${seq}`, tool_use_id: `tool-${seq}`,
+    runtime_metadata: { request_id: "request", attempt_id: "attempt", tool_call_id: `call-${seq}` } });
+  const current = receipt(200);
+  const earlier: Message = standalone ? { role: "assistant", type: "tool_use", seq: 199,
+    tool_name: current.tool_name, tool_use_id: current.tool_use_id, runtime_metadata: current.runtime_metadata } : receipt(199);
+  if (standalone) delete current.tool_name;
+  const { scroller } = await openChat(page, {
+    messages: [current, ...Array.from({ length: 59 }, (_, i) => row(i + 201))],
+    next_message_seq: 260, oldest_loaded_seq: 200, has_more_messages: true,
+  });
+  await expect(scroller.getByText("Tail 259")).toBeInViewport();
+  await scroller.press("Home");
+  await expect.poll(() => pages.length).toBe(1);
+  const toggle = scroller.getByRole("button", { name: /Assistant activity/ });
+  if (!standalone) await toggle.click();
+  await scroller.getByRole("button", { name: standalone ? /Result.*Waiting receipt 200/ : /Wait for assistants · Returned/ }).click();
+  const detail = scroller.locator(".tool-detail").filter({ hasText: "Waiting receipt 200" });
+  await expect(detail).toBeInViewport();
+  await observeFrames(scroller);
+  const node = await detail.evaluateHandle(element => {
+    const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()!;
+    document.getSelection()!.setBaseAndExtent(text, 0, text, 7);
+    return text;
+  });
+  const top = () => detail.evaluate(element => element.getBoundingClientRect().top);
+  const before = await top();
+  await pages[0].fulfill({ json: {
+    messages: [...Array.from({ length: 199 }, (_, i) => row(i)), earlier],
+    oldest_loaded_seq: 0, has_more_messages: false,
+  } });
+  await expect(toggle).toHaveText(/Assistant activity · 2 records/);
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(scroller.getByRole("button", { name: /Wait for assistants · Returned/ })).toHaveCount(standalone ? 1 : 2);
+  await expect.poll(async () => Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+  await observeFrames(scroller);
+  expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+  expect(await node.evaluate(text => text.isConnected && document.getSelection()?.toString())).toBe("Waiting");
+});
+}
 
 test("a nonempty replacement window uses the current list and keeps history usable", async ({ page }) => {
   const pages = await mockHistoryPages(page);
@@ -1942,6 +2033,39 @@ test(`reconnect preserves the first same-text completion and offers the unseen s
   await expect(jump).toBeVisible();
   await jump.click();
   await expect(scroller.locator(`[data-message-key="message:${completion + 1}"]`).getByText(content, { exact: true })).toBeInViewport({ ratio: 1 });
+});
+}
+
+for (const grouped of [false, true]) {
+test(`reconnect keeps the selected receipt in place when a missing wait arrives (${grouped ? "inside activity" : "unnamed receipt"})`, async ({ page }) => {
+  const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Row ${seq}` });
+  const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "wait" };
+  const call: Message = { role: "assistant", type: "tool_use", seq: 5, runtime_metadata, tool_name: "subagent:wait_agent" };
+  const receipt: Message = { role: "tool", type: "tool_result", seq: 6, runtime_metadata, content: "Selected receipt",
+    ...(grouped && { tool_name: call.tool_name }) };
+  const prefix = [row(1), row(2), row(3), grouped ? { ...call, seq: 4,
+    runtime_metadata: { ...runtime_metadata, tool_call_id: "previous" } } : row(4)];
+  const tail = [receipt, ...Array.from({ length: 34 }, (_, i) => row(i + 7))];
+  const snapshot = { messages: [...prefix, ...tail], next_message_seq: 41, oldest_loaded_seq: 1, has_more_messages: false };
+  const { scroller, replaceOnReconnect } = await openChat(page, snapshot);
+  await expect(scroller.getByText("Row 40")).toBeInViewport();
+  await scroller.press("Home");
+  const activity = scroller.getByRole("button", { name: /Assistant activity/ });
+  if (grouped) await activity.click();
+  const result = scroller.getByRole("button", { name: /Selected receipt/ });
+  await result.click();
+  const detail = scroller.locator(".tool-detail").filter({ hasText: "Selected receipt" });
+  await expect(detail).toBeInViewport();
+  await observeFrames(scroller);
+  const selected = await selectLiveWords(detail, /Selected/);
+  const node = await detail.evaluateHandle(() => document.getSelection()!.anchorNode!);
+  replaceOnReconnect({ ...snapshot, messages: [...prefix, call, ...tail] });
+  await expect(activity).toHaveText(`Assistant activity · ${grouped ? 3 : 2} records`);
+  await expect(activity).toHaveAttribute("aria-expanded", "true");
+  await expect(scroller.getByRole("button", { name: /Wait for assistants · Returned/ })).toHaveAttribute("aria-expanded", "true");
+  await expectSavedSelection(detail, selected);
+  expect(await node.evaluate(text => text.isConnected && document.getSelection()?.anchorNode === text)).toBe(true);
+  await node.dispose();
 });
 }
 
@@ -3505,18 +3629,404 @@ test(`a helper keeps its selected ${item} item when the first grows and the seco
 });
 }
 
+test("a late wait and a failed detail read stay with the original assistant round", async ({ page }) => {
+  const spawn = { ...identity("root", "spawn"), tool_call_id: "spawn-many" };
+  const receivers = ["first", "second"];
+  const status = (seq: number, thread: string, turn: string, finished = false): Message => {
+    const firstRound = turn === "one";
+    const source = { ...identity(thread, "status").native!, item_id: null, turn_id: turn, parent_thread_id: "root" };
+    const call = firstRound ? spawn.tool_call_id : null;
+    return { role: "system", type: "native_subagent", seq, runtime_metadata: {
+      request_id: "request", attempt_id: "attempt", native: source, tool_call_id: call,
+    }, tool_input: {
+      name: thread, task_id: thread, native_thread_id: thread, native_turn_id: turn,
+      status: finished ? "completed" : "running", tool_call_id: call, parent_thread_id: "root",
+      card_id: JSON.stringify(firstRound ? ["request", "attempt", thread, "root", "turn", "spawn"] :
+        ["request", "attempt", thread, turn]),
+    } };
+  };
+  const messages: Message[] = [
+    { role: "assistant", type: "tool_use", seq: 1, tool_name: "spawnAgent", runtime_metadata: spawn,
+      tool_input: { threadId: "root", turnId: "turn", item: { type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent",
+        senderThreadId: "root", receiverThreadIds: receivers, agentsStates: {}, status: "inProgress", prompt: "Review invoices" } } },
+    { role: "assistant", type: "text", seq: 2, content: "Original progress", runtime_metadata: {
+      ...identity("first", "body"), native: { ...identity("first", "body").native!, turn_id: "one", phase: "commentary" },
+    } },
+    status(3, "first", "one"), status(4, "second", "one"),
+    { role: "assistant", type: "tool_use", seq: 5, tool_name: "wait", runtime_metadata: identity("root", "wait"),
+      tool_input: { threadId: "root", turnId: "turn", item: { id: "wait", type: "collabAgentToolCall", tool: "wait",
+        senderThreadId: "root", receiverThreadIds: ["first"], status: "inProgress", agentsStates: {} } } },
+    status(6, "first", "two"),
+  ];
+  const { scroller, send } = await openChat(page, { messages, next_message_seq: 7, oldest_loaded_seq: 1, has_more_messages: false });
+  await mockChatGet(page, "/api/sessions/follow-output/native-details/3?view=browser", route =>
+    route.fulfill({ status: 503, body: "" }));
+  const cards = scroller.locator(".subagent-card");
+  await expect(cards.locator(".subagent-name")).toHaveText(["first", "second", "first"]);
+  await expect(cards.locator(".subagent-description")).toHaveText(["Review invoices", "Review invoices"]);
+  await expect(cards.getByText(/Parent call:|^Turn /)).toHaveCount(0);
+  const activity = scroller.getByRole("button", { name: /Assistant activity/ });
+  await expect(activity).toHaveCount(1);
+  await expect(activity).toHaveAttribute("aria-expanded", "false");
+  await expect(scroller.getByText(/spawnAgent|Wait for assistants/)).toHaveCount(0);
+  await cards.first().getByRole("button").click();
+  await expect(cards.first().getByRole("alert")).toContainText("503");
+  send({ type: "tool_result", seq: 7, tool_use_id: "wait", runtime_metadata: identity("root", "wait"),
+    output: "Late parent receipt", tool_input: { native_item: { id: "wait", type: "collabAgentToolCall", tool: "wait",
+      senderThreadId: "root", receiverThreadIds: ["first"], status: "completed", agentsStates: { first: { status: "completed" } } } } });
+  const terminal = status(8, "first", "one", true);
+  send({ type: "subagent", seq: 8, ...terminal.tool_input, runtime_metadata: terminal.runtime_metadata });
+  await expect(cards.locator(".subagent-status")).toHaveText(["helper finished", "running", "running"]);
+  await expect(cards.first().getByText("Output", { exact: true })).toBeVisible();
+  await expect(cards.first().locator(".subagent-summary")).toHaveText("Original progress");
+  await expect(cards.getByText("Result", { exact: true })).toHaveCount(0);
+  await expect(scroller.getByText(/Late parent receipt/)).toHaveCount(0);
+  await activity.click();
+  await expect(scroller.getByText(/Wait for assistants · Returned/)).toBeVisible();
+  await expect(scroller.getByRole("button", { name: /Create assistant · spawnAgent/ })).toBeVisible();
+  await expect(cards).toHaveCount(3);
+});
+
+async function observeChatDocuments(page: Page) {
+  const trace = { navigations: 0, documents: [] as { id: string; type: string; discarded: boolean }[],
+    opens: 0, closes: [] as { opened: boolean; code: number }[], errors: [] as string[], sequences: [] as number[] };
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) trace.navigations++;
+  });
+  page.on("pageerror", error => trace.errors.push(error.name));
+  await page.exposeFunction("recordChatEvent", (event: { document?: typeof trace.documents[number]; open?: boolean;
+    close?: typeof trace.closes[number]; error?: string; seq?: number }) => {
+    if (event.document) trace.documents.push(event.document);
+    if (event.open) trace.opens++;
+    if (event.close !== undefined) trace.closes.push(event.close);
+    if (event.error) trace.errors.push(event.error);
+    if (event.seq !== undefined) trace.sequences.push(event.seq);
+  });
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    const record = (window as unknown as { recordChatEvent: (event: object) => void }).recordChatEvent;
+    document.addEventListener("readystatechange", () => {
+      const [navigation] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+      record({ document: { id: crypto.randomUUID(), type: navigation.type,
+        discarded: "wasDiscarded" in document ? document.wasDiscarded : null } });
+      // Install after the mock transport but before the application's module scripts.
+      window.WebSocket = class extends WebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          if (new URL(url, location.href).pathname !== "/ws") return;
+          let opened = false;
+          this.addEventListener("open", () => { opened = true; record({ open: true }); });
+          this.addEventListener("close", event => record({ close: { opened, code: event.code } }));
+          this.addEventListener("error", event => record({ error: event.type }));
+          this.addEventListener("message", event => {
+            const { seq } = JSON.parse(event.data);
+            if (typeof seq === "number") record({ seq });
+          });
+        }
+      };
+    }, { once: true });
+  });
+  return trace;
+}
+
+for (const mode of ["online", "socket reconnect", "manual reload"] as const) {
+  test(`five same-name dispatches keep one submitted turn through ${mode}`, async ({ page }, info) => {
+    const trace = await observeChatDocuments(page);
+    const submissions: MockSubmission[] = [];
+    const saved: ChatSnapshot = { messages: [], active_attempt: null, next_message_seq: 0, oldest_loaded_seq: null, has_more_messages: false };
+    const { scroller, session, send, replaceOnReconnect } = await openChat(page, saved, [],
+      { backend: "antigravity-cli", submit: message => submissions.push(message) });
+    const prompt = "Read the five sections";
+    const composer = page.locator(".chat-input-bar textarea");
+    await composer.fill(prompt);
+    await composer.press("Enter");
+    await expect.poll(() => submissions.map(message => message.content)).toEqual([prompt]);
+    const { client_request_id } = submissions[0];
+    const scope = { request_id: "accepted-" + client_request_id, attempt_id: "reading" };
+    const save = (row: MessageInput, event: Record<string, unknown>) => {
+      const seq = saved.next_message_seq++;
+      saved.oldest_loaded_seq ??= seq;
+      saved.messages.push({ ...row, seq });
+      send({ ...event, seq, runtime_metadata: row.runtime_metadata });
+    };
+    send({ type: "submission", client_request_id, request_id: scope.request_id, accepted: true });
+    saved.active_attempt = scope;
+    const request = { request_context: { request_id: scope.request_id, source: "human" } };
+    save({ role: "user", type: "text", content: prompt, tool_input: request },
+      { type: "user_message", content: prompt, request_id: scope.request_id, tool_input: request });
+    send({ type: "dispatch_state", dispatch_state: dispatchFor(saved).dispatch_state });
+    send({ type: "status", status: "running" });
+    send({ type: "attempt_started", ...scope });
+    const call = (id: string) => ({ tool_use_id: "connection:" + id, runtime_metadata: { ...scope, tool_call_id: id,
+      record: { version: 1 as const, source: { kind: "acp" as const, root_session_id: "root", session_id: "root" } } } });
+    const readers = Array.from({ length: 5 }, (_, index) => {
+      const id = "reader-" + index;
+      const tool = call(id);
+      const input = { Role: "Reader " + index, TypeName: "research", Prompt: "Check section " + index };
+      const details = { card_id: id, task_id: id, tool_call_id: id, tool_use_id: tool.tool_use_id,
+        name: input.Role, description: input.Prompt, acp_type: input.TypeName, acp_dispatch: [] };
+      const observe = (status: string) => save({ role: "system", type: "native_subagent", runtime_metadata: scope,
+        acp_subagent_invocation: true, tool_input: { ...details, status } },
+      { type: "subagent", ...details, status, acp_subagent_invocation: true });
+      save({ ...tool, role: "assistant", type: "tool_use", tool_name: "invoke_subagent", tool_input: input },
+        { type: "tool_use", tool: "invoke_subagent", tool_use_id: tool.tool_use_id, input });
+      observe("running");
+      return { tool, observe, name: input.Role };
+    });
+    const start = (tool: "run_command" | "command_status", input: Record<string, unknown>) => {
+      const command = call(tool);
+      save({ ...command, role: "assistant", type: "tool_use", tool_name: tool, tool_input: input },
+        { type: "tool_use", tool, tool_use_id: command.tool_use_id, input });
+      return {
+        update(raw_output: Record<string, unknown>) {
+          const content = { mode: "update", raw_output };
+          save({ ...command, role: "tool", type: "tool_patch", content },
+            { type: "tool_patch", tool_use_id: command.tool_use_id, content });
+        },
+        finish() {
+          const tool_input = { acp_output: "raw_output" };
+          save({ ...command, role: "tool", type: "tool_result", tool_name: tool, content: "", tool_input, is_error: false },
+            { type: "tool_result", tool, tool_use_id: command.tool_use_id, output: "", tool_input, is_error: false });
+        },
+      };
+    };
+    const launch = start("run_command", { CommandLine: "echo progress", WaitMsBeforeAsync: 100 });
+    launch.update({ command_id: "job" });
+    launch.finish();
+    const results = scroller.locator(".msg-tool-result");
+    await results.locator(".tool-header").click();
+    await expect(results.locator(".tool-detail")).toContainText('"command_id": "job"');
+    const cards = scroller.locator(".subagent-card");
+    const dispatched = new Set<string>();
+    const expectDispatches = () => expect.poll(() => cards.evaluateAll(nodes => nodes.map(node => [
+      node.querySelector(".subagent-name")?.textContent, node.querySelector(".subagent-status")?.textContent,
+    ]).sort())).toEqual(readers.map(({ name }) => [name,
+      dispatched.has(name) ? "Dispatched · Child unconfirmed" : "Dispatching · Child unconfirmed"]));
+    await expectDispatches();
+    await observeFrames(scroller);
+    const original = trace.documents[0];
+    if (mode !== "online") {
+      const read = page.waitForResponse(response => new URL(response.url()).pathname === "/api/sessions/" + session.id && response.ok());
+      if (mode === "manual reload") {
+        await page.reload();
+        await page.locator(".agent-item", { hasText: "Octo" }).click();
+        await page.locator(".session-item", { hasText: session.name }).click();
+      } else replaceOnReconnect(saved);
+      await read;
+    }
+    const turn = () => page.evaluate(async id => {
+      const path = "/src/stores/sessionStore.ts";
+      const { useSessionStore }: typeof import("../src/stores/sessionStore") = await import(path);
+      const state = useSessionStore.getState();
+      const rows = state.messages[id] ?? [];
+      return { active: state.activeAttempts[id] ?? null,
+        inputs: rows.filter(row => row.role === "user").map(row => row.tool_input?.request_context),
+        outcomes: rows.filter(row => row.type === "result").map(row => row.outcome?.request_id) };
+    }, session.id);
+    await expect.poll(turn).toEqual({ active: scope, inputs: [request.request_context], outcomes: [] });
+    await expectDispatches();
+    const poll = start("command_status", { CommandId: "job" });
+    const query = scroller.locator(".msg-tool").filter({ hasText: "command_status" });
+    await query.locator(".tool-header").click();
+    poll.update({ command_id: "job", output: "Halfway" });
+    await expect(query.locator(".tool-detail").filter({ hasText: "Halfway" })).toBeVisible();
+    await expect(results).toHaveCount(1);
+    poll.update({ command_id: "job", output: "Finished", exit_code: 0 });
+    poll.finish();
+    await expect(results).toHaveCount(2);
+    await results.last().locator(".tool-header").click();
+    await expect(results.last().locator(".tool-detail")).toContainText("Finished");
+    for (const { tool, name, observe } of readers.toReversed()) {
+      save({ ...tool, role: "tool", type: "tool_result", tool_name: "invoke_subagent", content: name },
+        { type: "tool_result", tool: "invoke_subagent", tool_use_id: tool.tool_use_id, output: name });
+      dispatched.add(name);
+      await expectDispatches();
+      observe("unknown");
+    }
+    const content = { kind: "outcome", operation: "message", status: "success", request_id: scope.request_id };
+    const terminal = { type: "result", terminal: true, ...scope, content };
+    save({ role: "system", type: "result", content, tool_input: { attempt_context: scope } }, terminal);
+    saved.active_attempt = null;
+    send({ type: "dispatch_state", dispatch_state: dispatchFor(saved).dispatch_state });
+    send({ type: "status", status: "idle" });
+    await expect(scroller.locator(".result-badge")).toHaveText("Done");
+    const restored = await page.evaluate(async id => {
+      const path = "/src/lib/hydrateSession.ts";
+      const { loadSessionSnapshots }: typeof import("../src/lib/hydrateSession") = await import(path);
+      return loadSessionSnapshots(id, { fresh: true });
+    }, session.id);
+    expect(restored).toMatchObject({ active_attempt: null, dispatch_state: { active_request_id: null } });
+    send({ ...terminal, seq: saved.next_message_seq - 1 });
+    await observeFrames(scroller);
+    await info.attach("document and socket events", { body: JSON.stringify(trace), contentType: "application/json" });
+    await expect.poll(turn).toEqual({ active: null, inputs: [request.request_context], outcomes: [scope.request_id] });
+    await expect(scroller.locator(".result-badge")).toHaveText("Done");
+    await expect(scroller.getByText(prompt, { exact: true })).toHaveCount(1);
+    await expectDispatches();
+    expect(submissions).toEqual([{ content: prompt, client_request_id }]);
+    expect(trace.errors).toEqual([]);
+    expect(trace.documents.map(doc => doc.type)).toEqual(mode === "manual reload" ? ["navigate", "reload"] : ["navigate"]);
+    expect(trace.documents.every(doc => doc.discarded === false)).toBe(true);
+    expect(trace.navigations).toBe(trace.documents.length);
+    expect(trace.documents.at(-1)?.id === original.id).toBe(mode !== "manual reload");
+    expect(trace.opens).toBe(mode === "online" ? 1 : 2);
+    // StrictMode can retire an unopened socket while mounting the chat.
+    if (mode !== "manual reload") expect(trace.closes.filter(event => event.opened).map(event => event.code))
+      .toEqual(mode === "online" ? [] : [1012]);
+    expect(trace.sequences).toEqual([...saved.messages.map(row => row.seq), saved.next_message_seq - 1]);
+  });
+}
+
+test("AGY invocation keeps its task from live dispatch to saved history without repeating input", async ({ page }) => {
+  const scope = { request_id: "request", attempt_id: "attempt" };
+  const source = { kind: "acp" as const, root_session_id: "root", session_id: "root", input_group_id: "input" };
+  const runtime_metadata = { ...scope, tool_call_id: "dispatch", record: { version: 1 as const, source } };
+  const input = { Role: "Alpha Reader", TypeName: "research", Prompt: "Check the alpha token" };
+  const invocation = { card_id: "dispatch", task_id: "dispatch", tool_call_id: "dispatch", tool_use_id: "connection:call_1",
+    status: "running", name: input.Role, description: input.Prompt, acp_type: input.TypeName, acp_dispatch: [] };
+  let submissions = 0;
+  const { scroller, send, replaceOnReconnect, session } = await openChat(page, 1, [],
+    { backend: "antigravity-cli", submit: () => { submissions++; } });
+  send({ type: "tool_use", seq: 2, tool: "invoke_subagent", tool_use_id: invocation.tool_use_id, runtime_metadata, input });
+  send({ type: "subagent", seq: 3, ...invocation, runtime_metadata: scope, acp_subagent_invocation: true });
+  const card = scroller.locator(".subagent-card");
+  await expect(card.locator(".subagent-status")).toHaveText("Dispatching · Child unconfirmed");
+  await expect(scroller.getByText(/invoke_subagent/)).toHaveCount(0);
+  const toggle = card.locator(".subagent-summary-row");
+  await toggle.click();
+  const task = card.locator(".subagent-prompt");
+  const selected = await selectLiveWords(task, /alpha/);
+  send({ type: "tool_result", seq: 4, tool: "invoke_subagent", tool_use_id: invocation.tool_use_id,
+    runtime_metadata, is_error: false, output: "Launched" });
+  send({ type: "subagent", seq: 5, ...invocation, status: "unknown", runtime_metadata: scope, acp_subagent_invocation: true });
+  await expect(card.locator(".subagent-status")).toHaveText("Dispatched · Child unconfirmed");
+  await expectSavedSelection(task, selected);
+  const observed: Message = { role: "system", type: "native_subagent", seq: 3, tool_input: invocation,
+    runtime_metadata: scope, acp_subagent_invocation: true };
+  replaceOnReconnect({ next_message_seq: 7, oldest_loaded_seq: 1, has_more_messages: false, messages: [
+    { role: "assistant", type: "text", seq: 1, content: "Saved row 1" },
+    { role: "assistant", type: "tool_use", seq: 2, tool_name: "invoke_subagent", tool_input: input,
+      tool_use_id: invocation.tool_use_id, runtime_metadata }, observed,
+    { role: "tool", type: "tool_result", seq: 4, tool_name: "invoke_subagent", runtime_metadata,
+      tool_use_id: invocation.tool_use_id, is_error: false, content: "Launched" },
+    { ...observed, seq: 5, tool_input: { ...invocation, status: "unknown" } },
+    { role: "assistant", type: "text", seq: 6, content: "Parent reply" },
+  ] });
+  await expect(scroller.getByText("Parent reply")).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expectSavedSelection(task, selected);
+  await expect(card.locator(".subagent-summary, .subagent-meta, .subagent-step")).toHaveCount(0);
+  await page.reload();
+  await page.locator(".agent-item", { hasText: "Octo" }).click();
+  await page.locator(".session-item", { hasText: session.name }).click();
+  await expect(card).toHaveCount(1);
+  await expect(toggle).toContainText("Alpha Reader");
+  await expect(card.locator(".subagent-status")).toHaveText("Dispatched · Child unconfirmed");
+  expect(submissions).toBe(0);
+});
+
+for (const savedDetail of [false, true]) test(`AGY child retains selected ${savedDetail ? "detail" : "output"} through paging and reconnect`, async ({ page }) => {
+  const pages = await mockHistoryPages(page);
+  const scope = { request_id: "request", attempt_id: "attempt" };
+  const origin = { kind: "acp" as const, root_session_id: "root", session_id: "root", input_group_id: "input" };
+  const source = { ...origin, session_id: "reader", parent_session_id: "root" };
+  const work = { card_id: "work" };
+  const child: RuntimeMetadata = { ...scope, record: { version: 1, source, work } };
+  const card: Message = { role: "system", type: "native_subagent", seq: 200,
+    tool_input: { task_id: "reader", card_id: "work", name: "Reader", description: "Read the notes", status: "running",
+      acp_dispatch_call: "dispatch" },
+    runtime_metadata: { ...scope, record: { version: 1, source, work,
+      observation: { status: "running", observation_status: "open", coverage: "partial", truncated: false } } } };
+  const output: Message = { role: "assistant", type: "text", seq: 201, content: "Selected child output", runtime_metadata: child };
+  const call: Message = { role: "assistant", type: "tool_use", seq: 196, tool_name: "invoke_subagent",
+    tool_input: { Role: "Reader", TypeName: "research", Prompt: "Read the notes" },
+    runtime_metadata: { ...scope, tool_call_id: "dispatch", record: { version: 1, source: origin } } };
+  const dispatch: Message = { role: "system", type: "native_subagent", seq: 198,
+    runtime_metadata: scope, acp_subagent_invocation: true, tool_input: { card_id: "dispatch", task_id: "dispatch",
+      tool_call_id: "dispatch", status: "unknown", name: "Reader", description: "Read the notes", acp_type: "research",
+      acp_root: "root", acp_dispatch: ["work"] } };
+  const row = (seq: number): Message => ({ role: "assistant", type: "text", seq, content: `Tail ${seq}` });
+  const detail: Message = { ...output, seq: 199, content: "Selected saved detail" };
+  const latest = [...(savedDetail ? [] : [card]), output, ...Array.from({ length: 58 }, (_, i) => row(i + 202))];
+  const older = [...Array.from({ length: 196 }, (_, i) => row(i)), call, { ...card, seq: 197,
+    tool_input: { ...card.tool_input, acp_dispatch_call: undefined } }, dispatch, detail, ...(savedDetail ? [card] : [])];
+  const anchor = savedDetail ? 201 : 200;
+  let reads = 0;
+  let submissions = 0;
+  const { scroller, replaceOnReconnect } = await openChat(page, {
+    messages: latest, next_message_seq: 260, oldest_loaded_seq: anchor, has_more_messages: true,
+  }, [], { backend: "antigravity-cli", submit: () => { submissions++; } });
+  await mockChatGet(page, `/api/sessions/follow-output/native-details/${anchor}?view=browser`, route => {
+    reads++;
+    if (savedDetail) return route.fulfill({ json: { anchor_seq: anchor,
+      child: { ...card.tool_input, runtime_metadata: card.runtime_metadata }, availability: "available",
+      messages: [detail, output], has_more: false, next_after_seq: 201 } });
+    return route.fulfill({ status: 503, json: { detail: "Unavailable" } });
+  });
+  if (!savedDetail) await mockChatGet(page, "/api/sessions/follow-output/native-details/197?view=browser", route =>
+    route.fulfill({ status: 503, json: { detail: "Unavailable" } }));
+  await expect(scroller.getByText("Tail 259")).toBeInViewport();
+  await scroller.press("Home");
+  await expect.poll(() => pages.length).toBe(1);
+  const toggle = scroller.locator(".subagent-summary-row");
+  expect(reads).toBe(0);
+  await toggle.click();
+  if (!savedDetail) await expect(scroller.getByText(/Refresh to try again/)).toBeVisible();
+  const answer = savedDetail ? scroller.getByLabel("Saved helper details").getByText("Selected saved detail", { exact: true })
+    : scroller.locator(".subagent-detail .subagent-summary");
+  await expect(answer).toBeVisible();
+  await observeFrames(scroller);
+  const selected = await selectLiveWords(answer, /Selected/);
+  const node = await answer.evaluateHandle(() => document.getSelection()!.anchorNode!);
+  await pages[0].fulfill({ json: { messages: older, oldest_loaded_seq: 0, has_more_messages: false } });
+  const audit = scroller.getByRole("button", { name: /Assistant activity/ });
+  await expect(audit).toBeVisible();
+  await expect(toggle).toContainText("Reader");
+  await expectSavedSelection(answer, selected);
+  const finished: Message = { ...card, seq: 260, tool_input: { ...card.tool_input, status: "completed" },
+    runtime_metadata: { ...scope, record: { version: 1, source, work,
+    observation: { status: "completed", observation_status: "closed", coverage: "partial", truncated: false } } } };
+  replaceOnReconnect({ messages: [...older, ...latest, finished], next_message_seq: 261, oldest_loaded_seq: 0, has_more_messages: false });
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(scroller.locator(".subagent-status")).toHaveText("done");
+  await expectSavedSelection(answer, selected);
+  expect(await node.evaluate(text => text.isConnected && document.getSelection()?.anchorNode === text)).toBe(true);
+  await node.dispose();
+  await audit.click();
+  await scroller.getByRole("button", { name: /invoke_subagent/ }).click();
+  await expect(scroller.locator(".tool-detail").filter({ hasText: "TypeName" })).toBeVisible();
+  expect(submissions).toBe(0);
+});
+
+test("a native command shows its recorded exit separately from assistant results", async ({ page }) => {
+  const command: Message = { role: "system", type: "native_subagent", seq: 1,
+    tool_input: { card_id: "command", name: "Antigravity native command", status: "failed" },
+    runtime_metadata: { request_id: "previous", attempt_id: "older", record: {
+      version: 1, source: { kind: "acp", session_id: "root", root_session_id: "root", input_group_id: "input" },
+      work: { kind: "command", card_id: "command", trigger_tool_call_id: "launch" },
+      observation: { status: "failed", observation_status: "closed", coverage: "partial", truncated: false, exit_code: 7 },
+    } } };
+  const { scroller } = await openChat(page, { messages: [command], next_message_seq: 2, oldest_loaded_seq: 1, has_more_messages: false });
+  await expect(scroller.locator(".subagent-failed .subagent-status")).toHaveText("Exit code 7");
+});
+
 test("an expanded Claude helper offers a return for its final summary and keeps it on view switch", async ({ page }) => {
   const { scroller, send, session } = await openChat(page, 4);
   const runtime_metadata = { request_id: "request", attempt_id: "attempt", tool_call_id: "claude-tool" };
   send({ type: "tool_use", seq: 5, tool: "Task", input: { description: "Read" }, runtime_metadata });
   send({ type: "subagent", task_id: "claude-helper", tool_call_id: "claude-tool", runtime_metadata,
-    status: "running", name: "Claude helper", description: "Reading" });
+    status: "running", name: "Claude helper", description: "Reading", prompt: "Read the notes" });
+  await expect(scroller.locator(".subagent-description")).toHaveText("Reading");
+  await expect(scroller.getByText("Parent call: started · Child work: running")).toBeVisible();
   await scroller.getByRole("button", { name: /Claude helper Reading/ }).click();
   const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
   await expect(jump).toHaveCount(0);
   send({ type: "subagent", task_id: "claude-helper", tool_call_id: "claude-tool", runtime_metadata, status: "completed",
     summary: "Claude generated an answer.\n".repeat(55) + "Final Claude line" });
   await expect(scroller.locator(".subagent-summary")).toContainText("Final Claude line");
+  await expect(scroller.locator(".subagent-description")).toHaveText("done");
+  await expect(scroller.locator(".subagent-detail").getByText("answer", { exact: true })).toBeVisible();
+  await expect(scroller.locator(".subagent-detail").getByText("brief", { exact: true })).toBeVisible();
   await expect(jump).toBeVisible();
   await page.getByRole("button", { name: /^Schedules/ }).click();
   await expect(scroller).toBeHidden();

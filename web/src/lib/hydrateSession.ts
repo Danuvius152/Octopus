@@ -7,10 +7,9 @@ import { isSelectedChat, sessions, type SessionObservation } from "./sessionList
 import { observeDelegations } from "./delegationReads";
 import { qualifyPairedSnapshot, SessionSnapshotFlights, type DetailGeneration, type DetailPair, type SnapshotStart } from "./sessionSnapshotFlights";
 import { SnapshotReads, TaskSnapshotReads } from "./snapshotReads";
-import { isResearchJob } from "./researchProjection";
 import { decodeWsEvent } from "./wsEvents";
 import type { BgTaskResponse } from "../api";
-import type { BgTask, PendingQuestion, ResearchJob, SessionAuxiliaryKind, SubagentRun } from "../stores/sessionStore";
+import type { BgTask, PendingQuestion, SubagentRun } from "../stores/sessionStore";
 
 const API = window.location.origin;
 
@@ -157,18 +156,15 @@ function readSession(sessionId: string, purpose: SessionReadPurpose, share: bool
     }
   })();
   let delegations: ReturnType<typeof observeDelegations> | undefined;
-  const auxiliary: Array<{ cancel: () => void }> = [];
+  let background: ReturnType<typeof observeAuxiliarySnapshot> | undefined;
   if (purpose === "complete") {
     const pair = { accepted: done, generation: snapshot.generation };
-    for (const kind of ["background", "research"] as const) {
-      const reading = observeAuxiliarySnapshot(sessionId, { kind }, start, pair, share);
-      void reading.done.catch(() => {});
-      auxiliary.push(reading);
-    }
+    background = observeAuxiliarySnapshot(sessionId, {}, start, pair, share);
+    void background.done.catch(() => {});
     delegations = observeDelegations(sessionId, pair, { fresh: !share });
     void delegations.done.catch(() => {});
   }
-  return { done, cancel: () => { lease.release(); delegations?.cancel(); confirmation?.cancel(); auxiliary.forEach((read) => read.cancel()); } };
+  return { done, cancel: () => { lease.release(); delegations?.cancel(); confirmation?.cancel(); background?.cancel(); } };
 }
 
 export async function loadSessionSnapshot(sessionId: string) {
@@ -177,19 +173,19 @@ export async function loadSessionSnapshot(sessionId: string) {
 
 /** Background cards merge against the live records observed before fetch. */
 export async function loadBgTaskSnapshot(sessionId: string): Promise<void> {
-  await observeSessionAuxiliary(sessionId, "background").done;
+  await observeSessionAuxiliary(sessionId).done;
 }
 
 /** Cancelling a view's observation never cancels the server's job. */
-export function observeSessionAuxiliary(sessionId: string, kind: SessionAuxiliaryKind, taskId?: string) {
-  return observeAuxiliarySnapshot(sessionId, { kind, taskId }, useSessionStore.getState());
+export function observeSessionAuxiliary(sessionId: string, taskId?: string) {
+  return observeAuxiliarySnapshot(sessionId, { taskId }, useSessionStore.getState());
 }
 
 export function observeBgTaskOutput(task: BgTask) {
   const owner = bgTaskOutputOwner(task);
   let retired = false;
   const current = () => !retired && owner.current();
-  const read = observeAuxiliarySnapshot(task.session_id, { kind: "background", outputTask: task },
+  const read = observeAuxiliarySnapshot(task.session_id, { outputTask: task },
     useSessionStore.getState(), undefined, false, current);
   const unsubscribe = useSessionStore.subscribe((next, previous) => {
     if (next.connected !== previous.connected || !current()) cancel();
@@ -253,7 +249,7 @@ function reconcileBgTaskCards(sessionId: string, taskIds: Iterable<string> | und
   for (const taskId of taskIds) {
     const confirmed = covered ? covered.has(taskId) : state.bgTasks[sessionId]?.some((task) => task.id === taskId);
     if (!confirmed && !state.bgTaskReadFailures[sessionId]?.includes(taskId)) {
-      confirmAuxiliaryTask("background", sessionId, taskId, "card");
+      confirmAuxiliaryTask(sessionId, taskId, "card");
     }
   }
 }
@@ -272,7 +268,7 @@ export function observeBgTaskCard(sessionId: string, taskId: string) {
     else {
       cards.delete(taskId);
       bgCardListeners.forEach((listener) => listener());
-      const pending = taskConfirmations.get(confirmationKey("background", sessionId, taskId));
+      const pending = taskConfirmations.get(confirmationKey(sessionId, taskId));
       if (pending && !pending.independent) pending.finish();
     }
     if (!cards.size) mountedBgCards.delete(sessionId);
@@ -281,28 +277,23 @@ export function observeBgTaskCard(sessionId: string, taskId: string) {
 
 // Outstanding reads order replaceable fields and errors. Valid older successes
 // may still advance execution or fill output; settled groups retain no domain state.
-const auxiliaryReads: Record<SessionAuxiliaryKind, SnapshotReads> = {
-  background: new SnapshotReads(), research: new SnapshotReads(),
-};
-const auxiliaryTaskReads = {
-  background: { success: new TaskSnapshotReads(), outcome: new TaskSnapshotReads() },
-  research: { success: new TaskSnapshotReads(), outcome: new TaskSnapshotReads() },
-};
+const auxiliaryReads = new SnapshotReads();
+const auxiliaryTaskReads = { success: new TaskSnapshotReads(), outcome: new TaskSnapshotReads() };
 
 // Confirmation owns the request demand and its original observation.
 const taskConfirmations = new Map<string, {
   current: () => boolean; dirty: boolean; independent: boolean; completion: boolean;
   resumeIfIdle: () => void; finish: () => void;
 }>();
-const confirmationKey = (kind: SessionAuxiliaryKind, sessionId: string, taskId: string) => JSON.stringify([kind, sessionId, taskId]);
+const confirmationKey = (sessionId: string, taskId: string) => JSON.stringify([sessionId, taskId]);
 
 export function isConfirmingBackgroundCompletion(sessionId: string, taskId: string): boolean {
-  const demand = taskConfirmations.get(confirmationKey("background", sessionId, taskId));
+  const demand = taskConfirmations.get(confirmationKey(sessionId, taskId));
   return demand?.completion === true && demand.current();
 }
 
-export function confirmAuxiliaryTask(kind: SessionAuxiliaryKind, sessionId: string, taskId: string, source: "event" | "completion" | "list" | "retry" | "card"): void {
-  const key = confirmationKey(kind, sessionId, taskId);
+export function confirmAuxiliaryTask(sessionId: string, taskId: string, source: "event" | "completion" | "list" | "retry" | "card"): void {
+  const key = confirmationKey(sessionId, taskId);
   const pending = taskConfirmations.get(key);
   if (pending?.current()) {
     if (source !== "card") pending.independent = true;
@@ -313,13 +304,12 @@ export function confirmAuxiliaryTask(kind: SessionAuxiliaryKind, sessionId: stri
   }
   pending?.finish();
   const start = useSessionStore.getState();
-  const tasks = kind === "background" ? start.bgTasks[sessionId] : start.research[sessionId];
-  if (!start.token || kind === "research" && !isSelectedChat(sessionId, start) ||
+  const tasks = start.bgTasks[sessionId];
+  if (!start.token ||
       source === "event" && tasks?.some(task => task.id === taskId) ||
       source === "completion" && start.bgTasks[sessionId]?.some(task => task.id === taskId && task.output_preview !== undefined)) return;
   const lifetime = sessions.observe(sessionId, start);
   let read: ReturnType<typeof observeAuxiliarySnapshot> | undefined;
-  const failed = (state: SnapshotStart) => state.researchReadFailures[sessionId]?.includes(taskId);
   const demand = {
     current: () => taskConfirmations.get(key) === demand &&
       (sessions.current(lifetime.observation) || sessions.initialGenerationCurrent(lifetime.observation)),
@@ -329,16 +319,8 @@ export function confirmAuxiliaryTask(kind: SessionAuxiliaryKind, sessionId: stri
     resumeIfIdle: () => { if (!read) void run(); },
     finish,
   };
-  const unsubscribe = kind === "research" ? useSessionStore.subscribe((state) => {
-    if (!isSelectedChat(sessionId, state) || !demand.current()) finish();
-    else if (!read) {
-      if (sessions.initialGenerationCurrent(lifetime.observation)) demand.resumeIfIdle();
-      else if (!failed(state)) finish();
-    }
-  }) : undefined;
   function finish() {
     if (taskConfirmations.get(key) === demand) taskConfirmations.delete(key);
-    unsubscribe?.();
     read?.cancel();
     lifetime.finish();
   }
@@ -347,15 +329,12 @@ export function confirmAuxiliaryTask(kind: SessionAuxiliaryKind, sessionId: stri
       demand.dirty = false;
       // Each pass starts after the events it confirms, with a fresh merge baseline.
       const baseline = useSessionStore.getState();
-      read = observeAuxiliarySnapshot(sessionId, { kind, taskId }, baseline, undefined, false, demand.current);
+      read = observeAuxiliarySnapshot(sessionId, { taskId }, baseline, undefined, false, demand.current);
       await read.done.catch(() => {}); // Existing auxiliary error/retry UI owns failures.
       read = undefined;
       // Establishing the first service preserves the demand and retires the old read.
       demand.dirty ||= baseline.dispatchGeneration !== useSessionStore.getState().dispatchGeneration;
     } while (demand.dirty && demand.current());
-    const state = useSessionStore.getState();
-    // A settled failure still needs an exact read if the first service is established.
-    if (kind === "research" && state.dispatchGeneration === null && demand.current() && failed(state)) return;
     finish();
   }
   taskConfirmations.set(key, demand);
@@ -370,19 +349,18 @@ interface AuxiliarySnapshot {
   finish: () => void;
 }
 const auxiliaryFlights = new SessionSnapshotFlights<AuxiliarySnapshot>();
-type AuxiliaryTarget = { kind: SessionAuxiliaryKind; taskId?: string } | { kind: "background"; outputTask: BgTask };
+type AuxiliaryTarget = { taskId?: string } | { outputTask: BgTask };
 
 function issueAuxiliarySnapshot(sessionId: string, target: AuxiliaryTarget, start: SnapshotStart,
   signal: AbortSignal, original: SessionObservation, generation?: DetailGeneration): AuxiliarySnapshot {
-  const { kind } = target;
   const outputTask = "outputTask" in target ? target.outputTask : undefined;
   const taskId = "outputTask" in target ? target.outputTask.id : target.taskId;
-  const read = taskId ? undefined : auxiliaryReads[kind].begin(sessionId);
-  const taskRead = auxiliaryTaskReads[kind].success.begin(sessionId);
+  const read = taskId ? undefined : auxiliaryReads.begin(sessionId);
+  const taskRead = auxiliaryTaskReads.success.begin(sessionId);
   // A failed detail can own its task's Retry while older successes still fill data.
-  const taskOutcome = auxiliaryTaskReads[kind].outcome.begin(sessionId);
+  const taskOutcome = auxiliaryTaskReads.outcome.begin(sessionId);
   let settleList: (() => void) | undefined;
-  if (kind === "background" && !taskId) {
+  if (!taskId) {
     pendingBackgroundLists.set(sessionId, original);
     settleList = () => {
       if (pendingBackgroundLists.get(sessionId) !== original) return;
@@ -395,9 +373,9 @@ function issueAuxiliarySnapshot(sessionId: string, target: AuxiliaryTarget, star
     };
   }
   const finish = () => { settleList?.(); read?.finish(); taskRead.finish(); taskOutcome.finish(); };
-  if (read) useSessionStore.getState().setSessionAuxiliaryError(sessionId, kind, null);
-  const label = kind === "background" ? "background task details" : "research updates";
-  const path = kind === "background" ? outputTask ? "bg-tasks" : "bg-task-summaries" : "research";
+  if (read) useSessionStore.getState().setSessionAuxiliaryError(sessionId, null);
+  const label = "background task details";
+  const path = outputTask ? "bg-tasks" : "bg-task-summaries";
   const suffix = taskId ? `/${encodeURIComponent(taskId)}` : "";
   const response: Promise<AuxiliaryResult> = fetch(`${API}/api/sessions/${encodeURIComponent(sessionId)}/${path}${suffix}`, {
     headers: { Authorization: `Bearer ${start.token}` }, signal,
@@ -406,12 +384,11 @@ function issueAuxiliarySnapshot(sessionId: string, target: AuxiliaryTarget, star
     const data: unknown = await res.json();
     if (taskId && (!data || typeof data !== "object" || !("id" in data) || data.id !== taskId ||
         !("session_id" in data) || data.session_id !== sessionId)) {
-      throw new Error(kind === "background" ? "Invalid background task detail." : "Invalid research task detail.");
+      throw new Error("Invalid background task detail.");
     }
     const rows: unknown = taskId ? [data] : data;
     if (!Array.isArray(rows)) throw new Error(`Could not read ${label}.`);
-    if (kind === "research" && !rows.every((row) => isResearchJob(row, sessionId))) throw new Error(`Could not read ${label}.`);
-    if (kind === "background" && !rows.every((row) => {
+    if (!rows.every((row) => {
       if (!row || typeof row !== "object" || typeof row.id !== "string" || row.session_id !== sessionId ||
           typeof row.started_at !== "string" || !["pending", "running", "completed", "failed", "cancelled", "interrupted"].includes(row.status)) return false;
       if (outputTask) return row.started_at === outputTask.started_at &&
@@ -429,62 +406,56 @@ function issueAuxiliarySnapshot(sessionId: string, target: AuxiliaryTarget, star
     const ownsError = read?.claim() ?? false;
     const store = useSessionStore.getState();
     if (taskId && !outputTask && taskOutcome.claim(taskId)) {
-      if (kind === "background") currentBgTaskWindow(sessionId)?.covered.add(taskId);
-      store.setAuxiliaryTaskFailure(kind, sessionId, taskId, "error" in result);
+      currentBgTaskWindow(sessionId)?.covered.add(taskId);
+      store.setAuxiliaryTaskFailure(sessionId, taskId, "error" in result);
     }
     if ("error" in result) {
-      if (ownsError) store.setSessionAuxiliaryError(sessionId, kind, `Could not refresh ${label}.`);
+      if (ownsError) store.setSessionAuxiliaryError(sessionId, `Could not refresh ${label}.`);
       return;
     }
-    if (ownsError) store.setSessionAuxiliaryError(sessionId, kind, null);
+    if (ownsError) store.setSessionAuxiliaryError(sessionId, null);
     if (taskId) {
       const advanceOnly = !taskRead.claim(taskId);
-      if (kind === "background") {
-        const basis = start.bgTasks[sessionId]?.find((task) => task.id === taskId) ?? null;
-        const current = store.bgTasks[sessionId]?.find((task) => task.id === taskId);
-        if (outputTask && current?.started_at !== outputTask.started_at) return;
-        const row = result.rows[0] as BgTaskResponse;
-        const summary = outputTask ? {
-          id: row.id, session_id: row.session_id, command: current?.command ?? outputTask.command,
-          description: current ? current.description : outputTask.description,
-          started_at: row.started_at, status: row.status, exit_code: row.exit_code, completed_at: row.completed_at,
-          truncated: row.truncated, idle_timeout_seconds: row.idle_timeout_seconds, timeout_seconds: row.timeout_seconds,
-          stop_reason: row.stop_reason == null ? row.stop_reason : bgTaskPreviewText(row.stop_reason, 120),
-          delivery_disposition: row.delivery_disposition,
-          delivery_error: row.delivery_error == null ? row.delivery_error : bgTaskPreviewText(row.delivery_error, 160),
-        } : result.rows[0] as BgTask;
-        store.upsertBgTask(sessionId, summary, basis, advanceOnly);
-        if (outputTask && summary.status !== "pending" && summary.status !== "running" &&
-            current?.status !== summary.status) {
-          confirmAuxiliaryTask("background", sessionId, taskId, "completion");
-        }
+      const basis = start.bgTasks[sessionId]?.find((task) => task.id === taskId) ?? null;
+      const current = store.bgTasks[sessionId]?.find((task) => task.id === taskId);
+      if (outputTask && current?.started_at !== outputTask.started_at) return;
+      const row = result.rows[0] as BgTaskResponse;
+      const summary = outputTask ? {
+        id: row.id, session_id: row.session_id, command: current?.command ?? outputTask.command,
+        description: current ? current.description : outputTask.description,
+        started_at: row.started_at, status: row.status, exit_code: row.exit_code, completed_at: row.completed_at,
+        truncated: row.truncated, idle_timeout_seconds: row.idle_timeout_seconds, timeout_seconds: row.timeout_seconds,
+        stop_reason: row.stop_reason == null ? row.stop_reason : bgTaskPreviewText(row.stop_reason, 120),
+        delivery_disposition: row.delivery_disposition,
+        delivery_error: row.delivery_error == null ? row.delivery_error : bgTaskPreviewText(row.delivery_error, 160),
+      } : result.rows[0] as BgTask;
+      store.upsertBgTask(sessionId, summary, basis, advanceOnly);
+      if (outputTask && summary.status !== "pending" && summary.status !== "running" &&
+          current?.status !== summary.status) {
+        confirmAuxiliaryTask(sessionId, taskId, "completion");
       }
-      else store.applyResearchDetail(sessionId, result.rows[0] as ResearchJob,
-        start.research[sessionId]?.find((job) => job.id === taskId), advanceOnly);
       return;
     }
 
-    const failures = kind === "background" ? store.bgTaskReadFailures[sessionId] : store.researchReadFailures[sessionId];
-    for (const task of result.rows as (BgTask | ResearchJob)[]) {
-      if (taskOutcome.claim(task.id) && failures?.includes(task.id)) store.setAuxiliaryTaskFailure(kind, sessionId, task.id, false);
+    const failures = store.bgTaskReadFailures[sessionId];
+    const rows = result.rows as BgTask[];
+    for (const task of rows) {
+      if (taskOutcome.claim(task.id) && failures?.includes(task.id)) store.setAuxiliaryTaskFailure(sessionId, task.id, false);
     }
-    if (kind === "background") {
-      const rows = result.rows as BgTask[];
-      const basis = start.bgTasks[sessionId] ?? [];
-      store.setBgTasks(sessionId, rows, basis, taskRead.claim);
+    const basis = start.bgTasks[sessionId] ?? [];
+    store.setBgTasks(sessionId, rows, basis, taskRead.claim);
 
-      if (ownsError) {
-        // This window also qualifies subsequent mounts. Once an omitted card
-        // is checked, remounting it alone does not issue another request.
-        const covered = new Set(rows.map((task) => task.id));
-        bgTaskWindows.set(sessionId, { observation: original, covered });
-        for (const task of basis) {
-          if (!covered.has(task.id) && (task.status === "pending" || task.status === "running")) {
-            confirmAuxiliaryTask(kind, sessionId, task.id, "list");
-          }
+    if (ownsError) {
+      // This window also qualifies subsequent mounts. Once an omitted card
+      // is checked, remounting it alone does not issue another request.
+      const covered = new Set(rows.map((task) => task.id));
+      bgTaskWindows.set(sessionId, { observation: original, covered });
+      for (const task of basis) {
+        if (!covered.has(task.id) && (task.status === "pending" || task.status === "running")) {
+          confirmAuxiliaryTask(sessionId, task.id, "list");
         }
       }
-    } else store.setResearch(sessionId, result.rows as ResearchJob[], start.research[sessionId] ?? [], taskRead.claim);
+    }
   };
   return { response, generation, publish, finish };
 }
@@ -494,7 +465,7 @@ function observeAuxiliarySnapshot(
   pair?: DetailPair, share = false, current = () => true,
 ): { done: Promise<unknown[] | null>; cancel: () => void } {
   if (!start.token || !sessions.current(sessions.capture(start))) return { done: Promise.resolve(null), cancel: () => {} };
-  const lease = auxiliaryFlights.acquire(sessionId, target.kind, start, share,
+  const lease = auxiliaryFlights.acquire(sessionId, "background", start, share,
     (original, signal) => issueAuxiliarySnapshot(sessionId, target, start, signal, original, pair?.generation));
   const { snapshot, observation, original } = lease;
   let next: ReturnType<typeof observeAuxiliarySnapshot> | undefined;
@@ -524,12 +495,6 @@ function observeAuxiliarySnapshot(
     }
   })();
   return { done, cancel: () => { lease.release(); next?.cancel(); } };
-}
-
-/** Selection, archived viewing and reconnect retain their original event
- * baseline. The store distinguishes per-job updates from snapshot writes. */
-export async function loadResearchSnapshot(sessionId: string): Promise<void> {
-  await observeSessionAuxiliary(sessionId, "research").done;
 }
 
 /** Navigation finishes with detail; auxiliary reads own independent errors. */

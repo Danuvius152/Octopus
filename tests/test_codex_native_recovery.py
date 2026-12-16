@@ -15,6 +15,41 @@ from tests.native_app_server import native_runtime as native_runtime
 from tests.session_runtime import wait_dispatch_idle
 
 
+@pytest.mark.parametrize("required", [True, False])
+async def test_late_recovery_observer_uses_the_publishing_attempt(
+    native_runtime, tmp_path, monkeypatch, caplog, required,
+):
+    manager, database, session, mode, starts, events = native_runtime
+    monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kw: "route-" + args[4])
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(frame):
+        if frame["type"] == "recovery" and not blocked.is_set():
+            blocked.set()
+            await release.wait()
+            raise ValueError(f"Original notification refused {original}")
+
+    manager.on_broadcast("delayed", delayed, required=required)
+    receipt = await start_output(native_runtime)
+    original = starts[0].mcp_servers[0].credential
+    mode[0] = "normal"
+    failure = terminal("failed")
+    failure["params"]["turn"]["error"] = {"message": f"bad gateway {original}", "codexErrorInfo": "other"}
+    try:
+        inject(tmp_path, failure)
+        await asyncio.wait_for(blocked.wait(), 3)
+        await until(lambda: len(starts) == 2)
+        assert starts[1].mcp_servers[0].credential != original
+    finally:
+        release.set()
+    await wait_dispatch_idle(manager, session.id)
+    result = await database.read_session_result(session.id, receipt["request_id"])
+    assert result.outcome.status == "success" and result.outcome.recovery["transient"] == 1
+    assert "Original notification refused" in caplog.text
+    assert original not in caplog.text and original not in str(events)
+
+
 @pytest.mark.parametrize("info", ["serverOverloaded", "other", None])
 @pytest.mark.parametrize("scope", ["root", "child"])
 async def test_repeated_native_reconnect_activity_can_finish_in_the_original_attempt(native_runtime, tmp_path, monkeypatch, info, scope):

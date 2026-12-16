@@ -60,6 +60,7 @@ from server.session_manager import ForkError, SessionManager, session_manager
 from server.sessions.runtime_types import SessionAdmissionClosed
 from server.users import UserManager
 from tests.accounts import create_account
+from tests.app_proxy import application, paused_observer, write_backend
 from tests.completion_models import CompletionModels
 from tests.fake_run import FakeRunBase, model_run_factory
 
@@ -3715,6 +3716,54 @@ def test_data_and_runtime_are_siblings_not_subdirectories(tmp_path):
     assert runtime_dir_for(app) == str(tmp_path / "demo.runtime")
     for d in (data_dir_for(app), runtime_dir_for(app)):
         assert not d.startswith(app + os.sep)
+
+
+@pytest.mark.parametrize("first", ["observer", "lru", "idle"])
+async def test_application_get_reports_crash_even_when_reclaimed_first(client, tmp_path, monkeypatch, first):
+    from server import app_backends
+
+    supervisor = app_backends.BackendSupervisor()
+    monkeypatch.setattr(applications_mod, "backend_supervisor", supervisor)
+    monkeypatch.setattr(app_backends, "MAX_RUNNING", 1)
+    if first != "observer":
+        monkeypatch.setattr(supervisor, "_watch_exit", paused_observer)
+    row = await _api_create(client, name="Crash status")
+    app_id, directory = row["id"], Path(row["app_dir"])
+    write_backend(directory, """
+import os, socket, time
+from pathlib import Path
+Path('starts').open('a').write('once\\n')
+listener = socket.socket()
+listener.bind(('127.0.0.1', int(os.environ['PORT'])))
+listener.listen()
+while not Path('exit').exists(): time.sleep(.01)
+print('last output before exit')
+os._exit(23)
+""")
+    try:
+        state = await supervisor.ensure_running(app_id, str(directory))
+        process = state.process
+        (directory / "exit").touch()
+        assert await asyncio.wait_for(process.wait(), 3) == 23
+        if first == "lru":
+            other = await supervisor.ensure_running("other", str(application(tmp_path, "other")))
+            assert other.state == app_backends.RUNNING
+        elif first == "idle":
+            monkeypatch.setattr(app_backends, "IDLE_TIMEOUT_S", 0)
+            assert await supervisor.reap_idle() == 1
+        async with asyncio.timeout(3):
+            while True:
+                result = await client.get(f"/api/applications/{app_id}")
+                assert result.status_code == 200
+                backend = result.json()["backend"]
+                if backend["state"] != "running":
+                    break
+                await asyncio.sleep(.01)
+        assert backend["state"] == "failed" and "exited 23" in backend["error"]
+        assert any("last output before exit" in line for line in backend["log_tail"])
+        assert (directory / "starts").read_text() == "once\n"
+    finally:
+        await supervisor.shutdown()
 
 
 @pytest.mark.asyncio

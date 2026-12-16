@@ -47,7 +47,7 @@ async def test_owner_uses_steer_and_reuse_capabilities_independently(bindings, t
         return [sys.executable, "-u", str(script), str(effects), str(release)], {"cwd": context.working_dir}
 
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=can_steer, reusable=reusable,
         build_turn_argv=argv,
     ))

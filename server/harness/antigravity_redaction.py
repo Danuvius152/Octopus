@@ -9,7 +9,12 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from json.encoder import encode_basestring_ascii
 
-from ..diagnostics import COOKIE_HEADER_NAME, COOKIE_HEADER_VALUE, URL_USERINFO_PATTERN
+from ..diagnostics import (
+    COOKIE_HEADER_NAME,
+    COOKIE_HEADER_VALUE,
+    SENSITIVE_NAMES,
+    URL_USERINFO_PATTERN,
+)
 from .events import (
     EVENT_BUFFER_BYTES,
     EVENT_BUFFER_COUNT,
@@ -17,14 +22,8 @@ from .events import (
     event_payload_size,
 )
 
-_SENSITIVE_NAMES = (
-    "api key", "authorization", "proxy authorization", "cookie", "set cookie",
-    "access token", "refresh token", "id token", "auth token", "bearer token",
-    "password", "client secret", "secret", "token",
-)
-_SENSITIVE_FIELDS = {name.replace(" ", "") for name in _SENSITIVE_NAMES}
-_FIELD_WORDS = {word for name in _SENSITIVE_NAMES for word in name.split()}
-_FIELD = r"\b(?:" + "|".join(name.replace(" ", "[-_ ]?") for name in _SENSITIVE_NAMES) + ")"
+_FIELD_WORDS = {word for name in SENSITIVE_NAMES for word in name.split()}
+_FIELD = r"\b(?:" + "|".join(name.replace(" ", "[-_ ]?") for name in SENSITIVE_NAMES) + ")"
 _FIELD_END = r"""[ \t"']*"""
 _MARKERS = (
     rf"(?i:(?P<field>{_FIELD}{_FIELD_END}[:=])|(?P<bearer>\bbearer\s)|"
@@ -32,7 +31,7 @@ _MARKERS = (
 )
 _OPEN_MARKER = re.compile(rf"{_FIELD}{_FIELD_END}$|https?://[^\s/@]*$", re.I)
 _LEADS = ("bearer", "http://", "https://", "sk-", "ghp_", "github_pat_", *(
-    name.replace(" ", sep) for name in _SENSITIVE_NAMES for sep in ("", "_", "-", " ")
+    name.replace(" ", sep) for name in SENSITIVE_NAMES for sep in ("", "_", "-", " ")
 ))
 _PREFIXES = {lead[:size] for lead in _LEADS for size in range(1, len(lead) + 1)}
 _PREFIX_LENGTH = max(map(len, _PREFIXES))
@@ -53,10 +52,6 @@ _SPACES = re.compile(r"[ \t]*")
 _WHITESPACE = re.compile(r"\s*")
 _TEXT_TYPES = {"thinking", "text_delta"}
 _OMITTED_TEXT_CHARS = 2048
-
-
-def sensitive_field(name: str) -> bool:
-    return re.sub(r"[-_\s]", "", name).casefold() in _SENSITIVE_FIELDS
 
 
 def json_text_bytes(text: str) -> int:
@@ -124,6 +119,7 @@ class AcpOutputRedactor:
         self._max_bytes = max_bytes
         self._queue: deque[_Fragment] = deque()
         self._bytes = 0
+        self._history_count = 0
         self._pending = ""
         self._pending_before_seal = 0
         self._previous = " "
@@ -144,11 +140,20 @@ class AcpOutputRedactor:
         self, event: HarnessEvent, *, frame: AcpTextFrame | None = None, final_piece: bool = True,
         retain: bool = True, text_overhead: int | None = None,
     ) -> list[HarnessEvent] | None:
+        if event.observation_budget == "history":
+            # Already charged until dequeue. Keep wire order behind undecided
+            # text without consuming any of the live matcher's allowance.
+            if not self._queue:
+                return [event]
+            self._queue.append(_Fragment(event, 0))
+            self._history_count += 1
+            return []
         size = (event_payload_size(event) if text_overhead is None
                 else text_overhead + json_text_bytes(event.content or ""))
-        if len(self._queue) >= self._max_events or self._bytes + size > self._max_bytes:
+        count = len(self._queue) - self._history_count
+        if count >= self._max_events or self._bytes + size > self._max_bytes:
             self.rejection = {
-                "redactor_count": len(self._queue), "redactor_bytes": self._bytes,
+                "redactor_count": count, "redactor_bytes": self._bytes,
                 "incoming_event_bytes": size, "limit_count": self._max_events, "limit_bytes": self._max_bytes,
             }
             return None
@@ -232,6 +237,8 @@ class AcpOutputRedactor:
             else:
                 output.append(event)
             self._queue.popleft()
+            if event.observation_budget == "history":
+                self._history_count -= 1
             self._bytes -= fragment.size
 
     def _literal_start(self, text: str, start: int) -> int:

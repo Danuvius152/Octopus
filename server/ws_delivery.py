@@ -39,6 +39,8 @@ class _Frame:
     session_id: str | None
     warning_revision: tuple[str, int] | None
     warning_source: DispatchClearance | None
+    execution_boundary: bool
+    activity_order: tuple[str, str, str, dict | None, int] | None
 
 
 class SocketDelivery:
@@ -67,6 +69,7 @@ class SocketDelivery:
 
     def offer(
         self, message: dict, *, session_scoped: bool = True, warning_source: DispatchClearance | None = None,
+        activity_update: bool = False,
     ) -> None:
         """Bounded, synchronous admission; never awaits a socket or database."""
         if self._closing:
@@ -78,16 +81,32 @@ class SocketDelivery:
             self.request_close(1011, "Reconnect to synchronize")
             return
         size = len(text.encode("utf-8"))
+        sid = (message.get("session_id") or message.get("old_session_id")) if session_scoped else None
+        snapshot = message.get("dispatch_state")
+        warning_revision = (snapshot["generation"], snapshot["revision"]) if snapshot and snapshot.get("idle_warning") else None
+        order = None
+        if activity_update and isinstance(sid, str) and snapshot and (activity := snapshot.get("activity")):
+            order = (snapshot["generation"], snapshot["active_request_id"], activity["attempt_id"],
+                     snapshot.get("idle_warning"), snapshot["revision"])
+            # Counts can change within one warning. An actual warning change,
+            # clearance, queue change or terminal still separates samples.
+            for pending in reversed(self._queue):
+                if pending.session_id != sid or not pending.execution_boundary:
+                    continue
+                previous = pending.activity_order
+                if previous and previous[:-1] == order[:-1] and previous[-1] < order[-1]:
+                    self._queue.remove(pending)
+                    self._pending_frames -= 1
+                    self._pending_bytes -= pending.size
+                break
         if (size > EVENT_BYTES
                 or self._pending_frames + 1 > MAX_PENDING_FRAMES
                 or self._pending_bytes + size > MAX_PENDING_BYTES):
             self.request_close(1013, "Reconnect to synchronize")
             return
-        sid = (message.get("session_id") or message.get("old_session_id")) if session_scoped else None
-        snapshot = message.get("dispatch_state")
-        warning_revision = (snapshot["generation"], snapshot["revision"]) if snapshot and snapshot.get("idle_warning") else None
+        boundary = snapshot is not None or message.get("type") in ("attempt_started", "result", "recovery", "recording_failed")
         self._queue.append(_Frame(text, size, sid if isinstance(sid, str) else None,
-                                  warning_revision, warning_source if warning_revision is not None else None))
+                                  warning_revision, warning_source if warning_revision is not None else None, boundary, order))
         self._pending_frames += 1
         self._pending_bytes += size
         self._wake.set()

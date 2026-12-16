@@ -13,7 +13,6 @@ from server.browser_messages import event_view
 from server.database import Database
 from server.harness.events import HarnessEvent, SubagentUpdate
 from server.models import TurnOutcome
-from server.research.manager import ResearchManager
 from server.routers.agents import _publish
 from server.sessions import SessionManager
 from server.sessions.client_submissions import submit_client_message
@@ -30,7 +29,7 @@ async def test_python_producers_match_the_browser_samples(tmp_path, request, mon
     """Exercise original constructors, with only identities/time normalized.
 
     Harness stdout events, original input/control receipts, full management
-    rows and Research delivery use their own production boundaries. The Owner
+    rows use their own production boundaries. The Owner
     structured outcome additionally has the independent recordingReplay check.
     """
     db = Database(":memory:")
@@ -117,12 +116,6 @@ async def test_python_producers_match_the_browser_samples(tmp_path, request, mon
         await db.save_application(app_id="application", name="Contract application", app_dir=str(tmp_path),
                                   agent_id=agent["id"], user_id=user["id"], created_at="now", updated_at="now")
         await apps._broadcast_application("application_updated", await db.get_application("application"))
-        research = ResearchManager()
-        research.session_mgr, research.db = manager, db
-        job = research._new_job("research", session.id, None)
-        await research._publish_failed(job, {"status": "interrupted", "error": "Original worker retired"})
-        await db.create_research_job(job_id="research", session_id=session.id, question="Question", created_at="now")
-        await research._advance_delivery(job, "original-return", "queued")
 
         # This is the actual restore constructor, including its SessionInfo.
         await manager.archive_session(session.id, replace=False)

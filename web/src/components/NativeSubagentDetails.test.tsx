@@ -197,6 +197,131 @@ test.each(["refresh", "reference lost its identity"])("selects the new same-work
   expect(reads).toEqual([1, 7]);
 });
 
+test("reconnect keeps a selected live addition while waiting for its saved page", async () => {
+  const identity = { request_id: "r", attempt_id: "a", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn",
+  } };
+  const row = { role: "assistant" as const, type: "text", seq: 11, content: "New detail", runtime_metadata: identity };
+  useSessionStore.setState({ messages: { s: [{ ...row, seq: 1, content: "Anchor" }] } });
+  const body = page("Saved");
+  const data = { ...body, child: { ...body.child, runtime_metadata: identity } };
+  const current = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(respond(data)).mockReturnValueOnce(current.promise));
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} owner={nativeWorkKey(identity, "child", "turn")} requireNativeReference />);
+  await screen.findByText("Saved");
+  act(() => { useSessionStore.getState().addMessage("s", row); });
+  const selected = screen.getByText("New detail").firstChild!;
+  document.getSelection()!.setBaseAndExtent(selected, 0, selected, 3);
+  act(() => {
+    useSessionStore.getState().setConnected(false);
+    useSessionStore.getState().setConnected(true);
+  });
+  expect(selected.isConnected).toBe(true);
+  await act(async () => current.resolve(respond({ ...data, messages: [...data.messages, row], next_after_seq: 11 })));
+  expect(screen.getByText("New detail").firstChild).toBe(selected);
+  expect(document.getSelection()?.toString()).toBe("New");
+});
+
+test("reconnect keeps the selected 51st item beyond the refreshed first page without advancing its cursor", async () => {
+  const metadata = { request_id: "r", attempt_id: "a", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn",
+  } };
+  const row = (seq: number) => ({ role: "assistant" as const, type: "text", seq,
+    content: `Detail ${seq}`, runtime_metadata: metadata });
+  useSessionStore.setState({ messages: { s: [row(1)] }, lastAppliedSeq: { s: 50 } });
+  const body = page("Detail 1", 1, 50);
+  const first = { ...body, child: { ...body.child, runtime_metadata: metadata },
+    messages: Array.from({ length: 50 }, (_, i) => row(i + 1)) };
+  const refresh = deferred<Response>();
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(respond(first))
+    .mockReturnValueOnce(refresh.promise)
+    .mockResolvedValueOnce(respond({ ...first, messages: [row(51), row(52), row(53)], next_after_seq: 53 }));
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} owner={nativeWorkKey(metadata, "child", "turn")} requireNativeReference />);
+  await screen.findByText("Detail 50");
+  act(() => { useSessionStore.getState().addMessage("s", row(51)); });
+  const selected = screen.getByText("Detail 51").firstChild!;
+  document.getSelection()!.setBaseAndExtent(selected, 7, selected, 9);
+  act(() => {
+    useSessionStore.getState().setConnected(false);
+    useSessionStore.getState().setConnected(true);
+  });
+  act(() => { useSessionStore.getState().addMessage("s", row(52)); });
+  const added = screen.getByText("Detail 52").firstChild!;
+  await act(async () => refresh.resolve(respond({ ...first, has_more: true })));
+  const more = await screen.findByRole("button", { name: "More saved items" });
+  expect(screen.getByText("Detail 51").firstChild).toBe(selected);
+  expect(screen.getByText("Detail 52").firstChild).toBe(added);
+  expect(document.getSelection()?.toString()).toBe("51");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fireEvent.click(more);
+  await screen.findByText("Detail 53");
+  expect(fetch.mock.calls[2][0]).toContain("after_seq=50");
+  expect(screen.getByText("Detail 51").firstChild).toBe(selected);
+  expect(document.getSelection()?.toString()).toBe("51");
+});
+
+test("reconnect preserves the verified detail selection while retiring the previous read", async () => {
+  const identity = { request_id: "request", attempt_id: "attempt", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn",
+  } };
+  const owner = nativeWorkKey(identity, "child", "turn");
+  const row = { role: "assistant" as const, type: "text", seq: 5, content: "Saved", runtime_metadata: identity };
+  useSessionStore.setState({ messages: { s: [row] } });
+  const body = page("Selected detail", 5, 6);
+  const data = { ...body, child: { ...body.child, runtime_metadata: identity }, has_more: true };
+  const old = deferred<Response>();
+  const current = deferred<Response>();
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(respond(data))
+    .mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+  vi.stubGlobal("fetch", fetch);
+  render(<NativeSubagentDetails sessionId="s" anchorSeq={5} owner={owner} requireNativeReference />);
+  const text = (await screen.findByText("Selected detail")).firstChild!;
+  const more = screen.getByRole("button", { name: "More saved items" });
+  fireEvent.click(more);
+  document.getSelection()!.setBaseAndExtent(text, 0, text, 8);
+  act(() => {
+    useSessionStore.getState().setConnected(false);
+    useSessionStore.getState().setConnected(true);
+  });
+  expect(fetch.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  expect(text.isConnected).toBe(true);
+  expect(document.getSelection()?.toString()).toBe("Selected");
+  await act(async () => old.resolve(respond({ ...data, messages: page("Retired", 5, 7).messages })));
+  expect(screen.queryByText("Retired")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("Loading saved details");
+  await act(async () => current.resolve(respond(data)));
+  expect(screen.getByText("Selected detail").firstChild).toBe(text);
+  expect(document.getSelection()?.toString()).toBe("Selected");
+  expect(more.isConnected).toBe(false);
+  more.click();
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+test("an earlier verified reference does not restart a pending first read", async () => {
+  const identity = { request_id: "request", attempt_id: "attempt", native: {
+    thread_id: "child", turn_id: "turn", root_thread_id: "root", root_turn_id: "root-turn",
+  } };
+  const owner = nativeWorkKey(identity, "child", "turn");
+  const row = { role: "assistant" as const, type: "text", seq: 5, content: "Saved", runtime_metadata: identity };
+  useSessionStore.setState({ lastAppliedSeq: {} });
+  applyTranscript("s", { messages: [row], oldest_loaded_seq: 5, next_message_seq: 6, has_more_messages: true });
+  const pending = deferred<Response>();
+  const fetch = vi.fn(() => pending.promise);
+  vi.stubGlobal("fetch", fetch);
+  const view = render(<NativeSubagentDetails sessionId="s" anchorSeq={5} owner={owner} requireNativeReference />);
+  act(() => {
+    const store = useSessionStore.getState();
+    expect(store.prependMessages("s", [{ ...row, seq: 3 }], 3, false,
+      { window: store.messageWindows.s, beforeSeq: 5 }).state).toBe("merged");
+    view.rerender(<NativeSubagentDetails sessionId="s" anchorSeq={3} owner={owner} requireNativeReference />);
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const body = page("Initial detail", 5, 6);
+  await act(async () => pending.resolve(respond({ ...body, child: { ...body.child, runtime_metadata: identity } })));
+  expect(screen.getByText("Initial detail")).toBeVisible();
+});
+
 test.each(["old control", "identity restored before commit", "in-flight page"])(
   "retires a revoked native detail reference before React commits (%s)", async (scenario) => {
     const identity = { request_id: "request", attempt_id: "attempt", native: {

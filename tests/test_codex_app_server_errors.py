@@ -1,6 +1,7 @@
 """Native diagnostics, quota and input uncertainty retain their own boundaries."""
 
 import asyncio
+import json
 
 import pytest
 
@@ -57,6 +58,169 @@ async def test_provider_auth_without_adoption_proof_preserves_current_login(nati
     assert not (await database.get_credential(credential))["needs_reconnect"]
     assert len([event for event in events if event.get("code") == "auth_failed"]) == 1
     assert len(starts) == 1 and not any(completion.outcome.recovery.values())
+
+
+async def test_reader_traceback_and_observer_cleanup_stay_in_protected_logs(
+    native_runtime, tmp_path, monkeypatch, caplog,
+):
+    from server.harness.codex_app_server import AppServerDriver
+
+    manager, database, session, mode, starts, events = native_runtime
+    mode[0] = "control_output"
+    receipt = await manager.start_message(session.id, "Reader failure")
+    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    marker = starts[0].mcp_servers[0].credential
+    close = AppServerDriver.close_observations
+
+    def refused(*args, **kwargs):
+        raise ValueError(f"Reader refused {marker}") from RuntimeError(f"Reader cause {marker}")
+
+    async def cleanup(driver, **kwargs):
+        await close(driver, **kwargs)
+        raise ValueError(f"Observer cleanup failed {marker}") from RuntimeError(f"Cleanup cause {marker}")
+
+    monkeypatch.setattr(AppServerDriver, "receive_frame", refused)
+    monkeypatch.setattr(AppServerDriver, "close_observations", cleanup)
+    inject(tmp_path, terminal())
+    completion = await asyncio.wait_for(receipt.wait(), 5)
+    assert completion.outcome.status == "failed"
+    assert "Reader cause" in caplog.text and "Cleanup cause" in caplog.text
+    assert "Traceback" in caplog.text and marker not in caplog.text
+    for copy in (str(events), (await database.read_message_export(session.id, session.user_id)).model_dump_json()):
+        assert "Reader refused" in copy and marker not in copy
+        assert "Traceback" not in copy and "Reader cause" not in copy
+
+
+@pytest.mark.parametrize("phase", ["resume", "retry", "reader"])
+async def test_failure_uses_original_run_before_and_after_attempt_start(native_runtime, tmp_path, monkeypatch, caplog, phase):
+    from server.harness.codex_app_server import AppServerDriver
+    from server.harness.run import HarnessRun
+    from server.mcp_identity import McpInputBinding
+
+    manager, database, session, mode, starts, events = native_runtime
+    marker = "synthetic-input-challenge"
+    failure = RuntimeError(f"Original {phase} refused {marker}")
+    cause = ValueError(f"Input unavailable {marker}")
+    mode[0] = "control_output"
+    if phase == "retry":
+        monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", .001)
+        receipt = await manager.start_message(session.id, "Retry after transient failure")
+        await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    if phase != "reader":
+        monkeypatch.setattr(AppServerDriver, "mcp_input_binding", McpInputBinding("test", marker))
+
+        async def refuse(*args, **kwargs):
+            raise failure from cause
+
+        monkeypatch.setattr(database, "read_resume_facts", refuse)
+    else:
+        read = HarnessRun.stream
+
+        async def broken(run):
+            yield await anext(read(run))
+            run.redact_mcp_input_challenge(marker)
+            raise failure from cause
+
+        monkeypatch.setattr(HarnessRun, "stream", broken)
+    if phase == "retry":
+        inject(tmp_path, failed("serverOverloaded"))
+    else:
+        receipt = await manager.start_message(session.id, "Show the failure")
+    completion = await asyncio.wait_for(receipt.wait(), 5)
+    assert completion.outcome.status == "failed" and completion.outcome.code == "backend_exception"
+    assert completion.outcome.message == f"Original {phase} refused [redacted]"
+    assert failure.__cause__ is cause and marker in str(failure)
+    assert "Input unavailable" in caplog.text and "RuntimeError" in caplog.text
+    assert marker not in caplog.text and marker not in str(events)
+    assert marker not in (await database.read_message_export(session.id, session.user_id)).model_dump_json()
+
+
+async def test_stop_during_resume_keeps_original_preparation_diagnostic(native_runtime, monkeypatch, caplog):
+    from server.harness.codex_app_server import AppServerDriver
+    from server.mcp_identity import McpInputBinding
+
+    manager, database, session, _, starts, events = native_runtime
+    marker = "synthetic-late-challenge"
+    monkeypatch.setattr(AppServerDriver, "mcp_input_binding", McpInputBinding("test", marker))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def refuse(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        raise RuntimeError(f"Late preparation {marker}") from ValueError(f"Resume cause {marker}")
+
+    monkeypatch.setattr(database, "read_resume_facts", refuse)
+    receipt = await manager.start_message(session.id, "Stop while preparing")
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(manager.interrupt(session.id), 3)
+    finally:
+        release.set()
+    completion = await asyncio.wait_for(receipt.wait(), 4)
+    await manager.drain_turns()
+    assert completion.outcome.status == "interrupted" and not starts
+    assert len([frame for frame in events if frame.get("terminal")]) == 1
+    assert len([row for row in await database.load_messages(session.id) if row["type"] == "result"]) == 1
+    assert caplog.text.count("RuntimeError: Late preparation [redacted]") == 1
+    assert caplog.text.count("ValueError: Resume cause [redacted]") == 1
+    assert marker not in caplog.text and "Late preparation" not in str(events)
+
+
+async def test_protocol_failure_protects_values_before_json_encoding(native_runtime, tmp_path, monkeypatch, caplog):
+    manager, database, session, mode, starts, events = native_runtime
+    marker = 'fixture"route\\hidden-end'
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kwargs: marker)
+    mode[0] = "control_output"
+    receipt = await manager.start_message(session.id, "Keep protocol context")
+    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    assert any(entry.credential == marker for entry in starts[0].mcp_servers)
+    inject(tmp_path, {"id": 43, "method": "unsupported/request", "params": {
+        "threadId": ROOT, "detail": marker, "region": "visible-east"}})
+    completion = await asyncio.wait_for(receipt.wait(), 5)
+    assert completion.outcome.status == "failed"
+    page = await database.read_message_export(session.id, session.user_id)
+    for copy in (str(events), page.model_dump_json(), str(completion.outcome), caplog.text):
+        assert "hidden-end" not in copy
+    assert "visible-east" in str(events) and "visible-east" in page.model_dump_json()
+
+
+@pytest.mark.parametrize("last_status", ["completed", "failed"])
+async def test_native_errors_are_masked_before_recovery_and_export(
+    native_runtime, tmp_path, monkeypatch, caplog, last_status,
+):
+    manager, database, session, mode, starts, events = native_runtime
+    marker = "synthetic-route-value"
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kwargs: marker)
+    mode[0] = "control_output"
+    receipt = await manager.start_message(session.id, "Keep details")
+    await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
+    assert any(entry.credential == marker for entry in starts[0].mcp_servers)
+    detail = json.dumps({"status": "Bearer '", "Cookie": "name='hidden-cookie",
+                         "detail": 'Authorization: Basic\t"hidden-auth" visible suffix', "region": "visible-west"})
+    retry = {"method": "error", "params": {"threadId": ROOT, "turnId": "turn-1", "willRetry": True,
+        "error": {"message": f"Retry detail {marker} {detail}", "codexErrorInfo": "other",
+                  "extra": [{"password": "hidden-password", "region": "east", "reason": f"Denied {marker}",
+                             "detail": detail, "headers": [["Authorization", "Basic hidden-header"], ["Region", "east"]]}]}}}
+    final = terminal() if last_status == "completed" else failed("other", f"Provider refused {marker}")
+    inject(tmp_path, retry, item(ROOT, "turn-1", "final", "Root answer"), final)
+    completion = await asyncio.wait_for(receipt.wait(), 4)
+    assert completion.outcome.status == ("success" if last_status == "completed" else "failed")
+    if last_status == "failed":
+        assert "Provider refused" in completion.outcome.message
+    messages = await database.load_messages(session.id)
+    page = await database.read_message_export(session.id, session.user_id)
+    for copy in (events, messages, page.model_dump_json(), completion.outcome, caplog.text):
+        assert marker not in str(copy) and "hidden-password" not in str(copy)
+        assert "hidden-header" not in str(copy)
+        assert "hidden-auth" not in str(copy) and "hidden-cookie" not in str(copy)
+    assert all("visible-west" in str(copy) for copy in (events, messages, page.model_dump_json()))
+    assert any("Retry detail" in frame.get("message", "") for frame in events if frame.get("type") == "recovery")
+    row = next(row for row in messages if row["type"] == "recovery" and "Retry detail" in row["content"]["message"])
+    provider = row["tool_input"]["provider_error"]
+    assert provider["willRetry"] and provider["extra"][0]["region"] == "east"
+    assert provider["extra"][0]["reason"] == "Denied [redacted]"
+    assert json.loads(provider["extra"][0]["detail"])["detail"].endswith(" visible suffix")
+    assert provider["extra"][0]["headers"] == [["Authorization", "[redacted]"], ["Region", "east"]]
 
 
 @pytest.mark.parametrize("last_status", ["completed", "failed"])

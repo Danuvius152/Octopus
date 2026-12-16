@@ -189,7 +189,7 @@ async def test_stop_during_queue_claim_preserves_message_that_has_not_started(di
 async def test_runtime_restart_has_empty_queue_and_new_generation(dispatch):
     manager, session, _, _ = dispatch
     await manager.interrupt(session.id)
-    await manager.start_message(session.id, "stored only in memory", source="research")
+    await manager.start_message(session.id, "stored only in memory", source="bg")
     old_state = manager.dispatch_snapshot(session.id)
     restarted = SessionManager()
     await restarted.initialize(manager.db)
@@ -251,7 +251,7 @@ async def test_http_snapshot_and_resume_are_scoped_to_session_owner(dispatch):
     other = await users.create_user(username="other-account", password="other-account-password")
     other_token = await users.issue_token(other["id"])
     await manager.interrupt(session.id)
-    await manager.start_message(session.id, "report", source="research", delivery_id="research:one")
+    await manager.start_message(session.id, "report", source="bg", delivery_id="bg:one")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test",
         headers={"Authorization": "Bearer " + token},

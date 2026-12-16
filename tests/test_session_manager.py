@@ -2157,7 +2157,7 @@ async def test_transient_error_after_output_resumes_with_continue(manager, monke
 
 # --------------------------------------------------------------- turn watchdog
 # turn-safety.md §3: a turn that goes silent (idle) or runs too long is stopped
-# and surfaced, instead of hanging forever (the deep-research wedge).
+# and surfaced, instead of hanging forever.
 
 
 class _StallBackend(FakeRunBase):
@@ -2218,6 +2218,30 @@ async def test_fast_turn_not_killed_by_watchdog(manager, monkeypatch):
     events = await _request_events(manager, session, "hi")
 
     assert not any(e.get("code") == "turn_timeout" for e in events)
+
+
+@pytest.mark.parametrize("calls", [None, 0, 2])
+async def test_attempt_activity_follows_driver_observation(manager, monkeypatch, calls):
+    from server.harness import HarnessEvent
+    from tests.fake_run import ScriptedDriver
+
+    if calls is not None:
+        monkeypatch.setattr(ScriptedDriver, "unconfirmed_calls", calls)
+        monkeypatch.setattr(ScriptedDriver, "activity_scope", "root")
+    session = await _new(manager, "Observation")
+    backend = _FakeBackend(events=[HarnessEvent(type="result", session_id="s1")])
+    monkeypatch.setattr(manager, "_make_run", model_run_factory(lambda *a, **k: backend))
+    events = await _request_events(manager, session, "hi")
+    start, = [event for event in events if event["type"] == "attempt_started"]
+    terminal, = [event for event in events if event.get("terminal")]
+    activity = terminal["content"].get("activity")
+    if calls is None:
+        assert activity is None and "dispatch_order" not in start
+    else:
+        assert "dispatch_order" in start
+        assert activity["attempt_id"] == start["attempt_id"]
+        assert activity["unconfirmed_calls"] == calls
+        assert activity["last_activity_scope"] == "root"
 
 
 async def test_disabled_overall_cap_does_not_stop_a_long_active_turn(manager, monkeypatch):
@@ -3236,8 +3260,8 @@ async def test_declining_reuse_stops_the_old_process(manager, monkeypatch):
 
 
 async def test_injected_turns_are_never_steered(manager, monkeypatch):
-    """bg-task results, delegation replies, schedules, application builds and
-    research reports all arrive through `start_message`. Each is a turn in its
+    """Background results, delegation replies, schedules and application builds
+    arrive through `start_message`. Each is a turn in its
     own right, carrying a marker prefix the model reads as a fresh instruction
     — steering one into the middle of an unrelated turn delivers it somewhere
     it was never meant to land. Only the composer opts in."""
@@ -3402,8 +3426,8 @@ async def test_hidden_activity_and_true_silence_keep_cumulative_recovery_budget(
     import time
     from types import SimpleNamespace
 
-    from server.harness.codex import CODEX_WEB_LEAF as CODEX
     from server.harness.run import HarnessRun
+    from tests.codex_jsonl import CODEX_JSONL as CODEX
 
     class Run(HarnessRun):
         def __init__(self):

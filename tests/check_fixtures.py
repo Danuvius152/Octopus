@@ -66,21 +66,21 @@ def run_pre_commit(root: Path, env: dict[str, str], *args: str, timeout: int = 1
         raise
 
 
-def install_check_commit_hook(root: Path, env: dict[str, str], gate: str) -> list[str]:
+def install_check_commit_hook(root: Path, env: dict[str, str], *gates: str) -> list[str]:
     subprocess.run(["lefthook", "install", "--force"], cwd=root, env=env, check=True, capture_output=True, timeout=15)
     commands = yaml.safe_load((root / "lefthook.yml").read_text())["pre-commit"]["commands"]
-    env["LEFTHOOK_EXCLUDE"] = ",".join(name for name in commands if name != gate)
+    assert gates and set(gates) <= commands.keys()
+    env["LEFTHOOK_EXCLUDE"] = ",".join(name for name in commands if name not in gates)
     return [
         "git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-        "commit", "--no-gpg-sign", "-qm", f"Test installed {gate} hook",
+        "commit", "--no-gpg-sign", "-qm", f"Test installed {', '.join(gates)} hooks",
     ]
 
 
 def commit_with_contracts(root: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     git(root, env, "config", "core.hooksPath", ".git/hooks")
-    command = install_check_commit_hook(root, dict(env), "contracts")
-    commands = yaml.safe_load((root / "lefthook.yml").read_text())["pre-commit"]["commands"]
-    hook_env = {**env, "LEFTHOOK_EXCLUDE": ",".join(name for name in commands if name != "contracts")}
+    hook_env = dict(env)
+    command = install_check_commit_hook(root, hook_env, "contracts")
     return subprocess.run(command, cwd=root, env=hook_env, text=True, capture_output=True, timeout=15)
 
 

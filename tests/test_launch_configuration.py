@@ -86,7 +86,7 @@ async def test_changed_subagents_replace_held_process_and_deliver_new_configurat
         return [sys.executable, str(model), json.dumps({"subagents": ctx.subagents})], {"cwd": ctx.working_dir}
 
     monkeypatch.setitem(_REGISTRY, "claude-code", Harness(process_profile(
-        profile, build_turn_argv=render, activity_observer=None,
+        profile, build_turn_argv=render,
     )))
     agent = await client.post("/api/agents", headers=headers, json={"name": "Configuration", "backend": "claude-code"})
     agent_id = agent.json()["id"]
@@ -186,7 +186,7 @@ async def test_dynamic_configuration_budget_refuses_before_any_spawn(tmp_path, m
         pytest.fail("Oversized dynamic configuration must never submit an OS spawn")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
-    harness = Harness(replace(profile, build_turn_argv=render, activity_observer=None))
+    harness = Harness(replace(profile, build_turn_argv=render))
     harness.validate_configuration(RunConfig(mcp_servers=[]))
     run = harness.create_run(RunConfig(mcp_servers=[],
         system_prompt="中" * 50000 if backend == "codex" and surface == "controller" else None))

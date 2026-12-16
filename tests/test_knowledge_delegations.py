@@ -37,8 +37,7 @@ async def controlled_runtime(work_runtime, monkeypatch, tmp_path):
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv),
-                                                  prepare_resume=None, activity_observer=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=session_turn_argv(harness.profile, argv)))
     yield work_runtime
 
 
@@ -332,40 +331,3 @@ async def test_legacy_round_without_a_contract_retains_its_result_without_an_aut
     notices = [row for row in await manager.db.load_messages(parent.id) if row["role"] == "system"]
     assert len(notices) == 1 and child.delegation_id in notices[0]["content"]
     assert not any(row["role"] == "user" for row in await manager.db.load_messages(parent.id))
-
-
-async def test_cancelled_delegation_retires_its_owned_research_work(controlled_runtime, monkeypatch):
-    from server.research import manager as research_module
-    from server.research.manager import ResearchManager
-
-    manager, delegations, parent, starts = controlled_runtime
-    parent = await new_parent(manager, parent)
-    await manager.interrupt(parent.id)
-    child = await delegations.start_delegation(
-        parent_session_id=parent.id, agent_name="Worker", request="GATE:child",
-    )
-    scope = await live_scope(await asyncio.wait_for(starts.get(), 5))
-    began, retired = asyncio.Event(), asyncio.Event()
-
-    async def pipeline(*args, **kwargs):
-        began.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            retired.set()
-
-    research = ResearchManager()
-    research.bind(manager, manager.db)
-    monkeypatch.setattr(research_module, "run_research", pipeline)
-    monkeypatch.setattr("server.delegations.research_manager", research, raising=False)
-    try:
-        job = await research.start(child.delegation_id, "Research this subquestion", scope=scope)
-        await asyncio.wait_for(began.wait(), 5)
-        await delegations.cancel_delegation(child.delegation_id, work_id=child.work_id)
-        await asyncio.wait_for(retired.wait(), .5)
-        async with asyncio.timeout(5):
-            while (await manager.db.get_research_job(job["id"]))["status"] == "running":
-                await asyncio.sleep(.01)
-        assert (await manager.db.get_research_job(job["id"]))["status"] == "cancelled"
-    finally:
-        await research.shutdown()

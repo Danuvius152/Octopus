@@ -225,7 +225,6 @@ reset 业务动作，拥有 reset 回执阻挡、唯一 fork watcher、每会话
 清理。`sessionStore.pendingForks` 仍是唯一意图事实；hook 只保存原意图的引用及
 临时 timer/请求状态，不建立第二个任务 store。ChatView 继续拥有输入提交、附件和滚动；
 共享文字与保存由上述聊天稿入口负责。
-Research 提交继续使用现有 `lib/research` 入口，不迁入通用聊天 controller。
 
 每个 fork 请求捕获意图对象。旧 A 的成功、409、硬拒绝或网络错误均不能清除后来的
 B，也不能把 A 的重试次数、退避或自动导航转给 B。只有仍拥有原意图的明确

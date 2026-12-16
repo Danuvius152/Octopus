@@ -37,6 +37,15 @@ async def drain_process_pipes(proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
 
 
+def signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> bool:
+    """Signal the captured group even after leader exit. Success does not prove exit."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def group_exists(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)

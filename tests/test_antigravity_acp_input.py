@@ -704,6 +704,242 @@ async def test_distinct_pending_acp_inputs_keep_output_and_proof_after_main_resp
         assert restored.reply_text() == ""
 
 
+async def test_private_settings_preparation_masks_original_credentials(acp_peer, monkeypatch, caplog):
+    from server.harness import RunConfig
+    from server.harness.antigravity_mcp import AntigravityAskSettings
+    from tests.harness_profiles import native_submission
+
+    marker = "synthetic-private-settings-route"
+    monkeypatch.setattr("server.mcp_identity.mint", lambda *args, **kwargs: marker)
+    monkeypatch.setattr(settings, "antigravity_mcp_bwrap_binary", "/unused-for-test")
+    seen = []
+    create = AntigravityDriver.__init__
+
+    def capture(driver, profile):
+        create(driver, profile)
+        seen.append(driver.mcp_input_binding.challenge)
+
+    async def refuse(private, **kwargs):
+        raise ValueError(f"Private configuration refused {private.entry.credential} {seen[-1]}")
+
+    monkeypatch.setattr(AntigravityDriver, "__init__", capture)
+    monkeypatch.setattr(AntigravityAskSettings, "prepare", refuse)
+    run = get_harness("antigravity-cli").create_run(RunConfig(session_id="original", mcp_servers=["ask"]))
+    native_submission(run, "original-request", "original-attempt")
+    try:
+        with pytest.raises(ValueError, match="Private configuration refused") as caught:
+            await run.start("test", str(acp_peer))
+        detail = run.format_exception(caught.value)
+        assert "Private configuration refused" in detail
+        for value in (marker, seen[-1]):
+            assert value in str(caught.value) and value not in detail and value not in caplog.text
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize("phase", ["construction", "encoding"])
+async def test_opening_prompt_failure_protects_unwritten_challenge(acp_installation, monkeypatch, caplog, phase):
+    boot, db, work, agent_id = acp_installation
+    build, encode = antigravity_acp._prompt_params, antigravity_acp.encode_frame
+    seen = []
+
+    def refuse():
+        raise ValueError(f"Opening {phase} failed {seen[-1]}") from RuntimeError(f"Opening cause {seen[-1]}")
+
+    def prompt(session_id, text, challenge=None):
+        if challenge and challenge != antigravity_acp.CHALLENGE_RESERVE:
+            seen.append(challenge)
+            if phase == "construction":
+                refuse()
+        return build(session_id, text, challenge)
+
+    def encoded(**frame):
+        if seen and frame.get("method") == "session/prompt":
+            refuse()
+        return encode(**frame)
+
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        monkeypatch.setattr(antigravity_acp, "_prompt_params", prompt)
+        monkeypatch.setattr(antigravity_acp, "encode_frame", encoded)
+        frames = await _turn(address, sid, "main", "Opening failure")
+        challenge, = seen
+        assert frames[-1]["content"]["status"] == "failed"
+        assert f"Opening {phase} failed [redacted]" in frames[-1]["message"]
+        assert not any("prompt" in entry for entry in _wire(work))
+        for copy in (frames, await db.load_messages(sid), caplog.text):
+            assert challenge not in str(copy)
+        for path in ("message-export", "transcript-export"):
+            response = await client.get(f"/api/sessions/{sid}/{path}")
+            assert response.status_code == 200
+            assert f"Opening {phase} failed" in response.text and challenge not in response.text
+
+
+async def test_unwritten_steer_challenges_are_protected_only_during_encoding(acp_installation, monkeypatch, caplog):
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    seen = []
+    build = antigravity_acp._prompt_params
+
+    def prompt(session_id, text, challenge=None):
+        seen.append(challenge)
+        if text == "construction":
+            raise ValueError(f"Prompt failed {challenge}")
+        return build(session_id, text, challenge)
+
+    def encode(**frame):
+        raise ValueError(f"Encoding failed {seen[-1]}") from RuntimeError(f"Cause {seen[-1]}")
+
+    async with boot(managers.append) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        async with connect(address) as socket:
+            await _send(socket, sid, "main", "fixture steering tail-continues")
+            await _events(socket, lambda event: event["type"] == "assistant_delta")
+            run = managers[0].sessions[sid]._run.backend
+            with monkeypatch.context() as patch:
+                patch.setattr(antigravity_acp, "_prompt_params", prompt)
+                patch.setattr(antigravity_acp, "encode_frame", encode)
+                for i, text in enumerate(["construction", "encoding"] * 3):
+                    with pytest.raises(SteerNotAccepted, match="failed") as caught:
+                        await run.steer(text, input_id=f"unwritten-{i}", target=run.active_input_target)
+                    challenge = seen[-1]
+                    assert challenge and not run.recognizes_mcp_input_challenge(challenge)
+                    assert challenge not in run.format_exception(caught.value) and challenge not in caplog.text
+                    assert run.format_diagnostic((challenge,)) == challenge
+            assert "Cause [redacted]" in caplog.text
+            await _steer(managers[0], sid, "first", "First correction")
+            await _events(socket, lambda event: event.get("tool_use_id", "").endswith(":opening-returned"))
+            await _steer(managers[0], sid, "second", "Second correction")
+            await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert [entry["prompt"] for entry in _wire(work) if "prompt" in entry][-2:] == [
+            "First correction", "Second correction",
+        ]
+
+
+async def test_steer_during_invocation_survives_opening_response_and_history_load(acp_installation):
+    """AGY 1.5.31 steer_new, steer_resume and steer_session_load, with the actual input bindings."""
+    boot, db, work, agent_id = acp_installation
+    (work / "fixture-agent-version").write_text("1.5.31")
+    prompts, identities, attempts = [], [], []
+    calls = ["call_157444975451812941", "call_4703399015007641320"]
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        for number, call in enumerate(calls):
+            start, steer = f"start-{number}", f"steer-{number}"
+            goal, correction = "fixture steer during invocation", f"Include marker {number}"
+            prompts.extend([goal, correction])
+            await _send(socket, sid, start, goal)
+            prefix = await _events(socket, lambda event: event.get("acp_subagent_invocation")
+                                   and event["status"] == "running" or event.get("terminal"))
+            assert prefix[-1]["tool_use_id"].endswith(":" + call)
+            await _send(socket, sid, steer, correction)
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+            terminal = frames[-1]
+            assert terminal["content"]["status"] == "success"
+            attempts.append(terminal["attempt_id"])
+            updated, = [event for event in frames if event.get("acp_subagent_invocation")]
+            assert updated["tool_use_id"] == prefix[-1]["tool_use_id"] and updated["status"] == "unknown"
+            assert updated["attempt_id"] == terminal["attempt_id"]
+            result = await db.read_session_result(sid, terminal["request_id"])
+            assert result.reply_text() == f"Applied: {correction}"
+            for key in (start, steer):
+                receipt = (await client.get(f"/api/sessions/{sid}/submissions/{key}")).json()
+                proof, = receipt["execution"]["native_inputs"]
+                assert receipt["execution"]["execution_owner_request_id"] == terminal["request_id"]
+                assert (proof["thread_id"], proof["attempt_id"], proof["stop_reason"]) == (
+                    NATIVE_SESSION, terminal["attempt_id"], "end_turn",
+                )
+                assert proof["input_id"] == receipt["request_id"]
+                identities.append((receipt["request_id"], proof["rpc_id"]))
+        assert attempts[0] != attempts[1]
+        assert len({rpc for _, rpc in identities}) == 4
+        assert len([row for row in await db.load_messages(sid) if row["type"] == "result"]) == 2
+
+    async with boot(previous_writers_retired=True) as (client, _):
+        copied = await client.post(f"/api/sessions/{sid}/duplicate", json={})
+        assert copied.status_code == 201, copied.text
+        assert copied.json()["acp_history_unverified"] == []
+        members = await db.read_acp_history_members(sid, NATIVE_SESSION, None)
+        assert set(members) == {key for key, _ in identities}
+        assert all(member.installation.state == "confirmed" for member in members.values())
+    wire = _wire(work)
+    assert [frame["method"] for frame in wire if frame.get("method") in {
+        "session/new", "session/resume", "session/load",
+    }] == ["session/new", "session/resume", "session/load"]
+    assert [(frame["prompt"], frame["rpc"]) for frame in wire if "prompt" in frame] == list(
+        zip(prompts, [rpc for _, rpc in identities], strict=True)
+    )
+    assert [frame["loaded_call"] for frame in wire if "loaded_call" in frame] == calls
+
+
+@pytest.mark.parametrize("steer_first", [True, False], ids=["before-reply", "after-reply"])
+async def test_acp_permission_and_correction_keep_their_own_rpcs(acp_installation, monkeypatch, steer_first):
+    boot, db, work, agent_id = acp_installation
+    request = work / "request-permission"
+    if steer_first:
+        # The steer writer holds the shared lock while saving send intent.
+        # Let the real permission reply join the writer queue at that point.
+        queued = asyncio.Event()
+        enqueue = HarnessRun.queue_native_reply
+        record = db.record_native_input
+
+        def queue_reply(run, original, *args, **kwargs):
+            admitted = enqueue(run, original, *args, **kwargs)
+            if admitted and original.request_id == "tool-permission":
+                queued.set()
+            return admitted
+
+        async def after_intent(sid, request_id, evidence, **kwargs):
+            await record(sid, request_id, evidence, **kwargs)
+            if evidence.kind == "steer" and evidence.is_send_marker:
+                request.touch()
+                await asyncio.wait_for(queued.wait(), 3)
+
+        monkeypatch.setattr(HarnessRun, "queue_native_reply", queue_reply)
+        monkeypatch.setattr(db, "record_native_input", after_intent)
+    else:
+        request.touch()
+
+    async def wait_for_reply():
+        async with asyncio.timeout(3):
+            while not any("permission_reply" in frame for frame in _wire(work)):
+                await asyncio.sleep(.01)
+
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "main", "fixture steering permission")
+        prefix = await _events(socket, lambda event: event["type"] == "assistant_delta")
+        if not steer_first:
+            await wait_for_reply()
+        await _send(socket, sid, "correction", "Continue reviewing")
+        try:
+            prefix += await _events(socket, lambda event: event["type"] == "tool_use"
+                                    and event["tool_use_id"].endswith(":opening-returned"))
+            if steer_first:
+                await wait_for_reply()
+            assert not any(event.get("terminal") for event in prefix)
+            assert (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
+        finally:
+            (work / "release-steering").touch()
+        events = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        assert events[-1]["content"]["status"] == "success"
+        wire = _wire(work)
+        opening, correction = [frame for frame in wire if "prompt" in frame]
+        permission, = [frame for frame in wire if "permission_reply" in frame]
+        assert permission["permission_reply"] == "tool-permission"
+        assert permission["answer"] == {"outcome": {"outcome": "cancelled"}}
+        assert (wire.index(correction) < wire.index(permission)) is steer_first
+        assert correction["prompt"] == "Continue reviewing" and correction["rpc"] != opening["rpc"]
+        for key, frame in (("main", opening), ("correction", correction)):
+            receipt = (await client.get(f"/api/sessions/{sid}/submissions/{key}")).json()
+            proof, = receipt["execution"]["native_inputs"]
+            assert (proof["rpc_id"], proof["stop_reason"]) == (frame["rpc"], "end_turn")
+            assert receipt["execution"]["execution_owner_request_id"] == events[-1]["request_id"]
+        result, = [row for row in await db.load_messages(sid) if row["type"] == "result"]
+        fact, = result["tool_input"]["native_response_evidence"]["current"]
+        assert (fact["rpc_id"], fact["protocol_action"], fact["delivery"]) == ("tool-permission", "cancelled", "drained")
+
+
 async def test_acp_accepts_later_steer_after_opening_reply_and_uses_write_order(
     acp_installation,
 ):
@@ -1303,16 +1539,18 @@ async def test_acp_http_admission_uses_only_the_assembled_routes(acp_installatio
             monkeypatch.setattr(schedules, "_db", db)
             rows_read = []
 
-            async def empty_schedules():
-                rows_read.append(True)
-                return []
+            load_schedules = db.load_schedules
 
-            monkeypatch.setattr(db, "load_schedules", empty_schedules)
+            async def record_schedules(user_id, *, agent_id):
+                rows_read.append((user_id, agent_id))
+                return await load_schedules(user_id, agent_id=agent_id)
+
+            monkeypatch.setattr(db, "load_schedules", record_schedules)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://fixture") as rest:
                 url = f"/api/sessions/{sid}/schedules"
                 assert (await rest.get(url, headers=client.headers)).status_code == 200
                 assert (await rest.get(url, headers=headers)).status_code == 401
-            assert rows_read == [True]
+            assert rows_read == [(scope.user_id, agent_id)]
             assert (await client.get(f"/api/sessions/{sid}/bg-task-summaries", headers=headers)).status_code == 401
             assert summaries == [sid]
             # Same claims with the callback signature never own this transport.
@@ -1886,6 +2124,8 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
         restored = await db.read_session_result(sid, request_id)
         assert restored.missing is None and restored.reply_text() == answer
         assert list(restored.message_seqs) == final["message_seqs"]
+        assert restored.outcome.activity.model_dump() == result["content"]["activity"]
+        assert restored.outcome.activity.attempt_id == final["attempt_id"]
         unconfirmed = await db.read_session_result(sid, first.request_id)
         assert unconfirmed.missing == "input_unconfirmed"
 
@@ -1922,6 +2162,7 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
             imported_id = imported.json()["id"]
             imported_result = await db.read_session_result(imported_id, request_id)
             assert imported_result.reply_text() == answer and imported_result.message_seqs == restored.message_seqs
+            assert imported_result.outcome.activity == restored.outcome.activity
             imported_fork = await client.post(f"/api/sessions/{imported.json()['id']}/duplicate", json={})
             assert imported_fork.status_code == 201, imported_fork.text
             imported_copy = await db.read_session_result(imported_fork.json()["id"], request_id)
@@ -2212,6 +2453,7 @@ async def test_acp_group_result_uses_the_last_tool_and_effective_tail(
             await restored_db.initialize()
             backup_result = await restored_db.read_session_result(sid, request_id)
             assert backup_result.reply_text() == answer and backup_result.message_seqs == restored.message_seqs
+            assert backup_result.outcome.activity == restored.outcome.activity
         finally:
             await restored_db.close()
 
@@ -2402,10 +2644,15 @@ async def test_acp_steer_response_still_correlates_after_registration(
                     await asyncio.sleep(.01)
             proof, = inputs
             assert proof["state"] == ("accepted" if mode == "registered-observed" else "unknown")
+            url = f"/api/sessions/{sid}/submissions/correction"
+            before = (await client.get(url)).json()
+            assert before["request_id"] == correction.request_id
+            assert before["execution"]["native_inputs"] == [proof]
             assert (await client.get(f"/api/sessions/{sid}")).json()["can_steer"]
             (work / "release-second-response").touch()
             await _events(socket, lambda event: event["type"] == "assistant_delta" and "After second" in str(event))
             assert (await client.get(f"/api/sessions/{sid}")).json()["can_steer"] is duplicate
+            assert (await client.get(url)).json()["execution"]["native_inputs"] == [proof]
         finally:
             (work / "release-second-response").touch()
             (work / "release-root-response").touch()
@@ -2427,6 +2674,16 @@ async def test_acp_steer_response_still_correlates_after_registration(
         assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
             f"fixture steering marked {mode}", "Original correction",
         ]
+    if mode == "registered-observed":
+        async with boot() as (client, _):
+            restored = (await client.get(url)).json()
+            assert restored["request_id"] == correction.request_id
+            assert restored["execution"]["native_inputs"] == [proof]
+            assert not restored["execution"]["recoverable_input"]
+            assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+            assert [frame["rpc"] for frame in _wire(work) if frame.get("prompt") == "Original correction"] == [
+                proof["rpc_id"],
+            ]
 
 
 @pytest.mark.parametrize("mode", [
@@ -2443,14 +2700,14 @@ async def test_acp_interrupted_exit_cannot_complete_a_dispatch_refusal(
         await _send(socket, sid, "main", "fixture steering tail-rejected")
         await _events(socket, lambda event: event["type"] == "assistant_delta")
         run = managers[0].get_session(sid)._run.backend
-        terminate = run_module._terminate_process_group
+        terminate = run_module.signal_process_group
         signals = []
 
         def observe_signal(proc, sig):
             signals.append((run.connection is None, proc.returncode))
             return terminate(proc, sig)
 
-        monkeypatch.setattr(run_module, "_terminate_process_group", observe_signal)
+        monkeypatch.setattr(run_module, "signal_process_group", observe_signal)
         correction = await _steer(managers[0], sid, "correction", "Original correction")
         terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]["content"]
         assert any(frame.get("held_close") == mode for frame in _wire(work))
@@ -2804,6 +3061,10 @@ async def test_acp_steer_response_and_http_authorization_settle_the_same_registe
         assert frames[-1]["content"]["status"] == ("success" if successful else "failed")
         if response == "refusal":
             assert frames[-1]["content"]["native_stop_reason"] == "refusal"
+            saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()
+            accepted, = saved["execution"]["native_inputs"]
+            assert (accepted["state"], accepted["rpc_id"], accepted["stop_reason"]) == ("accepted", steer_rpc, "refusal")
+            assert not saved["execution"]["recoverable_input"]
         proof, = (await db.get_submission_for_request(sid, correction.request_id))["native_inputs"]
         assert (proof["state"], proof["stop_reason"], proof["response_error_code"]) == {
             "success": ("accepted", "end_turn", None),
@@ -3075,6 +3336,20 @@ async def test_acp_interrupted_authorization_survives_gate_seal(
         assert [frame["prompt"] for frame in _wire(work) if "prompt" in frame] == [
             f"fixture steering {mode}", "Original correction",
         ]
+    async with boot(previous_writers_retired=True) as (client, _):
+        url = f"/api/sessions/{sid}"
+        restored = (await client.get(f"{url}/submissions/correction")).json()
+        assert restored["request_id"] == correction.request_id
+        assert restored["disposition"] == "steered"
+        execution = restored["execution"]
+        assert execution["execution_owner_request_id"] == terminal["request_id"]
+        assert execution["state"] == "unknown" and not execution["recoverable_input"]
+        assert execution["native_inputs"] == [steer]
+        assert not (await client.get(url)).json()["dispatch_state"]["items"]
+        assert (await db.read_resume_facts(sid, proof=AcpResumeInputProof())).risk is not None
+        assert [frame["rpc"] for frame in _wire(work) if frame.get("prompt") == "Original correction"] == [
+            steer["rpc_id"],
+        ]
 
 
 @pytest.mark.parametrize("ending", [
@@ -3123,7 +3398,7 @@ async def test_acp_stop_retires_pending_steer_response_observation(
             await asyncio.Future()
 
     def observe_fatal(error, *, diagnostic):
-        fatal.append(error)
+        fatal.append((error, diagnostic))
         retirement_failed.set()
 
     def close(driver, run, *, clean):
@@ -3265,7 +3540,13 @@ async def test_acp_stop_retires_pending_steer_response_observation(
         assert (opening["state"], opening["stop_reason"]) == ("accepted" if complete else "unknown", None if registered else "end_turn")
         if forced_timeout:
             assert run.collection_error is not None and run.collection_error.error_code == "native_retirement_failed"
-            assert len(fatal) == 1 and isinstance(fatal[0], TimeoutError)
+            # The Run proved the original TimeoutError above. The Owner's
+            # shared retirement task reports only the sanitized failure.
+            (error, (key, diagnostic)), = fatal
+            assert isinstance(error, RuntimeError) and str(error) == "TimeoutError"
+            assert key == "OCTOPUS_AGY_ATTEMPT"
+            detail = json.loads(diagnostic)
+            assert detail["session_id"] == sid and detail["resource_state"] == "failed"
             return
         terminal = (await _events(socket, lambda event: event["type"] == "result" and event.get("terminal")))[-1]
         saved = (await client.get(f"/api/sessions/{sid}/submissions/correction")).json()
@@ -4314,6 +4595,196 @@ async def test_acp_silence_expires_using_the_limit_captured_before_child_progres
             (work / "finish-activity-fixture").touch()
 
 
+@pytest.mark.parametrize("expire_during_retry", [False, True])
+async def test_acp_idle_retry_freezes_the_previous_attempt(acp_installation, acp_deadline_clock, monkeypatch, expire_during_retry):
+    # Exercise the shared retry path with a recoverable pre-write stall.
+    # The ordinary AGY profile does not retry submitted prompts.
+    harness = get_harness(BACKEND)
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, retry_unwritten_transient_only=False))
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    monkeypatch.setattr(settings, "turn_max_seconds", 30)
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    stalled = asyncio.Event()
+    write = HarnessRun.write_business_input
+    original = None
+
+    async def stall_first(run, *args, **kwargs):
+        nonlocal original
+        if original is None:
+            original = run
+            stalled.set()
+            await asyncio.Future()
+        return await write(run, *args, **kwargs)
+
+    monkeypatch.setattr(HarnessRun, "write_business_input", stall_first)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        manager = managers[0]
+        retry = manager._surface_idle_retry
+
+        async def record_retry(*args, **kwargs):
+            frame = await retry(*args, **kwargs)
+            if expire_during_retry:
+                acp_deadline_clock.offset = 31
+            return frame
+
+        monkeypatch.setattr(manager, "_surface_idle_retry", record_retry)
+        await _send(socket, sid, "retry", "Try again")
+        await asyncio.wait_for(stalled.wait(), 3)
+        monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 301)
+        acp_deadline_clock.offset = 11
+        manager._session_owners[id(manager.get_session(sid))].wake()
+        frames = await _events(socket, lambda f: f["type"] == "result" and f.get("terminal"))
+        starts = [f for f in frames if f["type"] == "attempt_started"]
+        recovery, = [f["content"] for f in frames if f.get("code") == "turn_timeout_retry"]
+        previous = recovery["activity"]
+        assert previous["idle_limit_seconds"] == 10 and previous["attempt_id"] == starts[0]["attempt_id"]
+        assert previous.get("last_activity_at") is None and recovery["phase"] == "retrying"
+        outcome = frames[-1]["content"]
+        if expire_during_retry:
+            assert len(starts) == 1 and outcome["watchdog"]["reason"] == "overall"
+            assert outcome["activity"] == {**previous, "last_activity_at": None, "last_activity_scope": None}
+        else:
+            assert len(starts) == 2 and outcome["status"] == "success"
+            assert outcome["activity"]["attempt_id"] == starts[1]["attempt_id"] != previous["attempt_id"]
+            assert outcome["activity"]["idle_limit_seconds"] == 301 and outcome["activity"]["last_activity_at"]
+        original._activity()
+        for suffix in ("?view=browser", "/messages?view=browser&before_seq=10000"):
+            rows = (await client.get(f"/api/sessions/{sid}{suffix}")).json()["messages"]
+            assert [r["content"]["activity"] for r in rows if r["type"] == "result"] == [outcome["activity"]]
+            assert any(r["type"] == "recovery" and r["content"] == recovery for r in rows)
+
+
+async def test_acp_start_and_stop_survive_a_large_pending_queue(acp_installation, monkeypatch):
+    from server.browser_messages import EVENT_BYTES, encode_browser_event
+
+    boot, _, work, agent_id = acp_installation
+    preparing, release = asyncio.Event(), asyncio.Event()
+    prepare = OwnerRuntime._prepare_input
+
+    async def hold_preparation(*args):
+        preparing.set()
+        await release.wait()
+        return await prepare(*args)
+
+    monkeypatch.setattr(OwnerRuntime, "_prepare_input", hold_preparation)
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address, max_queue=None) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "large-queue", "fixture root progress")
+        try:
+            await asyncio.wait_for(preparing.wait(), 3)
+            for index in range(64):
+                await managers[0].start_message(sid, "🟢" * 975, client_request_id=f"pending-{index}")
+        finally:
+            release.set()
+        prefix = await _events(socket, lambda f: f["type"] == "attempt_started")
+        start = prefix[-1]
+        assert len(encode_browser_event(start).encode()) < 1024
+        pending = next(frame for frame in reversed(prefix) if len(frame.get("dispatch_state", {}).get("items", [])) == 64)
+        assert len(encode_browser_event(pending).encode()) > EVENT_BYTES * .95
+        await _stop(socket, sid, prefix)
+        frames = await _events(socket, lambda f: f["type"] == "result" and f.get("terminal"))
+        assert frames[-1]["content"]["status"] == "interrupted"
+        assert frames[-1]["attempt_id"] == start["attempt_id"]
+
+
+async def test_acp_progress_reaches_open_browser_without_watchdog(acp_installation, monkeypatch):
+    monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", {BACKEND: 0})
+    boot, _, work, agent_id = acp_installation
+    async with boot() as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "browser-progress", "fixture root progress")
+        prefix = await _events(socket, lambda f: f["type"] == "dispatch_state"
+                               and f["dispatch_state"].get("activity", {}).get("last_activity_at"))
+        first = prefix[-1]["dispatch_state"]
+        assert first["activity"]["idle_limit_seconds"] == 0
+        (work / "next-activity").touch()
+        later = (await _events(socket, lambda f: f["type"] == "dispatch_state" and
+                 f["dispatch_state"].get("activity", {}).get("last_activity_at") not in
+                 (None, first["activity"]["last_activity_at"])))[-1]["dispatch_state"]
+        assert later["revision"] > first["revision"]
+        assert later["activity"] == (await client.get(f"/api/sessions/{sid}")).json()["dispatch_state"]["activity"]
+        start = next(f for f in prefix if f["type"] == "attempt_started")
+        assert "dispatch_state" not in start
+        assert start["dispatch_order"]["revision"] <= first["revision"]
+        await _stop(socket, sid, prefix)
+        final = (await _events(socket, lambda f: f.get("terminal")))[-1]["content"]
+        assert final["status"] == "interrupted" and final["activity"] == later["activity"]
+
+
+@pytest.mark.parametrize("resume_progress", [True, False])
+async def test_acp_root_idle_observation_survives_reconnect_and_timeout(
+    acp_installation, acp_deadline_clock, monkeypatch, resume_progress,
+):
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 300)
+    monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", {BACKEND: 1800})
+    monkeypatch.setattr(settings, "turn_max_seconds", 0)
+    boot, _, work, agent_id = acp_installation
+    managers = []
+    noise = asyncio.Event()
+    receive = AntigravityDriver._receive_update
+
+    def observed(driver, io, params, **kwargs):
+        output = receive(driver, io, params, **kwargs)
+        if params["update"].get("used") == 41:
+            noise.set()
+        return output
+
+    monkeypatch.setattr(AntigravityDriver, "_receive_update", observed)
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        if not resume_progress:
+            await _send(socket, sid, "before-idle", "Hello")
+            opening = await _events(socket, lambda f: f["type"] == "result" and f.get("terminal"))
+            assert opening[-1]["content"]["status"] == "success"
+            (work / "idle-history").touch()
+        await _send(socket, sid, "idle-root", "fixture root idle")
+        prefix = await _events(socket, lambda f: f["type"] == "tool_result")
+        start = next(f for f in prefix if f["type"] == "attempt_started")
+        owner = managers[0]._session_owners[id(managers[0].get_session(sid))]
+        monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", {})
+        acp_deadline_clock.offset = 301
+        owner.wake()
+        warned = (await _events(socket, lambda f: (f.get("dispatch_state") or {}).get("idle_warning")))[-1]["dispatch_state"]
+        first = warned["activity"]
+        assert start["dispatch_order"]["generation"] == warned["generation"]
+        assert first["attempt_id"] == start["attempt_id"] and first["idle_policy_source"] == "backend"
+        assert first["idle_limit_seconds"] == 1800 and first["warning_seconds"] == 300
+        assert first["coverage"] == "root" and first["unconfirmed_calls"] == 1
+        assert first["last_activity_scope"] == "root" and first["last_activity_at"]
+        (work / "idle-noise").touch()
+        await asyncio.wait_for(noise.wait(), 2)
+        (work / "unrelated-file").touch()
+        await client.get("/api/sessions")
+        assert (await client.get(f"/api/sessions/{sid}")).json()["dispatch_state"] == warned
+        (work / "idle-name").touch()
+        named = (await _events(socket, lambda f: (f.get("dispatch_state") or {}).get(
+            "activity", {}).get("unconfirmed_calls") == 2))[-1]["dispatch_state"]
+        assert named["idle_warning"] == warned["idle_warning"]
+        assert named["activity"] == {**first, "unconfirmed_calls": 2}
+        last = named["activity"]
+        if resume_progress:
+            (work / "idle-progress").touch()
+            cleared = (await _events(socket, lambda f: (d := f.get("dispatch_state")) and
+                                     d["revision"] > warned["revision"] and not d.get("idle_warning")))[-1]["dispatch_state"]
+            last = cleared["activity"]
+            assert last["last_activity_at"] != first["last_activity_at"]
+            assert last["unconfirmed_calls"] == 2
+        acp_deadline_clock.offset = 2102 if resume_progress else 1801
+        owner.wake()
+        terminal = (await _events(socket, lambda f: f["type"] == "result" and f.get("terminal")))[-1]["content"]
+        assert terminal["watchdog"]["reason"] == "idle" and terminal["watchdog"]["limit_seconds"] == 1800
+        assert terminal["activity"] == last
+        for suffix in ("?view=browser", "/messages?view=browser&before_seq=10000"):
+            rows = (await client.get(f"/api/sessions/{sid}{suffix}")).json()["messages"]
+            if not resume_progress:
+                assert any(r["type"] == "tool_patch" and "late detail" in str(r["content"]) for r in rows)
+            assert [r["content"]["activity"] for r in rows if r["type"] == "result"
+                    and r["content"]["request_id"] == start["request_id"]] == [terminal["activity"]]
+
+
 @pytest.mark.parametrize("stop_while_recording", [False, True])
 async def test_acp_warning_tracks_quiet_windows_after_the_main_reply(acp_installation, monkeypatch, stop_while_recording):
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
@@ -4473,6 +4944,8 @@ async def test_acp_warning_clear_uses_confirmed_dispatch_while_storage_waits(
                     await asyncio.sleep(.01)
             assert snapshot["revision"] > before["revision"]
             assert snapshot["items"] == before["items"]
+            assert snapshot["activity"]["last_activity_scope"] == "child"
+            assert snapshot["activity"]["last_activity_at"] != before["activity"]["last_activity_at"]
             assert (await client.get(f"/api/sessions/{sid}")).json()["dispatch_state"] == snapshot
             async with asyncio.timeout(1):
                 cleared = await _events(socket, lambda frame: frame.get("dispatch_state") == snapshot)
@@ -4766,14 +5239,15 @@ async def test_acp_owner_failure_reconciles_only_committed_queue_changes(acp_ins
                 await asyncio.gather(archive, return_exceptions=True)
 
 
-@pytest.mark.parametrize(("progress_at", "limited_budget", "success"), [
-    (6, None, True),
-    (12, None, False),
-    (6, "display", True),
-    (6, "identities", False),
+@pytest.mark.parametrize(("progress_at", "limited_budget", "success", "overall"), [
+    (6, None, True, 0),
+    (12, None, False, 0),
+    (6, "display", True, 0),
+    (6, "identities", False, 0),
+    (6, None, False, 11),
 ])
 async def test_acp_activity_keeps_its_time_while_the_owner_is_recording(
-    acp_installation, acp_deadline_clock, monkeypatch, progress_at, limited_budget, success,
+    acp_installation, acp_deadline_clock, monkeypatch, progress_at, limited_budget, success, overall,
 ):
     from server import monitor
     from server.harness import _agy_acp_children
@@ -4782,6 +5256,7 @@ async def test_acp_activity_keeps_its_time_while_the_owner_is_recording(
     monkeypatch.setattr(monitor, "record", metrics.append)
     monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
     monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    monkeypatch.setattr(settings, "turn_max_seconds", overall)
     if limited_budget == "display":
         monkeypatch.setattr(_agy_acp_children, "_DETAIL_COUNT", 0)
     boot, _, work, agent_id = acp_installation
@@ -4832,13 +5307,21 @@ async def test_acp_activity_keeps_its_time_while_the_owner_is_recording(
             acp_deadline_clock.offset = progress_at
             (work / "release-child-progress").touch()
             await asyncio.wait_for(parsed_progress.wait(), 3)
+            before_end = manager.dispatch_snapshot(sid)["activity"]
             acp_deadline_clock.offset = 12
             (work / "finish-activity-fixture").touch()
             await asyncio.wait_for(parsed_end.wait(), 3)
+            if overall:
+                assert before_end["last_activity_scope"] == "child"
+                assert manager.dispatch_snapshot(sid)["activity"] == before_end
         finally:
             resume_recording.set()
         frames = await _events(socket, lambda frame: frame["type"] == "result" and frame.get("terminal"))
         outcome = frames[-1]["content"]
+        if overall:
+            assert outcome["watchdog"]["reason"] == "overall" and outcome["recovery"]["idle"] == 0
+            assert outcome["activity"] == before_end
+            assert before_end["coverage"] == "root_and_child" and before_end["unconfirmed_calls"] is None
         if success:
             assert outcome["status"] == "success"
         else:
@@ -4847,6 +5330,75 @@ async def test_acp_activity_keeps_its_time_while_the_owner_is_recording(
         sample, = [event for event in metrics if event.kind == "antigravity_attempt" and event.session_id == sid]
         assert sample.detail["activity_coverage_limited"] is (limited_budget == "identities")
         assert sample.detail["observations_intact"]
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_acp_control_timeout_is_independent_of_child_progress_and_questions(
+    acp_installation, acp_deadline_clock, monkeypatch, waiting,
+):
+    monkeypatch.setattr(antigravity_acp, "_conversation_client_capabilities", lambda: {"subagents": {}})
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 10)
+    boot, db, work, agent_id = acp_installation
+    managers = []
+    async with boot(managers.append) as (client, address), connect(address) as socket:
+        sid = await _conversation(client, work, agent_id)
+        await _send(socket, sid, "rpc", "fixture child activity deadline")
+        prefix = await _events(socket, lambda f: f.get("task_id") == "deadline-child")
+        manager = managers[0]
+        run = manager.get_session(sid)._run.backend
+        if waiting:
+            first = await manager.create_pending_question(sid, [{"question": "First?"}])
+            second = await manager.create_pending_question(sid, [{"question": "Second?"}])
+            assert first and second and await manager.answer_question(sid, first, [{"text": "Yes"}])
+        (work / "hold-config-response").touch()
+        monkeypatch.setattr(antigravity_acp, "CONTROL_TIMEOUT", .6)
+        written = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        rpc = asyncio.create_task(run._driver._request(run, "session/set_config_option", {
+            "sessionId": NATIVE_SESSION, "configId": "model", "value": "fixture",
+        }, on_write=written.set))
+        try:
+            await asyncio.wait_for(written.wait(), 2)
+            acp_deadline_clock.offset = 6
+            (work / "release-child-progress").touch()
+            await _events(socket, lambda f: f.get("tool") == "investigate")
+            latest = manager.dispatch_snapshot(sid)["activity"]
+            acp_deadline_clock.offset = 12
+            (work / "release-second-child-progress").touch()
+            async with asyncio.timeout(2):
+                while manager.dispatch_snapshot(sid)["activity"] == latest:
+                    await asyncio.sleep(.01)
+            done, _ = await asyncio.wait({rpc}, timeout=2)
+            assert rpc in done
+            with pytest.raises(TimeoutError):
+                await rpc
+            assert loop.time() - started >= .59
+            snapshot = (await client.get(f"/api/sessions/{sid}")).json()
+            assert snapshot["dispatch_state"]["activity"]["last_activity_scope"] == "child"
+            assert not snapshot["dispatch_state"].get("idle_warning")
+            if waiting:
+                assert [q["question_id"] for q in snapshot["pending_questions"]] == [second]
+                await _stop(socket, sid, prefix)
+            else:
+                (work / "finish-activity-fixture").touch()
+            result = (await _events(socket, lambda f: f["type"] == "result" and f.get("terminal")))[-1]["content"]
+            assert result["status"] == ("interrupted" if waiting else "success")
+            assert not result.get("watchdog")
+            if waiting:
+                await manager.await_session_execution(sid)
+                saved = await db.get_committed_terminal(sid, result["request_id"])
+                assert saved["status"] == "interrupted" and saved["activity"] == result["activity"]
+                await run.deliver_driver_output(lambda: run._driver.receive_frame(run, {
+                    "jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "deadline-child",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Late"}}},
+                }))
+                assert await db.get_committed_terminal(sid, result["request_id"]) == saved
+                assert [row["content"] for row in await db.load_messages(sid) if row["type"] == "result"] == [saved]
+        finally:
+            rpc.cancel()
+            await asyncio.gather(rpc, return_exceptions=True)
+            (work / "finish-activity-fixture").touch()
 
 
 @pytest.mark.parametrize("ending", ["resume", "overall", "disconnect"])

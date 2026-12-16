@@ -30,7 +30,7 @@ WORK_OBSERVATION_LIMIT = 32
 # Four bounded original identities, the raw state and two copies of the
 # stop reason can coexist in a normalized work event under ASCII escaping.
 WORK_STATE_EVENT_BYTES = 96 * 1024
-ObservationQueueBudget = Literal["work_anchor", "work_state", "work_detail", "coverage"]
+ObservationQueueBudget = Literal["work_anchor", "work_state", "work_detail", "history", "coverage"]
 
 
 @dataclass(frozen=True)
@@ -156,7 +156,7 @@ class SubagentUpdate:
     steps: list[str] = field(default_factory=list)
     status_seq: int | None = None  # Session snapshot only, assigned after persistence.
 
-    def merged_with(self, older: SubagentUpdate | None) -> SubagentUpdate:
+    def merged_with(self, older: SubagentUpdate | None, *, description_is_step: bool = True) -> SubagentUpdate:
         """This observation, carrying forward anything it doesn't restate.
 
         Progress events are partial by design — `task_updated` is only a
@@ -164,11 +164,12 @@ class SubagentUpdate:
         card needs the union, so the merge happens once here rather than in
         every consumer.
         """
+        step = self.description if description_is_step else ""
         if older is None:
             return SubagentUpdate(
                 **{
                     **self.__dict__,
-                    "steps": self.steps or ([self.description] if self.description else []),
+                    "steps": self.steps or ([step] if step else []),
                 }
             )
         record = (self.runtime_metadata or {}).get("record") or {}
@@ -205,7 +206,7 @@ class SubagentUpdate:
                 if self.duration_ms is not None
                 else older.duration_ms
             ),
-            steps=self.steps or _extend_steps(older.steps, self.description),
+            steps=self.steps or _extend_steps(older.steps, step),
         )
 
 
@@ -223,13 +224,6 @@ def _extend_steps(steps: list[str], description: str) -> list[str]:
     if not description or (steps and steps[-1] == description):
         return list(steps)
     return [*steps, description][-MAX_SUBAGENT_STEPS:]
-
-
-@dataclass(frozen=True)
-class SupplementalChildObservation:
-    child_key: str
-    relation: Literal["opened", "continued", "finished", "interrupted", "message"]
-    completion_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -296,7 +290,6 @@ class HarnessEvent(_EventProvenance):
     observes_child: bool = field(default=False, kw_only=True)
     subagent_status_observed: bool = field(default=True, kw_only=True)
     continues_child: bool = field(default=False, kw_only=True)
-    supplemental_child: SupplementalChildObservation | None = field(default=None, kw_only=True)
     runtime_metadata: dict[str, Any] | None = None
     # Runtime-only classification of a completed text block. Drivers that
     # distinguish child output and final answers set it before publication.

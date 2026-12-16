@@ -44,6 +44,7 @@ os.environ["OCTOPUS_DEFAULT_BACKEND"] = "claude-code"
 _PROC = Path("/proc")
 _ACCOUNT_ROOT = pytest.StashKey[Path]()
 _ORIGINAL_FAILURE = pytest.StashKey[str]()
+_PRIVATE_DIAGNOSTICS = pytest.StashKey[list[str]]()
 _TEARDOWN_FAILURES = (Exception, pytest.fail.Exception, pytest.skip.Exception)
 
 
@@ -115,6 +116,38 @@ def pytest_runtest_teardown(item):
     return result
 
 
+@pytest.fixture
+def private_diagnostics(request):
+    """Opt into reporting only explicitly safe facts, including on fixture errors."""
+    notes = request.node.stash[_PRIVATE_DIAGNOSTICS] = []
+    return notes
+
+
+def _private_reports(item):
+    return "private_diagnostics" in getattr(item, "fixturenames", ())
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item):
+    # Pytest streams these two outputs before it builds a phase report.
+    # Leave log collection and the application's own loggers alone.
+    plugin = item.config.pluginmanager.get_plugin("logging-plugin") if _private_reports(item) else None
+    if plugin is None:
+        return (yield)
+
+    def hide_record(record):
+        return False
+
+    handlers = (plugin.log_cli_handler, plugin.log_file_handler)
+    for handler in handlers:
+        handler.addFilter(hide_record)
+    try:
+        return (yield)
+    finally:
+        for handler in handlers:
+            handler.removeFilter(hide_record)
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_makereport(item, call):
     report = yield
@@ -125,6 +158,18 @@ def pytest_runtest_makereport(item, call):
         report.outcome = "failed"
         if hasattr(report, "wasxfail"):
             del report.wasxfail
+    if _private_reports(item):
+        # Captures accumulate across phases, including into JUnit on success.
+        report.sections.clear()
+        if report.failed:
+            notes = item.stash.get(_PRIVATE_DIAGNOSTICS, []) if call.when == "call" else []
+            error = call.excinfo.value if call.excinfo else None
+            reason = "unknown"
+            if isinstance(error, TimeoutError):
+                reason = "timeout"
+            elif isinstance(error, (AssertionError, pytest.fail.Exception)):
+                reason = "assertion"
+            report.longrepr = "\n".join(notes or [f"stage={call.when}"]) + f"\nfailure={reason}"
     return report
 
 
@@ -341,7 +386,7 @@ def _account_state_stays_in_tmp(request, octopus_private_account, monkeypatch):
         "default_working_dir": "workspace", "agents_dir": "agents",
         "attachments_dir": "attachments", "large_prompts_dir": "large-prompts",
         "codex_home_dir": "codex", "applications_dir": "applications",
-        "research_dir": "research", "wiki_dir": "wiki",
+        "wiki_dir": "wiki",
     }.items():
         value = str(root / relative)
         monkeypatch.setattr(settings, name, value)
@@ -542,7 +587,7 @@ def pytest_runtest_setup(item):
         # may use a different login/model. Preserve actual execution failures.
         return
 
-    from server.harness.run import _which_with_fallback
+    from server.harness.spawn import which_with_fallback
     from tests.cli_gate import claude_cli_works, codex_app_server_works, codex_cli_works
 
     native = bool(item.get_closest_marker("native_codex"))
@@ -552,9 +597,9 @@ def pytest_runtest_setup(item):
         ("real_claude", claude_cli_works, "claude CLI unavailable or not signed in"),
         ("real_codex", codex_app_server_works if native else codex_cli_works,
          "selected native Codex unavailable or not signed in" if native else "codex CLI unavailable or not signed in"),
-        ("claude_bin", lambda: _which_with_fallback("claude") is not None,
+        ("claude_bin", lambda: which_with_fallback("claude") is not None,
          "claude CLI not installed"),
-        ("codex_bin", lambda: _which_with_fallback("codex") is not None,
+        ("codex_bin", lambda: which_with_fallback("codex") is not None,
          "codex CLI not installed"),
     )
     for marker, is_available, reason in checks:

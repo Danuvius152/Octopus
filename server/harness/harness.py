@@ -36,6 +36,7 @@ from .managed_process import (
     ManagedProcesses,
     RetirementUnconfirmed,
     execution_budget,
+    probe_exit_error,
 )
 from .model_settings import (
     ModelOption,
@@ -52,11 +53,8 @@ from .profile import (
     RuntimeProfile,
     SpawnAuthorizer,
 )
-from .run import (
-    HarnessRun,
-    RunConfig,
-    _which_with_fallback,
-)
+from .run import HarnessRun, RunConfig
+from .spawn import which_with_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -176,27 +174,40 @@ class Harness:
         if discover is None:
             return self.model_settings(credential)
 
-        # The same native probe can serve a preview, a save or a bound cold
-        # resume. Different authorization and refresh keys isolate results,
-        # but cannot supersede missing exit proof for that probe.
-        probe_key = (scope, working_dir, model) if self.backend == "antigravity-cli" else None
+        # Only admission depends on other probes' retirement. Codex shares
+        # one host home across queries and a separate home per explicit login.
+        # Its readers remain independent. AGY keeps its native query scope.
+        probe_resource: Hashable | None = None
+        if self.backend == "codex":
+            probe_resource = ("codex", credential.home_dir if credential else None)
+        elif self.backend == "antigravity-cli":
+            probe_resource = (scope, working_dir, model)
         if not cached_only and not candidates_only:
-            self._processes.require_probe_available(probe_key)
+            self._processes.require_probe_available(probe_resource)
 
         async def collect(before_spawn: Callable[[str], None] | None = None) -> ModelSettings:
+            observer = asyncio.current_task()
+            assert observer is not None
             try:
-                with self._processes.admit(timeout, probe_key=probe_key) as operation:
+                with self._processes.admit(timeout, probe_resource=probe_resource) as operation:
                     if track_retirement is not None:
                         track_retirement(operation.retired)
                     probe = self._probe_runner(operation, authorize_spawn, working_dir, credential, before_spawn=before_spawn)
                     async with execution_budget(asyncio.timeout_at(operation.deadline)):
                         if native_defaults_only:
-                            return await discover(credential, working_dir, model, probe, authorize_spawn, defaults_only=True)
-                        return await discover(credential, working_dir, model, probe, authorize_spawn)
+                            catalog = await discover(credential, working_dir, model, probe, authorize_spawn, defaults_only=True)
+                        else:
+                            catalog = await discover(credential, working_dir, model, probe, authorize_spawn)
+                if failure := probe_exit_error((operation.retired,)):
+                    raise failure
+                return catalog
             except RetirementUnconfirmed as error:
-                if probe_key is None:
-                    raise
-                raise operation.probe_exit_error() from error
+                # The execution timer has withdrawn its own cancellation here.
+                if error.cancellation is not None and observer.cancelling() > operation.initial_cancellations:
+                    raise error.cancellation
+                if failure := probe_exit_error((operation.retired,)):
+                    raise failure from error
+                raise HarnessOneshotError("timeout", "The model probe exited at the cleanup deadline. Retry now.") from error
             except ManagedExecutionTimeout as error:
                 raise HarnessOneshotError("timeout", "Model discovery timed out") from error
 
@@ -443,7 +454,7 @@ class Harness:
 
         def verify_current() -> None:
             binary = self.profile.turn_binary() if self.profile.turn_binary else self.profile.binary
-            binding.verify(working_dir, _which_with_fallback(binary) or binary)
+            binding.verify(working_dir, which_with_fallback(binary) or binary)
 
         def project() -> ModelSettings:
             verify_current()
@@ -568,7 +579,7 @@ class Harness:
         are checked by their own invocation boundaries.
         """
         binary = self.profile.turn_binary() if self.profile.turn_binary else self.profile.binary
-        return _which_with_fallback(binary) is not None
+        return which_with_fallback(binary) is not None
 
     # ------------------------------------------------------------------ turns
 

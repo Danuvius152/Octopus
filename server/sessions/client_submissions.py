@@ -23,6 +23,7 @@ from ..service_health import ServiceUnavailable
 from ..session_operations import (
     HANDOFF_ADMISSION_CLOSED,
     ConversationHandoffSource,
+    permits_input_recovery,
 )
 from ..submission_models import (
     ClientSubmissionStatus,
@@ -157,6 +158,7 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
                            "delivery_state": row["delivery_state"],
                            "native_inputs": row["native_inputs"],
                            "recoverable_input": context is not None and state == "withdrawn"
+                           and permits_input_recovery(row["payload"])
                            and not row["dismissed"] and not row["recovered_by"]}
     if terminal is not None:
         result["outcome"] = terminal
@@ -183,14 +185,15 @@ def status_from_row(session_id: str, row: dict[str, Any], *, include_input=True)
                              if result["operation"] == "compact" else
                              "This retained input has no verifiable request context. Review the original record; it cannot be recovered."
                              if context is None else
-                             "This input was withdrawn before execution. You can restore it and send it again.")
+                             "This input was withdrawn before execution. You can restore it and send it again."
+                             if result["execution"]["recoverable_input"] else
+                             "This input was withdrawn before execution. The saved record is read-only.")
     if any(item.get("kind") == "steer" and item["state"] == "accepted" for item in row["native_inputs"]):
         result["message"] = "The native runtime accepted this input. Model processing is unconfirmed; the root result does not prove this instruction was consumed."
     if row["payload"] and row["payload"].get("source") == "handoff":
         from .handoff import handoff_receipt
 
         handoff = handoff_receipt(row, row["payload"]["delivery_id"])
-        result["execution"]["recoverable_input"] = False
         result["message"] = f"Ticket handoff {handoff['handoff_id']}: {handoff['state']}. Check this original handoff ID to resume."
         if handoff.get("native_delivery_state") == "unknown":
             result["message"] = f"Ticket handoff {handoff['handoff_id']} started. Native input delivery is unconfirmed."

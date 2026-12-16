@@ -13,6 +13,67 @@ function record(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
 }
 
+function collaborationItem(message: Message) {
+  const source = readRuntimeMetadata(message.runtime_metadata)?.native;
+  if (!source?.item_id) return;
+  const input = message.tool_input;
+  let item = record(input?.native_item);
+  if (!item) {
+    let params = input;
+    if (!params && message.type === "tool_result" && message.content?.startsWith("{") &&
+      message.content.length <= 16 * 1024 && message.tool_name) {
+      try { params = record(JSON.parse(message.content)); } catch { return; }
+    }
+    if (params?.threadId !== source.thread_id || params.turnId !== source.turn_id) return;
+    item = record(params.item);
+  }
+  if (item?.id === source.item_id) return item;
+}
+
+/** Only the verified spawn for this receiver can restore a missing brief. */
+export function helperBrief(message: Message | undefined, thread?: string | null) {
+  if (!message || !thread) return;
+  const item = collaborationItem(message);
+  if (item?.type === "collabAgentToolCall" && item.tool === "spawnAgent" &&
+      item.senderThreadId === message.runtime_metadata?.native?.thread_id &&
+      Array.isArray(item.receiverThreadIds) && item.receiverThreadIds.includes(thread) &&
+      typeof item.prompt === "string") return item.prompt;
+}
+
+/** A native action describes the caller. Its return is not a child answer. */
+export function collaborationLabel(message: Message): string | undefined {
+  const name = message.tool_name;
+  const source = readRuntimeMetadata(message.runtime_metadata)?.native;
+  let action: unknown;
+  if (source?.item_id) {
+    const item = collaborationItem(message);
+    if (!item) return;
+    if (item.type === "subAgentActivity") {
+      switch (item.kind) {
+        case "started": return "Start assistant";
+        case "interacted": return "Assistant interaction";
+        case "completed": return "Assistant completion reported";
+        case "interrupted": return "Assistant interruption reported";
+      }
+    }
+    if (item.type !== "collabAgentToolCall" || name && item.tool !== name) return;
+    action = item.tool;
+  } else if (name?.startsWith("subagent:") && !message.runtime_metadata?.record) {
+    action = name.slice("subagent:".length);
+  }
+  switch (action) {
+    case "spawnAgent": case "spawn_agent": return "Create assistant";
+    case "sendInput": case "send_input": return "Send input";
+    case "sendMessage": case "send_message": return "Send message";
+    case "followupTask": case "followup_task": return "Continue task";
+    case "interruptAgent": case "interrupt_agent": return "Interrupt assistant";
+    case "wait": case "wait_agent": return "Wait for assistants";
+    case "resumeAgent": case "resume_agent": return "Resume assistant";
+    case "closeAgent": case "close_agent": return "Close assistant";
+    case "listAgents": case "list_agents": return "List assistants";
+  }
+}
+
 function nativeFileChange(message: Message, content: string) {
   if (message.tool_name != null && message.tool_name !== "fileChange") return;
   const source = readRuntimeMetadata(message.runtime_metadata)?.native;
@@ -205,7 +266,9 @@ export function toolResultPresentation(message: Message) {
   const native = nativeItem && typeof nativeItem === "object" ? nativeItem as Record<string, unknown> : undefined;
   const savedPath = native?.type === "imageGeneration" && native.status === "completed" && !errored
     && typeof native.savedPath === "string" ? native.savedPath : undefined;
-  const status = outcome ? `Error · ${outcome}` : native?.type === "hookPrompt" ? "Hook prompt" : errored ? "Error" : "Result";
+  const action = collaborationLabel(message);
+  const status = action ? `${action} · ${errored ? "Failed" : "Returned"}` :
+    outcome ? `Error · ${outcome}` : native?.type === "hookPrompt" ? "Hook prompt" : errored ? "Error" : "Result";
   const label = exit === undefined ? status : `${status} · Exit ${exit}`;
   const abnormal = errored || exit !== undefined && exit !== 0;
   // A local read can put an earlier field before a newly delivered one.

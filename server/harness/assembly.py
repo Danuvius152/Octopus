@@ -9,6 +9,7 @@ uses files independently of the selected MCP tools.
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +30,7 @@ def assemble_turn(
     resume_id: str | None = None, credential: HarnessCredential | None = None, *,
     run_lease_id: str | None = None, work_id: str | None = None,
     transport_only: bool = False,
+    protect_bearer: Callable[[str], None] | None = None,
 ) -> TurnContext:
     """Pure inputs for static validation and actual execution, with no run,
     parser, observer or process creation. Runtime identities are supplied by
@@ -43,10 +45,8 @@ def assemble_turn(
         config.mcp_servers, config.connectors, build_callback_env(config.session_id),
         session_id=config.session_id, user_id=config.user_id, wiki_task_id=wiki_scope_id,
         run_lease_id=run_lease_id, work_id=work_id,
-        transport_only=transport_only,
+        transport_only=transport_only, protect_bearer=protect_bearer,
     )
-    if profile.web is None:
-        mcp_servers = [server for server in mcp_servers if server.key != "research"]
     system_prompt = compose_system_prompt(
         config.system_prompt, profile.tools_prompt, config.connectors,
         memory_dir=config.memory_dir, inject_memory=profile.injects_memory_prompt,
@@ -61,7 +61,7 @@ def assemble_turn(
         service_tier=config.service_tier, setting_sources=config.setting_sources,
         tool_allow=config.tool_allow, tool_deny=config.tool_deny,
         mcp_servers=mcp_servers, credential=credential, memory_dir=config.memory_dir,
-        web_research=config.web_research, subagents=config.subagents,
+        subagents=config.subagents,
         turn_instructions=turn_instructions if profile.separate_turn_instructions else "",
     )
 
@@ -78,17 +78,14 @@ _BUILTIN_MODULES = {
     # callback-env shape as ask/bg — talks to the FastAPI delegations
     # routes which sit in front of DelegationManager.
     "ask_agent": "server.mcp_servers.ask_agent",
-    # Native deep research (native-deep-research.md §7). Thin shim to the
-    # /api/sessions/{sid}/research routes in front of ResearchManager.
-    "research": "server.mcp_servers.research",
     # The agent's own schedules (schedule-tool.md §4). Thin shim to the
     # session-scoped /api/sessions/{sid}/schedules routes.
     "schedule": "server.mcp_servers.schedule",
 }
 
 
-def available_builtins(profile: RuntimeProfile) -> frozenset[str]:
-    return frozenset(name for name in _BUILTIN_MODULES if name != "research" or profile.web is not None)
+def available_builtins() -> frozenset[str]:
+    return frozenset(_BUILTIN_MODULES)
 
 
 def build_callback_env(session_id: str | None) -> dict[str, str]:
@@ -116,6 +113,7 @@ def select_mcp_servers(
     work_id: str | None = None,
     *,
     transport_only: bool = False,
+    protect_bearer: Callable[[str], None] | None = None,
 ) -> list[McpServerEntry]:
     """The built-in servers the agent enabled (None = all builtins) plus one
     entry per enabled connector installation. Order is stable: bg, ask, then
@@ -131,7 +129,7 @@ def select_mcp_servers(
     """
     if session_id:
         return _http_entries(mcp_servers, connectors, session_id, user_id, wiki_task_id, run_lease_id, work_id,
-                             transport_only=transport_only)
+                             transport_only=transport_only, protect_bearer=protect_bearer)
     builtin_specs: dict[str, dict[str, Any]] = {
         "bg": {
             "command": sys.executable,
@@ -146,11 +144,6 @@ def select_mcp_servers(
         "ask_agent": {
             "command": sys.executable,
             "args": ["-m", _BUILTIN_MODULES["ask_agent"]],
-            "env": dict(callback_env),
-        },
-        "research": {
-            "command": sys.executable,
-            "args": ["-m", _BUILTIN_MODULES["research"]],
             "env": dict(callback_env),
         },
         "schedule": {
@@ -195,6 +188,7 @@ def _http_entries(
     work_id: str | None = None,
     *,
     transport_only: bool = False,
+    protect_bearer: Callable[[str], None] | None = None,
 ) -> list[McpServerEntry]:
     """The same namespaces, served over HTTP by this process.
 
@@ -209,22 +203,30 @@ def _http_entries(
     base = f"http://127.0.0.1:{_settings.port}"
 
     def entry(key: str, namespace: str, installation_id: str | None = None) -> McpServerEntry:
+        credential = mint(session_id, installation_id, user_id, wiki_task_id, run_lease_id, work_id,
+                          transport_only=transport_only)
+        if protect_bearer is not None:
+            # A later entry or prompt can fail before TurnContext is returned.
+            protect_bearer(credential)
+        timeout = None
+        if namespace == "ask":
+            # Each adapter owns the native value for an open-ended host wait.
+            wait = _settings.ask_user_question_timeout_seconds
+            timeout = wait + MCP_ANSWER_GRACE_SECONDS if wait > 0 else 0
+        elif namespace == "github":
+            # Keep Codex waiting for the original write receipt. Allow token
+            # and rejection callbacks (70s and 40s across HTTP phases), the
+            # 30s resource budget and 10s for MCP delivery.
+            timeout = 150
         return McpServerEntry(
             key=key,
             url=f"{base}{mount_path(namespace)}/mcp",
             # The bearer carries whose call this is as well as which session
             # (multi-tenancy.md §7), so a tool body has an owner without a
             # round trip and the signature covers it.
-            credential=mint(session_id, installation_id, user_id, wiki_task_id, run_lease_id, work_id,
-                            transport_only=transport_only),
+            credential=credential,
             installation_id=installation_id,
-            # Ask waits for a human. Keep the client's tool deadline beyond
-            # the host's answer deadline. Each adapter owns the native value
-            # for an open-ended host wait.
-            tool_timeout_seconds=(
-                _settings.ask_user_question_timeout_seconds + MCP_ANSWER_GRACE_SECONDS
-                if _settings.ask_user_question_timeout_seconds > 0 else 0
-            ) if namespace == "ask" else None,
+            tool_timeout_seconds=timeout,
         )
 
     names = list(_BUILTIN_MODULES) if mcp_servers is None else [

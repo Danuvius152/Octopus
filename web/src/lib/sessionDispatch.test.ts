@@ -58,6 +58,29 @@ it("applies the same warning with a null work label from REST and WebSocket", as
   expect(useSessionStore.getState().dispatchStates.selected).toEqual({ ...warned, revision: 3 });
 });
 
+it("keeps a newer attempt and its activity across reversed HTTP reads and buffered starts", () => {
+  const id = "retrying";
+  const state = useSessionStore.getState();
+  const detail = (attempt_id: string, revision: number) => ({
+    active_attempt: { request_id: "request", attempt_id },
+    dispatch_state: { ...snapshot("service-a", revision), active_request_id: "request", active_operation: "message",
+      activity: { attempt_id, coverage: "root", unconfirmed_calls: revision, idle_limit_seconds: 1800,
+        warning_seconds: 300, idle_policy_source: "backend", overall_limit_seconds: 0 } },
+  });
+  const a = detail("old", 3), b = detail("new", 4);
+  expect(state.applyExecutionSnapshot(id, b, state)).toBe(true);
+  expect(state.applyExecutionSnapshot(id, a, state)).toBe(false);
+  handleWsMessage({ type: "attempt_started", session_id: id, ...a.active_attempt,
+    dispatch_order: { generation: "service-a", revision: 3 } });
+  handleWsMessage({ type: "dispatch_state", session_id: id, dispatch_state: a.dispatch_state });
+  expect(useSessionStore.getState().activeAttempts[id]).toEqual(b.active_attempt);
+  expect(useSessionStore.getState().dispatchStates[id]).toEqual(b.dispatch_state);
+  state.setActiveAttempt(id, null);
+  handleWsMessage({ type: "attempt_started", session_id: id, ...b.active_attempt,
+    dispatch_order: { generation: "service-a", revision: 3 } });
+  expect(useSessionStore.getState().activeAttempts[id]).toEqual(b.active_attempt);
+});
+
 it("accepts a restarted service and rejects a delayed retired service across sessions", () => {
   handleWsMessage({ type: "dispatch_state", session_id: "selected", dispatch_state: snapshot() });
   handleWsMessage({ type: "dispatch_state", session_id: "selected", dispatch_state: { ...snapshot("service-b", 0, false), items: [] } });

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from dataclasses import replace
 
 from server.agent_manager import AgentManager
 from server.harness import get_harness
@@ -31,21 +32,28 @@ async def test_disabling_owner_during_resume_preparation_prevents_model_spawn(
         "print(json.dumps({'type':'turn.completed','usage':{}}),flush=True)\n"
     )
 
+    prepared = []
+
     def argv(context):
+        prepared.append(context.resume_id)
         return [sys.executable, "-u", str(model), str(spawns), context.resume_id or "initial"], {
             "cwd": context.working_dir,
         }
 
-    async def prepare_resume(context, _argv, _kwargs):
-        assert context.resume_id == "revocation-resume-thread"
-        entered.set()
-        await release.wait()
-
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=argv, prepare_resume=prepare_resume,
-        activity_observer=None,
+        harness.profile, build_turn_argv=argv,
     ))
+    create_run = harness.create_run
+
+    def pause_before_authorization(config):
+        async def authorize():
+            entered.set()
+            await release.wait()
+            await config.authorize_spawn()
+
+        return create_run(replace(config, authorize_spawn=authorize))
+
     owner = accounts["owner"]["id"]
     agent = await AgentManager(accounts["db"]).create_agent(
         name="Resume preparation", user_id=owner, backend="codex",
@@ -64,9 +72,12 @@ async def test_disabling_owner_during_resume_preparation_prevents_model_spawn(
         assert detail.json()["claude_session_id"] == "revocation-resume-thread"
         assert [json.loads(line) for line in spawns.read_text().splitlines()] == [{"resume_id": "initial"}]
 
+        prepared.clear()
+        monkeypatch.setattr(harness, "create_run", pause_before_authorization)
         receipt = await session_manager.start_message(session.id, original_input)
         assert receipt.accepted
         await asyncio.wait_for(entered.wait(), 5)
+        assert prepared == ["revocation-resume-thread"]
         disabled = await accounts["http"].post(
             f"/api/auth/users/{owner}/disabled", json={"disabled": True}, headers=accounts["admin_headers"],
         )

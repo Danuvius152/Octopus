@@ -1,6 +1,6 @@
 """Authenticated knowledge API shared by human clients and task-scoped agents."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -62,71 +62,16 @@ async def app_wiki(request: Request, app_id: str, operation: str, session_mgr: S
     # A -> B -> A binding is a new registration, even for the same application.
     request.state.wiki_caller = WikiCaller(_mcp_scope(request), AppBinding(app_id, registration["registration_generation"]))
     request.state.wiki_effects = WikiEffects(user_id, request.state.wiki_caller, _get_manager())
-    handlers: dict[tuple[str, str], Callable[..., Any]] = {
-        ("GET", "config"): get_config,
-        ("GET", "info"): info,
-        ("GET", "image"): image,
-        ("GET", "search"): search,
-        ("GET", "read"): read,
-        ("POST", "read-many"): read_many,
-        ("GET", "blocks"): get_blocks,
-        ("GET", "history"): history,
-        ("PUT", "document"): edit_document,
-        ("POST", "restore"): restore,
-        ("POST", "publish"): publish,
-        ("POST", "restructure"): restructure,
-        ("POST", "organize"): organize,
-        ("POST", "revise"): revise_document,
-        ("POST", "snapshot"): snapshot,
-    }
-    handlers |= {
-        ("POST", "maintain"): maintain,
-        ("POST", "curate"): curate,
-        ("GET", "jobs"): list_jobs,
-        ("GET", "documents"): documents,
-        ("GET", "graph"): graph,
-        ("GET", "maintenance-status"): maintenance_status,
-        ("POST", "maintenance-selections"): create_maintenance_selection,
-        ("POST", "maintain-batch"): maintain_batch,
-        ("GET", "snapshots"): snapshots,
-        ("POST", "snapshot/restore"): restore_snapshot,
-    }
-    if operation.startswith("maintenance-selections/") and request.method == "GET" and len(operation.split("/")) == 2:
-        handlers[("GET", operation)] = get_maintenance_selection
-    if operation.startswith("jobs/"):
-        parts = operation.split("/")
-        if len(parts) == 2 and request.method == "GET":
-            handlers[("GET", operation)] = get_job
-        elif len(parts) == 3 and parts[2] == "details" and request.method == "GET":
-            handlers[("GET", operation)] = job_details
-        elif len(parts) == 4 and parts[2] == "outputs" and request.method == "GET":
-            handlers[("GET", operation)] = job_output
-        elif (
-            len(parts) == 3
-            and request.method == "POST"
-            and parts[2] in {"cancel", "retry", "verify"}
-        ):
-            controls: dict[str, Callable[..., Any]] = {"cancel": cancel_job, "retry": retry_job, "verify": verify_job}
-            handlers[("POST", operation)] = controls[parts[2]]
-    handler = handlers.get((request.method, operation))
-    if handler is None:
-        raise WikiError("Knowledge operation not found", 404)
-    function = handler
-    kwargs = {"request": request, "user_id": user_id, "_": "app"}
+    route, path = _app_route(request.method, operation)
+    function = route.endpoint
+    kwargs: dict[str, Any] = {"request": request, "user_id": user_id, "_": "app", **path}
     if function is retry_job:
         kwargs["session_mgr"] = session_mgr
     try:
-        route = next(route for route in router.routes if isinstance(route, APIRoute) and route.endpoint is function)
         query, errors = request_params_to_args(route.dependant.query_params, request.query_params)
         if errors:
             raise WikiError(f"Invalid knowledge request: {errors}", 422)
         kwargs |= query
-        if operation.startswith("jobs/"):
-            kwargs["job_id"] = operation.split("/")[1]
-            if len(operation.split("/")) == 4:
-                kwargs["receipt_id"] = operation.split("/")[3]
-        elif operation.startswith("maintenance-selections/"):
-            kwargs["selection_id"] = operation.split("/")[1]
         if route.dependant.body_params:
             raw = await request.body()
             content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -972,3 +917,41 @@ async def readmit_job(
 
     return await control(user_id, job_id, "readmit", body.model_dump(), manager=session_mgr,
                          effects=_wiki_effects(request, user_id))
+
+
+def _app_operations() -> Iterator[tuple[str, list[str], APIRoute]]:
+    """Only the listed method and handler pairs are available to bound apps."""
+    allowed: dict[str, tuple[Callable[..., Any], ...]] = {
+        "GET": (get_config, info, image, search, read, get_blocks, history, list_jobs, documents,
+                graph, maintenance_status, snapshots, get_maintenance_selection, get_job, job_details, job_output),
+        "POST": (read_many, restore, publish, restructure, organize, revise_document, snapshot, maintain,
+                 curate, create_maintenance_selection, maintain_batch, restore_snapshot, cancel_job, retry_job, verify_job),
+        "PUT": (edit_document,),
+    }
+    for method, handlers in allowed.items():
+        for handler in handlers:
+            # Require an unambiguous registration. A public alias needs its own access decision.
+            route, = (r for r in router.routes
+                      if isinstance(r, APIRoute) and r.endpoint is handler and method in r.methods)
+            yield method, route.path_format.removeprefix(router.prefix + "/").split("/"), route
+
+
+_APP_OPERATIONS = tuple(_app_operations())
+
+
+def _app_route(method: str, operation: str) -> tuple[APIRoute, dict[str, str]]:
+    # Empty identifiers reach app parameter validation and domain errors.
+    # Public path regexes would reject them before those checks.
+    parts = operation.split("/")
+    for verb, template, route in _APP_OPERATIONS:
+        if verb != method or len(template) != len(parts):
+            continue
+        path = {}
+        for field, value in zip(template, parts, strict=True):
+            if field.startswith("{"):
+                path[field[1:-1]] = value
+            elif field != value:
+                break
+        else:
+            return route, path
+    raise WikiError("Knowledge operation not found", 404)

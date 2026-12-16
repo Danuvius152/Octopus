@@ -400,6 +400,8 @@ async def test_discovery_shutdown_retires_a_process_after_its_handle_arrives(mon
     try:
         process = await asyncio.wait_for(captured, 2)
         harness.begin_shutdown()
+        with pytest.raises(RuntimeError, match="retirement remains unconfirmed"):
+            await harness.shutdown(timeout=0)
         assert harness.drain_blockers()
         assert group_exists(process.pid)
         release.set()
@@ -450,6 +452,37 @@ async def test_discovery_deadline_never_releases_a_late_authorization_to_spawn(m
         await harness.shutdown()
 
 
+@pytest.mark.parametrize("failure", [ProcessLookupError, PermissionError])
+async def test_probe_group_signal_failure_controls_shutdown_proof(monkeypatch, failure):
+    harness = discovery_harness()
+    killpg = os.killpg
+    signals = []
+
+    def signal_group(pgid, sig):
+        if not sig:
+            return killpg(pgid, sig)
+        signals.append(pgid)
+        raise failure("group signal failed")
+
+    async def authorize():
+        return None
+
+    monkeypatch.setattr(os, "killpg", signal_group)
+    discovery = harness.discover_model_settings(authorize_spawn=authorize)
+    if failure is ProcessLookupError:
+        assert (await discovery).models[0].id == "candidate"
+        await harness.shutdown()
+        assert not harness.drain_blockers()
+    else:
+        with pytest.raises(HarnessOneshotError) as error:
+            await discovery
+        assert error.value.code == "exit_failed"
+        with pytest.raises(PermissionError, match="group signal failed"):
+            await harness.shutdown()
+        assert harness.drain_blockers()
+    assert len(signals) == 1
+
+
 async def test_cancelled_spawn_result_cannot_prove_a_submitted_process_retired(monkeypatch):
     spawn = asyncio.create_subprocess_exec
     child = None
@@ -465,14 +498,56 @@ async def test_cancelled_spawn_result_cannot_prove_a_submitted_process_retired(m
     harness = discovery_harness()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", lose_handle)
     try:
-        with pytest.raises(RuntimeError, match="retirement remains unconfirmed"):
+        with pytest.raises(HarnessOneshotError) as failed:
             await harness.discover_model_settings(authorize_spawn=authorize)
+        assert failed.value.code == "exit_failed"
         assert child is not None and group_exists(child.pid)
         assert harness.drain_blockers()
     finally:
         if child is not None:
             child.kill()
             await child.communicate()
+
+
+@pytest.mark.parametrize("cancel_at", ["collect", "retire"])
+async def test_probe_observer_cancellation_survives_failed_retirement(monkeypatch, cancel_at):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    exit_group = process_groups.wait_group_exit
+
+    async def fail(pid, **kwargs):
+        await exit_group(pid, **kwargs)
+        entered.set()
+        await release.wait()
+        raise RuntimeError("exit failed")
+
+    async def discover(credential, working_dir, model, probe, authorize):
+        async def collect(process):
+            await process.wait()
+            if cancel_at == "collect":
+                entered.set()
+                await release.wait()
+            return ModelSettings()
+
+        return await probe([sys.executable, "-c", "pass"], {}, collect)
+
+    async def authorize():
+        return None
+
+    monkeypatch.setattr(process_groups, "wait_group_exit", fail)
+    harness = Harness(replace(discovery_harness().profile, discover_model_settings=discover))
+    request = asyncio.create_task(harness.discover_model_settings(authorize_spawn=authorize))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        request.cancel("reader left")
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="reader left"):
+            await request
+        with pytest.raises(RuntimeError, match="exit failed"):
+            await harness.shutdown()
+    finally:
+        release.set()
+        await asyncio.gather(request, return_exceptions=True)
 
 
 async def test_directory_cleanup_failure_after_start_waits_for_process_retirement(tmp_path, monkeypatch):

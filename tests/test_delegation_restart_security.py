@@ -265,8 +265,10 @@ async def test_restored_delegation_routes_keep_account_scope_and_owner_access(ru
         transport=httpx.ASGITransport(app=application), base_url="http://test",
     ) as client:
         foreign_headers = {"Authorization": f"Bearer {outsider_token}"}
+        exact = f"{path}/{original.delegation_id}/rounds/{original.work_id}"
         refused = [
             await client.get(path, headers=foreign_headers),
+            await client.get(exact, headers=foreign_headers),
             await client.post(
                 f"{path}/{original.delegation_id}/follow-up", headers=foreign_headers,
                 json={"request": "take over the review"},
@@ -276,12 +278,13 @@ async def test_restored_delegation_routes_keep_account_scope_and_owner_access(ru
                 json={"work_id": original.work_id},
             ),
         ]
-        assert [response.status_code for response in refused] == [404, 404, 404]
+        assert [response.status_code for response in refused] == [404, 404, 404, 404]
         assert starts.empty()
         owner_headers = {"Authorization": f"Bearer {owner_token}"}
         listing = await client.get(path, headers=owner_headers)
         assert listing.status_code == 200
         assert [item["delegation_id"] for item in listing.json()] == [original.delegation_id]
+        assert (await client.get(exact, headers=owner_headers)).json() == listing.json()[0]
         resumed = await client.post(
             f"{path}/{original.delegation_id}/follow-up", headers=owner_headers,
             json={"request": "held owner followup"},

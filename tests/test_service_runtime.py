@@ -1,6 +1,5 @@
 """Process-level service ownership and failure boundaries."""
 
-import asyncio
 import json
 import os
 import socket
@@ -107,35 +106,56 @@ asyncio.run(main())
         assert Path(config.master_key_file).read_bytes() == previous
 
 
-def test_managed_startup_retries_directory_sync_before_opening_publication_storage(tmp_path):
-    from server.database import Database
+@pytest.mark.parametrize("managed", [True, False])
+def test_managed_startup_retries_directory_sync_before_opening_publication_storage(tmp_path, monkeypatch, managed):
+    from scripts import publish_main_19 as publisher
+    from scripts import upgrade_main_18_to_19 as upgrade
     from server.service_installation import (
         InstallationOwner,
         PublicationRecovery,
         configure_service,
+        environment_path,
+        profile_path,
         publication_start_path,
     )
+    from tests.installation_settings import initialize_format_18
 
     config, configuration = installation_settings(tmp_path)
-
-    async def initialize():
-        database = Database(config.db_path)
-        try:
-            await database.initialize()
-        finally:
-            await database.close()
-
-    asyncio.run(initialize())
+    with closing(sqlite3.connect(config.db_path)) as original:
+        initialize_format_18(original)
+    Path(config.master_key_file).write_text("original-test-key")
     source = Path(__file__).resolve().parents[1]
+    if managed:
+        configure_service(config, unit="octopus.service", manager="user")
     owner = InstallationOwner(config)
-    owner.acquire_offline()
+    with monkeypatch.context() as system:
+        system.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
+            a, 0, stdout="MainPID=0\nActiveState=inactive\nJob=\n"))
+        owner.acquire_offline()
+    proof, backup = tmp_path / "baseline.json", tmp_path / "backup.db"
     try:
-        owner.prepare_publication_start(source, PublicationRecovery(
-            source, tmp_path / "baseline.json", tmp_path / "backup.db", "verification-digest",
-        ))
+        upgrade.snapshot_owned(owner, backup)
+        report = tmp_path / "old-output" / "job" / "evidence.json"
+        report.parent.mkdir(parents=True)
+        report.write_bytes(b"original")
+        plan = {"root": upgrade.report_root_binding(tmp_path / "old-output"), "original": managed}
+        inventory = publisher._reports(config, plan, backup, tmp_path / "reports.tar")
+        for name in ("plan.json", "accepted.json", "retired.json"):
+            publisher._save(tmp_path / name, plan)
+        upgrade._save_baseline(proof, {
+            "binding": upgrade._binding(config, source, backup),
+            "inventory": inventory,
+            "materials": {name: upgrade._digest(tmp_path / name) for name in
+                          ("plan.json", "accepted.json", "retired.json", "reports.tar")},
+            "target_files": {p.name: upgrade._digest(p) for p in
+                             (profile_path(config), environment_path(config)) if managed},
+        })
+        recovery = PublicationRecovery(source, proof, backup, upgrade._digest(proof))
+        owner.prepare_publication_start(source, recovery, pending=True)
+        with upgrade._reader(backup) as before, closing(sqlite3.connect(config.db_path)) as current:
+            upgrade.convert(current, before)
     finally:
         owner.close()
-    configure_service(config, unit="octopus.service", manager="user")
     receipt = publication_start_path(Path(config.db_path))
     opened = tmp_path / "opened"
 
@@ -150,11 +170,7 @@ for name, value in json.loads(configuration.read_text()).items():
     setattr(settings, name, value)
 # Exercise the managed ASGI startup with a real installation lock and profile.
 installation._verify_service = lambda profile: None
-from server import main
 from server.main import app
-
-# The separate release rehearsal exercises the actual v17 snapshot verifier.
-main.verify_publication_recovery = lambda config, recovery: None
 
 real_sync, real_connect = os.fsync, sqlite3.connect
 real_confirm = installation.InstallationOwner.confirm_publication_start
@@ -192,11 +208,44 @@ installation.InstallationOwner.confirm_publication_start = confirm
 
 async def start():
     async with app.router.lifespan_context(app):
-        assert opened.read_text() == "synced"
+        assert opened.read_text() == ("synced" if receipt.exists() else "unconfirmed")
 
 asyncio.run(start())
 '''
     argv = [sys.executable, "-c", program, str(configuration), str(receipt), str(opened)]
+    def refused():
+        failed = subprocess.run([*argv, "invalid"], cwd=source, capture_output=True, text=True, timeout=15)
+        assert failed.returncode == 70, failed.stderr
+        assert json.loads(receipt.read_text())["writer_started"] is False
+        assert not opened.exists()
+
+    refused()  # Converted, but not yet released by the publisher.
+    with monkeypatch.context() as system:
+        system.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
+            a, 0, stdout="MainPID=0\nActiveState=inactive\nJob=\n"))
+        owner.acquire_offline()
+    try:
+        upgrade.verify_running_recovery(config, recovery, writer_started=False)
+        owner.prepare_publication_start(source, recovery)
+    finally:
+        owner.close()
+    original_receipt = receipt.read_bytes()
+    report.write_bytes(b"modified")
+    refused()
+    report.unlink()
+    with pytest.raises(RuntimeError, match="report"):
+        upgrade.verify_running_recovery(config, recovery, writer_started=False)
+    report.write_bytes(b"original")
+    receipt.write_text(json.dumps(json.loads(original_receipt) | {"format": 18}))
+    refused()
+    receipt.write_bytes(original_receipt)
+    displaced = backup.rename(tmp_path / "displaced.db")
+    refused()
+    displaced.rename(backup)
+    original_proof = proof.read_bytes()
+    proof.write_bytes(original_proof + b" ")
+    refused()
+    proof.write_bytes(original_proof)
     for _ in range(2):
         failed = subprocess.run([*argv, "unavailable"], cwd=source, capture_output=True, text=True, timeout=15)
         assert json.loads(receipt.read_text())["writer_started"] is True
@@ -206,6 +255,20 @@ asyncio.run(start())
     recovered = subprocess.run([*argv, "available"], cwd=source, capture_output=True, text=True, timeout=15)
     assert recovered.returncode == 0, recovered.stderr
     assert opened.read_text() == "synced"
+    report.write_bytes(b"edited after startup")
+    with closing(sqlite3.connect(config.db_path)) as current:
+        current.execute("INSERT INTO users(id,username,password_hash,created_at) VALUES ('new','new','test','now')")
+        current.commit()
+    for retire in (False, True):
+        if retire:
+            receipt.unlink()
+        opened.unlink()
+        result = subprocess.run([*argv, "available"], cwd=source, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result.stderr
+        with closing(sqlite3.connect(config.db_path)) as current:
+            assert current.execute("SELECT id FROM users WHERE id='new'").fetchone() == ("new",)
+        assert report.read_bytes() == b"edited after startup"
+    assert profile_path(config).exists() is managed
 
 
 @pytest.fixture

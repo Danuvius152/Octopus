@@ -2,10 +2,10 @@ import json
 
 import pytest
 
-from server.harness.codex import CODEX_WEB_LEAF as CODEX
 from server.harness.events import HarnessEvent, SubagentUpdate
 from server.harness.run import HarnessRun
 from server.harness.tool_identity import ToolIdentityTracker
+from tests.codex_jsonl import CODEX_JSONL as CODEX
 
 
 def test_repeated_provider_id_pairs_only_with_captured_attempt():

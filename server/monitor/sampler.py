@@ -22,7 +22,7 @@ from pathlib import Path
 
 from ..config import settings
 from ..harness.antigravity import ordinary_binary as antigravity_binary
-from ..harness.run import _which_with_fallback
+from ..harness.spawn import which_with_fallback
 from . import Sample, sample
 
 logger = logging.getLogger(__name__)
@@ -110,13 +110,13 @@ def collect() -> list[Sample]:
     engine_pss: int | None = 0
     sidecar_pss: int | None = 0
     configured = settings.codex_app_server_binary
-    configured_path = os.path.realpath(_which_with_fallback(configured) or configured)
-    codex_path = _which_with_fallback("codex")
+    configured_path = os.path.realpath(which_with_fallback(configured) or configured)
+    codex_path = which_with_fallback("codex")
     codex_paths = {configured_path, *([os.path.realpath(codex_path)] if codex_path else [])}
-    claude_path = _which_with_fallback("claude")
+    claude_path = which_with_fallback("claude")
     claude_path = os.path.realpath(claude_path) if claude_path else None
     agy_binary = antigravity_binary()
-    agy_path = os.path.realpath(_which_with_fallback(agy_binary) or agy_binary)
+    agy_path = os.path.realpath(which_with_fallback(agy_binary) or agy_binary)
     for entry in _PROC.iterdir():
         if not entry.name.isdigit():
             continue

@@ -26,7 +26,7 @@ CROSS_DIRECTORY_INPUTS = frozenset({
     "web/bun.lock", "web/package.json", "web/bunfig.toml", "web/release-entry-assets.mjs",
     "web/tests/vitestEvidence.ts",
     "web/src/lib/agyAnswerOutcomeReplay.json", "web/src/lib/browserProjectionReplay.json",
-    "web/src/lib/recordingReplay.json", "web/src/lib/researchEvidenceFixtures.json",
+    "web/src/lib/recordingReplay.json",
     "web/src/lib/steeringReplay.json", "web/src/lib/typedImportReplyReplay.json",
     "web/src/lib/versionedReplyReplay.json", "web/src/lib/wsProducerFixtures.json",
 })
@@ -725,7 +725,9 @@ def backend_environment(root: Path, child_environment: dict[str, str], python: d
         if entry.is_file():
             resolved = entry.resolve(strict=True)
             entrypoints[name] = [str(resolved), file_digest(resolved)]
-    python_install = {str(base): metadata_identity(base) for base in sorted(python_package_directories())
+    directories = (set(map(Path, python["package_directories"])) if "package_directories" in python
+                   else python_package_directories())
+    python_install = {str(base): metadata_identity(base) for base in sorted(directories)
                       if base.is_dir()}
     return {
         "python": {**python, "executable": [str(executable), file_digest(executable)],

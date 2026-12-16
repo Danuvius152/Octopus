@@ -1,8 +1,14 @@
 """Controlled local App servers; real processes, ports and HTTP transports."""
 
+import asyncio
 import shlex
 import sys
 from pathlib import Path
+
+
+async def paused_observer(*args):
+    """Let a different consumer see leader exit first, until retirement."""
+    await asyncio.Event().wait()
 
 
 def write_backend(directory: Path, source: str) -> None:

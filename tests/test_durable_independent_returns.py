@@ -9,7 +9,6 @@ from tests.test_submission_recovery import runtime as runtime
 
 @pytest.mark.parametrize("source,delivery_id", [
     ("bg", "bg:late-task"),
-    ("research", "research:late-report"),
     ("delegation", "agent-terminal:original-round"),
 ])
 async def test_lost_return_acknowledgment_does_not_reopen_the_caller_or_duplicate_input(runtime, source, delivery_id):

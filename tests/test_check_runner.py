@@ -219,7 +219,7 @@ def test_cli_runs_only_the_named_gates(monkeypatch):
 def test_cli_release_runs_the_selected_codex_scope(monkeypatch, tmp_path, live):
     execute = Mock(return_value=1)
     monkeypatch.setattr(runner, "run_checks", execute)
-    targets = ["tests/test_question_codex_real.py", "tests/test_research_real.py"]
+    targets = ["tests/test_question_codex_real.py", "tests/test_codex_app_server_real.py"]
     options = {
         "smoke": [],
         "targets": [f"--codex-live-target={target}" for target in [*targets, targets[0]]],
@@ -491,14 +491,21 @@ partitions = [
 (out / "run.json").write_text(json.dumps({"partitions": [[p["project"], p["scope"]] for p in partitions]}))
 (out / "result.json").write_text(json.dumps({"state": "complete", "passed": False, "partitions": partitions}))
 '''
-    passing_live = '''import json, sys
+    passing_live = '''import hashlib, json, sys
 from pathlib import Path
 out = Path(sys.argv[-1])
 out.mkdir()
+audit = (json.dumps(dict(method="CONNECT", host="example.test", port=443, outcome="forwarded")) + "\\n").encode()
+(out / "network.jsonl").write_bytes(audit)
+(out / "browser.log").touch()
+(out / "browser.json").write_text(json.dumps({"stats": {"expected": 1, "skipped": 0, "unexpected": 0, "flaky": 0}}))
 (out / "result.json").write_text(json.dumps({"passed": True,
+    "errors": [], "selected_login_unchanged": True,
+    "network": dict(tunnels=1, client_closed=0, authentication_attempts=0, unsettled=0, errors=0,
+                    stop_reason=None, sha256=hashlib.sha256(audit).hexdigest()),
     "selection": {"browser": {"scope": "smoke"}},
     "suites": {"browser": {"passed": 1, "failed": 0, "skipped": 0, "exit_code": 0}},
-    "execution": {"browser": {"exit_code": 0}}}))
+    "execution": {"browser": {"dispatched": True, "exit_code": 0, "retired": True}}}))
 '''
     output = tmp_path / "release"
     assert runner.run_checks(tmp_path, [
@@ -515,7 +522,7 @@ out.mkdir()
     assert live["status"] == "passed" and live["counts"]["passed"] == 1
 
 
-def controlled_live_command(tmp_path, filename, monkeypatch, *, fail=False, full=False):
+def controlled_live_command(tmp_path, filename, monkeypatch, guard, *, fail=False, full=False):
     """Run the live entry on an isolated matrix without an installed model or network."""
     root = tmp_path / ("checkout" if full else "sample")
     (root / filename).parent.mkdir(parents=True, exist_ok=True)
@@ -526,6 +533,7 @@ def controlled_live_command(tmp_path, filename, monkeypatch, *, fail=False, full
     login.mkdir()
     (login / "auth.json").write_text("fixture")
     (login / "codex").symlink_to(sys.executable)
+    guard.allow_fake_executable(login / "codex")
     monkeypatch.setenv("CODEX_HOME", str(login))
     monkeypatch.setenv("PATH", str(login) + os.pathsep + os.environ["PATH"])
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
@@ -559,9 +567,10 @@ details = json.loads(report.read_text())
 @pytest.mark.parametrize("mode", ["matching", "missing", "different", "changed-input", "changed-environment",
                                   "early", "early-drift", "early-mismatch", "lost-audit", "independent",
                                   "invalid-count", "missing-execution"])
-def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, monkeypatch, mode):
+def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, monkeypatch, mode, _hermetic_execution_boundary):
     root = tmp_path / "checkout"
     root.mkdir()
+    (root / ".venv").symlink_to(sys.prefix, target_is_directory=True)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     (root / ".gitignore").write_text("test-results/\n")
     subprocess.run(
@@ -578,7 +587,7 @@ def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, mo
     environments = iter(({}, {"test-tool": "changed"} if mode == "changed-environment" else {}))
     monkeypatch.setattr(runner, "environment_identity", lambda *_: next(environments))
     early = mode.startswith("early") or mode in ("lost-audit", "independent")
-    program = controlled_live_command(tmp_path, filename, monkeypatch, fail=early)
+    program = controlled_live_command(tmp_path, filename, monkeypatch, _hermetic_execution_boundary, fail=early)
     if mode == "missing":
         program += 'del details["selection"]\n'
     if mode == "invalid-count":
@@ -629,14 +638,14 @@ def test_release_codex_acceptance_verifies_scope_and_ignored_inputs(tmp_path, mo
 @pytest.mark.parametrize("change", ["none", "case", "fixture", "config", "login", "missing-login",
                                     "bad-config", "bad-features", "missing-digest", "null-digest", "drift-and-missing-login",
                                     "child-login", "child-config", "unreadable-cache"])
-def test_full_codex_release_rechecks_discovered_inputs_and_login(tmp_path, monkeypatch, change):
+def test_full_codex_release_rechecks_discovered_inputs_and_login(tmp_path, monkeypatch, change, _hermetic_execution_boundary):
     root = tmp_path / "checkout"
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     (root / ".gitignore").write_text("test-results/\n__pycache__/\n.pytest_cache/\n")
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
     filename = "tests/test-results/test_capability.py"
-    program = controlled_live_command(tmp_path, filename, monkeypatch, full=True, fail=True)
+    program = controlled_live_command(tmp_path, filename, monkeypatch, _hermetic_execution_boundary, full=True, fail=True)
     fixture = (root / filename).with_name("conftest.py")
     fixture.write_text("# live fixture\n")
     login = tmp_path / "selected"
@@ -690,14 +699,14 @@ def test_full_codex_release_rechecks_discovered_inputs_and_login(tmp_path, monke
 
 @pytest.mark.parametrize("change", ["refresh", "late-refresh", "models", "identity", "invalid-time", "seed",
                                     "opaque", "nested", "escaped-duplicate", "NaN", "Infinity", "-Infinity", "1e999"])
-def test_codex_release_rechecks_model_catalog(tmp_path, monkeypatch, change):
+def test_codex_release_rechecks_model_catalog(tmp_path, monkeypatch, change, _hermetic_execution_boundary):
     root = tmp_path / "checkout"
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
     (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
     filename = "tests/test_native.py"
-    program = controlled_live_command(tmp_path, filename, monkeypatch, full=True)
+    program = controlled_live_command(tmp_path, filename, monkeypatch, _hermetic_execution_boundary, full=True)
     cache = tmp_path / "selected/models_cache.json"
     catalog = {"fetched_at": "2026-12-12T23:49:10.312930271Z", "etag": "catalog",
                "identity": "fixture", "client_version": "1", "models": [{"slug": "a"}]}
@@ -738,14 +747,16 @@ def test_codex_release_rechecks_model_catalog(tmp_path, monkeypatch, change):
 
 
 @pytest.mark.parametrize("change", ["stable", "config", "login", "missing-app", "fallback"])
-def test_native_release_binds_the_configured_app_server_without_a_path_codex(tmp_path, monkeypatch, change):
+def test_native_release_binds_the_configured_app_server_without_a_path_codex(
+    tmp_path, monkeypatch, change, _hermetic_execution_boundary,
+):
     root = tmp_path / "checkout"
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
     (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
     filename = "tests/test_native.py"
-    program = controlled_live_command(tmp_path, filename, monkeypatch, full=True)
+    program = controlled_live_command(tmp_path, filename, monkeypatch, _hermetic_execution_boundary, full=True)
     target = root / filename
     target.write_text(target.read_text().replace("@pytest.mark.real_codex", "@pytest.mark.real_codex\n@pytest.mark.native_codex"))
     login = tmp_path / "selected"
@@ -768,7 +779,13 @@ def test_native_release_binds_the_configured_app_server_without_a_path_codex(tmp
     report = json.loads((output / "results.json").read_text())
     row, = report["gates"]
     assert code == int(not passed) and report["success"] is passed
-    assert row["counts"]["passed"] == 20
+    if change == "missing-app":
+        report_path = Path(row["report"])
+        assert row["counts"] is None
+        assert json.loads(report_path.with_name("pytest-execution.json").read_bytes())["phases"] == {}
+        assert json.loads(report_path.read_bytes())["errors"] == ["RuntimeError: Unverified Codex executable identity: ['native']"]
+    else:
+        assert row["counts"]["passed"] == 20
     if passed:
         assert report["inputs_changed"] is False and row["live_inputs_sha256"] and row["rerun"] is None
     else:
@@ -790,15 +807,19 @@ def test_codex_rerun_requires_settled_outer_evidence():
 
 
 @pytest.mark.parametrize("edit_backend", [False, True])
-def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(tmp_path, monkeypatch, edit_backend):
+def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(
+    tmp_path, monkeypatch, edit_backend, _hermetic_execution_boundary,
+):
     root = tmp_path / "checkout"
     root.mkdir()
+    (root / ".venv").symlink_to(sys.prefix, target_is_directory=True)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
-    (root / ".gitignore").write_text(".venv/\ntest-results/\nweb/src/ignored/\n")
+    (root / ".gitignore").write_text("/.venv\ntest-results/\nweb/src/ignored/\n")
     (root / "scripts").mkdir()
     (root / "scripts/test-case-imports-baseline.json").write_text("[]\n")
     (root / "tests").mkdir()
     (root / "tests/test_ok.py").write_text("def test_ok(): pass\n")
+    subprocess.run(["git", "check-ignore", "-q", ".venv"], cwd=root, check=True)
     subprocess.run(["git", "add", "."], cwd=root, check=True)
     subprocess.run(
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "baseline"],
@@ -818,7 +839,7 @@ def test_combined_release_detects_drift_in_explicit_excluded_gate_source_files(t
         return runner.NativeBackendResult(selection, {}, can_reuse_files=True)
 
     monkeypatch.setattr(runner, "run_native_backend", fake_native)
-    program = controlled_live_command(tmp_path, "tests/test_ok.py", monkeypatch) + f'''
+    program = controlled_live_command(tmp_path, "tests/test_ok.py", monkeypatch, _hermetic_execution_boundary) + f'''
 Path({ignored_extra!r}).write_text('{{"v": 2}}\\n')
 '''
     if edit_backend:
@@ -857,6 +878,10 @@ Path({ignored_extra!r}).write_text('{{"v": 2}}\\n')
     escape_report = json.loads((output_escape / "results.json").read_text())
     assert not escape_report["success"]
     assert any("outside the checkout" in err for err in escape_report["evidence_errors"])
+    from scripts.codex_live_evidence import coverage
+
+    rejected, = coverage([output_escape / "results.json"])["rejected"]
+    assert "incomplete" in rejected["reason"] and "outside the checkout" in rejected["reason"]
 
 
 def test_pytest_evidence_appends_failures_incrementally_without_rewriting_full_json(tmp_path, monkeypatch):

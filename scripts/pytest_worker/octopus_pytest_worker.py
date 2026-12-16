@@ -37,7 +37,7 @@ class CaseEffects:
         self.writes: set[str] = set()
         self.launches: Counter[tuple[str, ...]] = Counter()
         self.callbacks: list[Any] = []
-        self.unbounded = False
+        self.unknown_reason: str | None = None
 
     def write_path(self, name: str, *, entry: bool = False) -> None:
         # Resolve existing links at write time. Unlink and rename change
@@ -56,26 +56,29 @@ class CaseEffects:
             resolved = Path(os.path.realpath(base, strict=True))
             self.writes.add(str(resolved / path.relative_to(base)))
         except OSError:
-            self.unbounded = True
+            self.unknown_reason = "unknown path"
 
-    def consumers(self, item: pytest.Item) -> list[str] | None:
-        if self.unbounded or not isinstance(item, pytest.Function):
-            return None
+    def write_scope(self, item: pytest.Item) -> tuple[list[str] | None, str | None]:
+        """Return consumers and a diagnostic label. Only consumers decide reuse."""
+        if self.unknown_reason or not isinstance(item, pytest.Function):
+            return None, self.unknown_reason or "other unknown"
         if any(server.is_serving() for server in self.callbacks):
-            return None
+            return None, "active callback"
         # A long-lived checkout fixture can retain state across cases, even
         # when requested dynamically from inside the test body.
         for fixture in item._request._fixture_defs.values():
             if fixture.scope != "function":
                 code = getattr(inspect.unwrap(fixture.func), "__code__", None)
                 if not code or Path(code.co_filename).is_relative_to(item.config.rootpath / "tests"):
-                    return None
+                    return None, "long-lived fixture"
         # The resource owner knows which files can observe its writes. An
         # empty set requires isolation through restoration (e.g. a common
         # lock). Never infer isolation from the final value alone.
         declared = item.funcargs.get("octopus_write_consumers", {})
-        if not isinstance(declared, dict) or any(declared.get(cmd) != count for cmd, count in self.launches.items()):
-            return None
+        if not isinstance(declared, dict):
+            return None, "other unknown"
+        if any(declared.get(cmd) != count for cmd, count in self.launches.items()):
+            return None, "command mismatch"
         private = [item.funcargs.get(key) for key in ("octopus_private_account", "tmp_path")]
         consumers: set[str] = set()
         for name in self.writes:
@@ -85,9 +88,9 @@ class CaseEffects:
             ):
                 continue
             if resource not in declared:
-                return None
+                return None, "shared write"
             consumers.update(declared[resource])
-        return sorted(consumers)
+        return sorted(consumers), "shared write" if consumers else None
 
 
 _current: CaseEffects | None = None
@@ -95,7 +98,7 @@ _current: CaseEffects | None = None
 
 def observe_write(event: str, args: tuple[Any, ...]) -> None:
     case = _current
-    if case is None or case.unbounded:
+    if case is None or case.unknown_reason:
         return
     if event == "open" or event == "sqlite3.connect":
         # SQLite opens the database in native code. A connection may write
@@ -106,19 +109,19 @@ def observe_write(event: str, args: tuple[Any, ...]) -> None:
             try:
                 name = os.readlink(f"/proc/self/fd/{args[0]}")
             except OSError:
-                case.unbounded = True
+                case.unknown_reason = "unknown path"
                 return
             if name.startswith("pipe:["):
                 return
         elif isinstance(args[0], (str, bytes, os.PathLike)):
             name = os.fsdecode(args[0])
         else:
-            case.unbounded = True
+            case.unknown_reason = "unknown path"
             return
         # The open audit event omits dir_fd. A relative name need not be
         # relative to the worker's current (possibly private) directory.
         if event == "open" and not os.path.isabs(name):
-            case.unbounded = True
+            case.unknown_reason = "unknown path"
         elif name != os.devnull and (event != "sqlite3.connect" or name != ":memory:"):
             case.write_path(name)
     elif event in {"os.mkdir", "os.remove", "os.rmdir"}:
@@ -128,7 +131,7 @@ def observe_write(event: str, args: tuple[Any, ...]) -> None:
             parent = os.readlink(f"/proc/self/fd/{directory}") if directory >= 0 else ""
             case.write_path(os.path.join(parent, os.fsdecode(name)), entry=True)
         except OSError:
-            case.unbounded = True
+            case.unknown_reason = "unknown path"
     elif event in {"os.rename", "os.symlink", "os.link"} and all(fd == -1 for fd in args[2:]):
         source, target = map(os.fsdecode, args[:2])
         if event == "os.symlink":
@@ -143,22 +146,23 @@ def observe_write(event: str, args: tuple[Any, ...]) -> None:
             cwd = os.path.realpath(os.fsdecode(args[2] or "."), strict=True)
             case.launches[cwd, *args[1]] += 1
         except OSError:
-            case.unbounded = True
+            case.unknown_reason = "unknown path"
     elif event == "octopus.test_callback":
         case.callbacks.append(args[0])
     elif event == "socket.connect":
         # Check the fixture's live listener at connect time. Its port may be
         # reused after shutdown, which must also be confirmed at teardown.
         client, address = args
-        case.unbounded = not any(
+        if not any(
             client.family == sock.family and client.type == sock.type == socket.SOCK_STREAM
             and client.proto in (0, socket.IPPROTO_TCP) and sock.proto in (0, socket.IPPROTO_TCP)
             and sock.getsockname() == address
             for server in case.callbacks if server.is_serving() for sock in server.sockets
-        )
+        ):
+            case.unknown_reason = "other unknown"
     elif event in {"subprocess.Popen", "os.system", "os.posix_spawn", "os.fork", "os.rename",
                    "os.truncate", "os.link", "os.symlink"}:
-        case.unbounded = True
+        case.unknown_reason = "other unknown"
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)
@@ -216,7 +220,9 @@ def pytest_runtest_makereport(
     if call.when == "teardown":
         if _current:
             report.__dict__["octopus_restored"] = _current.before is not None and _current.before == process_state()
-            report.__dict__["octopus_consumers"] = _current.consumers(item)
+            consumers, reason = _current.write_scope(item)
+            report.__dict__["octopus_consumers"] = consumers
+            report.__dict__["octopus_write_reason"] = reason
         # A test's xfail can convert a teardown exception into a skipped report.
         error = call.excinfo.value if call.excinfo is not None else None
         unexpected = error is not None and not isinstance(error, (pytest.skip.Exception, pytest.xfail.Exception))

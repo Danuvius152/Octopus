@@ -23,6 +23,7 @@ import re
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -59,7 +60,6 @@ from .profile import (
     RuntimeProfile,
     ToolPolicySupport,
     TurnContext,
-    WebCapability,
 )
 from .registry import register
 
@@ -185,9 +185,10 @@ transcript — write the request as if briefing a teammate who walked \
 in cold). Optionally pass `files=["…"]` to point them at specific \
 files in this session's working directory.
 
-Pattern: call `mcp__ask_agent__ask`, briefly tell the user "asked \
-<name>", then end your turn. When the follow-up `[agent-reply:…]` \
-arrives, relay or build on what the other agent said.
+Dispatch independent tasks first and continue work that needs no reply. \
+When waiting, update the user and end your turn to release your slot. \
+Before delivery, read each required `[agent-reply:…]`, even for a completed \
+receipt. End the turn immediately after registering a ticket handoff.
 
 When a `[agent-question:…]` turn arrives, decide: answer directly \
 via `mcp__ask_agent__answer(delegation_id, choice)` if you know \
@@ -207,9 +208,9 @@ transcript and can build on it without re-reading anything. Use the \
 in-flight delegations to one target need separate sessions to run \
 concurrently. Exactly one of (`name`, `delegation_id`) must be set.
 
-Related: `mcp__ask_agent__cancel(delegation_id, reason?)` to stop \
-an in-flight delegation, `mcp__ask_agent__list()` to see recent \
-delegations from this session.
+Related: `mcp__ask_agent__cancel(delegation_id, work_id=…)` to stop \
+one round, `mcp__ask_agent__list()` to see all active rounds and the \
+latest 25 terminal rounds from this session.
 
 [4] `mcp__schedule__create(prompt, cron=…|interval_seconds=…|run_at=…, name=…, timezone=…, in_session=True)` — give yourself a schedule. Octopus keeps it durably (it survives restarts) and sends you `prompt` as a new turn each time it fires, prefixed `[scheduled:<name> — <recurrence>]`.
 
@@ -337,7 +338,7 @@ class ClaudeDriver(StreamJsonDriver):
         self._slash_commands: set[str] | None = None
         self._compact_binding_rejected = False
 
-    def diagnostic_secrets(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
+    def bind_launch(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
         values = [env[name] for name in _AUTH_TOKENS if env.get(name)]
         values.extend(header_secrets(env.get("ANTHROPIC_CUSTOM_HEADERS", "")))
         return (*context.mcp_diagnostic_secrets(), *values)
@@ -599,14 +600,23 @@ class ClaudeDriver(StreamJsonDriver):
             return set()
         return {self._source_observations[key] for key in keys if key in self._source_observations}
 
-    def _frame_claims(self, obj: dict[str, Any], keys: list[ClaudeSourceKey], *, task: bool) -> set[ObservationBinding | None]:
+    def _frame_claims(self, obj: dict[str, Any], keys: list[ClaudeSourceKey], *, task: bool,
+                      binding: ObservationBinding | None) -> set[ObservationBinding | None]:
         claims = self._source_claims(obj, keys)
-        if task and (runs := [key for key in keys if key[0] == "task_run"]):
+        if task:
+            runs = [key for key in keys if key[0] == "task_run"]
             exact = self._source_claims(obj, runs)
             if exact:
                 return exact
+            # A held process may reuse both short IDs. Only the written
+            # input and its own Agent call together disambiguate the tool.
+            tool = obj.get("tool_use_id")
+            if (binding and binding.identity and isinstance(tool, str)
+                    and self._source_observations.get(("agent", binding.identity[1], tool)) is binding):
+                return {binding}
             tools = self._source_claims(obj, [key for key in keys if key[0] == "tool"])
-            if tools - {None} or obj.get("subtype") == "task_started":
+            if (runs or obj.get("subtype") == "task_started") and (
+                    tools - {None} or runs and obj.get("subtype") == "task_started"):
                 return tools  # A new run can reuse a task alias.
             # A notification can be the first frame to supply a legacy task's run ID.
         if claims - {None}:
@@ -655,6 +665,8 @@ class ClaudeDriver(StreamJsonDriver):
             for event in out.events:
                 if event.type == "tool_use" and event.tool_use_id:
                     self._remember_source(("tool", "", event.tool_use_id), tool_binding)
+                    if event.tool_name in ("Agent", "Task") and tool_binding.identity:
+                        self._remember_source(("agent", tool_binding.identity[1], event.tool_use_id), tool_binding)
 
     @property
     def _identity(self) -> tuple[str, str] | None:
@@ -924,10 +936,9 @@ class ClaudeDriver(StreamJsonDriver):
                     return ParseOutput(activity=False)
         keys = self._source_keys(obj)
         task = kind == "system" and obj.get("subtype") in _TASK_SUBTYPES
-        claims = self._frame_claims(obj, keys, task=task)
-        binding = None
+        binding = self._input_observation(obj, supplied) if supplied is not None else None
+        claims = self._frame_claims(obj, keys, task=task, binding=binding)
         if supplied is not None:
-            binding = self._input_observation(obj, supplied)
             root_output = kind in {"assistant", "stream_event"} and not obj.get("parent_tool_use_id")
             if (binding is None or task and claims - {None, binding}
                     or root_output and claims - {binding}):
@@ -1019,14 +1030,6 @@ class ClaudeDriver(StreamJsonDriver):
 # ------------------------------------------------------------------ turn argv
 
 
-# Tools a deep-research web leaf must NOT have: anything that writes/executes
-# on the host, or spawns nested subagents (which would recurse the very fan-out
-# we're orchestrating). native-deep-research.md §4.
-_CLAUDE_WEB_LEAF_DENY = (
-    "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task",
-)
-
-
 def _mcp_entry(e: McpServerEntry) -> dict[str, Any]:
     """One `mcpServers` value, in whichever shape the entry's transport needs.
 
@@ -1055,15 +1058,6 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
     enforce an allow list; unsupported policies are refused by the harness."""
     mcp_config = json.dumps({"mcpServers": {e.key: _mcp_entry(e) for e in ctx.mcp_servers}})
     disallowed = ["AskUserQuestion", *(ctx.tool_deny or [])]
-    if ctx.web_research:
-        # A research leaf may search/read the web but must not touch the box or
-        # fan out its own subagents (native-deep-research.md §4). Deny the
-        # destructive/exec + subagent tools; WebSearch/WebFetch/Read/etc. stay
-        # available. (--allowedTools semantics vary with skip-permissions, so we
-        # use a denylist, which is unambiguous.)
-        disallowed += [
-            t for t in _CLAUDE_WEB_LEAF_DENY if t not in disallowed
-        ]
 
     argv = [
         "claude",
@@ -1123,6 +1117,16 @@ def build_turn_argv(ctx: TurnContext) -> tuple[list[str], dict[str, Any]]:
 # ------------------------------------------------------------------ event parsing
 
 
+@dataclass
+class _ClaudeTask:
+    scope: ObservationBinding | None
+    task: str
+    run: str | None
+    tool: str | None
+    name: str = ""
+    ambiguous: bool = False
+
+
 class ClaudeEventParser(EventParser):
     """Normalize `claude` stream-json into HarnessEvents. Holds the captured
     init session id so we can attach it to `result` (and surface it early on
@@ -1130,11 +1134,8 @@ class ClaudeEventParser(EventParser):
 
     def __init__(self) -> None:
         self._captured_session_id: str | None = None
-        # task_id -> (tool_use_id, subagent name). `system/task_updated`
-        # arrives carrying only a task_id — it is the one sub-agent event
-        # that can't identify which tool call it belongs to
-        # (native-subagents.md §3).
-        self._tasks: dict[tuple[ObservationBinding | None, str, str | None], tuple[str | None, str, str | None]] = {}
+        # Keep terminal tasks for the later task_notification carrying the summary.
+        self._tasks: deque[_ClaudeTask] = deque(maxlen=_MAX_TRACKED_TASKS)
 
     def parse(self, obj: dict[str, Any]) -> ParseOutput:
         kind = obj.get("type")
@@ -1240,22 +1241,38 @@ class ClaudeEventParser(EventParser):
 
         run = obj.get("run_id")
         run_id = run if isinstance(run, str) and run else None
-        key = (scope, task_id, run_id)
-        if run_id is None:
-            known_keys = [tracked for tracked in self._tasks if tracked[:2] == key[:2]]
-            if len(known_keys) == 1:
-                key = known_keys[0]
-            elif len(known_keys) > 1:
+        tool = obj.get("tool_use_id")
+        tool_use_id = tool if isinstance(tool, str) and tool else None
+        aliases = [entry for entry in self._tasks if entry.scope is scope and entry.task == task_id]
+        matches = [entry for entry in aliases if (run_id and entry.run == run_id)
+                   or (tool_use_id and entry.tool == tool_use_id)]
+        if len(matches) > 1:
+            return ParseOutput(activity=False)
+        known = matches[0] if matches else None
+        if known is not None:
+            if (run_id and known.run and known.run != run_id or
+                    tool_use_id and known.tool and known.tool != tool_use_id):
                 return ParseOutput(activity=False)
-        tool_use_id = obj.get("tool_use_id")
-        legacy_key = (scope, task_id, None)
-        if run_id is not None and key not in self._tasks and (legacy := self._tasks.get(legacy_key)) is not None:
-            if tool_use_id is None or legacy[0] in (None, tool_use_id):
-                self._tasks[key] = self._tasks.pop(legacy_key)
-        known_tool_use_id, known_name, child_identity = self._tasks.get(key, (None, "", f"run:{key[2]}" if key[2] else None))
-        tool_use_id = tool_use_id or known_tool_use_id
-        name = obj.get("subagent_type") or known_name
-        self._tasks[key] = (tool_use_id, name, child_identity)
+        elif aliases and not tool_use_id and aliases[0].ambiguous and subtype != "task_started":
+            return ParseOutput(activity=False)
+        elif len(aliases) == 1 and not aliases[0].ambiguous and (
+            (not tool_use_id or not aliases[0].tool) and (not run_id or not aliases[0].run)
+        ):
+            known = aliases[0]
+        if known is None:
+            if aliases and not tool_use_id and not run_id:
+                return ParseOutput(activity=False)
+            # Eviction of one colliding task must not make the other unique.
+            for entry in aliases:
+                entry.ambiguous = True
+            known = _ClaudeTask(scope, task_id, run_id, tool_use_id, ambiguous=bool(aliases))
+            self._tasks.append(known)
+        known.run = run_id or known.run
+        known.tool = tool_use_id or known.tool
+        known.name = obj.get("subagent_type") or known.name
+        # The tool tracker must distinguish reused aliases too. A later run ID
+        # does not change the identity already assigned to the spawning tool.
+        child_identity = json.dumps([scope.identity if scope else None, task_id, known.tool, known.run if not known.tool else None])
 
         raw_usage, raw_patch = obj.get("usage"), obj.get("patch")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -1268,9 +1285,9 @@ class ClaudeEventParser(EventParser):
 
         update = SubagentUpdate(
             task_id=task_id,
-            tool_use_id=tool_use_id,
+            tool_use_id=known.tool,
             status=status,
-            name=name,
+            name=known.name,
             description=str(obj.get("description") or ""),
             prompt=str(obj.get("prompt") or "") if subtype == "task_started" else "",
             summary=str(obj.get("summary") or ""),
@@ -1278,12 +1295,6 @@ class ClaudeEventParser(EventParser):
             tool_uses=usage.get("tool_uses"),
             duration_ms=usage.get("duration_ms"),
         )
-        # The map is NOT dropped on a terminal status: `task_updated` says
-        # "completed" and `task_notification` — which carries the summary —
-        # arrives after it, anonymous but for the task id. Bounded instead,
-        # because a held process parses many turns.
-        while len(self._tasks) > _MAX_TRACKED_TASKS:
-            self._tasks.pop(next(iter(self._tasks)))
         return ParseOutput(
             events=[HarnessEvent(type="subagent", subagent=update, raw=obj, child_identity=child_identity)]
         )
@@ -1669,7 +1680,6 @@ CLAUDE_CODE = RuntimeProfile(
     auth_error_patterns=_CLAUDE_AUTH_ERROR_PATTERNS,
     stale_session_patterns=_CLAUDE_STALE_SESSION_PATTERNS,
     transient_error_patterns=_CLAUDE_TRANSIENT_ERROR_PATTERNS,
-    web=WebCapability(tool_names=("WebSearch", "WebFetch"), combined=False),
     # The prompt is a JSON frame on stdin, which therefore stays open for the
     # life of the process — that open pipe is what lets one process serve
     # several turns, and (S3) take a steer mid-turn.

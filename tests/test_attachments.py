@@ -57,7 +57,7 @@ def runtime_input(tmp_path, monkeypatch):
     )
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True,
         build_turn_argv=lambda context: (
             [sys.executable, "-u", str(model), str(received)], {"cwd": context.working_dir},

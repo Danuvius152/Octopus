@@ -14,10 +14,10 @@
 
 `MaintenanceLimit` 只有提交上限和必须同时满足的选择依据。组合使用逻辑与，保留全部祖先选择。Wiki 的 `require_submission` 在最终写事务中核对主体、注册与完整实际效果，包括新材料、creation、重放订阅和 checked daily。正文写入仍须当前 assignment、request、attempt 与 grant，合同快照不授予写权。
 
-请求消息在启动后端前经 `DB.record_request` 提交并确认。BG、research、委托轮次和计划在自己的持久记录中保存版本化上下文，不保存 bearer 或未来写权限。子执行与返回父任务使用不同上下文，嵌套返回不越过直接父任务。新的返回有自己的 request_id；work_id、delivery_id 保持各自含义。
+请求消息在启动后端前经 `DB.record_request` 提交并确认。BG、委托轮次和计划在自己的持久记录中保存版本化上下文，不保存 bearer 或未来写权限。子执行与返回父任务使用不同上下文，嵌套返回不越过直接父任务。新的返回有自己的 request_id；work_id、delivery_id 保持各自含义。
 
 合同还保存原工作的 `interaction_policy`，与来源类型、Wiki 三态和维护上限分开。
-人工工作的 BG/research/委托返回继承原人工策略，不能因返回是机器注入就改判无人值守；
+人工工作的 BG/委托返回继承原人工策略，不能因返回是机器注入就改判无人值守；
 计划和 Wiki worker 根工作使用 unattended，旧合同缺字段仍为未知，不按会话最近一轮补值。
 问题等待和缺失决定的处理归[原工作交互策略](input-reliability.md#原工作交互策略与等待)，
 对应持久化和真实异步返回回归见
@@ -38,6 +38,5 @@
 
 当前三态受理的原始 payload、payload_sha256 与 client_id 保持不变；鉴权 `GET /api/sessions/{session_id}/submissions/{client_id}`、同ID去重、恢复权限上限及唯一后继继续有效。当前缺少旧身份查询结果也不能证明从未受理，客户端不得据此自动重发。详见[输入接纳与恢复](input-reliability.md)。
 
-Research 的报告完成与后续交付分别保存和广播。交付被抑制时，聊天保留去重的材料通知和原因；卡片展示未交付状态，重新加载仍能查到报告位置和原因。
 
 主要回归位于 `tests/test_knowledge_*.py` 与 `tests/test_wiki_request_limits.py`，同时覆盖真实派发、数据库提交、HTTP、合成 CLI 协议和实际 Wiki 门禁。自然答案的 `knowledge_eval` 仍为 opt-in，不由这些结构测试替代。

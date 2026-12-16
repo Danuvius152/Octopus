@@ -7,7 +7,6 @@ from dataclasses import replace
 import pytest
 
 from server.harness import Harness, codex_app_server
-from server.harness.codex import CODEX
 
 
 @pytest.mark.parametrize("confirmation", ["delayed_ack", "input_echo", "unicode_echo", "none"])
@@ -33,7 +32,7 @@ for line in sys.stdin:
  if 'id' in f: send({'id':f['id'],'result':result})
 '''
     profile = replace(
-        codex_app_server.profile(CODEX),
+        codex_app_server.profile(),
         build_turn_argv=lambda context: ([sys.executable, "-u", "-c", script, str(received), confirmation], {"cwd": context.working_dir}),
     )
     run = Harness(profile).create_run()

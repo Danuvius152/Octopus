@@ -35,6 +35,7 @@ from .message_relations import (
     unindexed_candidate_ctes,
 )
 from .models import (
+    AttemptActivity,
     BackendKind,
     FinalAnswerRef,
     MessageContent,
@@ -1018,6 +1019,26 @@ def _runtime_marker(
     return False, None, source
 
 
+def bound_activity_content(kind: str, content: Any, inputs: Any, terminal_request_id: str | None, source: Any) -> Any:
+    """An optional activity sample cannot establish or invalidate a saved outcome."""
+    if kind not in ("result", "recovery") or not isinstance(content, dict) or "activity" not in content:
+        return content
+    context = inputs.get("attempt_context") if isinstance(inputs, dict) else None
+    request = content.get("request_id")
+    if (isinstance(context, dict) and isinstance(request, str) and request and request == context.get("request_id")
+            and (kind != "result" or request == terminal_request_id)):
+        try:
+            sample = AttemptActivity.model_validate(content["activity"], strict=True)
+        except ValidationError:
+            pass
+        else:
+            if (sample.attempt_id and sample.attempt_id == context.get("attempt_id")
+                    and (source is None or isinstance(source, dict) and source.get("request_id") == request
+                         and source.get("attempt_id") == sample.attempt_id)):
+                return content
+    return {key: value for key, value in content.items() if key != "activity"}
+
+
 def decode_message_runtime_fields(
     kind: str, content: str | None, metadata: str | None, inputs: str | None,
     *, terminal_request_id: str | None = None, role: str | None = None,
@@ -1025,21 +1046,22 @@ def decode_message_runtime_fields(
     """Keep legacy JSON decoding and require unambiguous JSON for new records."""
     versioned, body, source = _runtime_marker(kind, content, metadata)
     if versioned:
-        return _runtime_json(content), _runtime_json(metadata), _runtime_json(inputs)
-    if kind != "result" and content is not None:
-        body = json.loads(content)
-    if kind == "result":
-        fields = decode_terminal_input(inputs, terminal_request_id=terminal_request_id)
-    elif role == "user" and kind == "text" and inputs is not None:
-        fields = decode_acp_group_user_input(inputs)
+        body, source, fields = _runtime_json(content), _runtime_json(metadata), _runtime_json(inputs)
     else:
-        fields = json.loads(inputs) if inputs is not None else None
-    if claims_acp_group_record(kind, terminal_request_id, fields):
-        raise RuntimeRecordError()
-    if kind == "result" and (has_native_response_evidence(fields) or claims_acp_resume_exit(kind, terminal_request_id, fields)
-                             or claims_acp_input_group(kind, terminal_request_id, fields)):
-        return _runtime_json(content), _runtime_json(metadata), fields
-    return body, source, fields
+        if kind != "result" and content is not None:
+            body = json.loads(content)
+        if kind == "result":
+            fields = decode_terminal_input(inputs, terminal_request_id=terminal_request_id)
+        elif role == "user" and kind == "text" and inputs is not None:
+            fields = decode_acp_group_user_input(inputs)
+        else:
+            fields = json.loads(inputs) if inputs is not None else None
+        if claims_acp_group_record(kind, terminal_request_id, fields):
+            raise RuntimeRecordError()
+        if kind == "result" and (has_native_response_evidence(fields) or claims_acp_resume_exit(kind, terminal_request_id, fields)
+                                 or claims_acp_input_group(kind, terminal_request_id, fields)):
+            body, source = _runtime_json(content), _runtime_json(metadata)
+    return bound_activity_content(kind, body, fields, terminal_request_id, source), source, fields
 
 
 def decode_terminal_input(raw: str | bytes | None, *, terminal_request_id: str | None = None) -> Any:
@@ -1117,10 +1139,12 @@ def is_versioned_runtime_fields(
 
 
 def _fact_with_content(row: Any, content: Any) -> dict[str, Any]:
+    inputs = _runtime_json(row[5])
+    source = _runtime_json(row[4])
     return {
-        "seq": row[0], "role": row[1], "type": row[2], "content": content,
-        "runtime_metadata": _runtime_json(row[4]),
-        "tool_input": _runtime_json(row[5]), "terminal_request_id": row[6],
+        "seq": row[0], "role": row[1], "type": row[2], "content": bound_activity_content(row[2], content, inputs, row[6], source),
+        "runtime_metadata": source,
+        "tool_input": inputs, "terminal_request_id": row[6],
     }
 
 
@@ -1152,7 +1176,8 @@ def read_saved_terminal(row: Any, backend: str) -> VersionedTerminal | dict[str,
         record = {**_fact_with_content(row, _runtime_json(raw)), "cost": cost}
         validate_native_response_terminal(record, backend)
         return record
-    return {"seq": seq, "role": role, "type": kind, "content": content, "runtime_metadata": source,
+    return {"seq": seq, "role": role, "type": kind, "content": bound_activity_content(kind, content, fields, terminal, source),
+            "runtime_metadata": source,
             "tool_input": fields, "terminal_request_id": terminal, "cost": cost}
 
 

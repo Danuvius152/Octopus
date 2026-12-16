@@ -6,14 +6,16 @@ import logging
 import sqlite3
 import subprocess
 import time
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 import pytest
 from websockets.asyncio.client import connect
 
+from server.aio import complete_cleanup
 from server.config import settings
 from server.conversation_handoff import ConversationHandoffChanged
+from server.crypto import unwrap_dek
 from server.database import Database
 from server.db.base import ConfigurationGuard
 from server.db.portability import read_account
@@ -1264,6 +1266,108 @@ async def test_acp_history_claim_does_not_reinterpret_old_extension_or_accept_du
             await tx.execute("UPDATE messages SET tool_input=? WHERE session_id=?", (json.dumps(legacy), sid))
 
 
+@pytest.fixture(scope="module")
+def _history_snapshots():
+    # One immutable image per group and worker. Never retain a live installation.
+    return {}
+
+
+def _check_import(path, work, user_id, agent_id, sid, name):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as stored:
+        owner, = stored.execute(
+            "SELECT u.dek_wrapped, u.extra_roots, s.working_dir, s.name, s.backend, a.backend "
+            "FROM sessions s JOIN agents a ON a.id=s.agent_id AND a.user_id=s.user_id "
+            "JOIN users u ON u.id=s.user_id WHERE s.id=? AND a.id=? AND u.id=?",
+            (sid, agent_id, user_id),
+        )
+        assert unwrap_dek(owner[0], key=settings.master_key)
+        assert json.loads(owner[1]) == [str(work)]
+        assert owner[2:] == (str(work), name, BACKEND, BACKEND)
+        assert stored.execute(
+            "SELECT seq, role, type, content, tool_input FROM messages WHERE session_id=?", (sid,),
+        ).fetchall() == [(0, "user", "text", json.dumps("Message"), None)]
+
+
+@pytest.fixture
+async def _history_copy(request, _history_snapshots, tmp_path, stable_test_master_key):
+    image, user_id, agent_id, sid = _history_snapshots[request.node.originalname]
+    work = tmp_path / "work"
+    work.mkdir()
+    path = tmp_path / "product.sqlite"
+    path.write_bytes(image)
+    db = Database(str(path))
+    try:
+        await db.initialize()
+        async with db.transaction(write=True) as tx:
+            account = await tx.execute("UPDATE users SET extra_roots=? WHERE id=?", (json.dumps([str(work)]), user_id))
+            session = await tx.execute(
+                "UPDATE sessions SET working_dir=? WHERE id=? AND agent_id=? AND user_id=?",
+                (str(work), sid, agent_id, user_id),
+            )
+            assert account.rowcount == session.rowcount == 1
+        yield db, work, user_id, agent_id, sid
+    finally:
+        await db.close()
+
+
+@pytest.fixture
+def offline_history(request, _history_snapshots, tmp_path):
+    # Select the writer during setup so initialization and retirement remain fixture failures.
+    group = request.node.originalname
+    if group in _history_snapshots:
+        db, work, user_id, agent_id, sid = request.getfixturevalue("_history_copy")
+
+        @asynccontextmanager
+        async def copy_history(name):
+            _check_import(tmp_path / "product.sqlite", work, user_id, agent_id, sid, name)
+            yield db, work, user_id, sid
+
+        return copy_history
+
+    boot, db, work, agent_id = request.getfixturevalue("acp_installation")
+
+    @asynccontextmanager
+    async def import_history(name):
+        user_id = (await db.get_agent(agent_id))["user_id"]
+        async with boot() as (client, _):
+            imported = await client.post("/api/sessions/import", json={
+                "name": name, "agent_id": agent_id, "backend": BACKEND, "working_dir": str(work),
+                "typed_transcript": True, "messages": [{"seq": 0, "role": "user", "type": "text", "content": "Message"}],
+            })
+            assert imported.status_code == 201, imported.text
+            sid = imported.json()["id"]
+        # The writer may still have committed pages in its WAL.
+        backup = tmp_path / "import.sqlite"
+        with closing(sqlite3.connect(backup)) as target:
+            # Cancellation must not close the target while the driver is still writing.
+            await complete_cleanup(db.conn.backup(target))
+        _check_import(backup, work, user_id, agent_id, sid, name)
+        _history_snapshots[group] = (backup.read_bytes(), user_id, agent_id, sid)
+        yield db, work, user_id, sid
+
+    return import_history
+
+
+@asynccontextmanager
+async def _rewrite_acp_history(db: Database, work: Path, sid: str, storage_type: str, raw: bytes):
+    async with db.transaction(write=True) as tx:
+        updated = await tx.execute(
+            f"UPDATE messages SET tool_input=CAST(? AS {storage_type}) WHERE session_id=? AND seq=0",
+            (raw, sid),
+        )
+        assert updated.rowcount == 1
+
+    # Check the committed bytes on the readers' connection without decoding damaged TEXT.
+    path = work.parent / "product.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as stored:
+        row = stored.execute(
+            "SELECT typeof(tool_input), CAST(tool_input AS BLOB) FROM messages WHERE session_id=? AND seq=0",
+            (sid,),
+        ).fetchone()
+        assert row == (storage_type.lower(), raw)
+        yield stored
+
+
 @pytest.mark.parametrize("storage_type", ["TEXT", "BLOB"])
 @pytest.mark.parametrize(("damage", "placement", "codec", "bom"), [
     pytest.param(b"\xff", "field", "utf-8", "", id="field"),
@@ -1306,16 +1410,8 @@ async def test_acp_history_claim_does_not_reinterpret_old_extension_or_accept_du
     pytest.param(b"", "array-bom", "utf-8", "", id="bom-before-array-value"),
     pytest.param(b"", "array-bom", "utf-32-be", "\ufeff", id="utf32-bom-before-array-value"),
 ])
-async def test_offline_acp_observation_scan_handles_non_utf8_history(acp_installation, storage_type, damage, placement, codec, bom):
-    boot, db, work, agent_id = acp_installation
-    user_id = (await db.get_agent(agent_id))["user_id"]
-    async with boot() as (client, _):
-        imported = await client.post("/api/sessions/import", json={
-            "name": "Legacy history", "agent_id": agent_id, "backend": BACKEND, "working_dir": str(work),
-            "typed_transcript": True, "messages": [{"seq": 0, "role": "user", "type": "text", "content": "Message"}],
-        })
-        assert imported.status_code == 201, imported.text
-        sid = imported.json()["id"]
+async def test_offline_acp_observation_scan_handles_non_utf8_history(offline_history, storage_type, damage, placement, codec, bom):
+    async with offline_history("Legacy history") as (db, work, user_id, sid):
         def damaged(raw):
             if placement == "prefix-and-missing-value":
                 return damage + (bom + raw[:-1] + ',"damaged":}').encode(codec)
@@ -1347,18 +1443,12 @@ async def test_offline_acp_observation_scan_handles_non_utf8_history(acp_install
         shadow = json.dumps({"acp_history_observation": observation}, separators=(",", ":"))
         legacy = ('{"ordinary":"中文","acp_history_observation":{"state":"old field"},"legacy_nested":' + shadow
                   + ',"legacy_array":[' + shadow + '],"legacy_quoted":' + json.dumps(shadow) + "}")
-        async with db.transaction(write=True) as tx:
-            await tx.execute(f"UPDATE messages SET tool_input=CAST(? AS {storage_type}) WHERE session_id=?",
-                             (damaged(legacy), sid))
-        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+        async with _rewrite_acp_history(db, work, sid, storage_type, damaged(legacy)) as stored:
             assert verify_main(stored) == CURRENT_VERSION
             stored.row_factory = sqlite3.Row
             assert "messages" not in read_account(stored, user_id, key=settings.master_key)
 
-        async with db.transaction(write=True) as tx:
-            await tx.execute(f"UPDATE messages SET tool_input=CAST(? AS {storage_type}) WHERE session_id=?",
-                             (damaged(claim), sid))
-        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+        async with _rewrite_acp_history(db, work, sid, storage_type, damaged(claim)) as stored:
             expected = "Primary database contains invalid ACP history installation evidence"
             with pytest.raises(RuntimeError) as rejected:
                 verify_main(stored)
@@ -1394,17 +1484,9 @@ async def test_offline_acp_observation_scan_handles_non_utf8_history(acp_install
     pytest.param("utf-32-be", "quoted-field", b"{\x00", id="cross-prefix-quoted-field-bom"),
 ])
 async def test_offline_acp_recovery_keeps_damaged_wide_containers_in_scope(
-    acp_installation, storage_type, codec, document, prefix,
+    offline_history, storage_type, codec, document, prefix,
 ):
-    boot, db, work, agent_id = acp_installation
-    user_id = (await db.get_agent(agent_id))["user_id"]
-    async with boot() as (client, _):
-        imported = await client.post("/api/sessions/import", json={
-            "name": "Legacy array", "agent_id": agent_id, "backend": BACKEND, "working_dir": str(work),
-            "typed_transcript": True, "messages": [{"seq": 0, "role": "user", "type": "text", "content": "Message"}],
-        })
-        assert imported.status_code == 201, imported.text
-        sid = imported.json()["id"]
+    async with offline_history("Legacy array") as (db, work, user_id, sid):
         nested = json.dumps({"acp_history_observation": {
             "kind": "antigravity_history_installation", "version": 1, "source_session_id": sid,
             "attempt_id": "attempt", "request_id": "request", "state": "confirmed",
@@ -1416,9 +1498,7 @@ async def test_offline_acp_recovery_keeps_damaged_wide_containers_in_scope(
         else:
             content = document.format(nested)
         raw = prefix + content.encode(codec)
-        async with db.transaction(write=True) as tx:
-            await tx.execute(f"UPDATE messages SET tool_input=CAST(? AS {storage_type}) WHERE session_id=?", (raw, sid))
-        with closing(sqlite3.connect(work.parent / "product.sqlite")) as stored:
+        async with _rewrite_acp_history(db, work, sid, storage_type, raw) as stored:
             assert verify_main(stored) == CURRENT_VERSION
             stored.row_factory = sqlite3.Row
             assert "messages" not in read_account(stored, user_id, key=settings.master_key)

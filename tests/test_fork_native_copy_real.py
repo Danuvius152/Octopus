@@ -23,7 +23,7 @@ import pytest
 
 from scripts.pytest_capabilities import live_reason
 from server.harness import claude_code as cc
-from server.harness.run import _which_with_fallback
+from server.harness.spawn import which_with_fallback
 
 pytestmark = pytest.mark.real
 
@@ -50,7 +50,7 @@ def _skip_if_env_failure(proc: subprocess.CompletedProcess, what: str) -> None:
 @pytest.mark.claude_bin
 @pytest.mark.asyncio
 async def test_claude_native_copy_resume_recalls_context(tmp_path):
-    exe = _which_with_fallback("claude")
+    exe = which_with_fallback("claude")
     src = tmp_path / "src"
     src.mkdir()
     dst = tmp_path / "dst"

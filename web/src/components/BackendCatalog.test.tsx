@@ -71,13 +71,15 @@ it("rejects a partial catalog, then lets an Agent use a supported engine with no
 
   expect(screen.getByText("Loading engine catalog…")).toBeVisible();
   expect(screen.getByText("No connectors installed yet.")).toBeVisible();
-  expect(screen.getByText("Sub-agents", { exact: true })).toBeVisible();
+  expect(screen.getByText(/Claude Code sub-agents do not apply/)).toBeVisible();
+  expect(screen.queryByText("Sub-agents")).not.toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Prepared Agent" } });
   expect(screen.getByRole("button", { name: "Create Agent" })).toBeDisabled();
   await act(async () => first.resolve(Response.json({ available: ["codex"], default: "codex" })));
   expect(screen.getByText("Could not load engine catalog.")).toBeVisible();
   expect(screen.getByText("No connectors installed yet.")).toBeVisible();
-  expect(screen.getByText("Sub-agents", { exact: true })).toBeVisible();
+  expect(screen.getByText(/Claude Code sub-agents do not apply/)).toBeVisible();
+  expect(screen.queryByText("Sub-agents")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Create Agent" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Retry engine catalog" }));
   expect(read).toHaveBeenCalledTimes(2);
@@ -87,7 +89,9 @@ it("rejects a partial catalog, then lets an Agent use a supported engine with no
   expect(screen.getByText("No engine CLIs detected on this host.")).toBeVisible();
   expect(screen.getByRole("radio", { name: /Codex/ })).toBeChecked();
   expect(screen.getByLabelText("Name")).toHaveValue("Prepared Agent");
+  expect(screen.queryByText("Sub-agents")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("radio", { name: /Claude Code/ }));
+  expect(screen.getByText("Sub-agents")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Create Agent" }));
   await waitFor(() => expect(useSessionStore.getState().mainView).toBe("chat"));
   const post = fetch.mock.calls.find(([, init]) => init?.method === "POST");

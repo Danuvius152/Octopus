@@ -20,9 +20,6 @@ from server.delegations import DelegationManager
 from server.deps import get_session_manager
 from server.harness.codex_rpc import RPC_TIMEOUT as NATIVE_RPC_TIMEOUT
 from server.mcp_identity import mint, register_run, revoke_run, verify
-from server.research import manager as research_module
-from server.research.manager import ResearchManager
-from server.research.orchestrator import ResearchReport
 from server.routers.questions import router
 from server.scheduler import ScheduleRunner
 from tests import native_app_server as native_tests
@@ -161,36 +158,6 @@ async def test_exact_input_gap_keeps_named_delegation_original_result_consumptio
         assert len(starts) == 1
     finally:
         delegations.shutdown()
-
-
-@pytest.mark.parametrize("other_effect", [False, True])
-async def test_research_artifact_and_original_return_processing_stay_separate(native_runtime, tmp_path, monkeypatch, other_effect):
-    manager, database, session, mode, starts, _ = native_runtime
-    mode[0] = "control_output"
-    generated = []
-    async def pipeline(question, **kwargs):
-        generated.append(question)
-        return ResearchReport(question, "# Original report", [], [], [], 0, 0)
-    monkeypatch.setattr(research_module, "run_research", pipeline)
-    research = ResearchManager()
-    research.bind(manager, database)
-    try:
-        job = await research.start(session.id, "Keep the report and process once")
-        await until(lambda: session._run.backend is not None and session._run.backend.active_turn is not None)
-        token = next(entry.credential for entry in starts[-1].mcp_servers if entry.key == "ask")
-        pending = await cancel_original_input(manager, session, token, tmp_path, monkeypatch)
-        if other_effect:
-            inject(tmp_path, {"method": "item/started", "params": {"threadId": ROOT, "turnId": "turn-1", "item": {
-                "id": "unconfirmed-write", "type": "mcpToolCall", "server": "connector", "tool": "write", "arguments": {}, "status": "inProgress"}}})
-        inject(tmp_path, item(ROOT, "turn-1", "final", "Report processed"), terminal())
-        await research.wait_for_idle()
-        saved = await database.get_research_job(job["id"])
-        assert saved["status"] == "completed" and Path(saved["report_path"]).read_text() == "# Original report"
-        assert saved["delivery_receipt"]["stage"] == ("failed" if other_effect else "processed")
-        assert saved["delivery_receipt"]["request_id"] == pending.request_id
-        assert generated == ["Keep the report and process once"] and len(starts) == 1
-    finally:
-        await research.shutdown()
 
 
 async def test_native_input_gap_does_not_replace_wiki_effect_receipt(native_runtime, jobs, tmp_path, monkeypatch):

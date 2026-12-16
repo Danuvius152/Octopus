@@ -37,14 +37,25 @@ for dist in metadata.distributions():
     info = dist.metadata
     packages.append({'name': info['Name'], 'version': info['Version'],
                      'requires': dist.requires or [], 'requires_python': info.get('Requires-Python')})
-print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix, 'environment': environment, 'packages': packages}))
+result = {'executable': sys.executable, 'prefix': sys.prefix, 'environment': environment, 'packages': packages}
+if len(sys.argv) > 1:
+    import site, sysconfig
+    directories = {sysconfig.get_path(key) for key in ('purelib', 'platlib')}
+    if site.ENABLE_USER_SITE:
+        directories.add(site.getusersitepackages())
+    result['package_directories'] = sorted(directories)
+print(json.dumps(result))
 """
 _ENVIRONMENT_KEYS = ("implementation_name", "python_full_version", "python_version", "sys_platform", "platform_machine")
 
 
-def inspect_environment(python: str, *, cwd: Path | None = None, env: dict[str, str] | None = None) -> dict[str, Any]:
+def inspect_environment(python: str, *, cwd: Path | None = None, env: dict[str, str] | None = None,
+                        package_directories: bool = False) -> dict[str, Any]:
     """Ask that interpreter, without importing the service or changing packages."""
-    observed = json.loads(subprocess.check_output([python, "-c", _INSPECT], cwd=cwd, env=env, text=True, timeout=30))
+    command = [python, "-c", _INSPECT]
+    if package_directories:
+        command.append("--package-directories")
+    observed = json.loads(subprocess.check_output(command, cwd=cwd, env=env, text=True, timeout=30))
     packages: dict[str, dict[str, Any]] = {}
     for package in observed["packages"]:
         name = canonicalize_name(package["name"])

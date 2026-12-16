@@ -24,10 +24,6 @@ class _ChildRun:
     identity: RuntimeMetadata
     status: str
     ambiguous: bool = False
-    completed_turns: set[str] = field(default_factory=set)
-    accepts_supplemental_terminal: bool = True
-    supplemental_completion_seen: bool = False
-    supplemental_call: str | None = None
     continuing_call: ToolKey | None = None
     stdout_spawn_key: ToolKey | None = None
 
@@ -74,7 +70,6 @@ class _SpawnClaim:
     identity: RuntimeMetadata
     children: dict[str, _ChildRun] = field(default_factory=dict)
     fresh_child: str | None = None
-    paired: bool = False
 
 
 class _ReceiptStructureLimit(ValueError):
@@ -225,24 +220,17 @@ class ToolIdentityTracker:
             claim = self._spawn_claims.get(raw_id)
             if claim is not None and len(event.opened_children) == 1:
                 child_key, = event.opened_children
-                claim.paired = self._bind_spawn(raw_id, claim, child_key) is not None
+                self._bind_spawn(raw_id, claim, child_key)
             for child_id in event.continued_children:
                 if captured.matches_child_generation(
                     child_id, self._children.get(child_id), original=self._original_spawns.get(child_id),
                 ):
                     self._start_child(child_id, identity, continuing_call=raw_id)
 
-    def _match_supplemental_spawn(self, child_key: str, attempt_id: str) -> _ChildRun | None:
-        spawn = self._original_spawns.get(child_key)
-        if (spawn is None or spawn.supplemental_call is None
-                or spawn.stdout_spawn_key is not None or spawn.identity.attempt_id != attempt_id):
-            return None
-        return spawn
-
     def _bind_spawn(self, raw: ToolKey, claim: _SpawnClaim, child_key: str) -> _ChildRun | None:
         if claim.fresh_child not in (None, child_key) or (claim.children and claim.children.keys() != {child_key}):
             return None
-        original = claim.children.get(child_key) or self._match_supplemental_spawn(child_key, claim.identity.attempt_id)
+        original = claim.children.get(child_key)
         if original is None:
             current = self._children.get(child_key)
             if current is not None and current.identity != claim.identity:
@@ -255,18 +243,11 @@ class ToolIdentityTracker:
         self._original_spawns[child_key] = original
         return original
 
-    def _start_child(self, child_id: str, identity: RuntimeMetadata, *, supplemental_call: str | None = None,
-                     continuing_call: ToolKey | None = None) -> None:
+    def _start_child(self, child_id: str, identity: RuntimeMetadata, *, continuing_call: ToolKey) -> None:
         previous = self._children.get(child_id)
         ambiguous = previous is not None and previous.status not in _TERMINAL
-        starts_separate_work = not ambiguous and (previous is not None or supplemental_call is not None)
         self._children[child_id] = _ChildRun(
-            identity, "running" if starts_separate_work else "unknown", ambiguous,
-            previous.completed_turns if previous else set(),
-            accepts_supplemental_terminal=(
-                supplemental_call is not None and (previous is None or previous.supplemental_completion_seen)
-            ),
-            supplemental_call=supplemental_call,
+            identity, "running" if previous is not None and not ambiguous else "unknown", ambiguous,
             continuing_call=continuing_call,
         )
 
@@ -333,11 +314,7 @@ class ToolIdentityTracker:
                 original = child or _ChildRun(spawn.identity, update.status)
                 spawn.children[child_key] = original
                 self._children[child_key] = original
-            previous_status = original.status
             self._apply_child_update(original, update, status_observed=event.subagent_status_observed)
-            if original.supplemental_call is not None:
-                update.tool_use_id = original.supplemental_call
-                return bool(update.prompt or update.summary or update.status != previous_status)
             return True
         if event.continues_child:
             if call is None or child is None or child.continuing_call != call.key:
@@ -350,7 +327,7 @@ class ToolIdentityTracker:
                 and spawn.identity.attempt_id == self._attempt_id and spawn.fresh_child in (None, child_key)):
             child = self._children[child_key] = _ChildRun(spawn.identity, update.status)
         if child is not None:
-            origin = child.supplemental_call or child.continuing_call or child.stdout_spawn_key
+            origin = child.continuing_call or child.stdout_spawn_key
             if update.tool_use_id is None and isinstance(origin, str):
                 update.tool_use_id = origin
             self._apply_child_update(child, update, status_observed=event.subagent_status_observed)
@@ -373,110 +350,6 @@ class ToolIdentityTracker:
             update.status = child.status
         else:
             child.status = update.status
-
-    def normalize_observations(
-        self, events: list[HarnessEvent], request_id: str, attempt_id: str,
-    ) -> list[HarnessEvent]:
-        """Accept exact adapter calls; no stdout item-ID or timing guesses.
-
-        A child thread identifies the helper, while each accepted follow-up
-        gets its own tool identity. Overlapping child turns cannot be assigned
-        to a particular follow-up from completion metadata alone.
-        """
-        self._begin_attempt(attempt_id)
-        output: list[HarnessEvent] = []
-        openings: dict[str, _ChildRun] = {}
-        # These pairs were already correlated by the adapter. Keeping their
-        # identities local prevents an adapter ID from consuming a live call.
-        pairs: dict[str, tuple[str, RuntimeMetadata]] = {}
-        for event in events:
-            evidence = event.supplemental_child
-            if evidence is None:
-                continue
-            child_key, relation = evidence.child_key, evidence.relation
-            child = self._children.get(child_key)
-            raw = event.tool_use_id
-            if event.type == "tool_use":
-                if not raw:
-                    continue
-                record_id = f"supplemental:{uuid.uuid4().hex}:{raw}" if raw in self._calls else raw
-                original = self._original_spawns.get(child_key)
-                claim = self._spawn_claims.get(original.stdout_spawn_key or "") if original is not None else None
-                if (relation == "opened" and original is not None and original.identity.attempt_id == attempt_id
-                        and claim is not None and claim.children.get(child_key) is original):
-                    openings[raw] = original
-                    if claim.paired:
-                        continue
-                    identity = original.identity
-                else:
-                    identity = RuntimeMetadata(request_id=request_id, attempt_id=attempt_id, tool_call_id=uuid.uuid4().hex)
-                    # An unlinked continuation cannot replace an active live
-                    # round. It can open separate work once that round ends.
-                    opens = relation == "opened" and child is None
-                    continues = relation == "continued" and (
-                        child is None or child.status in _TERMINAL or child.supplemental_call is not None
-                    )
-                    if opens or continues:
-                        self._start_child(child_key, identity, supplemental_call=record_id)
-                        if opens:
-                            self._original_spawns[child_key] = self._children[child_key]
-                pairs[raw] = record_id, identity
-                event.tool_use_id = record_id
-                event.runtime_metadata = identity.model_dump()
-                event.identity_checked = True
-            elif event.type == "tool_result":
-                pair = pairs.get(raw or "")
-                if pair is None:
-                    continue
-                event.tool_use_id, identity = pair
-                event.runtime_metadata = identity.model_dump()
-                event.identity_checked = True
-            elif event.type == "subagent" and event.subagent is not None:
-                update = event.subagent
-                original = openings.get(update.tool_use_id or "")
-                pair = pairs.get(update.tool_use_id or "")
-                if relation == "opened" and original is not None:
-                    if original.status == "unknown" and not original.ambiguous:
-                        self._apply_child_update(original, update)
-                        if pair is not None:
-                            update.tool_use_id = pair[0]
-                        event.identity_checked = True
-                        output.append(event)
-                    continue
-                if child is None or child.identity.attempt_id != attempt_id:
-                    continue
-                if relation in {"opened", "continued"}:
-                    if pair is None or pair[0] != child.supplemental_call:
-                        continue
-                    if child.ambiguous:
-                        update.status = "unknown"
-                        update.stop_reason = "overlapping_execution"
-                elif not child.accepts_supplemental_terminal:
-                    continue
-                elif relation == "finished":
-                    completion = evidence.completion_key
-                    if completion is None or completion in child.completed_turns:
-                        continue
-                    child.completed_turns.add(completion)
-                    if child.ambiguous:
-                        continue
-                    child.supplemental_completion_seen = True
-                    if child.status in _TERMINAL:
-                        continue
-                elif relation == "interrupted":
-                    if child.ambiguous or child.status in _TERMINAL:
-                        continue
-                    update.stop_reason = "native_interrupted"
-                update.tool_call_id = child.identity.tool_call_id
-                update.runtime_metadata = child.identity.model_dump()
-                if pair is not None:
-                    update.tool_use_id = pair[0]
-                event.identity_checked = True
-                child.status = update.status
-            else:
-                continue
-            output.append(event)
-        return output
 
     def normalize_idle(self, event: HarnessEvent) -> bool:
         """Idle output can finish captured work, never create a claimed call."""
@@ -518,17 +391,6 @@ class ToolIdentityTracker:
                 if existing.child_tool_conflict and raw in self._spawn_claims:
                     self._spawn_claims[raw] = None
                 return True
-            if event.opens_child and raw not in self._spawn_claims and len(event.opened_children) == 1:
-                child_key = event.opened_children[0]
-                spawn = self._match_supplemental_spawn(child_key, attempt_id)
-                # The prior pair can still be publishing under backpressure.
-                # Identical raw IDs retain separate tool records in this order.
-                if spawn is not None and raw != spawn.supplemental_call:
-                    spawn.stdout_spawn_key = raw
-                    self._spawn_claims[raw] = _SpawnClaim(spawn.identity, {child_key: spawn}, fresh_child=child_key)
-                    self._calls[raw] = _CapturedCall(spawn.identity, event.tool_name, self._capture_child_targets(child_tool))
-                    event.runtime_metadata = spawn.identity.model_dump()
-                    return True
         native = RuntimeMetadata.model_validate(event.runtime_metadata).native if event.runtime_metadata else None
         if event.type in {"tool_patch", "tool_progress"} and event.tool_call_id is not None:
             event.runtime_metadata = RuntimeMetadata(
@@ -557,13 +419,6 @@ class ToolIdentityTracker:
             if event.host_tool_key is not None and raw not in self._calls:
                 self._calls[raw] = _CapturedCall(RuntimeMetadata(request_id=request_id, attempt_id=attempt_id,
                     tool_call_id=event.tool_call_id or uuid.uuid4().hex, native=native), event.tool_name)
-            if raw not in self._calls and raw not in self._spawn_claims and not event.is_error and len(event.opened_children) == 1:
-                child_key, = event.opened_children
-                original = self._match_supplemental_spawn(child_key, attempt_id)
-                if original is not None:
-                    self._spawn_claims[raw] = _SpawnClaim(original.identity, {child_key: original}, fresh_child=child_key)
-                    if raw != original.supplemental_call:
-                        event.runtime_metadata = original.identity.model_dump()
             self._resolve_result(event)
         return self._resolve_child(event)
 

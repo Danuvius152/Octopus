@@ -31,8 +31,8 @@ function nextToolRead(call: Message) {
   if (kind && result.tool_patch_omitted?.includes(field)) return call.tool_writers?.[field];
 }
 
-export function ToolResultBlock({ message, call, sessionId, onExpand }: {
-  message: Message; call?: Message; sessionId: string; onExpand?: () => void;
+export function ToolResultBlock({ message, call, sessionId, onExpand, onExpandedChange }: {
+  message: Message; call?: Message; sessionId: string; onExpand?: () => void; onExpandedChange?: (open: boolean) => void;
 }) {
   const [reader, setReader] = useState<ResultReader>();
   const active = useSessionStore(state => reader?.sessionId === sessionId && reader.account === state.accountGeneration &&
@@ -80,6 +80,7 @@ export function ToolResultBlock({ message, call, sessionId, onExpand }: {
         aria-expanded={expanded}
         onClick={() => {
           if (!expanded && !target && !bodies.length && (!patchBacked || opening)) onExpand?.();
+          onExpandedChange?.(!expanded);
           const state = useSessionStore.getState();
           setReader({ account: state.accountGeneration, sessionId, window: state.messageWindows[sessionId],
             expanded: !expanded, bodies });

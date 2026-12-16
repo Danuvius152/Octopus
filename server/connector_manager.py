@@ -26,7 +26,13 @@ from .config import settings
 from .connectors.base import ConnectorBase, ConnectorInstallation
 from .connectors.custom import CustomConnector, resolve_connector
 from .connectors.errors import ConnectorError, ConnectorTokenError
-from .connectors.grants import GrantDisposition, grant_stamp
+from .connectors.github import GitHubOAuthProvider, RotationNotSent, business_scopes
+from .connectors.grants import (
+    GITHUB_ROTATION,
+    ROTATION_GUIDANCE,
+    GrantDisposition,
+    grant_stamp,
+)
 from .connectors.registry import all_connectors, get_connector
 from .crypto import decrypt, encrypt, master_key
 from .database import Database
@@ -79,6 +85,13 @@ class _BindingOperation:
     def finish(self, disposition: BindingDisposition) -> None:
         self.disposition = disposition
         self.expires_at = time.monotonic() + _BINDING_OPERATION_SECONDS
+
+
+@dataclass(frozen=True)
+class _GitHubRotation:
+    owner: str | None
+    stamp: str
+    task: asyncio.Task[Any]
 
 
 @dataclass(frozen=True)
@@ -138,6 +151,9 @@ class ConnectorManager:
         self.db = db
         self._locks: dict[str | tuple[str | None, str, str], asyncio.Lock] = {}
         self._token_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        # Replace the mapping on each boundary so a list read can detect
+        # even a whole exchange that started and ended while it was waiting.
+        self._rotations: dict[str, _GitHubRotation] = {}
         self._definition_lock = asyncio.Lock()
         self._definitions: dict[str, object] = {}
         self._binding_lock = asyncio.Lock()
@@ -331,7 +347,27 @@ class ConnectorManager:
         """This account's connected accounts. An installation *is* somebody's
         access to a third-party account, so this is the per-account half of a
         connector (multi-tenancy.md §5)."""
-        return await self.db.load_connector_installations(user_id=user_id)
+        while True:
+            rotations = self._rotations
+            rows = await self.db.load_connector_installations(user_id=user_id)
+            for row in rows:
+                active = rotations.get(row["id"])
+                if (row["kind"] == "github" and row["last_refresh_error_code"] == GITHUB_ROTATION
+                        and active and active.owner == row["user_id"] and not active.task.done()
+                        and await self.db.connector_grant_state(row["id"], active.owner, active.stamp) == "rotation_unconfirmed"):
+                    row["last_refresh_error_code"] = None
+            if rotations is self._rotations:
+                return rows
+
+    async def _installations_changed(self, user_id: str | None) -> None:
+        if user_id is None or self.db.health.cause is not None:
+            return
+        from .session_manager import session_manager
+
+        try:
+            await session_manager._broadcast({"type": "connector_installations_changed"}, user_id=user_id)
+        except Exception:
+            logger.warning("Could not notify the account of a connector change")
 
     async def get_installation(
         self, installation_id: str, user_id: str | None = None
@@ -399,8 +435,12 @@ class ConnectorManager:
             # Serialize its resolution before taking the chosen installation's
             # normal refresh/update/delete lock. No provider I/O occurs here.
             async with self._lock((prepared.user_id, prepared.kind, prepared.external_id)):
-                return await self._store_installation(prepared)
-        return await self._store_installation(prepared)
+                installed = await self._store_installation(prepared)
+        else:
+            installed = await self._store_installation(prepared)
+        if prepared.kind == "github":
+            await self._installations_changed(prepared.user_id)
+        return installed
 
     async def _store_installation(self, prepared: PreparedInstallation) -> dict[str, Any]:
         """Persist an authorization under its captured account DEK."""
@@ -461,6 +501,11 @@ class ConnectorManager:
         error_code: str = "auth_rejected",
         user_id: str | None = None,
     ) -> GrantDisposition:
+        # The GitHub reservation and resource rejection serialize in SQLite.
+        # Waiting behind a slow exchange could exhaust the callback deadline.
+        installation = await self.db.get_connector_installation(installation_id, user_id)
+        if installation and installation["kind"] == "github":
+            return await self._reject_grant(installation_id, user_id, stamp, error_code)
         async with self._lock(installation_id):
             return await self._reject_grant(installation_id, user_id, stamp, error_code)
 
@@ -469,11 +514,16 @@ class ConnectorManager:
         # The other half of the Gmail case (§9 G0): the app knew the connector
         # was broken, but nothing counted how long it stayed that way.
         if changed:
-            _mon_record(_MonEvent(
-                kind="connector_reconnect_needed", ok=False, error_code=error_code,
-                detail={"installation_id": installation_id},
-            ))
+            self._record_reconnect(installation_id, error_code)
+            await self._installations_changed(user_id)
         return disposition
+
+    @staticmethod
+    def _record_reconnect(installation_id: str, error_code: str) -> None:
+        _mon_record(_MonEvent(
+            kind="connector_reconnect_needed", ok=False, error_code=error_code,
+            detail={"installation_id": installation_id},
+        ))
 
     # --- token access (the internal /token route) ------------------------
 
@@ -510,7 +560,7 @@ class ConnectorManager:
         task = self._token_tasks.get(installation_id)
         if task is None:
             secrets: list[str] = []
-            task = asyncio.create_task(self._get_access_token(installation_id, user_id, secrets),
+            task = asyncio.create_task(self._owned_token(installation_id, user_id, secrets),
                                        name=f"connector-token-{installation_id}")
             self._token_tasks[installation_id] = task
 
@@ -527,15 +577,88 @@ class ConnectorManager:
                         self._token_tasks.pop(installation_id)
 
             task.add_done_callback(retired)
-        result = await asyncio.shield(task)
-        await self._require_token_owner(user_id)
+        try:
+            result = await asyncio.shield(task)
+        except ConnectorTokenError:
+            raise
+        except Exception:
+            # Keep the original save exception on the owned task for shutdown.
+            # A waiter can report an unresolved grant only on trusted storage.
+            if inst["kind"] == "github" and self.db.health.cause is None:
+                current = await self.db.get_connector_installation(installation_id, user_id)
+                if current and current["last_refresh_error_code"] == GITHUB_ROTATION:
+                    raise self._github_grant_error("rotation_unconfirmed") from None
+            raise
+        if inst["kind"] == "github":
+            # Reauthorization/deletion may have committed since the shared
+            # task released the installation lock, even for its first waiter.
+            state = await self.db.connector_grant_state(installation_id, user_id, result["grant_stamp"])
+            if state != "current":
+                raise self._github_grant_error(state)
+        else:
+            await self._require_token_owner(user_id)
         return result
+
+    @staticmethod
+    def _github_grant_error(state: str) -> ConnectorTokenError:
+        if state == "rotation_unconfirmed":
+            return ConnectorTokenError(ROTATION_GUIDANCE, kind="unknown", code=GITHUB_ROTATION)
+        if state == "rejected":
+            return ConnectorTokenError("GitHub authorization was rejected", kind="reconnect", code=state)
+        return ConnectorTokenError("GitHub grant is no longer available", kind="unavailable", code=state)
 
     async def _require_token_owner(self, user_id: str | None) -> None:
         try:
             await self.require_available_owner(user_id)
         except ConnectorError as error:
             raise ConnectorTokenError(str(error), kind="unavailable", code="account_unavailable") from error
+
+    async def _owned_token(
+        self, installation_id: str, user_id: str | None, secrets: list[str],
+    ) -> dict[str, Any]:
+        try:
+            return await self._get_access_token(installation_id, user_id, secrets)
+        finally:
+            active = self._rotations.get(installation_id)
+            if active and active.task is asyncio.current_task():
+                self._rotations = {iid: item for iid, item in self._rotations.items() if iid != installation_id}
+                await self._installations_changed(user_id)
+
+    async def _rotate_github(
+        self, provider: GitHubOAuthProvider, creds: tuple[str, str], inst: dict[str, Any],
+        stamp: str, old: OAuthTokenSet, secret_key: str, secrets: list[str],
+    ) -> tuple[OAuthTokenSet, str]:
+        iid, user = inst["id"], inst["user_id"]
+        assert old.refresh_token
+        provider.validate_client(*creds)
+        task = asyncio.current_task()
+        assert task is not None
+        self._rotations = {**self._rotations, iid: _GitHubRotation(user, stamp, task)}
+        state = await self.db.begin_github_rotation(iid, user, stamp)
+        if state != "current":
+            raise self._github_grant_error(state)
+        try:
+            new = await provider.refresh(client_id=creds[0], client_secret=creds[1], refresh_token=old.refresh_token)
+            if old.access_token in (new.access_token, new.refresh_token):
+                raise ConnectorTokenError("Incomplete GitHub token rotation", kind="unknown", code="invalid_response")
+        except ConnectorTokenError as error:
+            rejected = error.code == "bad_refresh_token"
+            if rejected or isinstance(error, RotationNotSent):
+                if not await self.db.cancel_github_rotation(iid, user, stamp, rejected=rejected):
+                    raise self._github_grant_error("obsolete") from None
+                if rejected:
+                    self._record_reconnect(iid, error.code)
+                raise
+            raise ConnectorTokenError(f"{error}. {ROTATION_GUIDANCE}", kind=error.kind, code=error.code) from None
+        if new.scope_omitted:
+            new.scopes = business_scopes(inst["scopes"])
+        secrets.extend(value for value in (new.access_token, new.refresh_token) if value)
+        blob = encrypt(_serialize_token_set(new), secret_key)
+        if not await self.db.save_github_rotation(
+            iid, user, stamp, encrypted=blob, expires_at=_expires_iso(new.expires_at_epoch), scopes=new.scopes,
+        ):
+            raise self._github_grant_error("obsolete")
+        return new, blob
 
     async def _get_access_token(
         self, installation_id: str, user_id: str | None, secrets: list[str],
@@ -561,6 +684,9 @@ class ConnectorManager:
                 inst = await self.db.get_connector_installation(installation_id, user_id)
                 if inst is None or inst.get("user_id") != user_id:
                     raise ConnectorTokenError("connector installation not found", kind="unavailable", code="gone")
+                github = inst["kind"] == "github"
+                if github and inst["last_refresh_error_code"] == GITHUB_ROTATION:
+                    raise self._github_grant_error("rotation_unconfirmed")
                 if inst["needs_reconnect"]:
                     raise ConnectorTokenError("Connector authorization requires reconnecting", kind="reconnect",
                                               code=inst["last_refresh_error_code"] or "auth_rejected")
@@ -568,6 +694,10 @@ class ConnectorManager:
                 if blob is None:
                     raise ConnectorTokenError("connector secret missing", kind="unavailable", code="secret_missing")
                 ts = _deserialize_token_set(decrypt(blob, secret_key))
+                # Legacy exchanges could persist malformed refresh material.
+                # Treat it as missing before deciding on expiry or client lookup.
+                if github and not GitHubOAuthProvider.usable_refresh_token(ts.refresh_token):
+                    ts.refresh_token = None
                 secrets.extend(value for value in (ts.access_token, ts.refresh_token) if value)
                 connector = await resolve_connector(self.db, inst["kind"])
                 api_base = getattr(connector, "api_base", None)
@@ -577,6 +707,9 @@ class ConnectorManager:
                     and ts.expires_at_epoch - time.time() < _REFRESH_SKEW_SECONDS
                 )
                 creds = await self.resolve_client_creds(inst["kind"]) if near_expiry and ts.refresh_token else None
+            if github and not ts.refresh_token and ts.expires_at_epoch and ts.expires_at_epoch <= time.time():
+                disposition = await self._reject_grant(installation_id, user_id, stamp, "expired_without_refresh")
+                raise self._github_grant_error("rejected" if disposition == "applied" else disposition)
             if near_expiry and ts.refresh_token:
                 provider = getattr(connector, "oauth", None)
                 if provider is None:
@@ -586,44 +719,48 @@ class ConnectorManager:
                         f"{inst['kind']} OAuth client is not configured", kind="configuration", code="client_missing"
                     )
                 secrets.append(creds[1])
-                try:
-                    new_ts = await provider.refresh(
-                        client_id=creds[0],
-                        client_secret=creds[1],
-                        refresh_token=ts.refresh_token,
+                if github:
+                    assert isinstance(provider, GitHubOAuthProvider)
+                    ts, blob = await self._rotate_github(provider, creds, inst, stamp, ts, secret_key, secrets)
+                else:
+                    try:
+                        new_ts = await provider.refresh(
+                            client_id=creds[0],
+                            client_secret=creds[1],
+                            refresh_token=ts.refresh_token,
+                        )
+                    except ConnectorTokenError as error:
+                        if error.kind == "reconnect":
+                            disposition = await self._reject_grant(installation_id, user_id, stamp, error.code)
+                            if disposition != "applied":
+                                raise ConnectorTokenError("Old authorization was rejected; current authorization was left unchanged",
+                                                          kind="unknown", code=disposition) from error
+                        raise
+                    except httpx.HTTPError as error:
+                        raise ConnectorTokenError("Token refresh transport failed; try again later", kind="temporary", code="transport") from error
+                    except Exception as error:
+                        if not await owner_is_available(self.db, user_id):
+                            raise ConnectorTokenError("Account is unavailable", kind="unavailable", code="account_unavailable") from error
+                        raise ConnectorTokenError("Token refresh failed with an unclassified provider error", kind="unknown", code="refresh_failed") from error
+                    # Providers may omit the refresh token when the old one stands.
+                    if new_ts.refresh_token is None:
+                        new_ts.refresh_token = ts.refresh_token
+                    # An omitted scope preserves the original grant. Commit a
+                    # provider's explicit scopes with the rotated token.
+                    scope_update = {"scopes": new_ts.scopes} if new_ts.scopes else {}
+                    if not new_ts.scopes:
+                        new_ts.scopes = list(inst["scopes"])
+                    ts = new_ts
+                    secrets.extend(value for value in (ts.access_token, ts.refresh_token) if value)
+                    blob = encrypt(_serialize_token_set(ts), secret_key)
+                    await self._save_refresh_result(
+                        installation_id,
+                        secret_encrypted=blob,
+                        token_expires_at=_expires_iso(ts.expires_at_epoch),
+                        needs_reconnect=False,
+                        last_refresh_error_code=None,
+                        **scope_update,
                     )
-                except ConnectorTokenError as error:
-                    if error.kind == "reconnect":
-                        disposition = await self._reject_grant(installation_id, user_id, stamp, error.code)
-                        if disposition != "applied":
-                            raise ConnectorTokenError("Old authorization was rejected; current authorization was left unchanged",
-                                                      kind="unknown", code=disposition) from error
-                    raise
-                except httpx.HTTPError as error:
-                    raise ConnectorTokenError("Token refresh transport failed; try again later", kind="temporary", code="transport") from error
-                except Exception as error:
-                    if not await owner_is_available(self.db, user_id):
-                        raise ConnectorTokenError("Account is unavailable", kind="unavailable", code="account_unavailable") from error
-                    raise ConnectorTokenError("Token refresh failed with an unclassified provider error", kind="unknown", code="refresh_failed") from error
-                # Providers may omit the refresh token when the old one stands.
-                if new_ts.refresh_token is None:
-                    new_ts.refresh_token = ts.refresh_token
-                # An omitted scope preserves the original grant. Commit a
-                # provider's explicit scopes with the rotated token.
-                scope_update = {"scopes": new_ts.scopes} if new_ts.scopes else {}
-                if not new_ts.scopes:
-                    new_ts.scopes = list(inst["scopes"])
-                ts = new_ts
-                secrets.extend(value for value in (ts.access_token, ts.refresh_token) if value)
-                blob = encrypt(_serialize_token_set(ts), secret_key)
-                await self._save_refresh_result(
-                    installation_id,
-                    secret_encrypted=blob,
-                    token_expires_at=_expires_iso(ts.expires_at_epoch),
-                    needs_reconnect=False,
-                    last_refresh_error_code=None,
-                    **scope_update,
-                )
 
             return {
                 "access_token": ts.access_token,

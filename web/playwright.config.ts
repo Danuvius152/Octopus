@@ -43,8 +43,8 @@ export const E2E_APPLICATIONS_DIR = path.join(
 export const E2E_METRICS_DB = path.join(os.tmpdir(), "octopus-e2e-metrics.db");
 
 // And for everything accounts brought with them (multi-tenancy.md §6): the
-// master key the server *creates* on first use, the per-account directory
-// tree, and a research job's scratch + report. All three default into
+// master key the server creates on first use and the per-account directory
+// tree. Both default into
 // `~/.octopus`, which on a developer's box is the state directory of the
 // install they actually run. Removed in global-teardown.
 export const E2E_STATE_DIR = path.join(os.tmpdir(), "octopus-e2e-state");
@@ -168,7 +168,6 @@ export default defineConfig({
         OCTOPUS_MASTER_KEY_FILE: path.join(E2E_STATE_DIR, "master.key"),
         OCTOPUS_USERS_ROOT: path.join(E2E_STATE_DIR, "users"),
         OCTOPUS_WIKI_DIR: path.join(E2E_STATE_DIR, "wiki"),
-        OCTOPUS_RESEARCH_DIR: path.join(E2E_STATE_DIR, "research"),
       },
     },
     ...(!sharedVite ? [{
@@ -220,7 +219,6 @@ export default defineConfig({
         ),
         OCTOPUS_USERS_ROOT: path.join(E2E_ACCOUNTS_STATE_DIR, "users"),
         OCTOPUS_WIKI_DIR: path.join(E2E_ACCOUNTS_STATE_DIR, "wiki"),
-        OCTOPUS_RESEARCH_DIR: path.join(E2E_ACCOUNTS_STATE_DIR, "research"),
       },
     },
     {

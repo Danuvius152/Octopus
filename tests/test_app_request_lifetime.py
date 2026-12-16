@@ -4,8 +4,10 @@ import asyncio
 import os
 import signal
 
+import anyio
 import httpx
 import pytest
+from anyio._backends._asyncio import AsyncIOBackend
 from fastapi import HTTPException
 from starlette.requests import ClientDisconnect, Request
 
@@ -76,6 +78,155 @@ async def test_original_body_is_not_sent_to_a_reused_port(proxy):
         if replacement is not None:
             replacement.close()
             await replacement.wait_closed()
+        await supervisor.shutdown()
+
+
+async def test_queued_proxy_cannot_dial_reused_port_after_crash(proxy, monkeypatch):
+    supervisor, _ = proxy
+    queued, release = asyncio.Event(), asyncio.Event()
+    release.set()
+    calls = []
+    connections = []
+    messages = []
+
+    class SingleConnectionPool(httpx.AsyncHTTPTransport):
+        def __init__(self, **kwargs):
+            super().__init__(limits=httpx.Limits(max_connections=1))
+
+        async def handle_async_request(self, request):
+            calls.append(request)
+            if len(calls) == 2:
+                queued.set()
+            return await super().handle_async_request(request)
+
+    async def stranger(reader, writer):
+        connections.append(writer)
+        writer.close()
+        await writer.wait_closed()
+
+    async def send(message):
+        messages.append(message)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", SingleConnectionPool)
+    request = request_for(asyncio.Event(), release)
+    response = await route.proxy_application_api(request, "a", "effect")
+    waiting = asyncio.create_task(route.proxy_application_api(request_for(asyncio.Event(), release), "a", "effect"))
+    try:
+        await asyncio.wait_for(queued.wait(), 3)
+        assert not waiting.done()
+        state = supervisor.get("a")
+        state.process.kill()
+        async with asyncio.timeout(3):
+            while state.state != app_backends.FAILED:
+                await asyncio.sleep(.01)
+        async with await asyncio.start_server(stranger, "127.0.0.1", state.port):
+            await response(request.scope, request.receive, send)
+            assert b"".join(message.get("body", b"") for message in messages) == b"ok"
+            with pytest.raises(HTTPException) as refused:
+                await asyncio.wait_for(waiting, 3)
+            assert not connections
+            assert refused.value.status_code == 503
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await supervisor.shutdown()
+
+
+async def test_crash_withdraws_first_write_after_header_check_but_keeps_original_bytes(proxy, monkeypatch):
+    supervisor, _ = proxy
+    release = asyncio.Event()
+    release.set()
+    request = request_for(asyncio.Event(), release)
+    captured = await route.proxy_application_api(request, "a", "effect")
+    state = supervisor.get("a")
+    connected = asyncio.get_running_loop().create_future()
+    writing, resume = asyncio.Event(), asyncio.Event()
+    messages = []
+    connect = anyio.connect_tcp
+    checkpoint = AsyncIOBackend.checkpoint
+
+    async def before_write():
+        if not writing.is_set():
+            writing.set()
+            await resume.wait()
+        await checkpoint()
+
+    async def redirect(**kwargs):
+        # An independent peer keeps the original connection alive across
+        # leader exit. Keep HTTPcore and AnyIO's actual socket send path.
+        stream = await connect("127.0.0.1", peer.sockets[0].getsockname()[1])
+        monkeypatch.setattr(AsyncIOBackend, "checkpoint", staticmethod(before_write))
+        return stream
+
+    async def send(message):
+        messages.append(message)
+
+    monkeypatch.setattr(anyio, "connect_tcp", redirect)
+    peer = await asyncio.start_server(lambda r, w: connected.set_result((r, w)), "127.0.0.1", 0)
+    async with peer:
+        waiting = asyncio.create_task(route.proxy_application_api(request_for(asyncio.Event(), release), "a", "effect"))
+        try:
+            reader, writer = await asyncio.wait_for(connected, 3)
+            await asyncio.wait_for(writing.wait(), 3)
+            state.process.kill()
+            async with asyncio.timeout(3):
+                while state.state != app_backends.FAILED:
+                    await asyncio.sleep(.01)
+            resume.set()
+            data = await asyncio.wait_for(reader.read(4096), 3)
+            writer.close()
+            await writer.wait_closed()
+            assert data == b""
+            with pytest.raises(HTTPException) as refused:
+                await waiting
+            assert refused.value.status_code == 503
+            await captured(request.scope, request.receive, send)
+            assert b"".join(message.get("body", b"") for message in messages) == b"ok"
+        finally:
+            resume.set()
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await supervisor.shutdown()
+
+
+async def test_waiting_proxies_share_one_failed_replacement_and_its_backoff(proxy, monkeypatch):
+    supervisor, directory = proxy
+    use = await supervisor.acquire("a", str(directory))
+    process, pool = use.target.process, use.proxy_transport()
+    await use.finish()
+    close = pool.aclose
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_close():
+        closing.set()
+        await release.wait()
+        await close()
+
+    async def proxy_request():
+        request = request_for(asyncio.Event(), release)
+        with pytest.raises(HTTPException) as refused:
+            await route.proxy_application_api(request, "a", "effect")
+        assert refused.value.status_code == 503
+        return refused.value.detail
+
+    monkeypatch.setattr(pool, "aclose", hold_close)
+    monkeypatch.setattr(app_backends, "_TASK_DRAIN_SECONDS", 3)
+    (directory / "start.sh").write_text("#!/bin/sh\necho attempt >> attempts\nexit 42\n")
+    waiting = []
+    try:
+        process.kill()
+        await asyncio.wait_for(closing.wait(), 3)
+        waiting = [asyncio.create_task(proxy_request()) for _ in range(2)]
+        await asyncio.sleep(0)
+        assert all(not task.done() for task in waiting)
+        release.set()
+        first, second = await asyncio.wait_for(asyncio.gather(*waiting), 4)
+        assert "exited 42 before binding" in first
+        assert second == first == await proxy_request()
+        assert (directory / "attempts").read_text() == "attempt\n"
+    finally:
+        release.set()
+        await asyncio.gather(*waiting, return_exceptions=True)
         await supervisor.shutdown()
 
 
@@ -283,6 +434,9 @@ async def test_original_response_can_finish_after_backend_exit_without_another_p
     try:
         await response(request.scope, request.receive, send)
         assert b"".join(message.get("body", b"") for message in messages) == b"ok"
-        assert not supervisor.drain_blockers()
+        async with asyncio.timeout(3):
+            while supervisor.drain_blockers():
+                await asyncio.sleep(.01)
+        assert supervisor.get("a").process is None
     finally:
         await supervisor.shutdown()

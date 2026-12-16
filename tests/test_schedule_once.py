@@ -281,6 +281,25 @@ async def test_once_loses_margin_while_waiting_for_writer(client, clock):
     assert runner.next_run_at("expired-at-writer") is None
 
 
+async def test_stale_edit_reports_conflict_even_if_new_time_also_expires(client, clock, monkeypatch):
+    sid = await create_session(client)
+    created = await client.post(f"/api/sessions/{sid}/schedules", json={"prompt": "check", "interval_seconds": 600})
+    identifier = created.json()["id"]
+    target = clock.current + timedelta(minutes=1)
+    validate = schedules.validate_schedule_enabling
+
+    async def concurrent_edit(existing, updates):
+        await validate(existing, updates)
+        await schedules._get_db().update_schedule(identifier, name="Saved first")
+        clock.current = target
+
+    monkeypatch.setattr(schedules, "validate_schedule_enabling", concurrent_edit)
+    response = await client.patch(f"/api/schedules/{identifier}", json={"run_at": target.isoformat()})
+    assert response.status_code == 409, response.text
+    row = await schedules._get_db().get_schedule_definition(identifier)
+    assert row["name"] == "Saved first" and row["interval_seconds"] == 600
+
+
 @pytest.mark.parametrize("scoped", [False, True])
 async def test_new_patch_time_expires_but_rereading_overdue_value_is_allowed(client, clock, monkeypatch, scoped):
     sid = await create_session(client)

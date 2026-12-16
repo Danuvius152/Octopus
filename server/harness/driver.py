@@ -119,10 +119,6 @@ class RunDriver(ABC):
         """Register original input facts before fallible command preparation."""
         return None
 
-    async def prepare(self, io: DriverHost, context: TurnContext, argv: list[str], kwargs: dict[str, Any]) -> None:
-        if context.resume_id and self.profile.prepare_resume is not None:
-            await self.profile.prepare_resume(context, argv, kwargs)
-
     @abstractmethod
     async def start_input(self, io: DriverHost, context: TurnContext) -> None: ...
 
@@ -186,6 +182,11 @@ class RunDriver(ABC):
 
     @property
     def activity_scope(self) -> str | None:
+        return None
+
+    @property
+    def unconfirmed_calls(self) -> int | None:
+        """Root calls without child visibility. None means no scoped activity reporting for this attempt."""
         return None
 
     def activity_observation(self) -> dict[str, Any]:
@@ -257,7 +258,11 @@ class RunDriver(ABC):
     def receive_frame_batches(self, io: DriverHost, obj: dict[str, Any], *, raw: str) -> Iterable[ParseOutput]:
         return (self.receive_frame(io, obj, raw=raw),)
 
-    def diagnostic_secrets(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
+    def bind_launch(self, context: TurnContext, env: dict[str, str]) -> tuple[str, ...]:
+        """Capture per-launch observations and return secrets to mask before validation.
+
+        Command previews and replay validation do not bind a running driver.
+        """
         return ()
 
     @property

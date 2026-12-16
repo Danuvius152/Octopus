@@ -98,6 +98,7 @@ from .runtime_types import (
     SessionAdmissionBusy,
     SessionAdmissionClosed,
     SessionMailboxFull,
+    WorkPhase,
     _Attempt,
     _Decision,
     _Turn,
@@ -176,16 +177,26 @@ class TurnsMixin(SessionManagerBase):
         return snapshot
 
     def _dispatch_event(
-        self, session: Session, *, observation: Literal["warning", "owner_failed"] | None = None,
+        self, session: Session, *, observation: Literal["warning", "activity", "owner_failed"] | None = None,
     ) -> dict[str, Any]:
         # Observation changes revise the confirmed projection, even if an
         # unfinished command was working on other dispatch fields.
-        snapshot = self._project_dispatch(session) if observation is None else self._session_dispatch_snapshot(session)
+        # Only replace top-level fields. A token must not copy the pending queue.
+        snapshot = (dict(session._dispatch_projection) if observation and session._dispatch_projection is not None
+                    else self._project_dispatch(session))
         if observation == "owner_failed":
             snapshot["paused"] = True
             snapshot["input_action"] = "paused"
         session._dispatch_revision += 1
         snapshot["revision"] = session._dispatch_revision
+        settlement = session._run.settlement
+        activity = settlement.activity if settlement else None
+        if (observation != "owner_failed" and settlement and activity is not None
+                and snapshot["active_request_id"] == settlement.request_id
+                and activity.attempt_id == session._run.question_attempt_id):
+            snapshot["activity"] = activity.model_dump()
+        else:
+            snapshot.pop("activity", None)
         if (warning := session._run.idle_warning) is not None:
             snapshot["idle_warning"] = warning.model_dump()
         else:
@@ -194,7 +205,7 @@ class TurnsMixin(SessionManagerBase):
         return {
             "type": "dispatch_state", "session_id": session.id,
             "dispatch_state": snapshot,
-            **({"_dispatch_observation": True} if observation is not None else {}),
+            **({"_dispatch_observation": observation} if observation is not None else {}),
         }
 
 
@@ -203,12 +214,22 @@ class TurnsMixin(SessionManagerBase):
         phase: Literal["diagnostic", "retrying", "recovered"] = "retrying",
         attempt: int | None = None, maximum: int | None = None,
         delay: float | None = None,
-        source: HarnessEvent | None = None,
+        source: tuple[HarnessRun, HarnessEvent] | None = None,
         resume: ResumeAssessment | None = None,
     ) -> dict[str, Any]:
         settlement = session._run.settlement
+        metadata = provider_error = None
+        if source is not None:
+            backend, event = source
+            code = backend.format_diagnostic((code,)) or "backend_diagnostic"
+            message = backend.format_diagnostic((message,)) or "Backend notification"
+            if event.runtime_metadata:
+                metadata = RuntimeMetadata.model_validate(event.runtime_metadata)
+            if event.error_details is not None:
+                provider_error = backend.format_provider_error(event.error_details)
         payload = TurnRecovery(
             kind="recovery",
+            activity=settlement.activity if settlement else None,
             request_id=settlement.request_id if settlement else "untracked",
             phase=phase, code=code, message=safe_diagnostic(message) or "Backend notification",
             attempt=attempt, maximum=maximum, delay=delay,
@@ -220,12 +241,12 @@ class TurnsMixin(SessionManagerBase):
             payload.missing_evidence = resume.missing_evidence
             payload.read_budget_exceeded = resume.read_budget_exceeded
         stored = MessageContent(role=MessageRole.system, type="recovery", content=payload.model_dump(mode="json", exclude_unset=True),
-            runtime_metadata=RuntimeMetadata.model_validate(source.runtime_metadata) if source and source.runtime_metadata else None)
+            runtime_metadata=metadata)
         if settlement and settlement.attempt_id:
             stored.tool_input = {"attempt_context": {"request_id": settlement.request_id,
                                                       "attempt_id": settlement.attempt_id}}
-        if source is not None and source.error_details is not None:
-            stored.tool_input = {**(stored.tool_input or {}), "provider_error": source.error_details}
+        if provider_error is not None:
+            stored.tool_input = {**(stored.tool_input or {}), "provider_error": provider_error}
         seq = await self._persist_message(session, stored)
         return self._tag_persisted(
             {"type": "recovery", "session_id": session.id,
@@ -767,6 +788,47 @@ class TurnsMixin(SessionManagerBase):
         session = self.sessions.get(session_id)
         return bool(session is not None and await self._session_owner(session).call_runtime(Resume(resume_queue)))
 
+    def work_phase(self, session_id: str, work_id: str, request_ids: set[str]) -> WorkPhase | None:
+        """Read only dispatch facts belonging to these admitted inputs."""
+        session = self.sessions.get(session_id)
+        if session is None or not request_ids:
+            return None
+        owner = self._session_owners.get(id(session))
+        if owner is None or owner.failed:
+            return None
+        current = owner.runtime.current
+        snapshot = session._dispatch_projection
+        if snapshot is None:
+            return None
+        if (current and current.request.work_id == work_id
+                and current.request.request_id == snapshot["active_request_id"]
+                and (current.request.request_id in request_ids or any(
+                    current.inline_dispatch_states.get(key) == "accepted" for key in request_ids))):
+            # Retirement can still drain captured output in the stream phase.
+            if (current.interrupted or current.settlement.outcome is not None
+                    or current.phase == "stream" and current.retirement is not None
+                    or current.phase in {"retire", "terminal"}):
+                return "finishing"
+            if any(q.wait_mode != "optional" and q.answer_target != "none"
+                   and q.work_id == work_id and q.request_id == current.request.request_id
+                   and q.attempt_id == current.settlement.attempt_id for q in self.get_pending_questions(session_id)):
+                return "waiting_answer"
+            return "executing" if current.phase == "stream" else "starting"
+        visible = {item["request_id"] for item in snapshot["items"]}
+        for index, item in enumerate(session._pending_queue):
+            if item.work_id != work_id or item.request_id not in request_ids or item.request_id not in visible:
+                continue
+            if snapshot["paused"] and not item.priority:
+                return "queued_paused"
+            if owner.runtime.busy or index != self._eligible_request(session):
+                return "queued_busy"
+            try:
+                self._check_turn_quota(session)
+            except QuotaExceeded:
+                return "queued_quota"
+            return "queued"
+        return None
+
     def has_pending_or_active_work(self, session_id: str, work_id: str) -> bool:
         """Whether dispatch accepted this work before its caller stopped waiting."""
         session = self.sessions.get(session_id)
@@ -1053,14 +1115,15 @@ class TurnsMixin(SessionManagerBase):
             if missing:
                 gap_detail = f"Completed final answers declared by the native summary were not saved with their original references: {missing}"
                 attempt.backend.note_protocol_issue("native_final_missing", gap_detail)
-                return [await self._recovery_frame(session, code="native_final_missing", phase="diagnostic", message=gap_detail)]
+                return [await self._recovery_frame(session, code="native_final_missing", phase="diagnostic",
+                                                   message=gap_detail, source=(attempt.backend, event))]
             return []
         if event.type == "collection_error":
             # This reliable queue-external diagnostic never replaces the
             # provider's root terminal or grants credential invalidation.
             return [await self._recovery_frame(
                 session, code=event.error_code or "native_collection_incomplete", phase="diagnostic",
-                message=event.content or "Native records could not be collected", source=event,
+                message=event.content or "Native records could not be collected", source=(attempt.backend, event),
             )]
         if (event.type == "subagent" and session._run.backend is not attempt.backend
                 and not (event.runtime_metadata or {}).get("native") and not attempt.backend.captures_retirement_output):
@@ -1139,7 +1202,7 @@ class TurnsMixin(SessionManagerBase):
                 if (event.runtime_metadata or {}).get("native") and (event.content or event.error_details):
                     frames.append(await self._recovery_frame(
                         session, code=event.error_code or "backend_diagnostic", phase="diagnostic",
-                        message=event.content or "Backend notification", source=event,
+                        message=event.content or "Backend notification", source=(attempt.backend, event),
                     ))
             return frames
         if event.type == "error":
@@ -1149,7 +1212,7 @@ class TurnsMixin(SessionManagerBase):
                 self._capture_error_text(attempt, event)
             frames.append(await self._recovery_frame(
                 session, code=event.error_code or "backend_diagnostic", phase="diagnostic",
-                message=event.content or "Backend notification", source=event,
+                message=event.content or "Backend notification", source=(attempt.backend, event),
             ))
             return frames
         pending_question = None
@@ -1461,7 +1524,7 @@ class TurnsMixin(SessionManagerBase):
                                              error_code=attempt.failure_code)
         if auth is None and getattr(attempt.backend, "protocol_issues", {}).get("fatal_protocol_error"):
             collection = getattr(attempt.backend, "collection_error", None)
-            detail = safe_diagnostic(collection.content) if collection else None
+            detail = attempt.backend.format_diagnostic((collection.content,)) if collection and collection.content else None
             return _Decision.stop({"code": "protocol_failed", "message":
                 ("The model turn completed, but required protocol records could not be validated."
                  if attempt.result is not None and not attempt.result.is_error else

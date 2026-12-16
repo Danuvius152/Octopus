@@ -38,6 +38,50 @@ def started_activity(child="child", parent=ROOT, turn="turn-1"):
         "agentPath": "/root/helper"}}}
 
 
+async def test_early_role_announcements_do_not_consume_the_unbound_output_budget(native_runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 5)
+    manager, database, session, mode, _, _ = native_runtime
+    mode[0] = "control_delayed_ack"
+    receipt = await submit_client_message(manager, session.id, "Early hints", [], "early-hints", wiki_mode=None)
+    await until(lambda: (tmp_path / "native-business.jsonl").exists())
+    request, = [frame for frame in native_tests.wire_frames(tmp_path) if frame.get("method") == "turn/start"]
+    label = {"method": "thread/started", "params": {"thread": {
+        "id": "child", "parentThreadId": ROOT, "agentRole": "reviewer", "preview": "Private thread preview"}}}
+    inject(tmp_path, *([label] * 257), started_activity(), child_start(),
+           {"id": request["id"], "result": {"turn": {"id": "turn-1"}}}, child_end(),
+           item(ROOT, "turn-1", "final", "Root survives"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    assert (await database.read_session_result(session.id, receipt["request_id"])).reply_text() == "Root survives"
+    rows = await database.load_messages(session.id)
+    assert {row["tool_input"]["name"] for row in rows if row["type"] == "native_subagent"} == {"reviewer"}
+    assert "Private thread preview" not in str(rows)
+
+
+async def test_child_labels_require_matching_creation_and_ignore_late_activity(native_runtime, tmp_path):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+
+    def labels(thread, parent, role):
+        return {"method": "thread/started", "params": {"thread": {
+            "id": thread, "parentThreadId": parent, "agentRole": role, "name": "Thread title"}}}
+
+    late = started_activity()
+    late["params"]["item"].update(id="late", kind="completed", agentPath="/root/older")
+    inject(tmp_path, labels("child", ROOT, "reviewer"), labels("other", "foreign", "wrong"),
+           labels("unseen", ROOT, "unopened"), started_activity(), child_start(), child_end(),
+           child_start(turn="next"), late, child_end(turn="next"),
+           collaboration("second", "spawnAgent", "completed", "other"), child_start("other"), child_end("other"),
+           item(ROOT, "turn-1", "root", "Root reply"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    rows = [row["tool_input"] for row in await database.load_messages(session.id) if row["type"] == "native_subagent"]
+    assert {row["task_id"] for row in rows} == {"child", "other"}
+    assert {row["name"] for row in rows if row["task_id"] == "child"} == {"reviewer"}
+    assert all(not row["name"] for row in rows if row["task_id"] == "other")
+    assert {event["name"] for event in events if event["type"] == "subagent" and event["task_id"] == "child"} == {"reviewer"}
+    assert any(row["description"] == "/root/helper" for row in rows if row.get("native_turn_id") == "child-turn")
+    assert not any(row["description"] for row in rows if row.get("native_turn_id") == "next")
+
+
 async def test_root_and_child_same_item_survive_storage_and_ws(native_runtime, tmp_path):
     manager, database, session, _, _, events = native_runtime
     receipt = await start_output(native_runtime)
@@ -489,6 +533,31 @@ async def test_synthetic_helper_interruption_waits_for_process_group_exit(native
     assert any(event.get("type") == "subagent" and event.get("status") == "interrupted" for event in events)
 
 
+async def test_long_creation_keeps_bounded_action_and_task_in_http_and_ws(native_runtime, tmp_path):
+    manager, database, session, _, _, events = native_runtime
+    await start_output(native_runtime)
+    prompt = "Inspect logs " + "x" * (17 * 1024)
+    frames = [collaboration("create", "spawnAgent", status, "child") for status in ("inProgress", "completed")]
+    for frame in frames:
+        frame["params"]["item"]["prompt"] = prompt
+    inject(tmp_path, *frames, child_start(), child_end(), item(ROOT, "turn-1", "reply", "Done"), terminal())
+    await wait_dispatch_idle(manager, session.id)
+    snapshot = await get_session(manager, session.id, view="browser", _="")
+    rows = [row for row in snapshot.messages if row.type in ("tool_use", "tool_result")]
+    assert [row.type for row in rows] == ["tool_use", "tool_result"]
+    for row in rows:
+        wire = event_view(next(event for event in events if event.get("seq") == row.seq))
+        inputs = wire["input" if row.type == "tool_use" else "tool_input"]
+        assert inputs == row.tool_input
+        assert wire["detail_ref"] == row.detail_ref and row.body_state == "preview"
+        preview = inputs.get("item") or inputs.get("native_item")
+        assert preview and preview["id"] == "create" and preview["tool"] == "spawnAgent"
+        assert preview["senderThreadId"] == ROOT and preview["receiverThreadIds"] == ["child"]
+        assert preview["prompt"].startswith("Inspect logs ") and preview["prompt"].endswith("…")
+    stored = [row for row in await database.load_messages(session.id) if row["type"] in ("tool_use", "tool_result")]
+    assert all((row["tool_input"].get("item") or row["tool_input"]["native_item"])["prompt"] == prompt for row in stored)
+
+
 async def test_locked_native_nested_trace_keeps_actual_child_rounds(native_runtime, tmp_path):
     manager, database, session, _, _, _ = native_runtime
     await start_output(native_runtime)
@@ -510,6 +579,7 @@ async def test_locked_native_nested_trace_keeps_actual_child_rounds(native_runti
     rows = await database.load_messages(session.id)
     cards = {row["tool_input"]["card_id"]: row["tool_input"] for row in rows if row["type"] == "native_subagent"}
     assert len(cards) == 3 and all(card["status"] == "completed" for card in cards.values())
+    assert sorted(card["name"] for card in cards.values()) == ["/root/worker", "/root/worker", "/root/worker/grand"]
     text = [row["content"] for row in rows if row["type"] == "text" and row["role"] == "assistant"]
     assert "NESTED_ROOT_DONE" in text and "GRAND_RESULT" in text and "FOLLOWUP_RESULT" in text
     assert session.claude_session_id == ROOT

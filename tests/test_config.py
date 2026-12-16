@@ -6,6 +6,33 @@ from tests.installation_settings import installation_settings
 from tests.installation_settings import provider_homes as provider_homes
 
 
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("lowercase", [False, True])
+def test_retired_environment_keys_warn_without_values(tmp_path, monkeypatch, caplog, managed, lowercase):
+    from pydantic import ValidationError
+
+    from server.config import Settings
+
+    path = tmp_path / "private-retired"
+    keys = {"OCTOPUS_RESEARCH_DIR": str(path), "OCTOPUS_RESEARCH_MAX_CONCURRENT_JOBS": "private-value",
+            "OCTOPUS_RESEARCH_JOB_TIMEOUT_SECONDS": "private-timeout"}
+    dotenv = tmp_path / ".env"
+    supplied = {key.lower() if lowercase else key: value for key, value in keys.items()}
+    if managed:
+        for key, value in supplied.items():
+            monkeypatch.setenv(key, value)
+    else:
+        dotenv.write_text("".join(f'{key}="{value}"\n' for key, value in supplied.items()))
+    config = Settings(_env_file=dotenv)
+    for key, value in keys.items():
+        assert key in caplog.text and value not in caplog.text
+        assert key.removeprefix("OCTOPUS_").lower() not in config.model_dump()
+    assert not path.exists()
+    dotenv.write_text("OCTOPUS_RESEARCH_DRI=typo\n")
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        Settings(_env_file=dotenv)
+
+
 def test_settings_defaults():
     """The declared defaults are what we think they are.
 
@@ -83,6 +110,9 @@ def test_antigravity_wrapper_round_trips_through_service_environment(tmp_path, m
     (None, None, "antigravity-cli", (1800, 300, "profile")),
     (None, None, "codex", (300, None, "default")),
     (300, None, "antigravity-cli", (300, None, "global")),
+    (301, None, "antigravity-cli", (301, 300, "global")),
+    (300, 1800, "antigravity-cli", (1800, 300, "backend")),
+    (0, 1800, "antigravity-cli", (1800, 300, "backend")),
     (0, None, "antigravity-cli", (0, None, "global")),
     (0, 301, "antigravity-cli", (301, 300, "backend")),
     (900, 299, "antigravity-cli", (299, None, "backend")),

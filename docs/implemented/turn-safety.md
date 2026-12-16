@@ -99,7 +99,12 @@ strictly below the effective hard limit.
 Startup logs and `GET /api/backends` expose the effective limits, the winning
 source (`backend`, `global`, `profile` or `default`) and the independent overall
 limit. A lower global value triggers a startup warning and sets
-`idle_policy[backend].global_below_profile` only when the global setting wins.
+`idle_policy[backend].global_below_profile` only when the global setting wins. The settings view reads the catalog’s
+nullable profile limits and thresholds. At zero it shows both checks disabled
+and preserves the policy source and comparison values. The running view uses
+the attempt’s captured policy, last activity, coverage and unconfirmed call
+count. Root-only coverage cannot establish how many children are active.
+Missing historical fields stay unknown. Card changes do not renew the clock.
 Check a new attempt's captured policy after changing the deployment settings.
 An existing attempt keeps its original limits and source.
 The Owner checks the original close time before
@@ -205,6 +210,6 @@ classification and inheritance; browser presence is not an input to it.
 
 Owner coordinates the activity clock, timer wakeup, question suspension, observed
 budget fields and execution retirement. Display updates and progress polling do
-not renew the watchdog without original valid activity. Research and BG retain
-their own task limits; these turn limits are not per-tool/MCP deadlines.
+not renew the watchdog without original valid activity. BG has its own task limit.
+Turn limits are independent of tool and MCP deadlines.
 Question waiting follows [the input contract](input-reliability.md#原工作交互策略与等待).

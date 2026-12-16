@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { IconArrowLeft, IconBolt, IconPlus, IconX } from "@tabler/icons-react";
 import { getOAuthClient } from "../api/connectors";
 import { useSessionStore } from "../stores/sessionStore";
-import { connectorInstallations } from "../lib/connectorInstallations";
+import { connectorInstallations, installationWarning, rotationUnconfirmed } from "../lib/connectorInstallations";
 import { connectorCatalog } from "../lib/connectorCatalog";
 import { ConnectorOAuthOperation, type ConnectorOAuthFlow } from "../lib/connectorOAuth";
 import { PageHeader } from "./PageHeader";
@@ -256,7 +256,7 @@ export function ConnectorsPage({
     </div>
   );
 
-  const errorCount = installations.filter((i) => i.needs_reconnect).length;
+  const errorCount = installations.filter(installationWarning).length;
 
   return (
     <div className="connectors-page flex min-h-0 flex-1 flex-col">
@@ -295,41 +295,48 @@ export function ConnectorsPage({
           <button className="ml-2 underline" onClick={() => void connectorInstallations.refresh()}>Refresh connections</button>
         </p>}
         <div className="connector-list grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {installations.map((inst) => (
-            <div
-              key={inst.id}
-              className={`connector-item group card px-5 py-4 transition-colors ${
-                inst.needs_reconnect ? "border-warn-border bg-warn-bg/40" : ""
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <span className="tile tile-lg tile-blue font-mono text-[10px] uppercase">
-                  {inst.kind.slice(0, 2)}
-                </span>
-                <span className="connector-label truncate text-[15px] font-semibold text-gray-950">
-                  {inst.label}
-                </span>
-                <span
-                  className={`ml-auto inline-block size-2 shrink-0 rounded-full ${
-                    inst.needs_reconnect ? "bg-warn" : "bg-success"
-                  }`}
-                  aria-label={inst.needs_reconnect ? "needs reconnect" : "healthy"}
-                />
-              </div>
+          {installations.map((inst) => {
+            const warning = installationWarning(inst);
+            const legacy = inst.kind === "github" && !inst.token_expires_at;
+            return (
+              <div
+                key={inst.id}
+                className={`connector-item group card px-5 py-4 transition-colors ${
+                  warning ? "border-warn-border bg-warn-bg/40" : ""
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className="tile tile-lg tile-blue font-mono text-[10px] uppercase">
+                    {inst.kind.slice(0, 2)}
+                  </span>
+                  <span className="connector-label truncate text-[15px] font-semibold text-gray-950">
+                    {inst.label}
+                  </span>
+                  <span
+                    className={`ml-auto inline-block size-2 shrink-0 rounded-full ${
+                      warning ? "bg-warn" : "bg-success"
+                    }`}
+                    aria-label={warning ?? "healthy"}
+                  />
+                </div>
 
-              <div className="connector-kind mt-3 font-mono text-[11.5px] text-gray-700">
-                <span className="text-primary-300">{inst.kind}</span>
-                {inst.external_account_id && ` · ${inst.external_account_id}`}
-              </div>
+                <div className="connector-kind mt-3 font-mono text-[11.5px] text-gray-700">
+                  <span className="text-primary-300">{inst.kind}</span>
+                  {inst.external_account_id && ` · ${inst.external_account_id}`}
+                </div>
 
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                {inst.needs_reconnect ? (
-                  <>
-                    <span className="pill pill-warn text-[10.5px]">
-                      needs reconnect
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {warning ? (
+                    <span className="pill pill-warn text-[10.5px]">{warning}</span>
+                  ) : (
+                    <span className="pill pill-success text-[10.5px]">
+                      <span className="dot" />
+                      connected
                     </span>
+                  )}
+                  {(warning || legacy) && (
                     <button
-                      className="btn-connector-reconnect pill bg-warn text-[10.5px] text-white"
+                      className={`btn-connector-reconnect pill text-[10.5px] ${warning ? "bg-warn text-white" : "text-primary-700"}`}
                       onClick={() => {
                         resetDialog();
                         setOpen(true);
@@ -338,24 +345,24 @@ export function ConnectorsPage({
                     >
                       Reconnect →
                     </button>
-                  </>
-                ) : (
-                  <span className="pill pill-success text-[10.5px]">
-                    <span className="dot" />
-                    connected
-                  </span>
+                  )}
+                  <button
+                    className="btn-connector-delete ml-auto inline-flex size-7 items-center justify-center rounded-md text-gray-600 opacity-0 transition-opacity hover:bg-danger-bg hover:text-destructive group-hover:opacity-100"
+                    onClick={() => disconnect(inst.id)}
+                    title="Disconnect"
+                    aria-label={`Disconnect ${inst.label}`}
+                  >
+                    <IconX size={15} />
+                  </button>
+                </div>
+                {rotationUnconfirmed(inst) && (
+                  <p className="mt-2 text-xs text-warn-foreground">
+                    Reconnect here with the same GitHub account to keep your Agent bindings.
+                  </p>
                 )}
-                <button
-                  className="btn-connector-delete ml-auto inline-flex size-7 items-center justify-center rounded-md text-gray-600 opacity-0 transition-opacity hover:bg-danger-bg hover:text-destructive group-hover:opacity-100"
-                  onClick={() => disconnect(inst.id)}
-                  title="Disconnect"
-                  aria-label={`Disconnect ${inst.label}`}
-                >
-                  <IconX size={15} />
-                </button>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           <button
             type="button"

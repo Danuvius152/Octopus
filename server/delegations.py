@@ -79,7 +79,6 @@ from .mcp_identity import McpScope, close_work, require_live_scope, work_is_open
 from .monitor import Event as _MonEvent
 from .monitor import record as _mon_record
 from .question_resolution import UNKNOWN_SOURCE, AnswerSource, QuestionAnswerInvalid
-from .research.manager import research_manager
 from .service_health import ServiceUnavailable
 from .sessions.base import TICKET_BATCH_ORIGINS
 from .sessions.configuration import SessionConfigurationError
@@ -91,6 +90,7 @@ from .sessions.runtime_types import (
     SessionAdmissionClosed,
     SessionMailboxFull,
     SessionOwnerUnavailable,
+    WorkPhase,
 )
 from .sessions.submission import (
     RequestCompletion,
@@ -162,6 +162,7 @@ class DelegationResponse(BaseModel):
     terminal_disposition: TerminalDisposition | None
     terminal_delivery_error: str | None
     recording_state: Literal["committed"]
+    phase: WorkPhase | Literal["waiting_children", "return_pending", "unconfirmed"] | None = None
 
 
 class DelegationError(Exception):
@@ -1194,8 +1195,8 @@ class DelegationManager:
     ) -> DelegationRunState:
         if self.session_mgr is None:
             raise DelegationError("DelegationManager not bound", status_code=500)
-        rec = self._rounds.get(work_id) if work_id else self._records.get(delegation_id)
-        if rec is None or rec.delegation_id != delegation_id:
+        rec = self.get_delegation(delegation_id, work_id=work_id)
+        if rec is None:
             raise DelegationError(f"No delegation {delegation_id!r}", status_code=404)
         self._require_caller(scope, rec.parent_session_id, scope.work_id if scope else None, allow_closed=True)
         return await self._retire_round(rec, reason=reason)
@@ -1316,9 +1317,7 @@ class DelegationManager:
         # Completed answers keep their state while their residual resources stop.
         affected = await self.session_mgr.close_work(rec.work_id)
         await bg_task_manager.cancel_work(rec.work_id)
-        await research_manager.cancel_work(rec.work_id)
         await self.session_mgr.finish_work_cancellation([affected])
-        await research_manager.settle_work_returns(rec.work_id)
         if children:
             await asyncio.wait(set(children))
             for child in children:
@@ -1553,20 +1552,49 @@ class DelegationManager:
                 close_previous()
         return rec
 
-    def list_delegations(
-        self, parent_session_id: str, *, limit: int = 25
-    ) -> list[DelegationRunState]:
-        """Recent delegations spawned by a parent session, newest first."""
+    def public_round(self, rec: DelegationRunState) -> dict[str, Any]:
+        """Keep the committed business outcome independent of live progress."""
+        row = rec.to_public_dict()
+        if rec.state != "running":
+            if rec._terminal_disposition is None and (rec._terminal_injecting or self._round_terminal_pending(rec)):
+                row["phase"] = "return_pending"
+            return row
+        assert self.session_mgr is not None
+        requests = {h.receipt.request_id for h in self._completion_handoffs.values() if h.round is rec}
+        phase = self.session_mgr.work_phase(rec.delegation_id, rec.work_id, requests)
+        if phase:
+            row["phase"] = phase
+        elif any(c.completion_input and c.completion_input[0] is rec for c in self._commands.values()):
+            row["phase"] = "finishing"
+        elif rec._candidate_request_id and rec._child_work_ids:
+            row["phase"] = "waiting_children"
+        else:
+            row["phase"] = "unconfirmed"
+        return row
+
+    def list_delegations(self, parent_session_id: str) -> list[DelegationRunState]:
+        """All running rounds and the newest 25 terminal rounds, newest first."""
         rows = [
             r
             for r in self._rounds.values()
             if r.parent_session_id == parent_session_id
         ]
         rows.sort(key=lambda r: r.created_at, reverse=True)
-        return rows[:limit]
+        visible = []
+        terminals = 0
+        for row in rows:
+            if row.state != "running":
+                if terminals >= 25:
+                    continue
+                terminals += 1
+            visible.append(row)
+        return visible
 
-    def get_delegation(self, delegation_id: str) -> DelegationRunState | None:
-        return self._records.get(delegation_id)
+    def get_delegation(self, delegation_id: str, *, work_id: str | None = None) -> DelegationRunState | None:
+        if work_id is None:
+            return self._records.get(delegation_id)
+        rec = self._rounds.get(work_id)
+        return rec if rec and rec.delegation_id == delegation_id else None
 
     def has_active_delegation_for_parent(self, parent_session_id: str) -> bool:
         """True if `parent_session_id` has any still-running delegation

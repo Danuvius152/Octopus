@@ -48,11 +48,10 @@ R2 又可能因引用不同而被误判为覆盖实时更新。反过来，简�
 
 修复分开错误提示的读取顺序与成功数据的合并，并区分 HTTP 快照和真正的 WS/
 本地权威变化。合法旧成功可推进终态，不能覆盖较新同状态阶段或交付诊断。
-[辅助读取](../../web/src/lib/sessionAuxiliary.test.ts)和
-[Research 页面读取](../../web/src/lib/sessionResearch.test.tsx)控制双成功乱序，
+[辅助读取](../../web/src/lib/sessionAuxiliary.test.ts)控制双成功乱序，
 核完成能显示、取消按钮退出、真正 WS 变化仍保留。
 
-终态规则必须绑定一次执行：BG/Research 按 id，委派按 delegation_id + work_id；
+终态规则必须绑定一次执行：BG 按 id，委派按 delegation_id + work_id；
 同一子会话可有新轮，应用也可重建，不能永久冻结。[委派读取](../../web/src/lib/delegationReads.test.ts)
 保留新旧 work 并存的反例。
 
@@ -83,20 +82,10 @@ B 的新请求先结束，甚至返回 503，都曾影响 A 旧详情清除诊�
 前后的代次会挡掉合法首份历史。`1126d10` 允许详情用自身派发身份确认同一代次，
 仍保留账户、连接与已知旧服务的防护。
 
-创建有另一结束点：POST 发出后详情建立 G，201 可能被过严丢弃，服务器已建任务
-而页面没有卡片。`2358819` 只在首次 null→G、原范围仍有效时，以当前 G GET 核
-原 job ID，保留一次 POST。确认失败留下“已创建、状态待确认”，不重建；正常
-创建回执只补身份/元数据，不覆盖动态终态。
-
-[Research 测试](../../web/src/lib/sessionResearch.test.tsx)及
-[浏览器用例](../../web/e2e/research.spec.ts)覆盖首次建代、确认失败和缺 job。
-null→G→H、账户/连接替换、删除或页面退出均不适用这一窗口，详见
-[Research 创建复盘](research-completion-boundaries.md#5-创建成功之后浏览器仍可能没有可信的当前状态)。
-
 ### 4. 等待范围把局部慢变成了整页阻塞
 
 详情与 BG 放在同一个 Promise.all，辅助慢或失败便拖住正文、导航甚至队列判断。
-修复由详情决定正文，BG/Research/委派各自结束读取和显示错误；辅助请求可先发，
+修复由详情决定正文，BG/委派各自结束读取和显示错误；辅助请求可先发，
 发布仍等详情确认原服务身份。[手机加载回归](../../web/e2e/session-loading.spec.ts)
 扣住 BG，观察正文与导航先完成，连续触摸只创建一次。
 

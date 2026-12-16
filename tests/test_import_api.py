@@ -17,7 +17,6 @@ from server.database import Database
 from server.db.schema import CURRENT_VERSION
 from server.db.transaction import Transaction
 from server.deps import set_user_manager
-from server.harness.claude_code import ClaudeDriver
 from server.main import app
 from server.session_manager import SessionManager, session_manager
 from server.storage_verification import verify_main
@@ -25,6 +24,7 @@ from server.users import UserManager
 from tests.accounts import create_account
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inputs as claude_inputs
+from tests.claude_runtime import simulate_missing_history
 from tests.session_api import session_client
 
 _ATTACHMENT = {"id": "imported-file", "filename": "notes.txt", "size": 5, "mime_type": "text/plain"}
@@ -375,6 +375,42 @@ async def test_typed_transcript_checks_legacy_codex_reference_in_mixed_history(c
     assert empty.status_code == 201, empty.text
     saved = await database.read_session_result(empty.json()["id"], "legacy")
     assert saved.missing is None and saved.fragments == ()
+
+
+@pytest.mark.parametrize("conflict", ["context", "attempt_id", "request_id"])
+async def test_activity_from_another_attempt_is_omitted_without_losing_the_outcome(client, tmp_path, conflict):
+    context = {"request_id": "request", "attempt_id": "original"}
+    activity = {"attempt_id": "other", "idle_limit_seconds": 1800, "warning_seconds": 300,
+                "idle_policy_source": "profile", "overall_limit_seconds": 0, "coverage": "root", "unconfirmed_calls": 1}
+    row = {"role": "system", "tool_input": {"attempt_context": context}}
+    if conflict != "context":
+        activity["attempt_id"] = context["attempt_id"]
+        row["runtime_metadata"] = {**context, conflict: "different"}
+    messages = [
+        {**row, "seq": 1, "type": "recovery", "content": {"kind": "recovery", "request_id": "request",
+         "activity": activity, "phase": "retrying", "message": "Retrying", "code": "turn_timeout_retry"}},
+        {**row, "seq": 2, "type": "result", "terminal_request_id": "request", "content": {"kind": "outcome",
+         "request_id": "request", "activity": activity, "operation": "message", "status": "success"}},
+    ]
+    response = await client.post("/api/sessions/import", json={
+        "backend": "antigravity-cli", "typed_transcript": True, "messages": messages,
+    })
+    assert response.status_code == 201, response.text
+    sid = response.json()["id"]
+    assert all("activity" not in item["content"] for item in response.json()["messages"])
+    # An existing installation can already have mismatched attempts on disk.
+    with closing(sqlite3.connect(tmp_path / "import.db")) as db, db:
+        db.executemany("UPDATE messages SET content=? WHERE session_id=? AND seq=?",
+                       [(json.dumps(item["content"]), sid, item["seq"]) for item in messages])
+    for suffix in ("?view=browser", "/messages?before_seq=100", "/message-export"):
+        history = await client.get(f"/api/sessions/{sid}{suffix}")
+        assert history.status_code == 200
+        recovery, result = history.json()["messages"]
+        assert recovery["content"]["phase"] == "retrying" and "activity" not in recovery["content"]
+        assert result["content"]["status"] == "success" and "activity" not in result["content"]
+    saved = await session_manager.db.read_session_result(sid, "request")
+    assert saved.outcome.status == "success" and saved.outcome.activity is None
+    assert "activity" not in await session_manager.db.get_committed_terminal(sid, "request")
 
 
 async def test_imported_result_cannot_display_ticket_supplement_status(client, tmp_path):
@@ -861,14 +897,7 @@ async def test_imported_text_controls_cannot_change_fork_or_lost_history_replay(
         async with db.transaction(write=False) as tx:
             assert await tx.fetch_one("SELECT 1 FROM client_submissions WHERE session_id=?", (sid,)) is None
 
-    prepare = ClaudeDriver.prepare
-
-    async def missing_native_history(driver, io, context, argv, kwargs):
-        if context.resume_id == "external-claude-history":
-            raise ValueError(f"No conversation found with session ID: {context.resume_id}")
-        await prepare(driver, io, context, argv, kwargs)
-
-    monkeypatch.setattr(ClaudeDriver, "prepare", missing_native_history)
+    simulate_missing_history(monkeypatch, "external-claude-history")
     (tmp_path / "claude-plan.json").write_text('{"save_input_history": true}')
     recovered = await manager.start_message(sid, "Continue the import")
     recovery = await asyncio.wait_for(recovered.wait(), 5)
@@ -922,14 +951,7 @@ async def test_lost_native_history_retries_with_saved_tool_updates(claude_runtim
         })
         assert imported.status_code == 201, imported.text
     sid = imported.json()["id"]
-    prepare = ClaudeDriver.prepare
-
-    async def missing_native_history(driver, io, context, argv, kwargs):
-        if context.resume_id == "lost-native":
-            raise ValueError("No conversation found with session ID: lost-native")
-        await prepare(driver, io, context, argv, kwargs)
-
-    monkeypatch.setattr(ClaudeDriver, "prepare", missing_native_history)
+    simulate_missing_history(monkeypatch, "lost-native")
     (tmp_path / "claude-plan.json").write_text('{"save_input_history": true}')
     recovered = await manager.start_message(sid, "Continue the saved tool run")
     outcome = (await asyncio.wait_for(recovered.wait(), 5)).outcome

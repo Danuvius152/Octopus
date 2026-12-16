@@ -52,7 +52,7 @@ def _validate_field(agent_id: str, field: str, value: Any) -> None:
     if field == "backend":
         valid = _is_utf8_text(value) and value in BACKEND_CREDENTIAL_STYLES
     elif field == "mcp_servers":
-        valid = isinstance(value, list) and all(_is_utf8_text(name) for name in value)
+        valid = isinstance(value, list) and all(_is_utf8_text(name) and name != "research" for name in value)
     elif field == "subagents":
         valid = isinstance(value, list)
         if valid:

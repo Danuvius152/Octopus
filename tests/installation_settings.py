@@ -29,7 +29,6 @@ def installation_settings(tmp_path):
         "attachments_dir": str(tmp_path / "attachments"),
         "large_prompts_dir": str(tmp_path / "prompts"),
         "codex_home_dir": str(tmp_path / "codex"),
-        "research_dir": str(tmp_path / "research"),
         "wiki_dir": str(tmp_path / "wiki"),
         "agents_dir": str(tmp_path / "agents"),
         "applications_dir": str(tmp_path / "apps"),
@@ -75,3 +74,57 @@ def main_table_rows(path: Path) -> dict[str, list[tuple]]:
             else:
                 snapshot[name] = reader.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid").fetchall()  # noqa: S608
         return snapshot
+
+
+def initialize_format_18(db: sqlite3.Connection) -> None:
+    """Source layout used to exercise the final handoff to format 19."""
+    from server.db.schema import _SCHEMA
+    from server.message_relations import rebuild_message_relations
+
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript(_SCHEMA.replace('"ask_agent","schedule"', '"ask_agent","research","schedule"'))
+    db.executescript("""
+        CREATE TABLE research_jobs (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, question TEXT NOT NULL,
+            status TEXT NOT NULL, phase TEXT, error TEXT, report_path TEXT, cost REAL,
+            created_at TEXT NOT NULL, completed_at TEXT, injection_status TEXT NOT NULL DEFAULT 'pending',
+            injected_at TEXT, delivery_receipt TEXT, knowledge_context TEXT,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_research_jobs_session ON research_jobs(session_id, created_at);
+        PRAGMA user_version=18;
+        """)
+    db.execute("BEGIN")
+    rebuild_message_relations(db)
+    db.commit()
+
+
+@pytest.fixture
+def finished_release(tmp_path):
+    db = tmp_path / "main.db"
+    with closing(sqlite3.connect(db)) as source:
+        initialize_format_18(source)
+    release = tmp_path / "release-result.json"
+    commit, digest = "a" * 40, "b" * 64
+    candidate = str(tmp_path / "release")
+    binding = {"db_path": str(db), "device": db.stat().st_dev, "inode": db.stat().st_ino}
+    records = {
+        "release-result": {
+            "commit": commit, "candidate": candidate, "main_format": 18,
+            "converted_baseline_sha256": digest, "handoff_request_id": "prior",
+            "candidate_verified": True, "deployed": True, "browser_passed": True, "storage_current": True,
+            "saved_agents_and_sessions_preserved": True, "served_assets_match": True,
+            "credential_cleanup": {"db_path": str(db), "revoked": True,
+                                   "fresh_connection_revocation_confirmed": True, "raw_credential_removed": True},
+        },
+        "storage-before-start": {"commit": commit, "database": binding, "handoff": "prior", "proof_sha256": digest},
+        "storage-after-start": {"passed": True, "main_format_version": 18},
+        "handoff-receipt": {"commit": commit, "request_id": "prior"},
+        "old-source-retirement": {"commit": commit, "candidate": candidate, "deployed": True,
+                                  "retired": True, "status": "retired", "release_result": str(release),
+                                  "forced": False, "persistent_data_removed": False},
+    }
+    for name, data in records.items():
+        (tmp_path / f"{name}.json").write_text(json.dumps(data))
+    return db

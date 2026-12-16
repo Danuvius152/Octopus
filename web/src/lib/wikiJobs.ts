@@ -1,7 +1,8 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import type { WikiJobCard, WikiJobDetail, WikiJobOutput } from "../api";
 import { useSessionStore, wikiJobConfirmationKey } from "../stores/sessionStore";
 import { newSubmissionId } from "./submission";
+import { RequestDeadline } from "./requestDeadline";
 
 const API = window.location.origin;
 // Match the existing application/schedule list contract. The deadline covers
@@ -14,7 +15,9 @@ let observation = 0;
 let controlObservation = 0;
 // Dialogs and pages are observers. Only an account or service change retires
 // every unconfirmed operation in this tab.
-const pendingControls = new Map<string, { id: string; accepted: boolean; generation: string }>();
+let submissionOrder = 0;
+type PendingControl = { id: string; generation: string; accepted: boolean; order: number; version: number };
+const pendingControls = new Map<string, PendingControl>();
 function readScope(): ReadScope {
   const { token, accountGeneration, dispatchGeneration } = useSessionStore.getState();
   return { token, accountGeneration, dispatchGeneration, observation };
@@ -54,6 +57,7 @@ class RetiredWikiRead extends Error {
 }
 interface Reading {
   scope: ReadScope; controller: AbortController; again: boolean; promise: Promise<number>;
+  confirmationExpired?: boolean;
 }
 const loading = new Map<string, Reading>();
 const reads = new Set<AbortController>();
@@ -183,7 +187,8 @@ export function refreshWikiJobs(sessionId: string, offset = 0, signal?: AbortSig
   const scope = readScope();
   if (offset) return load(sessionId, offset, scope, signal);
   const previous = loading.get(sessionId);
-  if (previous && scopeIsCurrent(previous.scope)) {
+  if (previous?.confirmationExpired) retireWikiJobs(sessionId, previous.promise);
+  else if (previous && scopeIsCurrent(previous.scope)) {
     previous.again = true;
     return previous.promise;
   }
@@ -226,11 +231,54 @@ export function refreshWikiJobs(sessionId: string, offset = 0, signal?: AbortSig
 
 export type WikiControlResult = { state: "accepted"; message: string; refresh: Promise<boolean> } | { state: "obsolete" };
 
+async function confirmWikiJob(sessionId: string, card: WikiJobCard): Promise<boolean> {
+  const current = wikiReadGuard();
+  let request = refreshWikiJobs(sessionId);
+  const deadline = new RequestDeadline();
+  try {
+    while (true) {
+      // The list owns read errors. Only this task's merge can confirm it.
+      const count = await deadline.wait(request.catch(() => 0));
+      if (!current()) return false;
+      if (!awaitingConfirmation(useSessionStore.getState(), sessionId, card)) return true;
+      const pending = loading.get(sessionId);
+      if (!pending) return false;
+      if (count === null) {
+        if (pending.promise === request) pending.confirmationExpired = true;
+        readError(sessionId, "Wiki task confirmation timed out after 30 seconds.");
+        return false;
+      }
+      // Another control expired and a refresh replaced the shared read.
+      // Follow that read without starting a request or extending our deadline.
+      if (pending.promise === request) return false;
+      request = pending.promise;
+    }
+  } finally { deadline.finish(); }
+}
+
 type ControlAction = "cancel" | "retry" | "verify" | "readmit";
 type ControlScope = { paths?: string[]; creation?: { purpose: "requested_knowledge_page"; paths: string[] } };
 
+const actionNames = { cancel: "Cancellation", retry: "Continuation", verify: "Verification", readmit: "Scope readmission" };
+type Feedback = { busy: boolean; submitting?: string; receipt?: string; error?: string; unconfirmed?: boolean };
+class WikiControlRejection extends Error {}
+const idle: Feedback = { busy: false };
+type ControlView = {
+  listeners: Set<() => void>;
+  feedback: Feedback;
+  operationId?: string;
+};
+// Presentation belongs to mounted observers on one page. Operation IDs and
+// accepted versions must outlive that page, so neither is owned by this map.
+const views = new Map<string, ControlView>();
+
+function publish(view: ControlView, feedback: Feedback) {
+  view.feedback = feedback;
+  for (const notify of view.listeners) notify();
+}
+
 export async function controlWikiJob(sessionId: string, card: WikiJobCard, action: ControlAction,
-  options: ControlScope = {}, currentControl = wikiControlGuard()): Promise<WikiControlResult> {
+  options: ControlScope = {}, view?: ControlView): Promise<WikiControlResult> {
   const state = useSessionStore.getState();
   if (!state.token) throw new Error("Sign in before controlling Wiki maintenance.");
   const generation = wikiGeneration(state, sessionId);
@@ -240,69 +288,97 @@ export async function controlWikiJob(sessionId: string, card: WikiJobCard, actio
     paths: options.paths, creation: options.creation };
   const key = JSON.stringify([card.job_id, action, request]);
   const pending = pendingControls.get(key);
-  const operation = pending?.generation === generation ? pending : { id: newSubmissionId(), accepted: false, generation };
+  const operation = pending?.generation === generation ? pending
+    : { id: newSubmissionId(), accepted: false, generation, order: 0, version: card.state_version };
+  // Any response for this ID must respect the newest explicit retry's evidence.
+  operation.order = ++submissionOrder;
+  operation.version = Math.max(operation.version, card.state_version);
   pendingControls.set(key, operation);
+  const samePage = wikiControlGuard();
+  const current = () => samePage() && (!view || (view.listeners.size > 0 && view.operationId === operation.id));
+  const name = actionNames[action];
+  if (view) {
+    view.operationId = operation.id;
+    publish(view, { busy: true, submitting: `Submitting ${name.toLowerCase()}…` });
+  }
   state.invalidateWikiJob(sessionId, card);
-  let controlError: unknown;
+
+  function accepted(): WikiControlResult {
+    // A previous page can settle the ID, but only this page's own retry
+    // may pick that result up here. A view confirms a given ID just once.
+    if (!current() || view?.feedback.receipt) return { state: "obsolete" };
+    const message = `${name} request accepted for attempt ${card.attempt}.`;
+    const refresh = confirmWikiJob(sessionId, card);
+    if (view) {
+      publish(view, { busy: true, receipt: message });
+      void refresh.then(() => { if (current()) publish(view, { busy: false, receipt: message }); });
+    }
+    return { state: "accepted", message, refresh };
+  }
+
+  // Stop waiting at the deadline, but still observe a delayed HTTP 200. Only
+  // the first 200 for this ID can invalidate confirmations.
+  const deadline = new RequestDeadline();
   try {
-    const response = await fetch(`${API}/api/wiki/jobs/${encodeURIComponent(card.job_id)}/${action}`, {
+    const post = fetch(`${API}/api/wiki/jobs/${encodeURIComponent(card.job_id)}/${action}`, {
       method: "POST",
       headers: { Authorization: `Bearer ${state.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ ...request, operation_id: operation.id }),
-    });
-    if (response.status !== 200) throw new Error(response.status === 409
-      ? "The task changed or its original execution is not settled. Review current state before trying again."
-      : `Wiki maintenance could not ${action} (HTTP ${response.status}).`);
-    // A replay returns the current job, potentially at a later attempt. The
-    // POST status settles this operation even if its original view has gone.
-    operation.accepted = true;
-    if (pendingControls.get(key) === operation) {
+    }).then((response): WikiControlResult => {
+      if (response.status !== 200) throw new WikiControlRejection(response.status === 409
+        ? "The task changed or its original execution is not settled. Review current state before trying again."
+        : `Wiki maintenance could not ${action} (HTTP ${response.status}).`);
+      if (operation.accepted) return accepted();
+      if (pendingControls.get(key) !== operation) return { state: "obsolete" };
       pendingControls.delete(key);
-      // Only the first acceptance of this operation invalidates its task.
-      // Leaving the page retires feedback, not the need for a later GET.
-      useSessionStore.getState().acceptWikiJob(card, generation);
+      operation.accepted = true;
+      useSessionStore.getState().acceptWikiJob({ ...card, state_version: operation.version }, generation, operation.order);
+      return accepted();
+    });
+    const result = await deadline.wait(post);
+    if (result) return result;
+    throw new Error(`${name} timed out after 30 seconds.`);
+  } catch (failure) {
+    if (!current()) return { state: "obsolete" };
+    if (operation.accepted) return accepted();
+    if (failure instanceof WikiControlRejection) {
+      void refreshWikiJobs(sessionId).catch(() => {});
+      throw failure;
     }
-  } catch (failure) { controlError = failure; }
-  if (!currentControl()) return { state: "obsolete" };
-  const currentRead = wikiReadGuard();
-  // Publish POST acceptance immediately. The original GET owner retains the
-  // bounded confirmation, error projection and coalescing responsibility.
-  const refresh = refreshWikiJobs(sessionId).then(() => currentRead(), () => false);
-  if (!operation.accepted) throw controlError;
-  const accepted = { cancel: "Cancellation", retry: "Continuation", verify: "Verification", readmit: "Scope readmission" };
-  return { state: "accepted", refresh, message: `${accepted[action]} request accepted for attempt ${card.attempt}.` };
+    const reason = failure instanceof Error ? failure.message : "Connection lost.";
+    throw new Error(`${reason} Acceptance is unconfirmed.`);
+  } finally { deadline.finish(); }
 }
 
 export function useWikiJobControl(sessionId: string, card: WikiJobCard) {
   const page = useSyncExternalStore(useSessionStore.subscribe, () => controlObservation);
-  const [busy, setBusy] = useState(false);
-  const [receipt, setReceipt] = useState("");
+  const key = JSON.stringify([page, sessionId, card.vault_id, card.job_id, card.attempt]);
+  const subscribe = useCallback((notify: () => void) => {
+    const view = views.get(key) ?? { listeners: new Set<() => void>(), feedback: idle };
+    views.set(key, view);
+    view.listeners.add(notify);
+    return () => {
+      view.listeners.delete(notify);
+      if (!view.listeners.size) views.delete(key);
+    };
+  }, [key]);
+  const feedback = useSyncExternalStore(subscribe, () => views.get(key)?.feedback ?? idle);
   const awaitingCard = useSessionStore((state) => awaitingConfirmation(state, sessionId, card));
-  const [error, setError] = useState("");
-  const owner = useRef<(() => boolean) | null>(null);
-  useLayoutEffect(() => {
-    setBusy(false); setReceipt(""); setError("");
-    return () => { owner.current = null; };
-  }, [page, sessionId, card.job_id, card.vault_id, card.attempt]);
 
   const submit = async (action: ControlAction, options?: ControlScope) => {
-    const samePage = wikiControlGuard();
-    owner.current = samePage;
-    const current = () => owner.current === samePage && samePage();
-    setBusy(true); setReceipt(""); setError("");
+    const view = views.get(key);
+    if (!view || view.feedback.busy || page !== controlObservation) return;
+    const before = view.feedback;
     try {
-      const result = await controlWikiJob(sessionId, card, action, options, current);
-      if (result.state === "obsolete" || !current()) return false;
-      setReceipt(result.message);
-      return await result.refresh && current();
+      await controlWikiJob(sessionId, card, action, options, view);
     } catch (failure) {
-      if (current()) setError(failure instanceof Error ? failure.message : "Could not update the task.");
-      return false;
-    } finally {
-      if (current()) setBusy(false);
+      if (page === controlObservation && (before === view.feedback || view.feedback.submitting)) publish(view, {
+        busy: false, error: failure instanceof Error ? failure.message : "Could not update the task.",
+        unconfirmed: view.feedback.busy && !(failure instanceof WikiControlRejection),
+      });
     }
   };
-  return { busy, receipt, error, submit, awaitingCard: !busy && awaitingCard };
+  return { ...feedback, receipt: feedback.receipt ?? feedback.submitting, submit, awaitingCard };
 }
 
 type JobIdentity = Pick<WikiJobCard, "job_id" | "vault_id">;

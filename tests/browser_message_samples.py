@@ -1,6 +1,16 @@
 """Original large messages for public HTTP/WS and browser replay contracts."""
 
+import json
+
 from server.models import MessageContent, TurnOutcome, TurnRecovery
+
+
+def message_array_bytes(response: bytes) -> bytes:
+    """Keep the HTTP encoder's escaping and number spelling, independent of page field order."""
+    tail = response.split(b'"messages":', 1)[1].decode().lstrip()
+    rows, end = json.JSONDecoder().raw_decode(tail)
+    assert isinstance(rows, list)
+    return tail[:end].encode()
 
 
 def control_sample(kind):

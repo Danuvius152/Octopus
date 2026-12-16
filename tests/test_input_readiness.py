@@ -30,7 +30,7 @@ async def not_ready(tmp_path):
         await database.close()
 
 
-@pytest.mark.parametrize("source", ["human", "schedule", "bg", "research", "delegation", "wiki", "app"])
+@pytest.mark.parametrize("source", ["human", "schedule", "bg", "delegation", "wiki", "app"])
 async def test_all_sources_refuse_execution_before_initialization(not_ready, source):
     manager, database, session = not_ready
     with pytest.raises(ValueError) as refused:
@@ -92,7 +92,7 @@ async def test_constructor_listeners_and_empty_shutdown_need_no_database():
     await manager.close_session_owners()
 
 
-@pytest.mark.parametrize("source", ["human", "schedule", "bg", "research", "delegation", "wiki", "app"])
+@pytest.mark.parametrize("source", ["human", "schedule", "bg", "delegation", "wiki", "app"])
 async def test_ready_sources_execute_only_after_the_saved_claim_commits(not_ready, monkeypatch, source):
     from server.harness import HarnessEvent
 

@@ -27,7 +27,6 @@ from server.delegations import DelegationManager
 from server.harness import Harness, OneshotAdapter, OneShotContext, get_harness
 from server.harness.registry import _REGISTRY
 from server.installation_admission import InstallationAdmission
-from server.research.manager import ResearchManager
 from server.service_health import ServiceHealth
 from server.sessions import SessionManager
 from server.wiki import app_bridge, job_events, job_notifications
@@ -46,7 +45,7 @@ async def installation(tmp_path, monkeypatch):
     manager = SessionManager()
     await manager.initialize(db)
     monkeypatch.setattr(main, "session_manager", manager)
-    for name, factory in (("bg_task_manager", BgTaskManager), ("research_manager", ResearchManager),
+    for name, factory in (("bg_task_manager", BgTaskManager),
                           ("delegation_manager", DelegationManager), ("app_agent_manager", AppAgentManager),
                           ("backend_supervisor", BackendSupervisor)):
         monkeypatch.setattr(main, name, factory())
@@ -123,8 +122,7 @@ async def test_handoff_recovers_the_original_question_receipt_after_child_delete
         code = f"import time; print({event!r}, flush=True); time.sleep(30)"
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
-    harness = Harness(process_profile(profile, build_turn_argv=session_turn_argv(profile, argv),
-                                      prepare_resume=None, activity_observer=None))
+    harness = Harness(process_profile(profile, build_turn_argv=session_turn_argv(profile, argv)))
     monkeypatch.setitem(_REGISTRY, "codex", harness)
     rec = await delegations.start_delegation(parent_session_id=parent.id, agent_name="Worker", request="Original child")
     await asyncio.wait_for(started.wait(), 3)

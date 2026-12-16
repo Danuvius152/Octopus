@@ -247,36 +247,7 @@ class _Parser(EventParser):
         )
 
 
-class _Observer:
-    def __init__(self) -> None:
-        self.started = False
-        self.closed = False
-        self.invalidated = asyncio.Event()
-
-    def observe_stdout(self, obj: dict[str, Any]) -> None:
-        pass
-
-    def consume_stderr(self, line: str) -> bool:
-        return False
-
-    async def start(self) -> None:
-        self.started = True
-
-    def invalidate(self) -> None:
-        self.invalidated.set()
-
-    def set_event_handler(self, handler) -> None:
-        pass
-
-    async def drain_observations(self) -> None:
-        pass
-
-    async def close(self, *, deadline: float | None = None) -> bool:
-        self.closed = True
-        return True
-
-
-def _profile(model: Path, marker: Path, observer: _Observer) -> RuntimeProfile:
+def _profile(model: Path, marker: Path) -> RuntimeProfile:
     return RuntimeProfile(
         backend="authorization-test",
         binary=sys.executable,
@@ -289,7 +260,6 @@ def _profile(model: Path, marker: Path, observer: _Observer) -> RuntimeProfile:
             {"cwd": context.working_dir},
         ),
         oneshot=OneshotAdapter.strict(lambda context: ([sys.executable], {}), lambda stdout: stdout),
-        activity_observer=lambda *args, **kwargs: observer,
     )
 
 
@@ -337,7 +307,7 @@ async def test_waiting_work_control_cannot_write_after_authority_expires(tmp_pat
             raise ValueError("Authorization revoked")
 
     work_id = uuid4().hex
-    run = Harness(replace(_profile(model, marker, _Observer()), new_driver=ControlDriver)).create_run(
+    run = Harness(replace(_profile(model, marker), new_driver=ControlDriver)).create_run(
         RunConfig(authorize_spawn=authorize, work_id=work_id),
     )
     history = []
@@ -388,7 +358,7 @@ async def test_waiting_work_control_cannot_write_after_authority_expires(tmp_pat
 
 
 @pytest.mark.parametrize("cancellation", ["stop", "start-waiter", "authorization"])
-async def test_stop_during_spawn_authorization_closes_observer_without_spawning(
+async def test_stop_during_spawn_authorization_retires_without_spawning(
     tmp_path, monkeypatch, cancellation,
 ):
     entered, release = asyncio.Event(), asyncio.Event()
@@ -400,7 +370,6 @@ async def test_stop_during_spawn_authorization_closes_observer_without_spawning(
         "Path(sys.argv[1]).write_text('started')\n"
         "print('{\"type\":\"result\"}', flush=True)\n"
     )
-    observer = _Observer()
     dispatched = []
     processes = []
     original_spawn = asyncio.create_subprocess_exec
@@ -421,15 +390,15 @@ async def test_stop_during_spawn_authorization_closes_observer_without_spawning(
         if cancellation == "authorization":
             raise asyncio.CancelledError
 
-    run = Harness(_profile(model, marker, observer)).create_run(
+    run = Harness(_profile(model, marker)).create_run(
         RunConfig(authorize_spawn=authorize_spawn),
     )
-    run.bind_activity(lambda timestamp: None)
+    sealed = asyncio.Event()
+    run.bind_activity(lambda timestamp: None, on_end=lambda seal: sealed.set())
     starting = asyncio.create_task(run.start("prompt", str(tmp_path)))
     stopping = None
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        assert observer.started
         if cancellation == "start-waiter":
             starting.cancel()
             await asyncio.gather(starting, return_exceptions=True)
@@ -437,7 +406,8 @@ async def test_stop_during_spawn_authorization_closes_observer_without_spawning(
             release.set()
             await asyncio.gather(starting, return_exceptions=True)
         stopping = asyncio.create_task(run.stop())
-        await asyncio.wait_for(observer.invalidated.wait(), 2)
+        await asyncio.wait_for(sealed.wait(), 2)
+        assert not run.question_admission_open
         if cancellation != "authorization":
             assert not stopping.done()
         release.set()
@@ -447,11 +417,8 @@ async def test_stop_during_spawn_authorization_closes_observer_without_spawning(
         assert dispatched == [], "Retired authorization submitted an OS spawn."
         assert not marker.exists()
         assert isinstance(results[0], asyncio.CancelledError)
-        assert results[1] is None, (
-            f"Stop must confirm retirement after a pre-spawn cancellation; "
-            f"got {results[1]!r}, observer.closed={observer.closed}."
-        )
-        assert observer.closed
+        assert results[1] is None
+        assert run.retirement_state == "proven"
         assert [event async for event in run.stream()] == []
         await run.stop()
     finally:
@@ -487,7 +454,7 @@ async def test_spawn_authorization_reads_account_and_credential_as_one_view(acco
     )
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         build_turn_argv=lambda context: ([sys.executable, "-u", str(model), str(marker)], {"cwd": context.working_dir}),
     ))
     auth_task = disable_task = None
@@ -572,12 +539,6 @@ async def test_session_stopped_during_spawn_authorization_can_run_again_without_
         "print(json.dumps({'type':'item.completed','item':{'id':'reply','type':'agent_message','text':'A fresh request succeeded.'}}),flush=True)\n"
         "print(json.dumps({'type':'turn.completed','usage':{}}),flush=True)\n"
     )
-    observers = []
-
-    def observer_factory(*args, **kwargs):
-        observer = _Observer()
-        observers.append(observer)
-        return observer
 
     def argv(context):
         return [sys.executable, "-u", str(model), str(marker), context.prompt], {
@@ -587,7 +548,6 @@ async def test_session_stopped_during_spawn_authorization_can_run_again_without_
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, build_turn_argv=argv,
-        activity_observer=observer_factory, prepare_resume=None,
     ))
     original_create_run = harness.create_run
     gated = False
@@ -641,14 +601,17 @@ async def test_session_stopped_during_spawn_authorization_can_run_again_without_
         first = await session_manager.start_message(session.id, "Stop me before the OS spawn.")
         assert first.accepted
         await asyncio.wait_for(entered.wait(), 3)
-        assert observers[0].started
+        run = session._run.backend
+        assert run is not None and run.question_admission_open
         assert session_manager.running_turns_for(owner) == 1
         assert await session_manager.interrupt(session.id)
-        await asyncio.wait_for(observers[0].invalidated.wait(), 2)
+        async with asyncio.timeout(2):
+            while run.question_admission_open:
+                await asyncio.sleep(0.005)
         release.set()
         assert (await asyncio.wait_for(first.wait(), 3)).outcome.status == "interrupted"
         await asyncio.wait_for(wait_for_quota_release(), 3)
-        assert observers[0].closed
+        assert run.retirement_state == "proven"
         assert dispatched == []
         assert not marker.exists()
 
@@ -667,7 +630,6 @@ async def test_session_stopped_during_spawn_authorization_can_run_again_without_
             {"prompt": next_prompt}, {"prompt": peer_prompt},
         ]
         assert len(dispatched) == 2
-        assert all(observer.started and observer.closed for observer in observers)
     finally:
         release.set()
         await asyncio.gather(session_manager.drain_turns(), return_exceptions=True)

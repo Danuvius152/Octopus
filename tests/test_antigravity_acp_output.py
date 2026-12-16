@@ -6,11 +6,13 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from websockets.asyncio.client import connect
 
+from server.config import settings
 from server.harness import (
     antigravity_acp,
     get_harness,
@@ -33,6 +35,7 @@ from tests.agy_acp_support import (
 )
 from tests.agy_acp_support import acp_installation as acp_installation
 from tests.agy_acp_support import acp_peer as acp_peer
+from tests.browser_message_samples import message_array_bytes
 
 
 async def test_antigravity_session_only_usage_stays_unattributed_across_cold_resume(acp_installation, monkeypatch):
@@ -95,10 +98,8 @@ async def test_chat_streams_and_resumes_same_acp_history_after_restart(acp_insta
             live.observe(event)
         assert live.missing is None and live.text() == "Hello from Antigravity"
         refused = await client.post(f"/api/sessions/{sid}/research", json={"question": "Research this"})
-        assert refused.status_code == 409
-        assert refused.json()["detail"] == "Deep research has no web-search adapter for antigravity-cli"
-        assert await db.list_research_jobs_for_session(sid) == []
-        assert "research" in (await db.get_agent(agent_id))["mcp_servers"]
+        assert refused.status_code == 404
+        assert "research" not in (await db.get_agent(agent_id))["mcp_servers"]
     (work / "omit-resume-id").touch()
     async with boot() as (client, address):
         cold = await db.read_session_result(sid, request_id)
@@ -156,6 +157,8 @@ async def test_versioned_agy_answer_uses_the_input_group_across_updates(
     metrics = []
     monkeypatch.setattr(monitor, "record", metrics.append)
     boot, db, work, agent_id = acp_installation
+    # The cross-client replay records a global 300-second idle timeout.
+    monkeypatch.setattr(settings, "turn_idle_timeout_seconds", 300)
     expected_status = "failed" if scenario == "refusal" else "success"
     managers = []
     async with boot(managers.append, mcp=False) as (client, address):
@@ -186,8 +189,12 @@ async def test_versioned_agy_answer_uses_the_input_group_across_updates(
             assert browser.status_code == 200, browser.text
             snapshot = browser.json()
             row, = [item for item in snapshot["messages"] if item["type"] == "result"]
+            activity = terminal["content"]["activity"]
+            assert row["content"]["activity"] == activity
+            last_activity = activity["last_activity_at"]
+            assert datetime.fromisoformat(last_activity).tzinfo is not None
             ids = {sid: "agy-session", request_id: "agy-request", terminal["attempt_id"]: "agy-attempt",
-                   source["input_group_id"]: "agy-group"}
+                   source["input_group_id"]: "agy-group", last_activity: "2026-01-01T00:00:00+00:00"}
 
             def stable(value):
                 if isinstance(value, dict):
@@ -1102,8 +1109,7 @@ async def test_browser_acp_uses_wire_bytes_and_keeps_saved_tool_references(acp_i
         await patch(6, {"name": "Latest"})
         response = await client.get(url, params={"view": "browser", "before_seq": 7, "limit": 1})
         assert response.status_code == 200, response.text
-        payload = response.content.split(b'"messages":[', 1)[1].rsplit(b'],"oldest_loaded_seq"', 1)[0]
-        assert len(payload) <= MESSAGE_BYTES
+        assert len(message_array_bytes(response.content)) - 2 <= MESSAGE_BYTES
         row, = response.json()["messages"]
         assert row["type"] == "tool_patch" and row["seq"] == 6
         if identity_chars >= 64_720:
@@ -1149,8 +1155,7 @@ async def test_browser_acp_uses_wire_bytes_and_keeps_saved_tool_references(acp_i
                 await db.append_message(sid, seq, "assistant", "text", {"numbers": [1e-5] * 2900})
             response = await client.get(url, params={"view": "browser", "before_seq": 113, "limit": 106})
             assert response.status_code == 200, response.text
-            payload = response.content.split(b'"messages":[', 1)[1].rsplit(b'],"oldest_loaded_seq"', 1)[0]
-            assert len(payload) + 2 <= COLLECTION_BYTES
+            assert len(message_array_bytes(response.content)) <= COLLECTION_BYTES
             page = response.json()
             assert page["has_more_messages"] and page["oldest_loaded_seq"] == page["messages"][0]["seq"] > 7
 

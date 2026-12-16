@@ -1188,6 +1188,16 @@ it("offers strengths supported by the selected model and can restore inheritance
   expect(JSON.parse(String(request?.[1].body))).toEqual({ model: "model-b", reasoning_effort: null, expected_backend: "codex", expected_configuration_version: 2 });
 });
 
+it.each([
+  ["exit_pending", /Retry after cleanup/], ["exit_failed", /Contact the administrator/],
+] as const)("explains a catalog failure (%s) without replacing the saved model", async (code, message) => {
+  fetchMock.mockImplementation(async () => json({ code, detail: "private" }, 503));
+  render(<ModelPickerDialog session={session} open onOpenChange={vi.fn()} />);
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.queryByText(/private/)).not.toBeInTheDocument();
+  expect(screen.getByLabelText("Model")).toHaveValue(session.model);
+});
+
 it("shows a server rejection and keeps the saved settings", async () => {
   fetchMock.mockImplementation(async (_url: unknown, init?: RequestInit) =>
     init?.method === "PATCH" ? json({ detail: "Effort unavailable for this model" }, 400) : json(catalog),
@@ -1198,17 +1208,57 @@ it("shows a server rejection and keeps the saved settings", async () => {
   fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "high" } });
   fireEvent.click(screen.getByRole("button", { name: "Apply" }));
   expect(await screen.findByText("Effort unavailable for this model")).toBeVisible();
+  expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
   fireEvent.change(screen.getByLabelText("Reasoning effort"), { target: { value: "" } });
   expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled();
   expect(close).not.toHaveBeenCalled();
   expect(useSessionStore.getState().sessions[0].reasoning_effort).toBeNull();
 });
 
+it("checks saved settings after a misleading 503 without submitting the draft again", async () => {
+  const patches: unknown[] = [];
+  const saved = { ...session, reasoning_effort: "high", configuration_version: 3 };
+  let reads = 0;
+  fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (init?.method === "PATCH") {
+      patches.push(JSON.parse(String(init.body)));
+      return json({ detail: "Model settings rejected" }, 503);
+    }
+    if (url.includes("/models")) return json(catalog);
+    if (url.endsWith("/info")) {
+      reads++;
+      return reads === 1 ? json({}, 503) : json(saved);
+    }
+    return json({}, 503);
+  });
+  const close = vi.fn();
+  render(<ModelPickerDialog session={session} open onOpenChange={close} />);
+  const effort = await screen.findByLabelText("Reasoning effort");
+  await waitFor(() => expect(effort).toBeEnabled());
+  fireEvent.change(effort, { target: { value: "high" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  expect(await screen.findByText(/Save result unknown/)).toBeVisible();
+  expect(screen.queryByText("Model settings rejected")).toBeNull();
+  expect(patches).toHaveLength(1);
+  expect(effort).toHaveValue("high");
+  fireEvent.change(effort, { target: { value: "low" } });
+  fireEvent.click(screen.getByRole("button", { name: "Check saved values" }));
+  expect(await screen.findByText(/Could not read current settings/)).toBeVisible();
+  expect(screen.getByText(/Save result unknown/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Check saved values" }));
+  const panel = await screen.findByText("Current saved settings");
+  expect(panel.parentElement).toHaveTextContent("Reasoning efforthigh");
+  expect(effort).toHaveValue("low");
+  expect(patches).toHaveLength(1);
+  expect(close).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Apply changes" })).toBeEnabled();
+});
+
 it.each([
   { failure: "network", message: "Connection lost after save" },
   { failure: "deadline", message: "Saving conversation settings could not be confirmed." },
-  { failure: 408, message: "Could not save settings (HTTP 408)." },
-  { failure: 503, message: "Could not save settings (HTTP 503)." },
+  { failure: 408, message: "Could not confirm the save (HTTP 408)." },
+  { failure: 503, message: "Could not confirm the save (HTTP 503)." },
 ] as const)("restores inheritance after an unconfirmed PATCH ($failure)", async ({ failure, message }) => {
   let saved = { ...session };
   const snapshot = deferred<Response>();
@@ -1328,6 +1378,49 @@ it("keeps an earlier unconfirmed field after a later PATCH is rejected", async (
     { reasoning_effort: null, service_tier: "fast", expected_backend: "codex", expected_configuration_version: 2 },
     { reasoning_effort: null, service_tier: null, expected_backend: "codex", expected_configuration_version: 2 },
   ]);
+});
+
+it("checks the original save after an unconfirmed creation without repeating either write", async () => {
+  const writes: string[] = [];
+  let reads = 0;
+  fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (init?.method === "PATCH" || init?.method === "POST") {
+      writes.push(init.method);
+      return json({}, 503);
+    }
+    if (url.endsWith("/api/sessions/session1/info")) {
+      reads++;
+      return reads === 1 ? json({}, 503) : json({ ...session, reasoning_effort: "high", configuration_version: 3 });
+    }
+    if (url.endsWith("/api/sessions")) return json([session]);
+    if (url.includes("/models")) return json(catalog);
+    return json({}, 503);
+  });
+  render(<ModelPickerDialog session={session} open onOpenChange={vi.fn()} />);
+  const effort = await screen.findByLabelText("Reasoning effort");
+  await waitFor(() => expect(effort).toBeEnabled());
+  fireEvent.change(effort, { target: { value: "high" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  await screen.findByText(/Save result unknown/);
+  fireEvent.change(effort, { target: { value: "low" } });
+  fireEvent.click(screen.getByRole("radio", { name: "Claude Code" }));
+  const create = screen.getByRole("button", { name: "New session with Claude Code" });
+  fireEvent.click(create);
+  const notice = await screen.findByText(/Creation could not be confirmed/);
+  const check = screen.getByRole("button", { name: "Check saved values" });
+  fireEvent.click(check);
+  expect(await screen.findByText(/Could not read current settings/)).toBeVisible();
+  expect(notice).toBeVisible();
+  expect(create).toBeDisabled();
+  fireEvent.click(check);
+  const saved = await screen.findByText("Current saved settings");
+  expect(saved.parentElement).toHaveTextContent("Reasoning efforthigh");
+  expect(screen.getByRole("region", { name: "Unapplied edits for Codex" })).toHaveTextContent("Reasoning effortlow");
+  expect(notice).toBeVisible();
+  expect(create).toBeDisabled();
+  fireEvent.submit(create.closest("form")!);
+  expect(reads).toBe(2);
+  expect(writes).toEqual(["PATCH", "POST"]);
 });
 
 it("blocks a duplicate POST after creation could not be confirmed", async () => {

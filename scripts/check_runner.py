@@ -319,11 +319,14 @@ def confirm_codex_release(gate: Gate, report: Path, details: dict[str, Any], row
 
             if row["selection"] != expected:
                 raise ValueError("Codex pytest selection differs from the request")
-            digest, sources = release_input_evidence(report, details, gate.codex_targets)
-            row.update(live_inputs_sha256=digest, live_sources=sources)
+            release_input_evidence(report, details, gate.codex_targets, row)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         row["evidence_error"] = f"Codex input evidence unavailable: {error}"
 
+    if suite == "browser":
+        from .codex_live_evidence import record_browser_release
+
+        record_browser_release(report, details, row)
     summary = details["suites"].get(suite)
     if summary is not None:
         row["counts"] = {**release_counts(summary, CODEX_LIVE_COUNTS), "exit_code": summary["exit_code"]}
@@ -331,10 +334,9 @@ def confirm_codex_release(gate: Gate, report: Path, details: dict[str, Any], row
     if row["evidence_error"]:
         return False
     if suite == "pytest":
-        from .codex_live_evidence import release_evidence
+        from .codex_live_evidence import record_live_evidence
 
-        files = release_evidence(report, details, gate.codex_targets, row["returncode"])
-        row.update(live_files=files, live_nodes=summary["nodes"])
+        record_live_evidence(report, details, gate.codex_targets, row)
     return bool(summary and summary["exit_code"] == 0 and summary["skipped"] == 0 and row["execution"]
                 and row["execution"]["exit_code"] == 0 and row["selection"] == expected)
 
@@ -621,6 +623,9 @@ def run_gate(
         else:
             evidence = output / gate.id
             report = evidence / "result.json"
+            if gate.id == "codex-live-pytest":
+                # Only this supervisor can commit the release receipt.
+                argv.append("--release-child")
             argv += ["--output", str(evidence)]
     elif gate.report == "vitest" and "OCTOPUS_VITEST_EVIDENCE_DIR" in os.environ:
         environment = dict(os.environ)
@@ -771,8 +776,9 @@ def run_gate(
                             for part in partitions
                         )
                     else:
-                        if (gate.id == "codex-live-pytest" and details.get("live_inputs_changed") is True
-                                and verification is not None):
+                        # Both suites observe the selected login. A later account
+                        # comparison cannot undo a change seen inside either run.
+                        if details.get("live_inputs_changed") is True and verification is not None:
                             verification.record_drift("Codex live inputs changed during execution", row)
                         confirmed = confirm_codex_release(gate, report, details, row)
                     totals = row["counts"]
@@ -1094,14 +1100,21 @@ def run_native_backend(
         affected = worker_impact(diagnostics) if diagnostics["failures"] else set()
         for failure in diagnostics["failures"]:
             node = failure["nodeid"]
-            consumers = diagnostics["phases"][node][-1].get("consumers")
+            failed.setdefault(node.partition("::")[0], {}).setdefault(node, []).append(failure["phase"])
+            teardown = diagnostics["phases"][node][-1]
+            consumers = teardown.get("consumers")
             if failure.get("test_body") is not True:
                 blocker = "failure outside the test body"
-            elif not isinstance(consumers, list) or not set(consumers) <= snapshot.files.keys():
+                continue
+            if not isinstance(consumers, list) or not set(consumers) <= snapshot.files.keys():
                 blocker = blocker or "unknown write scope"
+                consumers = None
             else:
                 affected.update(consumers)
-            failed.setdefault(node.partition("::")[0], {}).setdefault(node, []).append(failure["phase"])
+            if consumers != []:
+                row.setdefault("write_effects", {})[node] = {
+                    "reason": teardown.get("write_reason") or "other unknown", "consumers": consumers,
+                }
         row["failed_files"] = sorted(failed)
         if blocker:
             row["reuse_blocker"] = blocker
@@ -1185,6 +1198,10 @@ def ledger_lock(path: Path, caller: int | None) -> Iterator[None]:
 def capability_inputs(root: Path, *scopes: BackendInputs) -> dict[str, bool]:
     files = sorted({name for rule in REQUIREMENTS.values() for name in rule.files
                     if any(name in scope.files for scope in scopes)})
+    return probe_capabilities(root, files)
+
+
+def probe_capabilities(root: Path, files: list[str]) -> dict[str, bool]:
     if not files:
         return {}
     with probe_directory() as scratch:
@@ -1256,6 +1273,36 @@ def formal_inputs(root: Path, distribution: str) -> str:
 def input_receipt(inputs: WorktreeInputs, env_key: str) -> dict[str, Any]:
     return {"head": inputs.git.head, "dirty": bool(inputs.git.staged or inputs.git.unstaged or inputs.git.untracked),
             "inputs_sha256": json_digest(inputs.files), "env_sha256": env_key}
+
+
+def live_path() -> str:
+    paths = [str(Path.home() / ".local/bin"), *os.environ.get("PATH", "").split(os.pathsep)]
+    return os.pathsep.join(dict.fromkeys(paths))
+
+
+def live_pytest_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
+    return {**environment, "PATH": live_path(), "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": os.devnull, "OCTOPUS_FORMAL_PYTEST_ROOT": str(root),
+            "PYTHONPATH": os.pathsep.join(map(str, (root / "scripts/pytest_worker", root)))}
+
+
+def live_snapshot(root: Path, output: Path) -> tuple[dict[str, str], set[str]]:
+    """Use one checkout-wide scope regardless of targets and neighboring release gates."""
+    env = live_pytest_environment(root, probe_environment())
+    python = inspect_environment(str(root / ".venv/bin/python"), cwd=root, env=env, package_directories=True)
+    environment = json_digest(backend_environment(root, env, python))
+    capabilities = probe_capabilities(root, sorted({name for rule in REQUIREMENTS.values()
+                                                    for name in rule.files if (root / name).is_file()}))
+    # Check sources after the slower interpreter, dependency and capability probes.
+    _, ignored = read_worktree_paths(root)
+    source = source_identity(root, tuple(sorted(relevant_input_paths(root, ignored, output, backend_uses_path))))
+    inventory = set(source.pop("file_identities"))
+    dotenv = root / (env.get("OCTOPUS_ENV_FILE") or ".env")
+    return {"head": source["head"], "inputs_sha256": source["working_tree_sha256"],
+            "config_sha256": json_digest([source["configuration_sha256"],
+                                           file_digest(dotenv) if dotenv.is_file() else None]),
+            "env_sha256": environment,
+            "capabilities_sha256": json_digest(capabilities)}, inventory
 
 
 def source_change_reason(paths: set[str]) -> str:
@@ -1944,7 +1991,7 @@ def refresh_links(row: dict[str, Any]) -> bool:
             missing.append(path)
     if (detail := row.get("required_detail")) and not detail.is_file():
         missing.append(str(detail))
-    for source, digest in row.get("live_files", {}).items():
+    for source, digest in (row.get("live_files") or row.get("browser_files") or {}).items():
         try:
             if file_digest(source) == digest:
                 continue
@@ -1999,8 +2046,9 @@ def results_summary(report: dict[str, Any]) -> dict[str, Any]:
                    "action", "reason", "log", "report", "execution_context", "failure_log", "executed_files",
                    "settled", "inputs_changed", "sources", "command_sha256",
                    "reused_files", "retest_report", "cache_warning", "inputs", "diagnostics", "retired",
-                   "temporary_directory", "execution_error", "evidence_error", "source_files", "target_counts",
-                   "rebuild_reason", "first_failure", "reuse_blocker", "coverage_gaps", "platform_exclusions", "capabilities") if key in row}
+                   "temporary_directory", "execution_error", "evidence_error", "browser_execution", "source_files", "target_counts",
+                   "rebuild_reason", "first_failure", "reuse_blocker", "write_effects", "coverage_gaps",
+                   "platform_exclusions", "capabilities") if key in row}
         if "action" not in row:
             summary.update({key: row[key] for key in ("argv", "cwd", "scope", "selection_environment") if key in row})
         for field in ("failed_nodes", "failed_files", "retest_passed_files"):
@@ -2011,13 +2059,25 @@ def results_summary(report: dict[str, Any]) -> dict[str, Any]:
                     summary[field + "_count"] = len(values)
         if reason := row.get("evidence_error") or row.get("execution_error"):
             summary["reason"] = reason
+        if row.get("browser_files"):
+            summary["browser_files"] = {p.name: digest for p, digest in row["browser_files"].items()}
         if row["id"] == "codex-live-pytest":
             from .codex_live_evidence import rerun_scope
 
             summary["live_inputs_sha256"] = row.get("live_inputs_sha256")
+            summary.update(selection=row.get("selection"), executables=row.get("executables"),
+                           required_clis=row.get("required_clis"), live_shared_sha256=row.get("live_shared_sha256"),
+                           live_sources=sorted(row.get("live_sources", ())), live_nodes=row.get("live_nodes"),
+                           live_files={Path(path).name: digest for path, digest in row.get("live_files", {}).items()},
+                           live_scope=row.get("live_scope"), live_scope_checked=row.get("live_scope_checked"))
             summary["rerun"] = rerun_scope(report, row)
         rows.append(summary)
-    return {**report, "gates": rows, "blockers": {k: list(v) for k, v in report.get("blockers", {}).items()}}
+    receipt = {**report, "gates": rows, "blockers": {k: list(v) for k, v in report.get("blockers", {}).items()}}
+    if report.get("state") == "complete" and any(row["id"] == "codex-live-pytest" for row in rows):
+        from .codex_live_evidence import receipt_digest
+
+        receipt["live_receipt_sha256"] = receipt_digest(receipt)
+    return receipt
 
 
 def publish_cache(path: Path, value: dict[str, Any], row: dict[str, Any], caller: int | None) -> None:
@@ -2127,6 +2187,12 @@ def prune_default_runs(output: Path, held: list[str], control: Path | None, rows
         shutil.rmtree(run)
 
 
+def validate_evidence_directory(root: Path, output: Path) -> None:
+    if output.is_relative_to(root.resolve()) and (root / ".git").exists():
+        if subprocess.run(["git", "check-ignore", "-q", str(output)], cwd=root, env=probe_environment()).returncode:
+            raise ValueError("Evidence must be outside the checkout or in a Git-ignored directory")
+
+
 def run_checks(
     root: Path, gates: list[Gate], output: Path | None = None, *,
     cold: bool = False, fresh: bool = False, staged: bool = False, caller: int | None = None,
@@ -2157,9 +2223,7 @@ def run_checks(
         output = Path(tempfile.mkdtemp(prefix="run-", dir=runs)).resolve()
     elif output is not None:
         output = output.resolve()
-        if output.is_relative_to(root.resolve()) and (root / ".git").exists():
-            if subprocess.run(["git", "check-ignore", "-q", str(output)], cwd=root, env=probe_environment()).returncode:
-                raise ValueError("Evidence must be outside the checkout or in a Git-ignored directory")
+        validate_evidence_directory(root, output)
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     report: dict[str, Any] = {"format_version": 3, "state": "incomplete", "success": False, "started_at": now(),
@@ -2185,7 +2249,10 @@ def run_checks(
         verification.pending.add(formal.id)
 
     live = next((row for row in report["gates"] if row["id"] == "codex-live-pytest"), None)
+    original_login = None
+    login_error = None
     if live is not None:
+        report["codex_browser_selected"] = any(gate.id == "codex-live-browser" for gate in gates)
         verification.pending.add(live["id"])
 
     def observed_sources() -> tuple[str, ...]:
@@ -2255,19 +2322,6 @@ def run_checks(
                 verification.check_source(set(), initial_source != source)
             verification.check_environment(initial_environment, environment_identity(root))
             verification.confirm({None})
-        if live is not None and live.get("live_sources"):
-            from .codex_live import release_inputs
-
-            current = release_inputs()
-            if current is None:
-                raise ValueError("Could not verify Codex live inputs")
-            verification.check_environment(live["live_inputs_sha256"], current, live)
-            inventory = fixed[0].files if fixed else initial_files
-            missing = live["live_sources"].difference(inventory)
-            if missing:
-                live.update(status="failed", evidence_error=f"Unverified Codex live inputs: {sorted(missing)}")
-            else:
-                verification.confirm({live["id"]})
 
     state = "incomplete"
     completion: BackendCompletion | None = None
@@ -2328,6 +2382,14 @@ def run_checks(
                     verification.confirm(verified)
                 if publish_ledger:
                     capture_final_inputs()
+                if live is not None and live.get("live_sources"):
+                    from .codex_live import confirm_live_inputs
+
+                    home = os.environ.get("CODEX_HOME")
+                    if original_login is None or not home:
+                        raise ValueError("Could not verify selected Codex login")
+                    assert output is not None
+                    confirm_live_inputs(root, output, live, verification, home, original_login)
                 check_git_caller(caller)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 report["evidence_errors"].append(str(error))
@@ -2404,6 +2466,15 @@ def run_checks(
             if staged_vitest:
                 vitest_index = verification.begin_index(root)
             if output is not None:
+                if live is not None:
+                    from .codex_live import login_revision
+
+                    if os.environ.get("CODEX_HOME"):
+                        try:
+                            original_login = login_revision(os.environ["CODEX_HOME"])
+                        except (OSError, ValueError, RuntimeError) as error:
+                            login_error = f"Could not verify selected Codex login: {error}"
+                    live["live_scope"], _ = live_snapshot(root, output)
                 if distribution is not None and (cold or len(gates) > 1):
                     verification.pending.add(None)
                     initial = backend_inputs(root, output=output, all_gates=len(gates) > 1, extra_files=source_files)
@@ -2434,6 +2505,8 @@ def run_checks(
                 stop_if_requested(directory)
                 print(f"\n── {gate.name}", flush=True)
                 try:
+                    if login_error and gate.report == "codex-live":
+                        raise ValueError(login_error)
                     if gate.native_backend:
                         assert output is not None
                         if cold:
@@ -2538,6 +2611,10 @@ def run_checks(
         elif compact_terminal and (totals := row.get("counts")):
             counts = "  " + ", ".join(f"{number} {label}" for label, number in totals.items() if label != "exit_code")
         print(f"  {row['status']}  {row['name']}{exit_detail}{counts}" + (f" — {detail}" if detail else ""))
+        for node, effect in row.get("write_effects", {}).items():
+            readers = effect["consumers"]
+            scope = "unknown consumers" if readers is None else "consumers: " + ", ".join(readers)
+            print(f"    {node} — {effect['reason']} ({scope})")
         if compact_terminal and row["status"] == "failed" and row.get("log"):
             print(f"    Log: {row['log']}")
         if row.get("retest_passed_files") and (committed or row.get("settled")):

@@ -301,7 +301,8 @@ class ExecutionEvidence:
                     "duration_seconds": report.duration,
                     "teardown_error": getattr(report, "octopus_teardown_error", None),
                     **({"restored": getattr(report, "octopus_restored", None),
-                        "consumers": getattr(report, "octopus_consumers", None)}
+                        "consumers": getattr(report, "octopus_consumers", None),
+                        "write_reason": getattr(report, "octopus_write_reason", None)}
                        if self.native_backend and hasattr(report, "octopus_restored") else {}),
                 })
 

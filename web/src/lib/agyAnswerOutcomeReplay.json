@@ -6,6 +6,17 @@
       "claude_session_id": "00000000-0000-4000-8000-000000000001",
       "code": null,
       "content": {
+        "activity": {
+          "attempt_id": "agy-attempt",
+          "coverage": "root",
+          "idle_limit_seconds": 300,
+          "idle_policy_source": "global",
+          "last_activity_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_scope": "root",
+          "overall_limit_seconds": 0,
+          "unconfirmed_calls": 0,
+          "warning_seconds": null
+        },
         "code": null,
         "compact": null,
         "final_answer": {
@@ -76,6 +87,17 @@
       "attachments": [],
       "body_state": "inline",
       "content": {
+        "activity": {
+          "attempt_id": "agy-attempt",
+          "coverage": "root",
+          "idle_limit_seconds": 300,
+          "idle_policy_source": "global",
+          "last_activity_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_scope": "root",
+          "overall_limit_seconds": 0,
+          "unconfirmed_calls": 0,
+          "warning_seconds": null
+        },
         "code": null,
         "compact": null,
         "final_answer": {
@@ -149,6 +171,17 @@
       "claude_session_id": "00000000-0000-4000-8000-000000000001",
       "code": null,
       "content": {
+        "activity": {
+          "attempt_id": "agy-attempt",
+          "coverage": "root",
+          "idle_limit_seconds": 300,
+          "idle_policy_source": "global",
+          "last_activity_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_scope": "root",
+          "overall_limit_seconds": 0,
+          "unconfirmed_calls": 0,
+          "warning_seconds": null
+        },
         "code": null,
         "compact": null,
         "final_answer": null,
@@ -209,6 +242,17 @@
       "attachments": [],
       "body_state": "inline",
       "content": {
+        "activity": {
+          "attempt_id": "agy-attempt",
+          "coverage": "root",
+          "idle_limit_seconds": 300,
+          "idle_policy_source": "global",
+          "last_activity_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_scope": "root",
+          "overall_limit_seconds": 0,
+          "unconfirmed_calls": 0,
+          "warning_seconds": null
+        },
         "code": null,
         "compact": null,
         "final_answer": null,
@@ -272,6 +316,17 @@
       "claude_session_id": "00000000-0000-4000-8000-000000000001",
       "code": null,
       "content": {
+        "activity": {
+          "attempt_id": "agy-attempt",
+          "coverage": "root",
+          "idle_limit_seconds": 300,
+          "idle_policy_source": "global",
+          "last_activity_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_scope": "root",
+          "overall_limit_seconds": 0,
+          "unconfirmed_calls": 0,
+          "warning_seconds": null
+        },
         "code": null,
         "compact": null,
         "final_answer": null,
@@ -332,6 +387,17 @@
       "attachments": [],
       "body_state": "inline",
       "content": {
+        "activity": {
+          "attempt_id": "agy-attempt",
+          "coverage": "root",
+          "idle_limit_seconds": 300,
+          "idle_policy_source": "global",
+          "last_activity_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_scope": "root",
+          "overall_limit_seconds": 0,
+          "unconfirmed_calls": 0,
+          "warning_seconds": null
+        },
         "code": null,
         "compact": null,
         "final_answer": null,

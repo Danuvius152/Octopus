@@ -2,14 +2,12 @@
 
 import asyncio
 from dataclasses import replace
-from functools import partial
 
 import pytest
 
 from server.codex_login import codex_home_for
 from server.credential_bindings import CredentialBindingError
 from server.harness import Harness, HarnessOneshotError, OneShotContext
-from server.research.leaf import run_reason_leaf, run_web_leaf
 from server.session_manager import session_manager
 from server.users import UserManager
 from tests.harness_profiles import oneshot_with_builder
@@ -117,28 +115,6 @@ async def test_oneshot_checks_current_authority_at_spawn_and_cancellation_is_cle
     assert spawned == []
     assert await harness.run_oneshot(OneShotContext(prompt="normal")) == "unused"
     assert len(spawned) == 1
-
-
-@pytest.mark.parametrize("leaf", [run_web_leaf, run_reason_leaf])
-async def test_research_leaf_rechecks_revoked_authority_before_spawn(bindings, tmp_path, monkeypatch, leaf):
-    _, _, manager, owner = bindings
-    calls = []
-
-    async def forbidden_spawn(*args, **kwargs):
-        calls.append(args)
-        raise AssertionError("A revoked research leaf must never spawn")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
-    await manager.db.save_credential("revoked", "claude-code", "owned", "api_key", "", "now", user_id=owner)
-    authority = partial(manager.db.require_run_authority, owner, "revoked", "claude-code")
-    await authority()  # Resolution was allowed before the credential was revoked.
-    await manager.db.update_credential("revoked", needs_reconnect=True)
-    result = await leaf(
-        Harness(_oneshot_profile('{"result":"unused"}')), prompt="test",
-        working_dir=str(tmp_path), credential=None, model=None, authorize_spawn=authority,
-    )
-    assert result.error
-    assert not calls
 
 
 async def test_oneshot_cancelled_authorization_has_no_process_to_retire(monkeypatch):

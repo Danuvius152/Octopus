@@ -449,6 +449,8 @@ async def test_pending_cancel_rejects_stale_or_foreign_target_without_changing_q
 
 
 async def test_proven_rejected_steer_requeues_after_compact_in_original_order(native_runtime, tmp_path, monkeypatch):
+    # A lost response cannot prove rejection. Give the peer the queue observation window.
+    monkeypatch.setattr("server.harness.codex_rpc.RPC_TIMEOUT", 3)
     runtime = QueueRuntime(native_runtime, tmp_path)
     manager, session = runtime.manager, runtime.session
     await (await manager.start_message(session.id, "Seed native history", wiki_mode=None)).wait()
@@ -470,13 +472,27 @@ async def test_proven_rejected_steer_requeues_after_compact_in_original_order(na
     steer = await manager.start_message(session.id, "Undelivered steer", steerable=True, wiki_mode=None)
     assert steer.disposition == "steered"
     await asyncio.wait_for(entered.wait(), 3)
+    requeued = asyncio.Event()
+
+    async def observe_requeue(event):
+        if event.get("type") == "dispatch_state" and event.get("session_id") == session.id:
+            if any(item["request_id"] == steer.request_id for item in event["dispatch_state"]["items"]):
+                requeued.set()
+
     try:
         before = await manager.start_message(session.id, "Ordinary return", source="bg", wiki_mode=None)
         compact = await manager.start_compact(session.id, client_request_id="before-requeued-steer")
         (tmp_path / "native-steer-reject").touch()
+        manager.on_broadcast("rejected-steer", observe_requeue)
     finally:
         release.set()
-    await until(lambda: any(i["request_id"] == steer.request_id for i in manager.dispatch_snapshot(session.id)["items"]))
+    try:
+        await asyncio.wait_for(requeued.wait(), 3)
+    finally:
+        manager.remove_broadcast("rejected-steer")
+    assert any(i["request_id"] == steer.request_id for i in manager.dispatch_snapshot(session.id)["items"])
+    sent, = read_frames(tmp_path / "native-steers.jsonl")
+    assert sent["params"]["clientUserMessageId"] == steer.request_id
     runtime.ready()
     runtime.finish_message(record, 2)
     await wait_dispatch_idle(manager, session.id)

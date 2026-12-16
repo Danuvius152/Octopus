@@ -33,7 +33,7 @@ from ..fork_git import (
     worktree_for,
     worktree_lock,
 )
-from ..harness import HarnessRun, get_harness
+from ..harness import BackendForkNotSupported, HarnessRun, get_harness
 from ..harness.fork import ForkCheckpoint, ForkCwd, ForkHooks, read_fork_checkpoint
 from ..models import MessageContent
 from ..workspace import WorkspaceError, confine
@@ -56,6 +56,7 @@ from .fork_directory import (
 )
 from .fork_git_layout import GitLayoutError, require_independent_git_layout
 from .owner_runtime import OwnForkProcess, ReserveFork, RetireProcess
+from .runtime_types import SessionOwnerUnavailable
 
 if TYPE_CHECKING:
     from ..database import Database
@@ -386,6 +387,29 @@ class ForkingMixin(SessionManagerBase):
         except ValueError as exc:
             raise ForkError(str(exc), reason="agent_admission_closed", status_code=409) from exc
 
+    async def _rewind_target(self, parent: Session, seq: int, *, preview: bool) -> dict[str, Any]:
+        target = None
+        if self.db is None:
+            await self._require_unambiguous_transcript(parent)
+        else:
+            try:
+                target = await self.db.read_rewind_target(parent.id, seq, preview=preview)
+            except DuplicateMessageSequences as error:
+                raise _duplicate_transcript_error() from error
+        if target is None:
+            raise ForkError(
+                f"No message at seq {seq} in session {parent.id}",
+                reason="invalid_rewind_seq",
+                status_code=400,
+            )
+        if target["role"] != "user":
+            raise ForkError(
+                f"Message at seq {seq} is not a user message",
+                reason="target_not_user_message",
+                status_code=400,
+            )
+        return target
+
     async def _prepare_rewind(
         self,
         parent_id: str,
@@ -418,36 +442,26 @@ class ForkingMixin(SessionManagerBase):
         # 1. Validate the target user message (loaded for EVERY M, incl. M=0 —
         #    it supplies the prefilled prompt + the git anchor for revert).
         M = rewind_to_msg_seq
-        messages = await self.db.load_messages(parent_id) if self.db else []
-        by_seq = {m["seq"]: m for m in messages}
-        if M < 0 or M not in by_seq:
-            raise ForkError(
-                f"No message at seq {M} in session {parent_id}",
-                reason="invalid_rewind_seq",
-                status_code=400,
-            )
-        target = by_seq[M]
-        if target["role"] != "user":
-            raise ForkError(
-                f"Message at seq {M} is not a user message",
-                reason="target_not_user_message",
-                status_code=400,
-            )
+        target = await self._rewind_target(parent, M, preview=False)
         fork_after_seq = M - 1
         prefilled_prompt = (
             target["content"] if isinstance(target["content"], str) else ""
         )
 
-        # A running turn holds this lock until it exits. Refuse it before
-        # waiting, so adoption can join this command and then stop that turn.
-        if self.session_is_executing(parent):
-            raise ForkError(
-                "Parent session has an active turn",
-                reason="fork_blocked_parent_turn_active", status_code=409,
-            )
-        # 2. Acquire the lock, validate no live parent work, claim `_forking`.
-        owner = self._session_owner(parent)
-        source = await owner.call_runtime(ReserveFork(True))
+        try:
+            if self.session_is_executing(parent):
+                raise ForkError(
+                    "Parent session has an active turn",
+                    reason="fork_blocked_parent_turn_active", status_code=409,
+                )
+            owner = self._session_owner(parent)
+            source = await owner.call_runtime(ReserveFork(True))
+        except (ForkError, BackendForkNotSupported, SessionOwnerUnavailable):
+            # Rejected reservations skip classification. History damage still
+            # takes precedence over a busy or unavailable parent.
+            assert self.db is not None
+            await self.db.load_messages(parent_id)
+            raise
         reservation_held = True
         fork_id = uuid.uuid4().hex[:12]
         try:
@@ -694,8 +708,13 @@ class ForkingMixin(SessionManagerBase):
             # loading it earlier risks a fast turn slipping in between the read
             # and the guard, which would copy a post-turn working dir against a
             # pre-turn message list. With the guard held, both are consistent.
-            messages = await self.db.load_messages(parent_id) if self.db else []
-            last_seq = max((m["seq"] for m in messages), default=-1)
+            # Sequence statistics alone cannot reject damaged nonfinal rows.
+            # Release the validated history before constructing the copy snapshot.
+            assert self.db is not None
+            messages = await self.db.load_messages(parent_id)
+            message_count = len(messages)
+            last_seq = max((message["seq"] for message in messages), default=-1)
+            del messages
             # Resolve the EFFECTIVE credential (session override, else agent's)
             # only to locate the backend's on-disk transcript store for the copy
             # + cleanup — Codex needs its CODEX_HOME; Claude needs none (→ None).
@@ -727,7 +746,6 @@ class ForkingMixin(SessionManagerBase):
             unverified = await verify_reserved_acp_history(self, owner, source, last_seq)
             replay_snapshot = None
             if harness.profile.fork_copy is None:
-                assert self.db is not None
                 replay_snapshot = await self.db.snapshot_fork_messages(parent_id, last_seq)
                 if (retained := replay_snapshot.acp_history_unverified) is not None:
                     unverified = retained
@@ -745,7 +763,6 @@ class ForkingMixin(SessionManagerBase):
                 forked_from_session_id=parent_id, fork_after_seq=last_seq,
                 fork_metadata=fork_meta, fork_status="initializing",
             )
-            assert self.db is not None  # Original saga drains before DB close.
             if replay_snapshot is not None:
                 await self._validate_fork_replay(fork, [MessageContent(**row) for row in replay_snapshot.messages])
             # 1. Commit recovery responsibility before any directory copy.
@@ -768,7 +785,7 @@ class ForkingMixin(SessionManagerBase):
                 message_snapshot=replay_snapshot,
                 inherit_application=False,
             )
-            fork.restore_message_state(len(messages), last_seq + 1, 0)
+            fork.restore_message_state(message_count, last_seq + 1, 0)
 
             # The copy starts in a private slot while the logical cwd is vacant.
             # The committed receipt proves which private and installed objects
@@ -918,26 +935,7 @@ class ForkingMixin(SessionManagerBase):
                 status_code=404,
             )
         M = rewind_to_msg_seq
-        target = None
-        if self.db is None:
-            await self._require_unambiguous_transcript(parent)
-        else:
-            try:
-                target = await self.db.read_fork_preview_target(parent_id, M)
-            except DuplicateMessageSequences as error:
-                raise _duplicate_transcript_error() from error
-        if target is None:
-            raise ForkError(
-                f"No message at seq {M} in session {parent_id}",
-                reason="invalid_rewind_seq",
-                status_code=400,
-            )
-        if target["role"] != "user":
-            raise ForkError(
-                f"Message at seq {M} is not a user message",
-                reason="target_not_user_message",
-                status_code=400,
-            )
+        target = await self._rewind_target(parent, M, preview=True)
         summary = await fork_helpers.classify_side_effects(self.db, parent_id, M, backend=parent.backend)
         try:
             worktree = worktree_for(parent.working_dir)
@@ -972,50 +970,28 @@ class ForkingMixin(SessionManagerBase):
 
     async def fork_ancestor_ids(self, session_id: str) -> list[str]:
         """The `forked_from_session_id` chain above `session_id` (nearest
-        first), reading archived rows too so the walk survives parent archive
-        (session-rewind.md §5.1 step 5.2 read-time fallback). Visited-set
-        guarded against corrupted pointers."""
+        first), including archived rows. Consume each link once even for a cycle."""
         if self.db is None:
             return []
-        rows = {r["id"]: r for r in await self.db.load_sessions(include_archived=True)}
+        parents = await self.db.fork_ancestor_links(session_id)
         out: list[str] = []
-        seen: set[str] = set()
-        cur = rows.get(session_id)
-        while cur and cur.get("forked_from_session_id"):
-            pid = cur["forked_from_session_id"]
-            if pid in seen:
-                break
-            seen.add(pid)
-            out.append(pid)
-            cur = rows.get(pid)
+        while parent := parents.pop(session_id, None):
+            out.append(parent)
+            session_id = parent
         return out
 
     async def fork_descendant_ids(self, session_id: str) -> list[str]:
-        """Every fork descending from `session_id` at ANY depth (breadth-first,
-        visited-set guard — session-rewind.md §5.5). Uncapped depth: fork
-        chains are a static DAG of past branches, so 'don't loop' is the only
-        invariant worth enforcing."""
+        """Visit each parent's children once in breadth-first order, including archives."""
         if self.db is None:
             return []
-        rows = await self.db.load_sessions(include_archived=True)
         children: dict[str, list[str]] = {}
-        for r in rows:
-            p = r.get("forked_from_session_id")
-            if p:
-                children.setdefault(p, []).append(r["id"])
+        for parent, child in await self.db.fork_descendant_links(session_id):
+            children.setdefault(parent, []).append(child)
         out: list[str] = []
-        seen: set[str] = set()
         frontier = [session_id]
         while frontier:
-            nxt: list[str] = []
-            for sid in frontier:
-                for child in children.get(sid, []):
-                    if child in seen:
-                        continue
-                    seen.add(child)
-                    out.append(child)
-                    nxt.append(child)
-            frontier = nxt
+            frontier = [child for sid in frontier for child in children.pop(sid, [])]
+            out.extend(frontier)
         return out
 
     async def _fork_attachment_source(self, session_id: str, attachment_id: str, *, user_id: str) -> Path | None:
@@ -1056,6 +1032,8 @@ class ForkingMixin(SessionManagerBase):
         if owner_id is None:
             raise ValueError("The session has no attachment owner")
         for fork_id in descendants:
+            # Even a descendant with no attachments must pass history validation
+            # before its parent can be deleted.
             msgs = await self.db.load_messages(fork_id)
             for m in msgs:
                 for att in m.get("attachments") or []:

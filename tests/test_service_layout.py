@@ -43,7 +43,7 @@ async def account_installation(tmp_path, monkeypatch):
 
 def legacy_directories(config):
     return [Path(getattr(config, name)) for name in (
-        "attachments_dir", "large_prompts_dir", "codex_home_dir", "research_dir",
+        "attachments_dir", "large_prompts_dir", "codex_home_dir",
         "wiki_dir", "agents_dir", "applications_dir", "default_working_dir",
     )]
 
@@ -85,19 +85,19 @@ async def test_existing_single_user_profile_survives_account_cleanup(tmp_path, m
 @pytest.mark.parametrize("link_root", [False, True])
 async def test_cleanup_preserves_symlinks_and_their_targets(account_installation, link_root):
     config, account = account_installation
-    root = Path(config.research_dir)
-    target = account / "original-research"
+    root = Path(config.large_prompts_dir)
+    target = account / "original-prompts"
     target.mkdir()
     if link_root:
         root.symlink_to(target, target_is_directory=True)
     else:
         root.mkdir()
-        (root / "linked-research").symlink_to(target, target_is_directory=True)
+        (root / "linked-prompts").symlink_to(target, target_is_directory=True)
     configure_service(config, unit="octopus-layout-test.service", manager="user")
     assert root not in legacy_shells(config)
     assert prune_legacy_shells(config) == []
     assert root.exists() and target.is_dir()
-    assert (root if link_root else root / "linked-research").is_symlink()
+    assert (root if link_root else root / "linked-prompts").is_symlink()
     assert read_service_profile(config) is not None
 
 
@@ -111,7 +111,7 @@ async def test_cleanup_removes_owned_shells_and_preserves_account_and_legacy_dat
     current.parent.mkdir()
     current.write_bytes(b"original account ledger")
     configure_service(config, unit="octopus-layout-test.service", manager="user")
-    root = Path(config.research_dir)
+    root = Path(config.large_prompts_dir)
     (root / "old-empty-job" / "cwd").mkdir(parents=True)
     (root / ".octopus-installation").write_text(str(profile_path(config)) + "\n")
     assert root in legacy_shells(config)
@@ -126,7 +126,7 @@ async def test_cleanup_removes_owned_shells_and_preserves_account_and_legacy_dat
 
 async def test_foreign_or_unmarked_directories_are_not_cleanup_targets(account_installation):
     config, _ = account_installation
-    root = Path(config.research_dir)
+    root = Path(config.large_prompts_dir)
     root.mkdir()
     assert root not in legacy_shells(config)
     marker = root / ".octopus-installation"
@@ -150,7 +150,7 @@ def test_single_user_setup_still_claims_its_real_default_directories(tmp_path, m
 async def test_new_data_during_cleanup_is_retained_and_its_marker_restored(account_installation, monkeypatch):
     config, _ = account_installation
     configure_service(config, unit="octopus-layout-test.service", manager="user")
-    root = Path(config.research_dir)
+    root = Path(config.large_prompts_dir)
     root.mkdir()
     marker = root / ".octopus-installation"
     marker.write_text(str(profile_path(config)) + "\n")

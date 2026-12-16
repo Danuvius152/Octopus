@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | 理解组件与事实 owner | [组件责任](architecture.md#components)、[故障边界](architecture.md#ownership-and-failure-boundaries) | 改行为再读对应领域合同 |
 | 完成消费者或失败交接 | [原请求完成](implemented/input-reliability.md#原请求完成与失败交接) | 要确认资源退出读[执行观察](implemented/input-reliability.md#原执行的观察)和[Harness](implemented/harness-layer.md#execution-and-resources) |
-| BG/Research/委派返回接管 | [公共返回接管](implemented/input-reliability.md#公共返回接管) | 改材料、重试或恢复才读[BG](implemented/background-tasks.md)、[Research](implemented/native-deep-research.md#researchmanager-async-job-like-bgdelegationsscheduler)或[委派](implemented/agent-collaboration.md#reply-delivery-the-original-request-completion) |
+| BG/委派返回接管 | [公共返回接管](implemented/input-reliability.md#公共返回接管) | 改材料、重试或恢复才读[BG](implemented/background-tasks.md)或[委派](implemented/agent-collaboration.md#reply-delivery-the-original-request-completion) |
 | 输入接纳、恢复或问题 | [输入任务导航](implemented/input-reliability.md) | 改原生写帧或 MCP 清理才读其指向的运行时章节 |
 | Codex MCP 配置 | [Native MCP configuration](implemented/codex-backend.md#native-mcp-configuration) | 涉及输入或恢复保证读[首输入证据](implemented/input-reliability.md#codex-native-input-evidence) |
 | compact 或上下文比例 | [压缩输入与 AGY 根会话命令检查](implemented/input-reliability.md#native-compaction-requests)、[样本与绑定](implemented/model-reasoning.md#上下文样本与配置绑定) | 其余协议细节见[Codex](implemented/codex-backend.md#native-compaction)或[Claude](implemented/harness-layer.md#claude-native-compaction) |

@@ -66,6 +66,36 @@ describe("SubagentCard", () => {
     expect(container.querySelector(".subagent-spinner")).toBeTruthy();
   });
 
+  it.each(["Task", "Agent"])("preserves the Claude %s summary, parent status and answer layout", (tool_name) => {
+    useSessionStore.getState().setSubagents("s1", [run({
+      status: "completed", steps: ["Read notes"], tool_uses: 1, duration_ms: 25, tokens: 31, summary: "Token found",
+    })]);
+    const { container } = render(<NativeSubagentCard sessionId="s1" row={entry}
+      parent={{ type: "tool_use", role: "assistant", tool_name }} />);
+    const toggle = screen.getByRole("button");
+    expect(toggle.textContent).toMatch(/Explore.*done.*1 tool.*31 tokens.*25ms/);
+    expect(container.querySelector(".subagent-description")).toHaveTextContent("done");
+    expect(screen.queryByText("searching the repo")).toBeNull();
+    expect(screen.getByText("Parent call: started · Child work: completed")).toBeVisible();
+    expect(screen.getByText("Token found").closest("p")).toHaveClass("line-clamp-2");
+    fireEvent.click(toggle);
+    expect(container.querySelector(".subagent-detail")?.textContent).toMatch(/answer.*Token found.*Read notes.*brief.*find the token/);
+  });
+
+  it("keeps the task, status and known zero usage ahead of the Codex output", () => {
+    useSessionStore.getState().setSubagents("s1", [run({
+      status: "completed", tool_uses: 0, duration_ms: 0, tokens: 0, summary: "Observed",
+    })]);
+    render(<NativeSubagentCard sessionId="s1" row={entry}
+      parent={{ type: "tool_use", role: "assistant", tool_name: "subagent:spawn_agent" }} />);
+    const toggle = screen.getByRole("button");
+    expect(toggle.textContent).toMatch(/Explore.*searching the repo.*done.*0 tools.*0 tokens.*0ms/);
+    expect(screen.queryByText(/Parent call:/)).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByText("Output")).toBeVisible();
+    expect(screen.getByText("Original task")).toBeVisible();
+  });
+
   it("shows the answer when it lands, with the brief behind it", () => {
     useSessionStore
       .getState()
@@ -108,15 +138,15 @@ describe("SubagentCard", () => {
     ]);
   });
 
-  it("says a failure is a failure", () => {
+  it.each([true, false])("shows a failure on both layouts (Codex=%s)", codex => {
     useSessionStore.getState().setSubagents("s1", [run({ status: "failed" })]);
     const { container } = render(
-      <NativeSubagentCard sessionId="s1" row={entry} />
+      <NativeSubagentCard sessionId="s1" row={entry}
+        parent={codex ? { type: "tool_use", role: "assistant", tool_name: "subagent:spawn_agent" } : undefined} />
     );
     expect(container.querySelector(".subagent-failed")).toBeTruthy();
-    expect(container.querySelector(".subagent-description")?.textContent).toBe(
-      "failed"
-    );
+    expect(container.querySelector(".subagent-description")).toHaveTextContent(codex ? "searching the repo" : "failed");
+    if (codex) expect(container.querySelector(".subagent-status")).toHaveTextContent("failed");
   });
 
   it("keeps unfinished evidence readable and identifies a user interruption", () => {

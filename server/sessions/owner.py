@@ -35,10 +35,10 @@ from .owner_runtime import (
     AdmittedStop,
     ApplyTicketBatchInstruction,
     CancelRequest,
-    Execution,
     IdleEvent,
     IdlePublication,
     OwnerRuntime,
+    PublicationOrigin,
     RuntimeCommand,
     Submit,
 )
@@ -399,8 +399,8 @@ class SessionOwner:
 
     @staticmethod
     def _publication_error(captured: object | None, error: BaseException) -> str:
-        if isinstance(captured, Execution):
-            return captured.format_exception(error)
+        if isinstance(captured, PublicationOrigin):
+            return captured.diagnostic.format_exception(error)
         if isinstance(captured, (_NoticeDiagnostic, QuestionPublished, BackendRetirement, IdleEvent)) and captured.backend is not None:
             return captured.backend.format_exception(error)
         return exception_diagnostic(error, secrets=(settings.auth_token,))

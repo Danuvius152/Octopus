@@ -10,6 +10,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,13 +29,33 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from scripts.backend_inputs import json_digest, metadata_identity  # noqa: E402
-from scripts.check_runner import PYTEST_SELECTION_ENVIRONMENT, codex_pytest_target  # noqa: E402
+from scripts.backend_inputs import file_digest, json_digest, metadata_identity  # noqa: E402
+from scripts.check_evidence import stable_bytes  # noqa: E402
+from scripts.check_runner import (  # noqa: E402
+    PYTEST_SELECTION_ENVIRONMENT,
+    GateChildren,
+    InputVerification,
+    Interrupted,
+    atomic_json,
+    codex_pytest_target,
+    live_path,
+    live_pytest_environment,
+    live_snapshot,
+    now,
+    refresh_links,
+    results_summary,
+    validate_evidence_directory,
+)
 from scripts.codex_live_evidence import (  # noqa: E402
     PYTEST_FAILURE,
     SELECTION,
+    browser_counts,
+    browser_evidence,
     native_selection,
     pytest_result,
+    record_live_evidence,
+    scoped_inputs,
+    split_sealed_audit,
 )
 from server.codex_identity import login_identity, select_home  # noqa: E402
 
@@ -42,14 +63,18 @@ PROGRESS_INTERVAL_SECONDS = 15
 UPSTREAM_TIMEOUT = 15
 
 
-def identity(path: Path) -> tuple:
-    target = path.resolve(strict=True)
-    info = target.stat()
-    return str(target), info.st_dev, info.st_ino, hashlib.sha256(target.read_bytes()).hexdigest()
-
-
-def live_path() -> str:
-    return str(Path.home() / ".local" / "bin") + os.pathsep + os.environ.get("PATH", "")
+def login_revision(home: str | Path) -> dict[str, tuple | None]:
+    """In-memory single-run check only. Retries compare the selected account."""
+    source = Path(home).expanduser().resolve(strict=True)
+    revision: dict[str, tuple | None] = {}
+    for name in ("auth.json", "config.toml"):
+        try:
+            target = (source / name).resolve(strict=True)
+        except FileNotFoundError:
+            revision[name] = None
+            continue
+        revision[name] = (str(target), metadata_identity(target), hashlib.sha256(target.read_bytes()).hexdigest())
+    return revision
 
 
 def model_cache(home: Path) -> bytes | None:
@@ -94,30 +119,138 @@ def selected_login(path: Path) -> tuple[str, ...]:
     return str(target), "opaque", hashlib.sha256(raw).hexdigest()
 
 
-def live_inputs(home: Path, config: str, cache: bytes | None) -> tuple[str, set[str]]:
-    """Bind manual comparisons to the login, generated configuration and CLI in use."""
-    from server.config import Settings
-    from server.harness.run import _which_with_fallback
+def executable(path: Path, home: Path, owner: GateChildren) -> dict[str, str]:
+    target = path.resolve(strict=True)
+    before = metadata_identity(target)
+    # A launcher's package layout cannot prove which program it dispatches.
+    with target.open("rb") as stream:
+        if stream.read(4) != b"\x7fELF":
+            raise ValueError("Point the selected Codex command directly at its native ELF executable")
+    env = {**os.environ, "PATH": live_path()}
+    select_home(env, str(home))
+    probe = owner.spawn([str(path), "--version"], cwd=ROOT, env=env,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    with probe.stdout:
+        stdout, _ = probe.communicate(timeout=15)
+    version = re.fullmatch(rb"(?:[\w.-]+ )?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)", stdout.strip())
+    if probe.returncode or not version:
+        raise ValueError("No verifiable Codex executable version")
+    proof = {"format": "ELF", "path": str(path), "resolved": str(target), "version": version[1].decode(),
+             "sha256": file_digest(target)}
+    if before != metadata_identity(path) or target != path.resolve(strict=True):
+        raise ValueError("Codex executable changed during version probe")
+    return proof
 
+
+def executable_paths() -> dict[str, str | None]:
+    """Use the same working directory and search order as the pytest child."""
+    from server.config import Settings, startup_env_file
+    from server.harness.spawn import fallback_path_dirs
+
+    options: dict[str, Any] = {"_env_file": ROOT / startup_env_file()}
+    settings = Settings(**options)
+    search = os.pathsep.join(str(ROOT / d) for d in [*live_path().split(os.pathsep), *fallback_path_dirs()])
+    return {role: shutil.which(str(ROOT / name) if "/" in name else name, path=search)
+            for role, name in (("codex", "codex"), ("native", settings.codex_app_server_binary))}
+
+
+def executable_revisions(proofs: dict[str, Any]) -> dict[str, list[int]]:
+    """Bracket the slow probes without launching a second version process."""
+    paths = executable_paths()
+    revisions = {}
+    for role, proof in proofs.items():
+        if paths[role] != proof["path"]:
+            continue
+        try:
+            target = Path(proof["path"]).resolve(strict=True)
+            if str(target) == proof["resolved"]:
+                revisions[role] = metadata_identity(target)
+        except OSError:
+            continue  # Missing proofs only block roles required by the selection.
+    return revisions
+
+
+def live_inputs(home: Path, config: str, cache: bytes | None) -> tuple[str, dict[str, dict[str, str]], dict[str, str]]:
     # Both transports can occur in one matrix. An absent optional CLI must
     # not erase the identities of the selected login or the other transport.
-    binaries = {}
-    for role, name in (("codex", "codex"), ("native", Settings().codex_app_server_binary)):
-        resolved = shutil.which(name, path=live_path()) or _which_with_fallback(name)
-        if resolved:
-            path = Path(resolved).resolve(strict=True)
-            binaries[role] = (name, str(path), metadata_identity(path))
-    digest = json_digest([selected_login(home / "auth.json"), config, catalog_identity(cache), binaries])
-    return digest, set(binaries)
+    binaries: dict[str, dict[str, str]] = {}
+    unavailable: dict[str, str] = {}
+    paths = executable_paths()
+    for role, resolved in paths.items():
+        if role == "native" and resolved == paths["codex"]:
+            if "codex" in binaries:
+                binaries[role] = binaries["codex"]
+            else:
+                unavailable[role] = unavailable["codex"]
+            continue
+        if not resolved:
+            unavailable[role] = "Executable not found"
+            continue
+        # Only probe failures are local to a role. Supervision and retirement
+        # failures escape this block and invalidate the entire invocation.
+        with GateChildren() as owner:
+            try:
+                binaries[role] = executable(Path(resolved), home, owner)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                unavailable[role] = str(error)
+    # The native collection owns the CLI scope. Keep shared inputs separate
+    # so a targeted supplement can be compared under the original scope.
+    digest = json_digest([selected_login(home / "auth.json"), config, catalog_identity(cache)])
+    return digest, binaries, unavailable
 
 
-def release_inputs() -> str | None:
+def stable_executables(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    return {role: proof for role, proof in before.items() if after.get(role) == proof}
+
+
+def release_inputs(source: Path | None = None, *, model: str | None = None,
+                   service_tier: str | None = None) -> tuple[str, dict[str, Any]] | None:
     """Rebuild the release entry's effective inputs after all other gates have finished."""
-    if not os.environ.get("CODEX_HOME"):
-        return None
-    source = Path(os.environ["CODEX_HOME"]).expanduser().resolve(strict=True)
-    digest, _ = live_inputs(source, isolated_config(source / "config.toml"), model_cache(source))
-    return digest
+    if source is None:
+        if not os.environ.get("CODEX_HOME"):
+            return None
+        source = Path(os.environ["CODEX_HOME"]).expanduser().resolve(strict=True)
+    config = isolated_config(source / "config.toml", model=model, service_tier=service_tier)
+    digest, binaries, _ = live_inputs(source, config, model_cache(source))
+    return digest, binaries
+
+
+def recheck_live_inputs(row: dict[str, Any], current: tuple[str, dict[str, Any]]) -> bool:
+    """Retain only proofs confirmed through outer settlement for future comparisons."""
+    digest, binaries = current
+    row["executables"] = stable_executables(row["executables"], binaries)
+    return digest == row["live_shared_sha256"] and set(row["required_clis"]) <= row["executables"].keys()
+
+
+def confirm_live_inputs(root: Path, output: Path, row: dict[str, Any], verification: InputVerification,
+                        home: str | Path, original_login: dict[str, tuple | None], *,
+                        model: str | None = None, service_tier: str | None = None) -> None:
+    """Both supervisors call this after syncing a proposed receipt, including failed runs."""
+    report = verification.report
+    source = Path(home).expanduser().resolve(strict=True)
+    if row.get("live_inputs_sha256"):
+        revisions = executable_revisions(row["executables"])
+        catalog = catalog_identity(model_cache(source))
+        current = release_inputs(source, model=model, service_tier=service_tier)
+        if current is None or not recheck_live_inputs(row, current):
+            verification.record_drift("Codex live inputs changed during execution", row)
+    scope, inventory = live_snapshot(root, output)
+    if not report["inputs_changed"] and scope != row["live_scope"]:
+        verification.record_drift("Codex verification inputs changed", row)
+    if row.get("live_inputs_sha256"):
+        stable = stable_executables(revisions, executable_revisions(row["executables"]))
+        row["executables"] = {role: row["executables"][role] for role in stable}
+        if not set(row["required_clis"]) <= stable.keys() or catalog != catalog_identity(model_cache(source)):
+            verification.record_drift("Codex live inputs changed during execution", row)
+    report["codex_login_unchanged"] = original_login == login_revision(home)
+    if not report["codex_login_unchanged"]:
+        verification.record_drift("Codex live inputs changed during execution (login or configuration)", row)
+    missing = row.get("live_sources", set()).difference(inventory)
+    if missing:
+        row.update(status="failed", evidence_error=f"Unverified Codex live inputs: {sorted(missing)}")
+        return
+    row["live_scope_checked"] = scope == row["live_scope"]
+    verification.confirm({row["id"]})
 
 
 def _toml_value(value: object) -> str:
@@ -177,6 +310,7 @@ class AuditProxy(ThreadingHTTPServer):
             raise ValueError("Upstream must be an HTTP proxy without embedded credentials")
         self.audit = audit
         self.records: list[dict] = []
+        self.owner: GateChildren | None = None
         self.lock = threading.Lock()
         # Register before starting a handler, so even an upstream handshake
         # which has not produced an audit row prevents a successful snapshot.
@@ -251,6 +385,16 @@ class AuditProxy(ThreadingHTTPServer):
     def byte_counts(self) -> tuple[int, int]:
         with self.lock:
             return self.bytes_from_client, self.bytes_from_upstream
+
+    def audit_digest(self) -> str | None:
+        """Compare the closed records with the file under lock or after retirement."""
+        expected = b"".join((json.dumps(row) + "\n").encode() for row in self.records)
+        try:
+            if self.audit.read_bytes() == expected:
+                return hashlib.sha256(expected).hexdigest()
+        except OSError:
+            pass
+        return None
 
     def _record_locked(self, host: str, port: int, outcome: str, method: str,
                        client: socket.socket | None) -> list[socket.socket]:
@@ -349,11 +493,12 @@ class AuditProxy(ThreadingHTTPServer):
         self._shutdown(connections)
         return b""
 
-    def start_process(self, argv: list[str], **kwargs) -> subprocess.Popen | None:
+    def start_process(self, owner: GateChildren, argv: list[str], **kwargs) -> subprocess.Popen | None:
         with self.lock:
             if not self._accepting_locked():
                 return None
-            return subprocess.Popen(argv, **kwargs)
+            self.owner = owner
+            return owner.spawn(argv, **kwargs)
 
 
 class ProxyRequest(BaseHTTPRequestHandler):
@@ -473,10 +618,7 @@ def proxy_server(upstream: str | None, audit: Path, max_bytes: int | None = None
 
 
 def browser_summary(path: Path) -> dict:
-    report = json.loads(path.read_text())
-    stats = report["stats"]
-    return {"passed": stats["expected"], "skipped": stats["skipped"],
-            "failed": stats["unexpected"] + stats["flaky"] + len(report.get("errors", []))}
+    return browser_counts(path.read_bytes())
 
 
 def accepted(summary: dict) -> bool:
@@ -485,22 +627,24 @@ def accepted(summary: dict) -> bool:
 
 def execute(argv: list[str], *, env: dict, log: Path, cwd: Path, proxy: AuditProxy | None = None) -> int | None:
     started = monotonic()
-    launch = subprocess.Popen if proxy is None else proxy.start_process
-    with log.open("w") as stream:
-        process = launch(argv, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    with log.open("w") as stream, GateChildren() as owner:
+        options: dict[str, Any] = dict(cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        process = owner.spawn(argv, **options) if proxy is None else proxy.start_process(owner, argv, **options)
         if process is None:
             return None
-        with process:
-            try:
-                print(f"Running {log.stem}; output: {log}", flush=True)
-                while True:
-                    try:
-                        return process.wait(timeout=PROGRESS_INTERVAL_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        print(f"Still running {log.stem} ({monotonic() - started:.0f}s elapsed)", flush=True)
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        print(f"Running {log.stem}; output: {log}", flush=True)
+        last = started
+
+        def progress() -> None:
+            nonlocal last
+            if monotonic() - last >= PROGRESS_INTERVAL_SECONDS:
+                last = monotonic()
+                print(f"Still running {log.stem} ({last - started:.0f}s elapsed)", flush=True)
+
+        code = owner.wait(process, progress)
+    if not owner.retirement_confirmed:
+        raise RuntimeError("Live suite descendants did not retire")
+    return code
 
 
 def traffic_line(scope: str, uploaded: int, downloaded: int) -> str:
@@ -508,14 +652,15 @@ def traffic_line(scope: str, uploaded: int, downloaded: int) -> str:
     return f"Codex tunnel usage ({scope}): {total_mib:.2f} MiB ({uploaded:,} bytes up, {downloaded:,} bytes down)"
 
 
-def run(args, *, max_bytes: int | None = None) -> int:
+def run(args, *, max_bytes: int | None = None, output: Path | None = None) -> int:
     source = Path(args.codex_home).expanduser().resolve(strict=True)
     auth = source / "auth.json"
-    originals = {path: identity(path) if path.exists() else None for path in (auth, source / "config.toml")}
-    if originals[auth] is None:
+    originals = login_revision(source)
+    if originals["auth.json"] is None:
         raise ValueError("Selected login has no auth.json; no fallback login will be used")
-    output = Path(args.output).resolve()
-    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if output is None:
+        output = Path(args.output).resolve()
+        output.mkdir(mode=0o700, parents=True, exist_ok=False)
     cache = Path.home() / ".cache" / "octopus-tests"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     targets = list(dict.fromkeys(args.pytest_target or ()))
@@ -534,12 +679,12 @@ def run(args, *, max_bytes: int | None = None) -> int:
         result["execution"][name] = observation
         started = monotonic()
         before_up, before_down = proxy.byte_counts()
+        proxy.owner = None
         try:
             code = execute(argv, env=environment, log=log, cwd=cwd, proxy=proxy)
             if code is None:
-                del result["execution"][name]
+                observation["stop_reason"] = proxy.stop_reason
                 return None
-            observation["exit_code"] = code
             after_up, after_down = proxy.byte_counts()
             uploaded, downloaded = after_up - before_up, after_down - before_down
             observation["network_bytes"] = {"bytes_from_client": uploaded, "bytes_from_upstream": downloaded}
@@ -548,8 +693,17 @@ def run(args, *, max_bytes: int | None = None) -> int:
                 stream.write(f"\n{usage}\n")
             print(usage, flush=True)
             return code
+        except Exception as error:
+            observation["execution_error"] = f"{type(error).__name__}: {error}"
+            raise
         finally:
             observation["duration_seconds"] = monotonic() - started
+            owner = proxy.owner
+            # A wait or retirement error can bypass execute's normal return.
+            # Only the supervisor's process handle proves dispatch and exit.
+            observation["dispatched"] = owner is not None and owner.process is not None
+            if owner is not None and owner.process is not None:
+                observation.update(retired=owner.retirement_confirmed, exit_code=owner.process.returncode)
 
     proxy = None
     try:
@@ -589,9 +743,12 @@ def run(args, *, max_bytes: int | None = None) -> int:
                     context = output / "pytest-execution.json"
                     config = home / "config.toml"
                     seed = model_cache(home)
-                    inputs, available = live_inputs(home, config.read_text(), seed)
-                    pytest_env = {**environment, "OCTOPUS_FORMAL_PYTEST_ROOT": str(ROOT),
-                                  "PYTHONPATH": os.pathsep.join(map(str, (ROOT / "scripts/pytest_worker", ROOT)))}
+                    inputs, available, unavailable = live_inputs(home, config.read_text(), seed)
+                    result["unavailable_clis"] = unavailable
+                    selection_args.extend(f"--codex-unverified-cli={role}" for role in unavailable)
+                    pytest_env = live_pytest_environment(ROOT, environment)
+                    if "native" in available:
+                        pytest_env["OCTOPUS_CODEX_APP_SERVER_BINARY"] = available["native"]["path"]
                     code = run_suite("pytest", [
                         str(ROOT / ".venv/bin/python"), str(Path(__file__).with_name("pytest_diagnostics.py")),
                         str(context), "--native-backend", "-m", "pytest", "-c", "pyproject.toml", "-n", "0",
@@ -602,7 +759,10 @@ def run(args, *, max_bytes: int | None = None) -> int:
                         raise RuntimeError("Codex pytest was stopped before launch")
                     result["execution"]["pytest"].update(selection_report=str(selection_report), context=str(context))
                     native = native_selection(output, targets)
-                    missing = set(native.selection["required_clis"]) - available
+                    required = set(native.selection["required_clis"])
+                    missing = required - available.keys()
+                    if missing:
+                        raise RuntimeError(f"Unverified Codex executable identity: {sorted(missing)}")
                     # A result fault must not suppress the input probe, and a
                     # failed probe must not erase an observed node summary.
                     try:
@@ -612,28 +772,40 @@ def run(args, *, max_bytes: int | None = None) -> int:
                         # stay fixed even when the source refreshes its cache.
                         if model_cache(home) != seed:
                             result["live_inputs_changed"] = True
-                        final, _ = live_inputs(home, config.read_text(), model_cache(source))
-                        if inputs != final:
+                        final, after, _ = live_inputs(home, config.read_text(), model_cache(source))
+                        stable = stable_executables(available, after)
+                        if inputs != final or not required <= stable.keys():
                             result["live_inputs_changed"] = True
-                        elif not missing and not result.get("live_inputs_changed"):
-                            result["live_inputs_sha256"] = inputs
-                    if missing:
-                        raise RuntimeError(f"Unverified Codex executable identity: {sorted(missing)}")
+                        elif not result.get("live_inputs_changed"):
+                            result["live_shared_sha256"] = inputs
+                            result["live_inputs_sha256"] = scoped_inputs(inputs, stable, required)
+                            result["executables"] = stable
                     if result.get("live_inputs_changed"):
                         raise RuntimeError("Codex live inputs changed during execution")
                     if code or not accepted(summary):
                         raise RuntimeError(PYTEST_FAILURE)
+                    if args.suite == "all":
+                        with proxy.lock:
+                            digest = proxy.audit_digest()
+                            if (not digest or proxy.requests or proxy.stop_reason is not None
+                                    or not any(r["outcome"] == "forwarded" for r in proxy.records)):
+                                raise RuntimeError("Unconfirmed pytest network audit")
+                            result["execution"]["pytest"].update(
+                                audit_records=len(proxy.records), audit_sha256=digest)
                 if args.suite in ("browser", "all"):
                     report = output / "browser.json"
                     environment["PLAYWRIGHT_JSON_OUTPUT_FILE"] = str(report)
                     code = run_suite("browser", ["bun", "run", "test:e2e:llm", "codex-app-server.spec.ts", "--reporter=line,json"],
                                      environment, ROOT / "web", report, proxy)
-                    if code is not None:
-                        summary = browser_summary(report)
-                        result["suites"]["browser"] = {**summary, "exit_code": code}
-                        if code or not accepted(summary):
-                            raise RuntimeError("Codex browser did not pass every selected case; inspect browser.log")
+                    if code is None:
+                        raise RuntimeError("Codex browser was stopped before launch")
+                    summary = browser_summary(report)
+                    result["suites"]["browser"] = {**summary, "exit_code": code}
+                    if code or not accepted(summary):
+                        raise RuntimeError("Codex browser did not pass every selected case; inspect browser.log")
                 result["passed"] = True
+    except Interrupted:
+        raise
     except Exception as error:
         result["passed"] = False
         result["errors"].append(f"{type(error).__name__}: {error}")
@@ -642,20 +814,17 @@ def run(args, *, max_bytes: int | None = None) -> int:
             # The context has stopped accepting and retired or failed every
             # started handler before this single final network decision.
             result["network"] = proxy.summary()
-            expected = b"".join((json.dumps(row) + "\n").encode() for row in proxy.records)
-            try:
-                audited = proxy.audit.read_bytes() == expected
-            except OSError:
-                audited = False
-            if (not audited or not result["network"]["tunnels"] or result["network"]["errors"]
+            audited = proxy.audit_digest()
+            if audited:
+                result["network"]["sha256"] = audited
+            boundary = result["execution"].get("pytest", {}).get("audit_records", 0)
+            if (not audited or not any(r["outcome"] == "forwarded" for r in proxy.records[boundary:])
+                    or result["network"]["errors"]
                     or result["network"]["unsettled"]):
                 result["passed"] = False
                 result["errors"].append("Network audit missing, failed or contains unsettled handlers")
-            else:
-                result["network"]["sha256"] = hashlib.sha256(expected).hexdigest()
         try:
-            result["selected_login_unchanged"] = all(
-                (identity(path) if path.exists() else None) == original for path, original in originals.items())
+            result["selected_login_unchanged"] = originals == login_revision(args.codex_home)
         except OSError:
             result["selected_login_unchanged"] = False
         else:
@@ -688,11 +857,129 @@ def _mib_to_bytes(value: str) -> int:
     return mib * 1024 * 1024
 
 
+def standalone(args) -> int:
+    """Commit a direct invocation only after all selected work has settled."""
+    output = Path(args.output).resolve()
+    validate_evidence_directory(ROOT, output)
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    started = now()
+    def interrupt(signum, frame):
+        raise Interrupted(signum)
+
+    handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        return settle_standalone(args, output, started)
+    except (Interrupted, OSError, ValueError, subprocess.SubprocessError) as error:
+        target = output / "results.json"
+        if target.exists():
+            raise
+        stopped = isinstance(error, Interrupted)
+        code = 128 + error.signum if isinstance(error, Interrupted) else 1
+        try:
+            details = json.loads((output / "result.json").read_bytes())
+        except (OSError, ValueError):
+            details = {}
+        state = "interrupted" if stopped else "incomplete"
+        gates = [{"id": "codex-live-" + name, "status": state, "retired": execution.get("retired"),
+                  "returncode": execution.get("exit_code")} for name, execution in details.get("execution", {}).items()]
+        atomic_json(target, {"format_version": 3, "state": state, "started_at": started, "finished_at": now(),
+                             "exit_code": code if stopped else None, "success": False, "inputs_changed": None,
+                             "evidence_errors": [] if stopped else [str(error)], "gates": gates})
+        return code
+    finally:
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
+
+
+def settle_standalone(args, output: Path, started: str) -> int:
+    original_login = login_revision(args.codex_home)
+    scope, inventory = live_snapshot(ROOT, output)
+    code = run(args, max_bytes=args.max_bytes, output=output)
+    report = output / "result.json"
+    details = json.loads(report.read_bytes())
+    execution = details["execution"].get("pytest", {})
+    status = execution.get("exit_code")
+    row: dict[str, Any] = {
+        "id": "codex-live-pytest", "status": "passed" if status == 0 else "failed",
+        "returncode": status, "report": str(report), "retired": execution.get("retired"),
+        "execution_error": execution.get("execution_error"), "evidence_error": None, "live_scope": scope,
+        "duration_seconds": execution.get("duration_seconds"),
+    }
+    try:
+        record_live_evidence(report, details, tuple(dict.fromkeys(args.pytest_target or ())), row)
+        if not row["live_sources"] <= inventory:
+            raise ValueError("Unverified Codex source files")
+    except (KeyError, AttributeError, TypeError, ValueError, OSError) as error:
+        row.update(status="failed", evidence_error=str(error))
+        code = 1
+    gates = [row]
+    if args.suite == "all":
+        browser = details["execution"].get("browser")
+        browser_row: dict[str, Any] = {
+            "id": "codex-live-browser", "report": str(report),
+            "status": ("passed" if details["passed"] else "failed") if browser and browser.get("dispatched") else "not-run",
+            "returncode": browser.get("exit_code") if browser else None,
+            "retired": browser.get("retired") if browser else None,
+            "execution_error": browser.get("execution_error") if browser else None, "evidence_error": None,
+        }
+        if browser_row["status"] == "passed":
+            try:
+                browser_row["browser_files"] = browser_evidence(report)
+            except (KeyError, OSError, TypeError, AttributeError, ValueError) as error:
+                browser_row.update(status="failed", evidence_error=str(error))
+                code = 1
+        gates.append(browser_row)
+    receipt: dict[str, Any] = {"format_version": 3, "state": "complete", "started_at": started,
+                               "finished_at": now(), "success": code == 0, "exit_code": code,
+                               "gates": gates, "inputs_changed": None, "evidence_errors": [], "blockers": {}, **scope}
+    verification = InputVerification(receipt, {row["id"]})
+    if details.get("live_inputs_changed"):
+        verification.record_drift("Codex live inputs changed during execution", row)
+
+    def confirm() -> bool:
+        try:
+            confirm_live_inputs(ROOT, output, row, verification, args.codex_home, original_login,
+                                model=args.model, service_tier=args.service_tier)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            receipt["evidence_errors"].append(f"Could not verify Codex inputs: {error}")
+            row.update(status="failed", evidence_error=str(error))
+        for gate in gates:
+            refresh_links(gate)
+        if "audit_records" in execution and not row.get("evidence_error"):
+            try:
+                split_sealed_audit(stable_bytes(output / "network.jsonl")[0], execution)
+            except (OSError, ValueError) as error:
+                row.update(status="failed", evidence_error=f"Unverified pytest audit: {error}")
+        if receipt["evidence_errors"] or any(gate["status"] != "passed" for gate in gates):
+            receipt.update(success=False, exit_code=1)
+        return proposed == results_summary(receipt)
+
+    # A changed optional CLI can remove a proof without invalidating the run.
+    # Recheck every replacement that can still contribute verified nodes.
+    target = output / "results.json"
+    while True:
+        proposed = results_summary({**receipt, "codex_login_unchanged": True,
+                                    "gates": [{**row, "live_scope_checked": True}, *gates[1:]],
+                                    "inputs_changed": verification.result_after({row["id"]})})
+        atomic_json(target, proposed, before_replace=confirm)
+        if proposed == results_summary(receipt):
+            break
+        if receipt["inputs_changed"] is not False or receipt["evidence_errors"]:
+            atomic_json(target, results_summary(receipt))
+            break
+        verification.pending.add(row["id"])
+        receipt["inputs_changed"] = None
+    code = receipt["exit_code"]
+    print(f"Codex verification {'failed' if code else 'passed'}. Receipt: {output / 'results.json'}", flush=True)
+    return code
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME"), required=not os.environ.get("CODEX_HOME"))
     parser.add_argument("--output", required=True, help="New evidence directory; an existing directory is refused")
     parser.add_argument("--suite", choices=("pytest", "browser", "all"), default="all")
+    parser.add_argument("--release-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--pytest-target", action="append", metavar="FILE_OR_NODE_ID",
                         type=lambda target: codex_pytest_target(ROOT, target),
                         help="Optional focused test file/node id; default is the full live selection")
@@ -705,7 +992,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.pytest_target and args.suite == "browser":
         parser.error("--pytest-target requires a suite with pytest")
-    return run(args, max_bytes=args.max_bytes)
+    try:
+        if args.suite != "browser" and not args.release_child:
+            return standalone(args)
+        return run(args, max_bytes=args.max_bytes)
+    except Interrupted as error:
+        return 128 + error.signum
 
 
 if __name__ == "__main__":

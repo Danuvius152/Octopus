@@ -101,6 +101,15 @@ class TestIdentity:
 
 
 class TestMountedNamespaces:
+    def test_retired_routes_and_tool_are_unavailable(self):
+        from server.main import _mcp_mounts, app
+
+        assert not any("/research" in path for path in app.openapi()["paths"])
+        assert mcp_http.mount_path("research") not in _mcp_mounts
+        for session_id in (None, "session"):
+            entries = assembly.select_mcp_servers(["research", "ask"], [], {}, session_id=session_id)
+            assert [entry.key for entry in entries] == ["ask"]
+
     def test_every_namespace_is_mounted(self):
         from server.main import _mcp_mounts
 
@@ -108,7 +117,6 @@ class TestMountedNamespaces:
             "bg",
             "ask",
             "ask_agent",
-            "research",
             "schedule",
             "github",
             "gmail",

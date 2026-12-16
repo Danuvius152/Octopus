@@ -15,20 +15,17 @@ from server.config import settings
 from server.harness import assembly, available_backends, get_harness
 from server.harness.codex import (
     _OCTOPUS_SYSTEM_PROMPT_CODEX,
-    CodexEventParser,
     build_oneshot_argv,
     parse_oneshot_stdout,
-)
-from server.harness.codex import (
-    build_turn_argv as build_web_leaf_argv,
 )
 from server.harness.codex_app_server import build_argv as build_turn_argv
 from server.harness.events import HarnessCredential
 from server.harness.profile import OneShotContext, TurnContext
-from server.harness.run import prepare_spawn
+from server.harness.spawn import prepare_spawn
+from tests.codex_jsonl import CodexEventParser
 
 
-def _assemble_ctx(*, prompt, wd, resume, credential, model=None, mcp_servers=None, persona=None, session_id=None, web_research=False):
+def _assemble_ctx(*, prompt, wd, resume, credential, model=None, mcp_servers=None, persona=None, session_id=None):
     abs_wd = str(Path(wd).resolve())
     cb = assembly.build_callback_env(session_id)
     entries = assembly.select_mcp_servers(mcp_servers, [], cb)
@@ -36,13 +33,13 @@ def _assemble_ctx(*, prompt, wd, resume, credential, model=None, mcp_servers=Non
     return TurnContext(
         prompt=prompt, working_dir=abs_wd, resume_id=resume, system_prompt=sysp,
         model=model, tool_allow=None, tool_deny=None, mcp_servers=entries,
-        credential=credential, web_research=web_research,
+        credential=credential,
     )
 
 
 @pytest.mark.parametrize("selection", ["configured", "missing", "default", "nonexecutable"])
-async def test_discovery_and_ordinary_prepare_select_the_same_configured_executable(tmp_path, monkeypatch, selection):
-    from server.harness import codex_app_server, run
+def test_discovery_and_ordinary_prepare_select_the_same_configured_executable(tmp_path, monkeypatch, selection):
+    from server.harness import codex_app_server, spawn
 
     path_dir = tmp_path / "path"
     path_dir.mkdir()
@@ -56,7 +53,7 @@ async def test_discovery_and_ordinary_prepare_select_the_same_configured_executa
         configured.chmod(0o755 if selection == "configured" else 0o644)
     chosen = "codex" if selection == "default" else str(configured)
     monkeypatch.setenv("PATH", str(path_dir))
-    monkeypatch.setattr(run, "_fallback_path_dirs", lambda: [])
+    monkeypatch.setattr(spawn, "fallback_path_dirs", lambda: [])
     monkeypatch.setattr(settings, "codex_app_server_binary", chosen)
     harness = get_harness("codex")
     assert ("codex" in available_backends()) is (selection in {"configured", "default"})
@@ -66,29 +63,10 @@ async def test_discovery_and_ordinary_prepare_select_the_same_configured_executa
     assert argv[0] == chosen
     # A later configuration change must not change this captured invocation.
     monkeypatch.setattr(settings, "codex_app_server_binary", "another-codex")
-    prepared, kwargs = prepare_spawn(argv, kwargs)
+    prepared, _ = prepare_spawn(argv, kwargs)
     expected = str(generic) if selection == "default" else str(configured)
     assert prepared[0] == expected
-    # Preparation neither reads a binary digest nor launches a version probe.
-    # The OS launch and native handshake own executability and compatibility.
-    await invocation._driver.prepare(invocation, context, prepared, kwargs)
     assert codex_app_server.build_argv(context)[0][0] == "another-codex"
-
-
-def test_turn_argv_web_research_uses_readonly_sandbox_and_web_search(tmp_path):
-    """A research web leaf runs codex READ-ONLY with web_search enabled — no
-    destructive bypass (native-deep-research.md §4)."""
-    ctx = _assemble_ctx(
-        prompt="research", wd=str(tmp_path), resume=None,
-        credential=HarnessCredential(backend="codex", auth_type="oauth", home_dir=None),
-        web_research=True, mcp_servers=[],
-    )
-    argv, _ = build_web_leaf_argv(ctx)
-    assert argv[argv.index("--sandbox") + 1] == "read-only"
-    assert "tools.web_search=true" in argv
-    assert "--dangerously-bypass-approvals-and-sandbox" not in argv
-    # Sandbox/web flags are exec-level — must precede a resume subcommand.
-    assert "resume" not in argv  # new turn here, but the ordering invariant holds
 
 
 def test_turn_argv_full_config(tmp_path, monkeypatch):
@@ -182,7 +160,7 @@ def test_parser_command_execution():
 
 
 def test_oneshot_argv(tmp_path, monkeypatch):
-    monkeypatch.setattr("server.harness.run._which_with_fallback", lambda name: "/fake/bin/codex")
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda name: "/fake/bin/codex")
     home = str(tmp_path / "h")
     argv, kw = build_oneshot_argv(
         OneShotContext(

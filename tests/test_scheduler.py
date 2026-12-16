@@ -50,6 +50,43 @@ async def setup(tmp_path, monkeypatch, stable_test_master_key, initialize_withou
         await db.close()
 
 
+async def test_agent_restore_rereads_only_selected_schedules_after_a_concurrent_edit(setup):
+    manager, db, runner = setup
+    first = await db.get_system_agent()
+    owner, _ = await create_account(db, username="second-planner")
+    second = await db.get_system_agent(owner["id"])
+    for identifier, agent in [("one", first), ("two", first), ("other", second)]:
+        await save_schedule(db, schedule_id=identifier, agent_id=agent["id"], name=identifier,
+                            prompt="Check", interval_seconds=600, created_at="2026-01-01T00:00:00+00:00")
+    await runner.initialize(paused=True)
+    untouched = schedule_job(runner, "other")
+    assert untouched and schedule_job(runner, "one") and schedule_job(runner, "two")
+    reads = []
+    await db.conn.set_trace_callback(reads.append)
+    try:
+        await runner.suspend_agent("empty")
+        await runner.restore_agent("empty")
+        manager._closed_agents.add(first["id"])
+        await runner.suspend_agent(first["id"])
+        assert schedule_job(runner, "one") is None and schedule_job(runner, "two") is None
+        manager._closed_agents.remove(first["id"])
+        async with runner._registration_lock:
+            restoring = asyncio.create_task(runner.restore_agent(first["id"]))
+            async with asyncio.timeout(3):
+                while not runner._control_tasks:
+                    await asyncio.sleep(0)
+            await db.update_schedule("one", interval_seconds=1200)
+            await db.update_schedule("two", enabled=False)
+        await restoring
+    finally:
+        await db.conn.set_trace_callback(None)
+    assert schedule_job(runner, "one").trigger.interval.total_seconds() == 1200
+    assert schedule_job(runner, "two") is None
+    assert schedule_job(runner, "other") is untouched
+    selections = [sql for sql in reads if "FROM schedules" in sql and sql.startswith("SELECT")]
+    assert selections and all(" WHERE " in sql.partition("FROM schedules")[2] for sql in selections)
+
+
 @pytest.mark.asyncio
 async def test_scheduler_shutdown_waits_for_its_cancelled_callback_cleanup(setup):
     mgr, db, runner = setup

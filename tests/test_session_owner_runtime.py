@@ -62,7 +62,7 @@ async def test_runtime_text_subscriber_can_stop_its_original_request(question_ho
     )
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True,
         build_turn_argv=lambda context: ([sys.executable, "-u", str(model)], {"cwd": context.working_dir}),
     ))
@@ -125,7 +125,7 @@ async def test_initial_stdout_is_delivered_before_a_blocked_initial_stdin_drains
     )
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True,
         build_turn_argv=lambda context: (
             [sys.executable, "-u", str(model), str(allow_input), str(saved_input)],
@@ -213,7 +213,7 @@ async def test_owner_failure_waits_for_the_original_prompt_spill_thread(question
     model.write_text("from pathlib import Path\nPath(__file__).with_name('model-started').touch()\n")
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         build_turn_argv=lambda context: ([sys.executable, str(model)], {"cwd": context.working_dir}),
     ))
     loop = asyncio.get_running_loop()
@@ -299,7 +299,7 @@ async def test_runtime_publication_failure_uses_its_original_credential(question
 
     harness = get_harness("claude-code")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True, build_turn_argv=offline_argv,
     ))
 

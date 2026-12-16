@@ -26,10 +26,10 @@ from server.harness.claude_code import (
     _render_subagents,
     build_turn_argv,
 )
-from server.harness.codex import CodexEventParser
 from server.harness.profile import TurnContext
 from server.harness.tool_identity import ToolIdentityTracker
 from tests import test_question_lifecycle as question_tests
+from tests.codex_jsonl import CodexEventParser
 from tests.harness_profiles import process_profile
 
 question_host = question_tests.question_host
@@ -131,6 +131,31 @@ def test_claude_task_events_normalize_into_one_run():
     # every progress tick would put a wall of text on the wire 20 times.
     assert progress.prompt == ""
     assert done.summary == "Found it in notes.txt"
+
+
+def test_claude_reused_short_task_requires_the_original_tool_or_bound_run():
+    parser = ClaudeEventParser()
+    tracker = ToolIdentityTracker()
+    first, _, anonymous, done = CLAUDE_RUN
+    second = {**first, "tool_use_id": "other", "subagent_type": "Plan"}
+    calls = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Agent", "id": task["tool_use_id"], "input": {}}
+        for task in (first, second)
+    ]}}
+    left, right = _subagent_events(parser, [calls, first, second], tracker=tracker)
+    assert left.tool_call_id and right.tool_call_id and left.tool_call_id != right.tool_call_id
+    assert not parser.parse(anonymous).events
+    resolved, = _subagent_events(parser, [{**done, "run_id": "origin"}], tracker=tracker)
+    assert (resolved.name, resolved.tool_call_id) == ("Explore", left.tool_call_id)
+    assert not parser.parse({**done, "run_id": "origin", "tool_use_id": "other"}).events
+    original, later = _subagent_events(parser, [
+        {**anonymous, "run_id": "origin"}, {**done, "tool_use_id": "other", "status": "failed"},
+    ], tracker=tracker)
+    assert (original.name, original.tool_call_id) == ("Explore", left.tool_call_id)
+    assert (later.name, later.tool_call_id, later.status) == ("Plan", right.tool_call_id, "failed")
+    for i in range(63):
+        parser.parse({**first, "task_id": f"other-{i}", "tool_use_id": f"tool-{i}"})
+    assert not parser.parse(anonymous).events
 
 
 def test_claude_unknown_task_status_is_still_running():
@@ -296,6 +321,19 @@ def test_codex_collab_calls_track_one_sub_agent_across_items():
     assert updates[0].prompt == "Find MARKER_ZX9."
     assert updates[-1].name == "agent 01a0ad62"
     assert updates[-1].summary == "./notes.txt"
+
+
+@pytest.mark.parametrize("action", ["wait_agent", "close_agent", "resume_agent"])
+def test_codex_collaboration_receipt_keeps_the_original_action(action):
+    from server.browser_messages import event_view, message_view
+    from server.sessions.events import EventsMixin
+
+    frame = {**CODEX_RUN[-1], "item": {**CODEX_RUN[-1]["item"], "tool": action}}
+    result, = (event for event in CodexEventParser().parse(frame).events if event.type == "tool_result")
+    saved = message_view("session", EventsMixin._event_to_message_content(result))
+    live = event_view(EventsMixin._event_to_ws_message("session", result))
+    assert saved.tool_name == live.get("tool") == f"subagent:{action}"
+    assert saved.content == live["output"] == "./notes.txt"
 
 
 def test_codex_collab_calls_are_also_real_tool_calls():
@@ -618,7 +656,7 @@ async def held_subagent_transport(owned_question_host, monkeypatch):
     ]))
     harness = get_harness("claude-code")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, prepare_resume=None, activity_observer=None,
+        harness.profile, binary=sys.executable,
         build_turn_argv=lambda context: (
             [sys.executable, "-u", str(model), str(initial_path), str(identity_path),
              str(input_path), str(late_path), str(release)],

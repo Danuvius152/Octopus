@@ -32,6 +32,31 @@ def read_state(db, root, vault_id):
     return state
 
 
+def read_inbox(db, root, vault_id):
+    """Inspect even an armed or uncertain inbox on the caller's snapshot."""
+    state = read_state(db, root, vault_id)
+    return state, _pending_rows(db, state)
+
+
+def _pending_rows(db, state):
+    rows = db.execute("SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq").fetchall()
+    result = []
+    for row in rows:
+        raw = row["payload"]
+        if row["seq"] <= state["applied_seq"] or hashlib.sha256(raw.encode()).hexdigest() != row["payload_hash"]:
+            raise WikiError("Filesystem inbox payload/watermark conflict; evidence retained", 503)
+        try:
+            payload = json.loads(raw)
+            binding = payload["protocol"], payload["root"], payload["vault_id"], payload["root_generation"]
+            if (binding != (PROTOCOL, state["root"], state["vault_id"], row["root_generation"])
+                    or not isinstance(payload["records"], list)):
+                raise ValueError("binding/protocol")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise WikiError("Invalid filesystem receipt; durable evidence retained", 503) from exc
+        result.append((dict(row), payload["records"]))
+    return result
+
+
 class EventInbox:
     def __init__(self, db_path, root, vault_id, *, recovery=None, health=None):
         self.health = health if health is not None else ServiceHealth()
@@ -93,26 +118,7 @@ class EventInbox:
 
     def pending(self):
         with self.connect() as db:
-            self.check(db)
-            return self.pending_rows(db)
-
-    def pending_rows(self, db):
-        """Also usable by owner metadata inspection on its read-only snapshot."""
-        state = self.state(db)
-        rows = db.execute("SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq").fetchall()
-        result = []
-        for row in rows:
-            raw = row["payload"]
-            if row["seq"] <= state["applied_seq"] or hashlib.sha256(raw.encode()).hexdigest() != row["payload_hash"]:
-                raise WikiError("Filesystem inbox payload/watermark conflict; evidence retained", 503)
-            try:
-                payload = json.loads(raw)
-                if (payload["protocol"], payload["root"], payload["vault_id"], payload["root_generation"]) != (PROTOCOL, self.root, self.vault_id, row["root_generation"]) or not isinstance(payload["records"], list):
-                    raise ValueError("binding/protocol")
-            except (ValueError, KeyError, TypeError) as exc:
-                raise WikiError("Invalid filesystem receipt; durable evidence retained", 503) from exc
-            result.append((dict(row), payload["records"]))
-        return result
+            return _pending_rows(db, self.check(db))
 
     def applied(self, sequences):
         with self.connect() as db:

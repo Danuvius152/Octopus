@@ -56,9 +56,8 @@ and publication handoff belong to [storage](implemented/current-storage-format.m
 ```
 
 An optional HTTPS tunnel sits in front of the server's browser/API port.
-It is not part of model subprocess communication. Codex Research uses a
-separate constrained exec leaf; tool-free text calls use a dedicated worker.
-Neither is an implicit fallback for ordinary Codex conversation. The complete
+It is separate from model subprocess communication. Codex uses a dedicated
+worker for tool-free text calls and App Server for ordinary turns. The complete
 runtime boundaries are owned by [Harness](implemented/harness-layer.md) and
 [Codex](implemented/codex-backend.md).
 
@@ -135,8 +134,7 @@ stream-JSON driver can retain a compatible host. Ordinary Codex has one App
 Server RPC host and root thread per attempt. The managed Antigravity CLI
 conversation process reports native input delivery through the shared lifecycle.
 Cold resume can open a separate ACP probe to resolve model defaults. The
-constrained Research exec leaf and tool-free text worker have their own entry
-points. [Harness contract](implemented/harness-layer.md)
+tool-free worker has a separate entry point. [Harness contract](implemented/harness-layer.md)
 Source: `harness/harness.py`, `harness/run.py`, `harness/profile.py`.
 
 ### SQLite and managed files
@@ -151,12 +149,12 @@ Source: `db/schema.py`, `db/base.py`, `workspace.py`.
 
 ### Independent work
 
-BG, Research, named delegation and scheduler own their work identities, materials,
+BG, named delegation and scheduler own their work identities, materials,
 results and cleanup. Session return admission owns original-receipt lookup,
 preparation order, qualification, lawful wake-up and input handoff. Source success
 does not prove parent processing; sources retain retry and diagnostic ownership.
 Contract: [public return admission](implemented/input-reliability.md#公共返回接管).
-Source: `bg_tasks.py`, `research/manager.py`, `delegations.py`, `scheduler.py`.
+Source: `bg_tasks.py`, `delegations.py`, `scheduler.py`.
 
 ### Shared Wiki
 
@@ -291,7 +289,7 @@ See [model and reasoning settings](implemented/model-reasoning.md).
    Claude uses stream-JSON and can conditionally retain a compatible host;
    ordinary Codex owns one App Server host/root per attempt and later requests
    resume the captured native thread after the prior writer exits. Its separate
-   Research exec leaf and tool-free worker do not replace ordinary execution.
+   text worker handles tool-free one-shots.
    Antigravity starts a new ACP process per attempt and uses the saved native
    session ID for [cold resume](implemented/input-reliability.md#antigravity-history-recovery).
    [Steering eligibility](implemented/inline-steering.md#current-capability-and-delivery)
@@ -315,7 +313,7 @@ and inheritance; [Harness](implemented/harness-layer.md) and
 ### Reading the conversation
 
 The browser keeps one Zustand display state. Session selection, reconnect,
-metadata reads, BG/Research/delegation details and history pages use observations
+metadata reads, BG/delegation details and history pages use observations
 bound to the original account, session, connection, service and read lifetime.
 A failed auxiliary read does not turn a successful transcript load into a failed
 input queue. A cancelled observer ends reading, not server business execution.
@@ -344,7 +342,7 @@ alive. See [question and control ownership](implemented/codex-backend.md#native-
 
 ### Cross-turn background work
 
-BG commands, Research and named-agent delegation own independent work identities;
+BG commands and named-agent delegation own independent work identities;
 the parent model may finish before them. Each source owns its materials and
 business result. The common `SessionManager.admit_return` operation owns original
 receipt lookup, qualification, material preparation order, lawful wake-up and
@@ -362,7 +360,6 @@ owns that question-bound lifetime.
 | --- | --- | --- |
 | BG shell work | Persistent ownership before spawn, bounded output, deadlines, captured process-group retirement and original-result return | [Background tasks](implemented/background-tasks.md) |
 | Named-agent delegation | Same-account conversation and work rounds, nested questions/relay, original completion and exact-work cancellation | [Agent collaboration](implemented/agent-collaboration.md) |
-| Research | Pipeline/report completion, bounded native web leaves, captured model/effort/tier forwarded to both leaf types, follow-up processing and retirement | [Native Research](implemented/native-deep-research.md) |
 | Scheduled run | Agent-owned definition and fire snapshot, overlap/one-shot admission and original run completion | [Scheduled runs](implemented/scheduled-runs.md), [schedule tools](implemented/schedule-tool.md) |
 | Native helper | Provider-owned root/child activity and saved observations within the original resource lifetime | [Native subagents](implemented/native-subagents.md) |
 | Application build | Current build session's original completion plus real entrypoint verification | [Applications](implemented/applications.md) |

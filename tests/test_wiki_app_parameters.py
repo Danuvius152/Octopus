@@ -712,6 +712,45 @@ async def test_app_cancel_uses_the_original_job_and_rejects_stale_target_without
     assert jobs.get(original["id"])["status"] == "queued"
 
 
+async def test_app_keeps_its_operation_allowlist_and_empty_path_validation(bound):
+    client, jobs, headers = bound
+    before = admission_evidence(jobs)
+    for method, operation, app_status, public_status in [
+        ("GET", "jobs//details?limit=0", 422, 404),
+        ("GET", "jobs/x/outputs/", 422, 404),
+        ("GET", "jobs/unknown/outputs/missing?attempt=0", 404, 404),
+        ("GET", "jobs/unknown/cancel", 404, 405),
+        ("POST", "jobs/unknown/readmit", 404, 422),
+        ("GET", "maintenance-selections/", 404, 307),
+        ("PUT", "config", 404, 422),
+        ("GET", "guide", 404, 422),
+        ("GET", "recovery", 404, 200),
+    ]:
+        for base, auth, status in (("/apps/parameters/wiki", headers, app_status),
+                                   ("/api/wiki", client.headers, public_status)):
+            response = await client.request(method, f"{base}/{operation}", headers=auth)
+            assert response.status_code == status, (method, operation, response.text)
+    assert admission_evidence(jobs) == before
+
+
+async def test_app_and_main_batch_media_types(bound):
+    client, _, headers = bound
+    raw = b'{"items":[{"doc":"Library/note.md"}]}'
+    for media, app_status, public_status in [
+        (None, 200, 422), ("Application/JSON; charset=UTF-8", 200, 200),
+        ("application/wiki+json", 200, 200), ("text/plain", 422, 422),
+    ]:
+        for base, auth, status in (("/apps/parameters/wiki", headers, app_status),
+                                   ("/api/wiki", client.headers, public_status)):
+            request_headers = dict(auth)
+            if media:
+                request_headers["Content-Type"] = media
+            response = await client.post(f"{base}/read-many", content=raw, headers=request_headers)
+            assert response.status_code == status, (media, response.text)
+            if status == 200:
+                assert "Current words." in response.text
+
+
 async def test_app_and_main_api_parse_boolean_aliases_and_invalid_values_identically(bound):
     client, _, headers = bound
     # Read-only variants share the same account, vault and application binding.

@@ -32,9 +32,9 @@ def _resolve_cli(binary: str) -> str | None:
     """Resolve a CLI honoring the same PATH fallback the harness uses (nvm /
     ~/.local/bin), so the gate matches how the backend actually launches it."""
     try:
-        from server.harness.run import _which_with_fallback
+        from server.harness.spawn import which_with_fallback
 
-        return _which_with_fallback(binary)
+        return which_with_fallback(binary)
     except Exception:
         return shutil.which(binary)
 

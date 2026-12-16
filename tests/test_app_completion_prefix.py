@@ -50,7 +50,7 @@ async def test_app_answer_waits_for_the_original_terminal_notification_prefix(
     )
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, binary=sys.executable, activity_observer=None, prepare_resume=None,
+        harness.profile, binary=sys.executable,
         new_driver=ClaudeDriver, can_steer=True, reusable=True,
         build_turn_argv=lambda context: ([sys.executable, "-u", str(model)], {"cwd": context.working_dir}),
     ))

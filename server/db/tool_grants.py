@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from ..agent_configuration import decode_agent_configuration
 from ..connectors.base import ConnectorBase, ConnectorInstallation
 from ..connectors.custom import CustomConnector
+from ..connectors.github import business_scopes
 from ..connectors.registry import get_connector
 from .transaction import Transaction
 
@@ -112,9 +113,10 @@ class ToolGrant:
             if captured_agent is not None:
                 self.connectors.append((connector, installation))
             labels[installation.id] = installation.label
+            scopes = business_scopes(installation.scopes) if installation.kind == "github" else installation.scopes
             installations[installation.id] = InstallationAuthority(
                 installation.kind, record["auth_type"], installation.external_account_id,
-                frozenset(installation.scopes), installation.needs_reconnect, api_base,
+                frozenset(scopes), installation.needs_reconnect, api_base,
             )
         return ToolSelection(self.builtins.intersection(agent["mcp_servers"]), _policy(agent["tool_allow"]),
                              _policy(agent["tool_deny"]), installations, labels)

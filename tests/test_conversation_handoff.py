@@ -1067,6 +1067,8 @@ async def test_live_handoff_keeps_failed_writer_blocked(acp_installation, monkey
     boot, db, work, agent = acp_installation
     stopped, report_failure, failed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     cleanup_error = RuntimeError("Fixture retirement proof failed")
+    fatal = []
+    original_runs = []
     stop_process = HarnessRun._stop_process
     async with boot() as (client, address), connect(address) as socket:
         original = await _conversation(client, work, agent)
@@ -1074,12 +1076,13 @@ async def test_live_handoff_keeps_failed_writer_blocked(acp_installation, monkey
         async def fail_original_retirement(run):
             await stop_process(run)
             if run._config.session_id == original:
+                original_runs.append(run)
                 stopped.set()
                 await report_failure.wait()
                 raise cleanup_error
 
         def observe_fatal(error, *, diagnostic=None):
-            assert error is cleanup_error
+            fatal.append((error, diagnostic))
             failed.set()
 
         monkeypatch.setattr(HarnessRun, "_stop_process", fail_original_retirement)
@@ -1102,6 +1105,16 @@ async def test_live_handoff_keeps_failed_writer_blocked(acp_installation, monkey
                 assert receipt["accepted"] is False
                 assert receipt["code"] == "handoff_writer_unconfirmed"
             assert not any("Do not send" in frame.get("prompt", "") for frame in _wire(work))
+            run, = original_runs
+            with pytest.raises(RuntimeError) as observed:
+                await run.wait_retirement()
+            assert observed.value is cleanup_error
+            (error, (key, diagnostic)), = fatal
+            assert isinstance(error, RuntimeError) and error is not cleanup_error
+            assert str(error) == str(cleanup_error)
+            assert key == "OCTOPUS_AGY_ATTEMPT"
+            detail = json.loads(diagnostic)
+            assert detail["session_id"] == original and detail["resource_state"] == "failed"
         finally:
             report_failure.set()
 

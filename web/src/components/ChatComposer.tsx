@@ -20,6 +20,7 @@ export interface ComposerEditor {
   paste: ClipboardEventHandler<HTMLTextAreaElement>;
   canAttach: boolean;
   uploadPending: boolean;
+  recoveryBlocked: boolean;
   hasAttachments: boolean;
 }
 
@@ -97,14 +98,16 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
   const localLabel = local && {
     "/model": "Open model settings", "/rewind": "Open rewind dialog", "/showme": "Open viewer",
     "/reset": "Reset session", "/archive": "Archive session", "/fork": "Fork session",
-    "/schedule": "Manage schedules", "/research": "Start research",
+    "/schedule": "Manage schedules",
   }[local];
   const action = dispatch?.input_action ?? (running ? "queued" : "send");
   // eslint-disable-next-line no-control-regex -- Python str.split includes the four information separators.
   const [command, verb] = input.split(/[\p{White_Space}\u001c-\u001f]+/u, 3).filter(Boolean);
   const maintenance = command === "/wiki维护" || (command === "/wiki" && (verb === "维护" || verb === "maintain"));
-  const draftHint = editor?.hasAttachments || editor?.uploadPending ? "Queue attachments for a separate turn."
-    : maintenance ? inputHints.wiki : command === "/compact" ? "Queue compaction." : undefined;
+  const compact = /^\/compact(?:\s|$)/.test(trimmed);
+  const draftHint = compact ? (trimmed === "/compact" ? "Queue compaction." : "Usage: /compact (no arguments).")
+    : editor?.hasAttachments || editor?.uploadPending ? "Queue attachments for a separate turn."
+    : maintenance ? inputHints.wiki : undefined;
   const canSteer = action === "steer" && !draftHint;
   const queue = !canSteer && action !== "send" && action !== "paused";
   const hint = localLabel ?? (action === "steer" && draftHint ? draftHint : inputHints[action]);
@@ -116,6 +119,7 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
       {dispatchPaused && <p className="dispatch-pause-hint mb-2 text-xs text-muted-foreground">
         {priority && !local && "Your next message takes priority. "}Pending results stay paused until you resume processing.
       </p>}
+      {!local && (canSteer || queue) && <p role="status" className="mb-2 text-xs text-muted-foreground">{hint}</p>}
       <div className="relative">
         {showSlashMenu && <SlashCommandMenu commands={slashCommands} activeIndex={slashIndex}
           onSelect={completeSlash} onHoverIndex={setSlashIndex} className="absolute inset-x-0 bottom-full mb-2" />}
@@ -143,8 +147,8 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
                 <IconPlayerStop size={14} />
               </Button>}
               <Button type="button" size="sm" className="btn btn-send size-9 shrink-0 rounded-full p-0" onClick={editor?.send}
-                disabled={!editor || editor.history.waiting
-                  || (editor.uploadPending && !/^\/compact(?:\s|$)/.test(trimmed))
+                disabled={!editor || editor.history.waiting || editor.recoveryBlocked
+                  || (editor.uploadPending && !compact)
                   || (!trimmed && !editor.hasAttachments)}
                 aria-label={localLabel ?? (canSteer ? "Send to running turn" : queue ? "Queue message" : "Send message")}
                 title={hint}>

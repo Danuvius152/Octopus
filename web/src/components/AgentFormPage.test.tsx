@@ -82,6 +82,127 @@ afterEach(() => {
 });
 
 describe("AgentFormPage", () => {
+  it.each([
+    [0, null, "global", true, "Idle checks and warnings are off"],
+    [0, null, "backend", false, "Idle checks and warnings are off"],
+    [300, null, "global", true, "Warnings require a limit above 300s"],
+    [301, 300, "global", true, "Warning after 300s"],
+    [1800, 300, "backend", false, "Warning after 300s"],
+    [1800, 300, "profile", false, "Warning after 300s"],
+  ] as const)("reads the %ss idle policy from the catalog (%s, %s)", async (hard, soft, source, lower, text) => {
+    const saved = agent({ backend: "antigravity-cli" });
+    mount(saved.id, [saved]);
+    const catalog = antigravityCatalogFixture();
+    catalog.overall_limit_seconds = 3600;
+    Object.assign(catalog.idle_policy[saved.backend], { hard_seconds: hard, soft_seconds: soft,
+      source, global_below_profile: lower });
+    await act(async () => useSessionStore.setState({ backendCatalog: { status: "ready", catalog } }));
+    const limits = screen.getByLabelText("Turn limits");
+    expect(limits).toHaveTextContent(text);
+    expect(limits).toHaveTextContent(source);
+    expect(limits).toHaveTextContent("Overall limit 3600s");
+    if (hard) expect(limits).toHaveTextContent(`Idle limit ${hard}s`);
+    expect(limits.textContent?.includes("shortens")).toBe(lower && hard > 0);
+  });
+
+  it("preserves a refused draft and checks an unknown save without repeating it", async () => {
+    const existing = agent({ backend: "codex", reasoning_effort: "low" });
+    const patches: unknown[] = [];
+    let saved = existing;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes("/models")) return json({ models: [], reasoning_efforts: ["low", "high"] });
+      if (init?.method === "PATCH") {
+        const patch = JSON.parse(String(init.body));
+        patches.push(patch);
+        if (patches.length === 1) return json({ detail: "Waiting for model probe exit. Retry after cleanup." }, 400);
+        saved = { ...saved, ...patch };
+        return patches.length === 2 ? json({ detail: "Waiting for model probe exit." }, 503) : json(saved);
+      }
+      if (url.includes("/api/agents?include_archived=true")) return json([saved]);
+      return emptyRead(url);
+    });
+    mount(existing.id, [existing]);
+    fireEvent.click(screen.getByText("Model defaults", { exact: true }));
+    const effort = await screen.findByLabelText("Reasoning effort");
+    await waitFor(() => expect(effort).toBeEnabled());
+    fireEvent.change(effort, { target: { value: "high" } });
+    const save = screen.getByRole("button", { name: "Save Agent" });
+    fireEvent.click(save);
+    expect(await screen.findByText(/Waiting for model probe exit/)).toBeVisible();
+    expect(effort).toHaveValue("high");
+    expect(screen.queryByText(/Save result unknown/)).toBeNull();
+    fireEvent.click(save);
+    expect(await screen.findByText(/Save result unknown/)).toBeVisible();
+    fireEvent.change(effort, { target: { value: "low" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check saved values" }));
+    expect(await screen.findByText(/Reasoning effort: high/)).toBeVisible();
+    expect(effort).toHaveValue("low");
+    expect(patches).toHaveLength(2);
+    fireEvent.click(save);
+    await waitFor(() => expect(patches[2]).toEqual({ reasoning_effort: "low" }));
+  });
+
+  it("distinguishes saved sub-agent content and identically labeled sign-ins after a lost save", async () => {
+    const original = agent({
+      credential_id: "first",
+      subagents: [{ name: "reviewer", description: "Old description", prompt: "Old prompt", model: "small", tools: ["Read"] }],
+    });
+    let saved = original;
+    const writes: unknown[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        const changes = JSON.parse(String(init.body));
+        writes.push(changes);
+        saved = { ...saved, ...changes };
+        return json({}, 503);
+      }
+      if (url.includes("/api/agents?include_archived=true")) return json([saved]);
+      return emptyRead(url);
+    });
+    mount(original.id, [original]);
+    act(() => useSessionStore.setState({ credentials: ["first", "second"].map(id => ({
+      id, label: "Personal", backend: "claude-code", auth_type: "oauth", created_at: "now",
+      status: "active", needs_reconnect: false,
+    })) }));
+    const signIn = screen.getByLabelText("Default sign-in");
+    const prompt = screen.getByPlaceholderText("its own system prompt");
+    const description = screen.getByPlaceholderText(/when to use it/);
+    fireEvent.change(signIn, { target: { value: "second" } });
+    fireEvent.change(prompt, { target: { value: "Saved prompt" } });
+    fireEvent.change(description, { target: { value: "Saved description" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
+    const check = await screen.findByRole("button", { name: "Check saved values" });
+    fireEvent.change(signIn, { target: { value: "first" } });
+    fireEvent.change(prompt, { target: { value: "New draft" } });
+    fireEvent.click(check);
+    const savedPanel = (await screen.findByText("Saved values")).parentElement!;
+    expect(savedPanel).toHaveTextContent("Saved prompt");
+    expect(savedPanel).toHaveTextContent("Saved description");
+    expect(savedPanel).toHaveTextContent("small");
+    expect(savedPanel).toHaveTextContent("Read");
+    expect(savedPanel).toHaveTextContent("Personal (second)");
+    expect(signIn).toHaveDisplayValue("Personal (first)");
+    expect(prompt).toHaveValue("New draft");
+    expect(writes).toHaveLength(1);
+  });
+
+  it("checks for an agent after an unknown creation without submitting again", async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return json({}, 502);
+      if (url.includes("/api/agents?include_archived=true")) return json([agent({ id: "new", name: "New helper" })]);
+      return emptyRead(url);
+    });
+    mount();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "New helper" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Agent" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check saved values" }));
+    expect(await screen.findByText(/Name: New helper/)).toBeVisible();
+    expect(screen.getByLabelText("Name")).toHaveValue("New helper");
+    const creates = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(creates).toHaveLength(1);
+    expect(JSON.parse(String(creates[0][1]?.body)).mcp_servers).toEqual(["ask", "bg", "ask_agent", "schedule"]);
+  });
+
   it("retains each engine draft and rechecks an effort-only edit on return to Antigravity", async () => {
     const saved = agent({ backend: "antigravity-cli", model: "model-a" });
     const returning = deferred<Response>();
@@ -1169,6 +1290,24 @@ describe("AgentFormPage", () => {
       backend: "claude-code", credential_id: null, model: null,
       reasoning_effort: null, service_tier: null,
     }));
+  });
+
+  it("keeps Claude sub-agent edits while another engine hides the editor", async () => {
+    const existing = agent({ subagents: [{ name: "reviewer", description: "Review", prompt: "Inspect", model: null, tools: [] }] });
+    mockCodexEdit(existing);
+    mount(existing.id, [existing]);
+    act(() => useSessionStore.setState({ backendCatalog: { status: "ready", catalog: antigravityCatalogFixture() } }));
+    fireEvent.change(screen.getByDisplayValue("Inspect"), { target: { value: "Check changes" } });
+    for (const engine of [/Codex/, /Antigravity/]) {
+      fireEvent.click(screen.getByRole("radio", { name: engine }));
+      expect(screen.queryByDisplayValue("Check changes")).toBeNull();
+      expect(screen.getByText(/Claude Code sub-agents do not apply/)).toBeVisible();
+      fireEvent.click(screen.getByRole("radio", { name: /Claude/ }));
+      expect(screen.getByDisplayValue("reviewer")).toBeVisible();
+      expect(screen.getByDisplayValue("Check changes")).toBeVisible();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Save Agent" }));
+    await waitFor(() => expect(patchBody()).toMatchObject({ subagents: [{ name: "reviewer", prompt: "Check changes" }] }));
   });
 
   it("uses Normal and clears engine bindings when switching to Codex", async () => {

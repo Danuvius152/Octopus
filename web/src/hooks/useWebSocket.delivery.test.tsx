@@ -52,7 +52,7 @@ it("reconnects after overflow and reloads the result, tasks, questions and pause
     token: "account-bearer", activeSessionId: sid, connected: false, sessions: [],
     messages: {}, lastAppliedSeq: {}, oldestSeq: {}, streamingText: { [sid]: { content: "incomplete live text" } },
     dispatchStates: {}, dispatchGeneration: null, retiredDispatchGenerations: [], dispatchUnavailable: {},
-    pendingQuestions: {}, closedQuestionIds: {}, subagents: {}, bgTasks: {}, delegations: {}, research: {},
+    pendingQuestions: {}, closedQuestionIds: {}, subagents: {}, bgTasks: {}, delegations: {},
   });
   const hook = renderHook(() => useWebSocket());
   try {

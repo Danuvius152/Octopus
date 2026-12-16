@@ -321,20 +321,15 @@ class ConfigurationMixin(SessionManagerBase):
     async def delete_credential_binding(self, credential_id: str, user_id: str | None) -> dict[str, Any] | None:
         """Propagate only a committed deletion; captured runs remain revocable."""
         assert self.db is not None
-        async def remove() -> dict[str, Any] | None:
-            assert self.db is not None
-            row = await self.db.get_credential(credential_id, user_id)
-            if row is None:
-                driver = next((login for backend in all_backends()
-                               if (login := get_harness(backend).login) is not None
-                               and login.owns_credential(credential_id, user_id)), None)
-                if driver is None:
-                    return None
-            else:
-                driver = get_harness(row["backend"]).login if has_backend(row["backend"]) else None
-            if driver is not None:
-                return await driver.delete_credential(credential_id, user_id, remove_binding)
-            return await remove_binding()
+        row = await self.db.get_credential(credential_id, user_id)
+        if row is None:
+            driver = next((login for backend in all_backends()
+                           if (login := get_harness(backend).login) is not None
+                           and login.owns_credential(credential_id, user_id)), None)
+            if driver is None:
+                return None
+        else:
+            driver = get_harness(row["backend"]).login if has_backend(row["backend"]) else None
 
         async def remove_binding() -> dict[str, Any] | None:
             assert self.db is not None
@@ -354,4 +349,11 @@ class ConfigurationMixin(SessionManagerBase):
             self.wake_contexts(None, user_id)
             return row
 
-        return await complete_cleanup(remove())
+        async def commit() -> dict[str, Any] | None:
+            # The login driver owns any long-lived cleanup. Only the binding
+            # write and its live projection need to finish as a single unit.
+            return await complete_cleanup(remove_binding())
+
+        if driver is not None:
+            return await driver.delete_credential(credential_id, user_id, commit)
+        return await commit()

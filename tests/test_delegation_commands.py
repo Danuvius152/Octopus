@@ -509,6 +509,7 @@ async def test_terminal_cas_keeps_list_running_until_commit_acknowledged(runtime
     try:
         await asyncio.wait_for(entered.wait(), 5)
         assert current.delegations.list_delegations(current.parent_id)[0].state == "running"
+        assert current.delegations.public_round(rec)["phase"] == "finishing"
         assert current.manager.dispatch_snapshot(current.parent_id)["items"] == []
     finally:
         release.set()

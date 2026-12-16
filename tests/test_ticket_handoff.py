@@ -54,7 +54,7 @@ from server.wiki.history import WikiHistory
 from server.wiki.jobs import WikiJobs
 from server.wiki.registry import registry
 from tests.callback_api import start_callback_api
-from tests.claude_runtime import SID
+from tests.claude_runtime import SID, simulate_missing_history
 from tests.claude_runtime import claude_runtime as claude_runtime
 from tests.claude_runtime import inject as claude_inject
 from tests.claude_runtime import inputs as claude_inputs
@@ -1678,8 +1678,8 @@ async def test_claude_receipt_proves_new_native_history_received_the_exact_first
     record_input = backend.record_installed_input
     checked = asyncio.Event()
 
-    async def observe_first_check():
-        await record_input()
+    async def observe_first_check(*, deadline=None):
+        await record_input(deadline=deadline)
         checked.set()
 
     monkeypatch.setattr(backend, "record_installed_input", observe_first_check)
@@ -1758,14 +1758,7 @@ async def test_claude_receipt_proves_new_native_history_received_the_exact_first
     assert all(text not in final for text in (current_a, next_b, held_operation))
 
     await manager.stop_all_held_processes()
-    from server.harness.claude_code import ClaudeDriver
-
-    prepare = ClaudeDriver.prepare
-    async def lost_history(driver, io, ctx, argv, kwargs):
-        if ctx.resume_id == "fresh-claude-C":
-            raise ValueError(f"No conversation found with session ID: {ctx.resume_id}")
-        await prepare(driver, io, ctx, argv, kwargs)
-    monkeypatch.setattr(ClaudeDriver, "prepare", lost_history)
+    simulate_missing_history(monkeypatch, "fresh-claude-C")
     plan.write_text(json.dumps({"save_input_history": True, "hold_after_history": True}))
     final_comment = "Delivery verified"
 

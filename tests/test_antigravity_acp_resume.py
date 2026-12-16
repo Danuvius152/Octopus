@@ -16,7 +16,7 @@ from server.config import settings
 from server.database import Database
 from server.db.schema import CURRENT_VERSION
 from server.delegations import DelegationError, DelegationManager
-from server.harness import antigravity_acp
+from server.harness import RunConfig, antigravity_acp, get_harness
 from server.harness.antigravity_resume import AcpResumeInputProof
 from server.harness.run import HarnessRun
 from server.mcp_servers.connectors import _shared as connector_resources
@@ -464,6 +464,203 @@ async def test_cold_resume_restores_mcp_after_a_settled_abnormal_turn(acp_instal
         receipts = [event["runtime_metadata"]["receipt"] for event in frames if event["type"] == "tool_result"
                     and event["runtime_metadata"]["receipt"] is not None]
         assert [receipt["task_id"] for receipt in receipts] == [task["id"]]
+
+
+@pytest.mark.parametrize(("pressure", "missing"), [
+    ("snapshot 400", ()), ("snapshot 600", ()), ("exact", ()), ("over", ()),
+    ("unconfirmed", ("observations",)), ("live-unconfirmed", ("effect_settlement",)),
+])
+async def test_resume_history_pressure_does_not_own_live_activity_or_effects(acp_installation, pressure, missing):
+    boot, db, work, agent_id = acp_installation
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "first", "Hello"))[-1]["content"]["status"] == "success"
+        (work / "history-pressure").write_text(pressure)
+        async with connect(address) as socket:
+            await _send(socket, sid, "second", "fixture history pressure")
+            if pressure.startswith("snapshot"):
+                await _events(socket, lambda event: event["type"] == "tool_patch")
+                (work / "first-patch-read").touch()
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        outcome = frames[-1]["content"]
+        assert outcome["status"] == "success", outcome
+        assert outcome["activity"]["unconfirmed_calls"] == 1
+        assert outcome["activity"]["last_activity_at"]
+        assert outcome["activity"]["last_activity_scope"] == "root"
+        rows = await db.load_messages(sid)
+        saved, = [row for row in rows if row["type"] == "result"
+                  and row["tool_input"]["attempt_context"]["request_id"] == frames[-1]["request_id"]]
+        evidence = saved["tool_input"]["acp_resume_exit"]
+        assert evidence["observations_complete"] is ("observations" not in missing)
+        assert evidence["effects_settled"] is ("effect_settlement" not in missing)
+        assert any(row["type"] == "tool_result" and row["tool_use_id"].endswith(":live") for row in rows)
+        if pressure.startswith("snapshot"):
+            assert sum(row["type"] == "delivery_notice" for row in rows) == int(pressure == "snapshot 600")
+            expected = 1 if pressure == "snapshot 600" else 2
+            assert sum(row["type"] == "tool_patch" and row["tool_use_id"].endswith("-old") for row in rows) == expected
+        assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
+        assert assessment.risk == ("effects_unconfirmed" if missing else None)
+        assert assessment.missing_evidence == missing
+
+
+@pytest.mark.parametrize("pressure", ["closing history", "closing live", "closing over"])
+async def test_resume_command_collection_ends_at_close_receipt(acp_installation, pressure):
+    boot, db, work, agent_id = acp_installation
+    live = pressure != "closing history"
+    async with boot() as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "first", "Hello"))[-1]["content"]["status"] == "success"
+        marker = work / "history-pressure"
+        marker.write_text(pressure)
+        frames = await _turn(address, sid, "second", "fixture closing history", match_request=True)
+        marker.unlink()
+        terminal = frames[-1]
+        outcome = terminal["content"]
+        assert outcome["status"] == "success" and outcome["native_stop_reason"] == "end_turn"
+        assert outcome["activity"]["unconfirmed_calls"] == 0
+        # Only the matched prompt response contributes progress.
+        assert outcome["activity"]["last_activity_scope"] == "root"
+        samples = [frame.get("dispatch_state", {}).get("activity") for frame in frames]
+        assert {s["last_activity_at"] for s in samples if s and s.get("last_activity_at")} == {
+            outcome["activity"]["last_activity_at"],
+        }
+        rows = await db.load_messages(sid)
+        saved, = [row for row in rows if row["type"] == "result"
+                  and row["content"]["request_id"] == terminal["request_id"]]
+        evidence = saved["tool_input"]["acp_resume_exit"]
+        assert evidence["observations_complete"]
+        assert evidence["effects_settled"] is not live
+        assert not any((row.get("tool_use_id") or "").endswith(":after-close") for row in rows)
+        launches = [row for row in rows if row["type"] == "tool_use" and row["tool_use_id"].endswith(":closing-launch")]
+        assert len(launches) == int(live)
+        if live:
+            assert launches[0]["runtime_metadata"]["record"]["source"]["input_group_id"] == evidence["rpc_id"]
+        old = [row for row in rows if row["type"] == "tool_patch" and row["tool_use_id"].endswith(":old-query")]
+        if pressure != "closing over":
+            assert [row["content"]["raw_output"]["output"] for row in old] == ["before end_turn", "before close reply"]
+            assert all(not row["runtime_metadata"]["record"]["source"].get("input_group_id") for row in old)
+        assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
+        assert assessment.risk == ("effects_unconfirmed" if live else None)
+        assert assessment.missing_evidence == (("effect_settlement",) if live else ())
+    async with boot() as (_, address):
+        later = await _turn(address, sid, "next", "fixture probe tools", match_request=True)
+        assert any(frame.get("code") == "resume_tools_restricted" for frame in later) is live
+        assert [row["description"] for row in await db.list_bg_tasks_for_session(sid)] == ([] if live else ["current tool"])
+        original = await db.load_committed_request_messages(sid, terminal["request_id"])
+        assert [row["content"] for row in original if row["type"] == "result"] == [saved["content"]]
+
+
+async def _history_turn(acp_peer, pressure):
+    (acp_peer / "history-pressure").write_text(pressure)
+    run = get_harness(BACKEND).create_run(RunConfig(model="fixture", reasoning_effort="high", mcp_servers=[]))
+
+    async def record(_):
+        pass
+
+    run.bind_tool_context("request", "attempt")
+    run.bind_input_recorder(record)
+    ticks = []
+    run.bind_activity(lambda _: ticks.append(run.activity_scope))
+    try:
+        async with asyncio.timeout(8):
+            await run.start("fixture history pressure", str(acp_peer), resume_id=NATIVE_SESSION)
+            if pressure != "refill":
+                # Hold the consumer until both the old patch and the live tool have arrived.
+                while run.native_terminal_status is None and run.collection_error is None:
+                    await asyncio.sleep(.01)
+            events = []
+            async for event in run.stream():
+                events.append(event)
+                if pressure == "refill" and event.type == "tool_result" and event.tool_use_id.endswith(":31-old"):
+                    (acp_peer / "history-read").touch()
+            await run.wait_retirement()
+        assert run.collection_error is None, run.protocol_locations
+        assert run.activity_observation()["acp_subagent_invocations"] == 1
+        assert any(event.type == "tool_result" and event.tool_use_id.endswith(":live") for event in events)
+        assert events[-1].type == "result" and not events[-1].is_error
+        return events, ticks
+    finally:
+        await run.stop()
+
+
+@pytest.mark.parametrize(("pressure", "retained"), [
+    ("1047500", 0),  # Normalized patch alone exceeds the event limit.
+    ("1046100", 0),  # Patch and settlement together exceed the queue limit.
+    ("1044500", 1),  # History fits, but leaves little room for live work.
+    ("pending 1047500", 0), ("pending 1046100", 0), ("pending 1044500", 1),
+    ("count", 32),  # 35 pairs arrive before the first read.
+])
+async def test_resume_history_delivery_leaves_room_for_live_tools(acp_peer, pressure, retained):
+    events, ticks = await _history_turn(acp_peer, f"delivery {pressure}")
+    pending = pressure.startswith("pending")
+    assert ticks == ["root"] * (4 if pending else 2)
+    if pending:
+        assert "".join(event.content for event in events if event.type == "text") == "[redacted]\nRetained safe suffix."
+        assert not any("opaque-pressure-value" in (event.content or "") for event in events)
+    expected = 35 if pressure == "count" else 1
+    assert sum(event.type == "delivery_notice" for event in events) == int(retained < expected)
+    old = [event.type for event in events if (event.tool_use_id or "").endswith("-old")]
+    assert old == ["tool_patch", "tool_result"] * retained
+
+
+async def test_consumed_history_releases_its_delivery_budget(acp_peer):
+    events, ticks = await _history_turn(acp_peer, "refill")
+    assert ticks == ["root"] * 2
+    assert not any(event.type == "delivery_notice" for event in events)
+    old = [event.type for event in events if (event.tool_use_id or "").endswith("-old")]
+    assert old == ["tool_patch", "tool_result"] * 35
+
+
+@pytest.mark.parametrize("pressure", ["text only", "interleaved"])
+async def test_omitted_history_does_not_split_live_text(acp_peer, pressure):
+    events, ticks = await _history_turn(acp_peer, pressure)
+    assert ticks == ["root"] * 272
+    blocks = [event.content for event in events if event.type == "text"]
+    assert "".join(blocks) == "step." * 270
+    retained = 32 if pressure == "interleaved" else 0
+    assert len(blocks) == retained + 1
+    assert sum(event.type == "delivery_notice" for event in events) == int(bool(retained))
+
+
+@pytest.mark.parametrize("size", [500, 700])
+async def test_history_replacement_preserves_accepted_settlement(acp_peer, size):
+    events, ticks = await _history_turn(acp_peer, f"replacement {size}")
+    assert ticks == ["root"] * 4
+    old = [event for event in events if (event.tool_use_id or "").endswith(":pending-old")]
+    assert [event.type for event in old] == ["tool_patch"] * (2 if size == 500 else 1) + ["tool_result"]
+    assert {event.runtime_metadata["tool_call_id"] for event in old} == {old[0].tool_call_id}
+    assert sum(event.type == "delivery_notice" for event in events) == int(size == 700)
+    assert "".join(event.content for event in events if event.type == "text") == "[redacted]\nRetained safe suffix."
+
+
+@pytest.mark.parametrize(("pressure", "missing"), [
+    ("exact", ()), ("over", ()), ("unconfirmed", ("observations", "effect_settlement")),
+    ("live-unconfirmed", ("effect_settlement",)),
+])
+async def test_compact_history_pressure_preserves_command_evidence(acp_installation, pressure, missing):
+    boot, db, work, agent_id = acp_installation
+    (work / "advertise-compact").touch()
+    async with boot(mcp=False) as (client, address):
+        sid = await _conversation(client, work, agent_id)
+        assert (await _turn(address, sid, "first", "Hello"))[-1]["content"]["status"] == "success"
+        (work / "history-pressure").write_text(pressure)
+        async with connect(address) as socket:
+            response = await client.post(f"/api/sessions/{sid}/submissions", json={
+                "expected_backend": BACKEND, "client_request_id": "compact", "operation": {"kind": "compact"},
+            })
+            assert response.json()["accepted"] is True
+            frames = await _events(socket, lambda event: event["type"] == "result" and event.get("terminal"))
+        outcome = frames[-1]["content"]
+        assert outcome["code"] == "compact_unconfirmed" and outcome["compact"]["request_returned"]
+        saved, = [row for row in await db.load_committed_request_messages(sid, frames[-1]["request_id"])
+                  if row["type"] == "result"]
+        evidence = saved["tool_input"]["acp_resume_exit"]
+        assert evidence["observations_complete"] is ("observations" not in missing)
+        assert evidence["effects_settled"] is ("effect_settlement" not in missing)
+        assessment = await db.read_resume_facts(sid, proof=AcpResumeInputProof())
+        assert assessment.risk == ("effects_unconfirmed" if missing else None)
+        assert assessment.missing_evidence == missing
+        assert bool(outcome["compact"].get("reason")) is bool(missing)
 
 
 @pytest.mark.parametrize(("path", "value", "risk"), [
@@ -1000,6 +1197,18 @@ async def test_cold_resume_uses_domain_effect_evidence(acp_installation, monkeyp
         )
 
 
+def _wire_reply(monkeypatch, response):
+    """Inject a raw HTTP reply at projection, keeping unrelated rounds real."""
+    marker = object()
+    project = DelegationManager.public_round
+
+    def public_round(self, rec):
+        return response if rec is marker else project(self, rec)
+
+    monkeypatch.setattr(DelegationManager, "public_round", public_round)
+    return marker
+
+
 @pytest.mark.parametrize("follow_up", [False, True], ids=["new", "follow-up"])
 @pytest.mark.parametrize(("status", "fault", "wire_status", "restricted"), [
     (400, "rejected", 400, False), (401, "rejected", 401, False), (403, "rejected", 403, False),
@@ -1026,7 +1235,7 @@ async def test_delegation_loopback_response_controls_cold_resume(
         if fault.startswith("invalid"):
             # Return a wire fault through the real REST route and socket.
             body = '{"delegation_id":"previous-child","work_id":"made-up-work"}' if fault == "invalid receipt" else "{"
-            return SimpleNamespace(to_public_dict=lambda: Response(body, response_status, media_type="application/json"))
+            return _wire_reply(monkeypatch, Response(body, response_status, media_type="application/json"))
         raise DelegationError("Fixture refused the round", status_code=status, admission_uncertain=fault == "uncertain")
 
     monkeypatch.setattr(DelegationManager, "follow_up_delegation" if follow_up else "start_delegation", respond)
@@ -1040,6 +1249,8 @@ async def test_delegation_loopback_response_controls_cold_resume(
         message, = [frame["content"]["raw_output"] for frame in frames if frame["type"] == "tool_patch"
                     and "raw_output" in frame["content"]]
         assert f"HTTP {expected_status}" in message
+        if fault.startswith("invalid"):
+            assert "returned an invalid delegation receipt" in message
         assert ("is unconfirmed" in message) is restricted
         assert ("Fixture refused the round" in message) is (not restricted)
         assert not any((frame.get("runtime_metadata") or {}).get("receipt") for frame in frames)
@@ -1201,7 +1412,7 @@ async def test_delegation_success_receipt_must_belong_to_current_call(acp_instal
                 assert kwargs["delegation_id"] == previous["delegation_id"]
                 old_call = start.headers.get("X-Octopus-Delegation-Call-Id")
                 headers = {"X-Octopus-Delegation-Call-Id": old_call} if old_call is not None else None
-                return SimpleNamespace(to_public_dict=lambda: Response(
+                return _wire_reply(monkeypatch, Response(
                     json.dumps(previous), 200, media_type="application/json", headers=headers,
                 ))
 
@@ -1218,6 +1429,7 @@ async def test_delegation_success_receipt_must_belong_to_current_call(acp_instal
         assert current["delegation_id"] == previous["delegation_id"]
         if replay:
             assert start.headers["X-Octopus-Delegation-Call-Id"] == "a" * 32
+            assert "HTTP 200 did not confirm this delegation call" in message
             assert "is unconfirmed" in message and f"work_id={previous['work_id']}" not in message
             assert current["work_id"] == previous["work_id"]
         else:

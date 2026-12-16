@@ -27,6 +27,7 @@ from server.delegations import DelegationError, DelegationManager
 from server.deps import get_session_manager
 from server.harness import get_harness
 from server.harness import run as harness_run
+from server.harness.events import HarnessPreparationError
 from server.knowledge import capture, derive
 from server.mcp_identity import (
     close_work,
@@ -44,6 +45,7 @@ from server.users import UserManager
 from tests.accounts import create_account
 from tests.harness_profiles import process_profile
 from tests.session_runtime import wait_dispatch_idle
+from tests.sqlite_support import gate_sql
 
 
 async def session_client(manager, session):
@@ -55,20 +57,6 @@ async def session_client(manager, session):
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test", headers={"Authorization": f"Bearer {bearer}"},
     )
-
-
-def gate_sql(monkeypatch, database, predicate):
-    entered, release = asyncio.Event(), asyncio.Event()
-    execute = database.conn._execute
-
-    async def delayed(function, *args, **kwargs):
-        if args and isinstance(args[0], str) and predicate(args[0]) and not entered.is_set():
-            entered.set()
-            await release.wait()
-        return await execute(function, *args, **kwargs)
-
-    monkeypatch.setattr(database.conn, "_execute", delayed)
-    return entered, release
 
 
 def gate_background_spawn(monkeypatch):
@@ -158,7 +146,7 @@ async def runtime(monkeypatch, tmp_path, short_process_shutdown):
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     try:
         yield manager, database, parent, delegations, starts, events
     finally:
@@ -181,21 +169,26 @@ async def test_preparation_failures_use_bounded_classification(runtime, monkeypa
     assert (await asyncio.wait_for(seed.wait(), 5)).outcome.status == "success"
     await wait_dispatch_idle(manager, session.id)
     events.clear()
-    calls = []
-    async def prepare(*args):
-        calls.append(args)
-        if len(calls) == 1:
-            raise RuntimeError(diagnostic)
+    starts = []
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", replace(harness.profile, prepare_resume=prepare))
+    build = harness.profile.build_turn_argv
+
+    def prepare(context):
+        starts.append(context.resume_id)
+        if len(starts) == 1:
+            raise HarnessPreparationError(diagnostic)
+        return build(context)
+
+    monkeypatch.setattr(harness, "profile", replace(harness.profile, build_turn_argv=prepare))
     monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", 0)
-    await manager.start_message(session.id, "test preparation")
+    receipt = await manager.start_message(session.id, "test preparation")
     await wait_dispatch_idle(manager, session.id)
     outcomes = [event for event in events if event["type"] == "result"]
     assert len(outcomes) == 1
     assert outcomes[0]["content"]["code"] == code
     assert outcomes[0]["content"]["status"] == ("success" if code is None else "failed")
-    assert len(calls) == preparations
+    assert starts == ["review-thread"] * preparations
+    assert (await receipt.wait()).outcome.recovery["transient"] == preparations - 1
 
 
 async def test_corrupt_protocol_reports_incomplete_success_without_reexecution(runtime, monkeypatch):
@@ -233,7 +226,7 @@ async def test_long_process_diagnostics_do_not_classify_an_unrelated_failure(run
                 "print('{\"type\":\"turn.failed\",\"error\":{\"message\":\"execution failed\"}}')")
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     monkeypatch.setattr(manager, "_TRANSIENT_RETRY_BASE_DELAY", 0)
     receipt = await manager.start_message(session.id, "classify full evidence")
     completion = await asyncio.wait_for(receipt.wait(), 5)
@@ -384,7 +377,7 @@ async def test_closing_old_work_retires_its_held_backend_while_new_input_is_clai
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("claude-code")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     session = await manager.create_session(parent.agent_id, "Held old work", str(tmp_path), backend="claude-code")
     old_work = f"held-work:{session.id}"
     await manager.start_message(session.id, "Finish the original work", work_id=old_work)
@@ -448,7 +441,7 @@ async def test_wiki_held_process_reuses_transport_with_fresh_turn_authority(runt
         code += " print(json.dumps({'type':'result','subtype':'success','session_id':'wiki-held-thread','is_error':False}),flush=True)\n"
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
     harness = get_harness("claude-code")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     session = await manager.create_session(parent.agent_id, "Wiki held", str(tmp_path), backend="claude-code")
     first = await manager.start_message(session.id, "first", wiki_mode="read")
     context = await asyncio.wait_for(starts.get(), 5)
@@ -1193,48 +1186,6 @@ async def test_delete_retries_aborted_background_start_after_confirmed_exit(back
         await asyncio.gather(*(task for task in (startup, deleting) if task is not None), return_exceptions=True)
 
 
-async def test_research_start_revalidates_the_model_lease_after_configuration(runtime, monkeypatch):
-    from server.research import manager as research_module
-    from server.research.manager import ResearchError, ResearchManager
-
-    manager, db, session, _, starts, _ = runtime
-    research = ResearchManager()
-    research.bind(manager, db)
-    entered, release = asyncio.Event(), asyncio.Event()
-    capture = manager.capture_request_configuration
-
-    async def hold_configuration(context):
-        result = await capture(context)
-        entered.set()
-        await release.wait()
-        return result
-
-    async def forbidden_pipeline(*args, **kwargs):
-        pytest.fail("A retired model scope cannot start Research")
-
-    await manager.start_message(session.id, "held original Research caller")
-    context = await asyncio.wait_for(starts.get(), 3)
-    token = next(entry.credential for entry in context.mcp_servers if entry.key == "bg")
-    scope = verify(token)
-    assert scope is not None and scope.run_lease_id is not None
-    await wait_until(lambda: scope_is_live(scope))
-    monkeypatch.setattr(manager, "capture_request_configuration", hold_configuration)
-    monkeypatch.setattr(research_module, "run_research", forbidden_pipeline)
-    starting = asyncio.create_task(research.start(session.id, "Late Research", scope=scope))
-    try:
-        await asyncio.wait_for(entered.wait(), 3)
-        revoke_run(scope.run_lease_id)
-        assert manager.get_session(session.id) is session
-        release.set()
-        with pytest.raises(ResearchError, match="Model run is no longer active"):
-            await asyncio.wait_for(starting, 3)
-        assert await db.list_research_jobs_for_session(session.id) == []
-    finally:
-        release.set()
-        await asyncio.gather(starting, return_exceptions=True)
-        await research.shutdown()
-
-
 async def test_auto_archive_preserves_stop_and_new_return_during_database_write(runtime, monkeypatch):
     manager, database, parent, _, starts, events = runtime
     session = await manager.create_session(parent.agent_id, "Transient", parent.working_dir, origin="schedule", backend="codex")
@@ -1435,6 +1386,7 @@ async def test_stop_of_unstarted_delegation_preserves_round_until_resume(runtime
     assert manager.dispatch_snapshot(parent.id)["items"] == []
     assert manager.dispatch_snapshot(round_.delegation_id)["paused"] is True
     assert len(manager.dispatch_snapshot(round_.delegation_id)["items"]) == 1
+    assert delegations.public_round(round_)["phase"] == "queued_paused"
     assert starts.empty()
     assert not [event for event in events if event["session_id"] == round_.delegation_id and event["type"] in {"error", "result"}]
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1526,7 +1478,7 @@ async def test_overall_cap_expires_in_retry_backoff_before_another_cli_can_start
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     began = time.monotonic()
     await manager.start_message(session.id, "Capacity request")
     await wait_dispatch_idle(manager, session.id)
@@ -1740,7 +1692,7 @@ async def test_elapsed_cap_retires_a_reusable_run_before_its_success_can_be_held
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("claude-code")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     await manager.start_message(session.id, "Complete at the deadline")
     context = await asyncio.wait_for(starts.get(), 5)
     await wait_dispatch_idle(manager, session.id)

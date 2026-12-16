@@ -33,7 +33,6 @@ server/
   db/ + database.py     SQLite persistence, current schema and transactions
   routers/              REST and WebSocket entry points
   wiki/                 Shared Markdown knowledge, retrieval and assigned maintenance
-  research/             Cross-turn research orchestration and isolated model leaves
   mcp_servers/          Agent tools; mcp_http.py + mcp_identity.py own HTTP scopes
   delegations.py        Named-agent work rounds and parent result delivery
   scheduler.py          Scheduled runs; bg_tasks.py owns background shell tasks

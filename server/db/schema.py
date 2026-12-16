@@ -10,8 +10,8 @@ from ..message_relations import MESSAGE_RELATION_SCHEMA
 from ..sqlite_schema import statements
 from .transaction import Transaction
 
-CURRENT_VERSION = 18
-_DEFAULT_MCP_SERVERS = ["ask", "bg", "ask_agent", "research", "schedule"]
+CURRENT_VERSION = 19
+_DEFAULT_MCP_SERVERS = ["ask", "bg", "ask_agent", "schedule"]
 AGENT_DELETION_COLUMN = """deletion_pending INTEGER NOT NULL DEFAULT 0 CHECK (
     deletion_pending = 0 OR
     (deletion_pending = 1 AND archived IS 1 AND is_system IS 0 AND user_id IS NOT NULL)
@@ -79,7 +79,7 @@ CREATE TABLE agents (
     model TEXT,                             -- e.g. "claude-opus-4-7"; null = backend default
     credential_id TEXT REFERENCES backend_credentials(id) ON DELETE SET NULL,
     backend TEXT NOT NULL DEFAULT 'claude-code',  -- default harness for new sessions
-    mcp_servers TEXT NOT NULL DEFAULT '["ask","bg","ask_agent","research","schedule"]',
+    mcp_servers TEXT NOT NULL DEFAULT '["ask","bg","ask_agent","schedule"]',
                                             -- JSON array of built-in Octopus MCP server ids.
     tool_allow TEXT NOT NULL DEFAULT '',    -- newline-separated tool/MCP names; empty = allow all
     tool_deny  TEXT NOT NULL DEFAULT '',    -- newline-separated; deny takes precedence over allow
@@ -344,24 +344,6 @@ CREATE TABLE notifiers (
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE research_jobs (
-    id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    question TEXT NOT NULL,
-    status TEXT NOT NULL,                  -- running|completed|failed|cancelled|interrupted
-    phase TEXT,                            -- scope|search|verify|synthesize|done
-    error TEXT,
-    report_path TEXT,
-    cost REAL,
-    created_at TEXT NOT NULL,
-    completed_at TEXT,
-    injection_status TEXT NOT NULL DEFAULT 'pending',  -- pending|delivered|failed|unknown
-    injected_at TEXT,
-    delivery_receipt TEXT,
-    knowledge_context TEXT,
-    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-
 CREATE TABLE schedules (
     id TEXT PRIMARY KEY,
     agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
@@ -519,9 +501,6 @@ CREATE INDEX idx_connector_installations_kind
 
 CREATE INDEX idx_credentials_backend
   ON backend_credentials(backend);
-
-CREATE INDEX idx_research_jobs_session
-  ON research_jobs(session_id, created_at);
 
 CREATE INDEX idx_sessions_active_agent ON sessions(agent_id) WHERE archived = 0;
 

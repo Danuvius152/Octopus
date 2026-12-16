@@ -28,7 +28,7 @@ handler 返回、状态成功或 SDK 取消，当成完整操作已经结束。
 | --- | --- |
 | 10-21 原交付 | 命令进入 owner 后，接纳、业务提交、通知和退休仍需分别定义。 |
 | `bbadc28`、`b8e0f32`、`fd7ab9c` → `07b83bf` | App 容量、删除与原进程捕获逐步补齐，handler 之外的请求使用寿命仍需保有。 |
-| `324a913`、`4f1418d` | Connector 轮转保存、Schedule trigger 注册和 Research 取消信号各需控制操作 owner。 |
+| `324a913`、`4f1418d` | Connector 轮转保存、Schedule trigger 注册各需控制操作 owner。 |
 | 问题与组合消费者整改 | 原 MCP 清理、页面草稿和精确原生输入缺项不能由邻近状态裁定。 |
 
 各节点解决不同交接，不据提交连续推断同一个 bug 被反复改坏。
@@ -52,18 +52,15 @@ header/close 失败，检查原实例仍被占用。实现见
 
 ### 2. 执行已有 owner，新增控制仍由短命 waiter 承担
 
-Schedule PATCH 已提交 SQL，waiter 却在注册 trigger 前退出；Research cancelled
-已提交，原 pipeline 尚未收到停止信号；Connector 已收到轮转 token，仍未保存。
+Schedule PATCH 已提交 SQL，waiter 却在注册 trigger 前退出。Connector 已收到轮转 token，仍未保存。
 执行 owner 和对象锁都没有自然覆盖这些新增动作。
 
 Schedule 在首次 DB 等待前登记并 shield 控制操作，按当前持久定义重建 trigger，
 shutdown 先 join 控制。注册失败保留原 schedule ID；删除未来 trigger 不取消已接纳
-fire，不能提示调用者再 create。Research 控制保有取消提交和原 pipeline 信号，
-leaf 清理仍归原流水线；Connector manager 保有原 refresh 到保存和退休。
+fire，不能提示调用者再 create。Connector manager 保有原 refresh 到保存和退休。
 
 回归入口为[计划数据库](../../tests/test_schedules.py)、
-[计划 shutdown](../../tests/test_scheduler.py)、
-[Research 取消](research-completion-boundaries.md#4-取消事务成功后停止原执行仍有独立责任)
+[计划 shutdown](../../tests/test_scheduler.py)
 与[OAuth](oauth-repeated-boundary-bugs.md)。这些责任差异不要求共用一个取消策略。
 
 ### 3. SDK 取消没有证明原问题调用已退出
@@ -84,7 +81,7 @@ Owner 必须结算原建题结果，runner 在 Owner 外关闭原问题并清理
 旧 attempt 故障或领域产物门槛。无效输出引用也不能在 UI 显示已保存。
 
 [组合回归](../../tests/test_mcp_input_completion.py)串起 mounted MCP、受控原生
-执行、Owner/SQLite 与 App、委派、Research、Wiki、Schedule。委派业务已完成时，
+执行、Owner/SQLite 与 App、委派、Wiki、Schedule。委派业务已完成时，
 通知查询曾仍早于返回接纳，验收改为等原持久回执；不能把业务完成提升为通知完成。
 结果展示另见[MessageBubble](../../web/src/components/MessageBubble.test.tsx)。
 

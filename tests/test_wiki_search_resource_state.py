@@ -8,6 +8,7 @@ import pytest
 from server import deps
 from server.applications import ApplicationManager, app_scope_token
 from server.mcp_identity import mint
+from server.mcp_result import TEXT_RESULT_MAX_BYTES, model_result_bytes
 from server.routers import applications as app_routes
 from server.wiki import registry
 from server.wiki import store as storage
@@ -85,9 +86,24 @@ async def test_search_keeps_the_last_revision_and_resource_state_across_surfaces
         assert "resource_error" not in resource and "error" not in resource
 
 
+async def test_task_search_keeps_fitted_json_on_both_routes(client, surfaces):
+    article, store, consumers = surfaces
+    article.write_text("# " + "证据" * 300 + "\n\nCurrent searchable words.\n")
+    store.refresh()
+    for base, _ in consumers[:2]:
+        response = await client.get(f"{base}/search", params={"query": "note.md", "view": "compact"},
+                                    headers=consumers[2][1])
+        assert response.status_code == 200, response.text
+        result = response.json()
+        item, = result["items"]
+        assert item["title_truncated"] and item["title"] == "证据" * 120
+        assert model_result_bytes(result) == result["response_bytes"] <= TEXT_RESULT_MAX_BYTES
+        assert result["response_limit_bytes"] == TEXT_RESULT_MAX_BYTES
+
+
 @pytest.mark.parametrize("view", ["full", "compact"])
 async def test_http_search_preserves_its_typed_shape_and_filters_unrelated_fields(client, surfaces, monkeypatch, view):
-    _, store, _ = surfaces
+    _, store, consumers = surfaces
     result = store.search("note.md", view=view)
     result["unrelated"] = "not part of the HTTP contract"
     result["items"][0]["unrelated"] = "not part of a search item"
@@ -101,5 +117,12 @@ async def test_http_search_preserves_its_typed_shape_and_filters_unrelated_field
     if view == "compact":
         assert "metadata" not in item and "quality" not in item
         assert not {"stale", "resource_error", "error"} & item.keys()
+        result["items"][0]["error"] = None
+        for base, headers in consumers[:2]:
+            explicit = await client.get(f"{base}/search", params={"query": "note.md", "view": view}, headers=headers)
+            assert explicit.status_code == 200
+            projected, = explicit.json()["items"]
+            assert projected["error"] is None and "resource_error" not in projected
+            assert ("unrelated" in projected) == base.startswith("/apps/")
     else:
         assert "metadata" in item and item["stale"] is False

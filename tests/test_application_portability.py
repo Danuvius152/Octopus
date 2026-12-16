@@ -487,6 +487,9 @@ def test_account_import_publishes_new_context_and_reconnect_state(tmp_path, acco
 
 
 @pytest.mark.parametrize(("damage", "diagnostic"), [
+    ("old-format", "current storage format"),
+    ("retired-server", "mcp_servers"),
+    ("old-package", "matching Octopus version"),
     ("second-account", "users"),
     ("foreign-agent-with-bad-config", "users"),
     ("unowned-agent", "agents"),
@@ -506,7 +509,13 @@ async def test_account_import_rejects_database_outside_archive_contract(tmp_path
     member = "files/" + db_relative.as_posix()
     with closing(sqlite3.connect(":memory:")) as database:
         database.deserialize(members[member])
-        if damage == "second-account":
+        if damage == "old-format":
+            database.execute("PRAGMA user_version=18")
+        elif damage == "retired-server":
+            database.execute("UPDATE agents SET mcp_servers=?", ('["research"]',))
+        elif damage == "old-package":
+            manifest["software"] = "older-build"
+        elif damage == "second-account":
             database.execute("INSERT INTO users(id,username,password_hash,created_at) VALUES('extra','other','unused','time')")
         elif damage in {"foreign-agent-with-bad-config", "unowned-agent", "archived-agent-bad-config"}:
             if damage == "foreign-agent-with-bad-config":
@@ -541,8 +550,10 @@ async def test_account_import_rejects_database_outside_archive_contract(tmp_path
     modified = tmp_path / "modified.zip"
     _write_modified_archive(modified, manifest, members)
     target = tmp_path / "refused"
+    original = modified.read_bytes()
     with pytest.raises((ValueError, RuntimeError), match=diagnostic):
         import_account(modified, home=target)
+    assert modified.read_bytes() == original
     assert not (target / db_relative).exists()
     assert not (target / (str(db_relative) + ".import.env")).exists()
     assert not (target / (str(db_relative) + ".importing")).exists()

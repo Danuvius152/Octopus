@@ -3,6 +3,8 @@ import { textDrafts, type OpeningReceipt, type TextDraft } from "./textDrafts";
 import { useSessionStore } from "../stores/sessionStore";
 
 export const chatDraft = () => textDrafts.get("chat", "shared");
+export const chatDraftOccupied = (draft: ReturnType<TextDraft["store"]["getState"]>) =>
+  Boolean(draft.restorePending || draft.text || draft.recovery);
 let prefill: { id: string | null; record: TextDraft; version: number; handled: boolean } | null = null;
 
 /** One current selection, sharing the composer's life across view remounts. */
@@ -10,11 +12,11 @@ export function prefillChatDraft(record: TextDraft, id: string | null, prompt: s
   if (!prefill || prefill.id !== id || prefill.record !== record) {
     prefill = { id, record, version: record.store.getState().version, handled: false };
   }
-  if (!id || !prompt || !useSessionStore.getState().identity?.user_id || prefill.handled) return;
-  prefill.handled = true;
   const draft = record.store.getState();
-  if (draft.version === prefill.version && !draft.text &&
-      !Object.values(draft.openingReceipts).some(receipt => receipt.sessionId === id)) record.edit(prompt);
+  if (!id || !prompt || !useSessionStore.getState().identity?.user_id || draft.restorePending || prefill.handled) return;
+  prefill.handled = true;
+  if (draft.version === prefill.version && !chatDraftOccupied(draft) &&
+      !Object.values(draft.openingReceipts).some(receipt => receipt.sessionId === id || receipt.originalDraft || receipt.editedHere)) record.edit(prompt);
 }
 
 export function rememberChatOpening(record: TextDraft, receipt: OpeningReceipt) {

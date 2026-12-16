@@ -128,7 +128,7 @@ def require(code: str) -> None:
         pytest.skip(reason(code))
 
 
-LIVE_CODES = {"real_claude", "real_codex", "claude_bin", "codex_bin", "research-login",
+LIVE_CODES = {"real_claude", "real_codex", "claude_bin", "codex_bin",
               "history-seeder", "provider-limit", "wiki-question"}
 
 

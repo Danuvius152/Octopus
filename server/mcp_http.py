@@ -54,7 +54,6 @@ _BUILTIN_MODULES: dict[str, str] = {
     "bg": "server.mcp_servers.bg",
     "ask": "server.mcp_servers.ask",
     "ask_agent": "server.mcp_servers.ask_agent",
-    "research": "server.mcp_servers.research",
     "schedule": "server.mcp_servers.schedule",
 }
 

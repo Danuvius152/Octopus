@@ -6,7 +6,14 @@ import asyncio
 import logging
 import os
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Iterator
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Hashable,
+    Iterable,
+    Iterator,
+)
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -18,7 +25,7 @@ from ..diagnostics import exception_diagnostic
 from .events import HarnessOneshotError
 from .launch_limits import LaunchConfigurationError, validate_launch
 from .profile import OneshotLaunch, PreparedOneshot, SpawnAuthorizer
-from .run import prepare_spawn
+from .spawn import prepare_spawn
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +39,47 @@ class ManagedExecutionTimeout(TimeoutError):
 
 class RetirementUnconfirmed(RuntimeError):
     """The original operation still owns its exit proof."""
+
+    def __init__(self, interruption: ManagedExecutionTimeout | asyncio.CancelledError | None) -> None:
+        super().__init__("Harness process retirement remains unconfirmed")
+        self.cancellation = interruption if isinstance(interruption, asyncio.CancelledError) else None
+
+
+class ProbeExitError(HarnessOneshotError):
+    """A safe explanation for catalog readers and sign-in deletion."""
+
+
+def retirement_failure(proof: asyncio.Future[None]) -> BaseException | None:
+    """A cancelled proof is a resource failure, not cancellation of its observer."""
+    error = asyncio.CancelledError() if proof.cancelled() else proof.exception()
+    if isinstance(error, asyncio.CancelledError):
+        return RuntimeError("Harness process retirement was cancelled")
+    return error
+
+
+def probe_exit_error(proofs: Iterable[asyncio.Future[None]]) -> ProbeExitError | None:
+    pending = False
+    for proof in proofs:
+        if not proof.done():
+            pending = True
+        elif retirement_failure(proof) is not None:
+            return ProbeExitError("exit_failed", "Model probe exit could not be confirmed. Contact the administrator.")
+    if pending:
+        return ProbeExitError("exit_pending", "Waiting for model probe exit. Retry after cleanup.")
+    return None
+
+
+async def wait_for_retirement(proofs: Iterable[asyncio.Future[None]], timeout: float) -> None:
+    """Wait only while success is possible. The caller inspects the original proofs at the deadline."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    pending = set(proofs)
+    while pending:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return
+        done, pending = await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        if not done or any(retirement_failure(proof) is not None for proof in done):
+            return
 
 
 @asynccontextmanager
@@ -57,18 +105,15 @@ class ManagedOperation:
     deadline: float | None
     retired: asyncio.Future[None]
     initial_cancellations: int
-    probe_key: Hashable | None = None
+    probe_resource: Hashable | None = None
     admitting: bool = True
     children: int = 0
     retirement_error: BaseException | None = None
 
-    def probe_exit_error(self) -> HarnessOneshotError:
-        """Report this operation's proof even when the callback already released its slot."""
-        if self.retirement_error is not None:
-            return HarnessOneshotError("exit_failed", "Model probe exit could not be confirmed. Contact the administrator.")
-        if not self.retired.done():
-            return HarnessOneshotError("exit_pending", "Waiting for model probe exit. Retry after cleanup.")
-        return HarnessOneshotError("timeout", "The model probe exited at the cleanup deadline. Retry now.")
+    @property
+    def has_reader(self) -> bool:
+        return (self.waiter is not None and self.waiter.cancelling() <= self.initial_cancellations
+                and self.retirement_error is None and not self.retired.done())
 
     def check_launch(self) -> None:
         if (not self.admitting or self.waiter is None
@@ -105,38 +150,34 @@ class ManagedProcesses:
     async def shutdown(self, timeout: float) -> None:
         self.begin_shutdown()
         owned = {operation.retired for operation in self._operations}
-        if not owned:
-            return
-        _, pending = await asyncio.wait(owned, timeout=timeout)
-        if pending:
-            raise RuntimeError("Harness process retirement remains unconfirmed during shutdown")
+        if owned:
+            await asyncio.wait(owned, timeout=timeout)
         for retired in owned:
-            retired.result()
+            if retired.done() and (failure := retirement_failure(retired)) is not None:
+                raise failure
+        if any(not proof.done() for proof in owned):
+            raise RuntimeError("Harness process retirement remains unconfirmed during shutdown")
 
     def require_probe_available(self, key: Hashable | None) -> None:
         if key is None:
             return
-        for prior in self._operations:
-            if prior.probe_key != key:
-                continue
-            # A refresh may overlap a live reader. Once its last reader
-            # cancels, the original operation owns this slot through exit.
-            if (prior.retirement_error is not None or prior.waiter is None
-                    or prior.waiter.cancelling() > prior.initial_cancellations):
-                raise prior.probe_exit_error()
+        # Refresh can overlap a live reader, but not its abandoned cleanup.
+        blocked = (prior.retired for prior in self._operations if prior.probe_resource == key and not prior.has_reader)
+        if error := probe_exit_error(blocked):
+            raise error
 
     @contextmanager
-    def admit(self, timeout: float | None, *, probe_key: Hashable | None = None) -> Iterator[ManagedOperation]:
+    def admit(self, timeout: float | None, *, probe_resource: Hashable | None = None) -> Iterator[ManagedOperation]:
         if self.closing:
             raise HarnessOneshotError("unavailable", "Harness is shutting down")
         waiter = asyncio.current_task()
         assert waiter is not None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else None
-        self.require_probe_available(probe_key)
-        operation = ManagedOperation(waiter, deadline, loop.create_future(), waiter.cancelling(), probe_key)
+        self.require_probe_available(probe_resource)
+        operation = ManagedOperation(waiter, deadline, loop.create_future(), waiter.cancelling(), probe_resource)
         self._operations.add(operation)
-        operation.retired.add_done_callback(lambda done: done.exception())
+        operation.retired.add_done_callback(retirement_failure)
         try:
             yield operation
         finally:
@@ -163,8 +204,6 @@ class ManagedProcesses:
         require_cwd_authorization: bool = False,
         before_spawn: Callable[[str], None] | None = None,
     ) -> T:
-        from .run import _terminate_process_group
-
         operation.check_launch()
         if type(stream_limit) is not int or not 0 < stream_limit <= _MAX_STREAM_LIMIT:
             raise HarnessOneshotError("configuration", f"Stream limit must be an integer from 1 to {_MAX_STREAM_LIMIT} bytes")
@@ -225,7 +264,7 @@ class ManagedProcesses:
                     if valid is not True:
                         raise HarnessOneshotError("isolation_unavailable", "Launch isolation did not match its prepared recipe")
                 operation.check_launch()
-                self.require_probe_available(operation.probe_key)
+                self.require_probe_available(operation.probe_resource)
                 if before_spawn is not None:
                     before_spawn(launch_argv[0])
                 submitted = True
@@ -235,7 +274,7 @@ class ManagedProcesses:
                     *launch_argv,
                     stdin=asyncio.subprocess.PIPE if interactive else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                    cwd=cwd, env=options["env"], start_new_session=True, limit=stream_limit,
+                    cwd=cwd, env=options["env"], start_new_session=options["start_new_session"], limit=stream_limit,
                 )
             return captured
 
@@ -269,7 +308,7 @@ class ManagedProcesses:
             except Exception as error:
                 report_spawn_failure(error)
             if captured is not None:
-                _terminate_process_group(captured, signal.SIGKILL)
+                process_groups.signal_process_group(captured, signal.SIGKILL)
                 if captured.stdin is not None:
                     captured.stdin.close()
                 await process_groups.drain_process_pipes(captured)
@@ -287,7 +326,7 @@ class ManagedProcesses:
                              exception_diagnostic(error, secrets=diagnostic_secrets))
             self._finished(operation)
 
-        execution_interrupted = False
+        interruption: ManagedExecutionTimeout | asyncio.CancelledError | None = None
         try:
             async with execution_budget(asyncio.timeout_at(operation.deadline)):
                 process = await await_owned_task(spawn)
@@ -296,17 +335,19 @@ class ManagedProcesses:
                     raise asyncio.CancelledError
                 async with execution_budget(asyncio.timeout(collection_timeout)):
                     return await collect(process)
-        except (ManagedExecutionTimeout, asyncio.CancelledError):
-            execution_interrupted = True
+        except (ManagedExecutionTimeout, asyncio.CancelledError) as interrupted:
+            interruption = interrupted
             raise
         finally:
             launch_open = False
             retirement = asyncio.create_task(retire(), name="harness-short-process-retirement")
             retirement.add_done_callback(retirement_finished)
-            await self._await_retirement(retirement, execution_interrupted=execution_interrupted)
+            await self._await_retirement(retirement, interruption)
 
     @staticmethod
-    async def _await_retirement(retirement: asyncio.Task[None], *, execution_interrupted: bool) -> None:
+    async def _await_retirement(
+        retirement: asyncio.Task[None], interruption: ManagedExecutionTimeout | asyncio.CancelledError | None,
+    ) -> None:
         cleanup_deadline = asyncio.get_running_loop().time() + 2.0
 
         async def confirm() -> None:
@@ -316,14 +357,15 @@ class ManagedProcesses:
         try:
             await confirm()
         except asyncio.CancelledError as cancellation:
-            if execution_interrupted or retirement.cancelled():
-                raise RetirementUnconfirmed("Harness process retirement remains unconfirmed") from cancellation
+            if interruption is not None or retirement.cancelled():
+                first = interruption if isinstance(interruption, asyncio.CancelledError) else cancellation
+                raise RetirementUnconfirmed(first) from cancellation
             # The first interruption can arrive after collection completed, for
             # example when a discovery budget expires during probe retirement.
             try:
                 await confirm()
             except (asyncio.CancelledError, Exception) as error:
-                raise RetirementUnconfirmed("Harness process retirement remains unconfirmed") from error
+                raise RetirementUnconfirmed(cancellation) from error
             raise
         except Exception as error:
-            raise RetirementUnconfirmed("Harness process retirement remains unconfirmed") from error
+            raise RetirementUnconfirmed(interruption) from error

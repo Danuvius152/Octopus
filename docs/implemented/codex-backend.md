@@ -1,11 +1,10 @@
 # Codex：普通交互与无工具文本调用
 
-> **Status:** implemented — 普通 App Server 回合、有界恢复、独立 Research exec leaf 与订阅文本 worker。
+> **Status:** implemented — 普通 App Server 回合、有界恢复与订阅文本 worker。
 
 | 调用路径 | 当前责任 |
 | --- | --- |
 | 普通 App Server | 会话交互、原生输入接纳、活动根引导、问题、原生输出与有界退休 |
-| 独立 exec leaf | 有界 Research web 查询，不接受普通对话或历史 resume，不作隐式 fallback |
 | 无工具 text worker | 调度解析等文本调用，单独拥有认证／配置与资源，不运行模型工具循环 |
 
 ## Interactive execution
@@ -118,13 +117,6 @@ and selected final replies, saved details, Stop/recovery, effect consumers and
 history branching use the contracts below. [Monitor](codex-performance-monitor.md)
 separates model responses, provider snapshots and resource cleanup.
 
-Research web leaves explicitly select the independent `CODEX_WEB_LEAF` exec
-profile: read-only, web search enabled, no Octopus MCP, history resume, steering
-or fork. Read-only does not imply a web-only tool whitelist; arbitrary tool
-allow/deny policies remain unsupported. Its argv builder rejects ordinary
-conversation use. One-shots keep the tool-free text worker. Neither is a
-fallback for a failed or unknown ordinary request.
-
 ## Native MCP configuration
 
 Ordinary App Server inherits the selected credential home's and trusted project's
@@ -133,22 +125,28 @@ the selected Octopus namespaces without rewriting either file. Native extra
 namespaces may remain discoverable. Same-namespace tables merge recursively;
 an inline namespace table or `mcp_servers={}` is not a reliable replacement.
 
+Codex retains native startup timeouts for all MCP servers. For the current
+invocation, Octopus overrides the user or trusted project's `tool_timeout_sec`
+for two kinds of HTTP entries. Each selected GitHub installation gets
+[150 seconds per tool call](connectors.md#github-token-rotation) so a token
+rotation can finish before the tool sends a write and returns its receipt.
+The `ask` deadline follows the host's human answer window plus a delivery
+grace period. Gmail, custom connectors and all other namespaces keep their
+native tool timeouts.
+
 Before thread start/resume and business input, `config/read(includeLayers=true)`
 checks active native layers against the actual rendered invocation paths.
 Residual transport, identity or tool-set fields such as another transport's
 command/URL, native headers/environment, disabling or filtering selected tools
 produce an actionable preparation failure: rename or remove the conflicting
-native entry, then retry. Native lifecycle policy, including startup/tool
-timeouts, remains native. Default-equivalent enablement, local environment and
+native entry, then retry. Default-equivalent enablement, local environment and
 empty deny/environment-forwarding lists are allowed, using effective native
 values where available. Disabled layers are ignored. A native config error
 identifying a selected namespace receives the same conflict diagnosis.
 The guard is a conflict check, not a native configuration parser or a general
 tool allowlist; current tool endpoints still own authorization.
 
-Research's empty MCP table means no Octopus injection; native extra MCP can still
-be visible in the selected CLI. The leaf remains read-only with no ordinary history
-resume/fork. Claude strict config and the tool-free text API worker have their
+Claude strict config and the tool-free text API worker have their
 own [mode boundaries](harness-layer.md#instruction-assembly).
 ## Controller history cost
 
@@ -329,7 +327,7 @@ Stop before the Owner's unique outcome selection chooses interrupted, even
 after a native success candidate. Stop after selection preserves the chosen
 outcome across unconfirmed recording, committed-but-unnotified and delivered
 receipt windows; it still pauses dispatch and closes remaining admission.
-It preserves partial output and external effects. Independent BG, Research and
+It preserves partial output and external effects. Independent BG and
 named work keep their own owners and queue in acceptance order. A manual
 correction can run while old backlog stays paused; explicit Resume releases it.
 Service reentry retains original input and steer evidence without replay,
@@ -703,7 +701,7 @@ The other shared policies remain in
 `run_oneshot` performs one non-interactive text task without executable model
 tools. The Codex profile launches `codex_text.py` with isolated Python
 (`-I`) under the common Harness. Schedule
-parsing, `/showme` reference resolution and research decomposition/synthesis
+parsing and `/showme` reference resolution
 keep their public interface; ordinary Codex turns still use the native CLI.
 
 The worker sends a subscription Responses request with `tools=[]`,

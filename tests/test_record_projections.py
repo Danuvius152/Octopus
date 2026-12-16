@@ -24,11 +24,6 @@ async def db():
     await db.create_bg_task("bg", "session", "printf hello", "Work", "/work", "bg-time",
                            idle_timeout_seconds=20, timeout_seconds=40, work_id="round", knowledge_context="bg-context")
     await db.update_bg_task("bg", status="completed", exit_code=7, stdout="output", stderr="error", truncated=True, stop_reason="requested")
-    await db.create_research_job("research", "session", "Question", "research-time", knowledge_context="research-context")
-    await db.advance_research_delivery("research", "request", "queued")
-    await db.advance_research_delivery("research", "request", "processed")
-    receipt = (await db.get_research_job("research"))["delivery_receipt"]
-    await db.acknowledge_research_delivery("research", "request", receipt["version"])
     await db.save_connector_installation(installation_id="connector", kind="service", label="Account", auth_type="oauth",
                                          external_account_id="external", scopes=["read"], enable_by_default=True,
                                          token_expires_at="expires", secret_encrypted="connector-secret", created_at="connector-time", user_id="owner")
@@ -47,7 +42,6 @@ async def db():
       "session_id": "session", "agent_id": "agent", "user_id": "owner", "updated_at": "app-updated"}),
     ("_BG_TASK_COLS", "get_bg_task", "bg", {"stdout": "output", "stderr": "error", "exit_code": 7, "truncated": True,
       "work_id": "round", "knowledge_context": "bg-context", "idle_timeout_seconds": 20, "timeout_seconds": 40}),
-    ("_RESEARCH_COLS", "get_research_job", "research", {"question": "Question", "knowledge_context": "research-context", "injection_status": "delivered"}),
     ("_CONNECTOR_COLS", "get_connector_installation", "connector", {"label": "Account", "scopes": ["read"], "user_id": "owner", "enable_by_default": True, "token_expires_at": "expires"}),
     ("_CUSTOM_COLS", "get_custom_connector", "custom", {"display_name": "Custom", "pkce": True, "scopes": ["write"], "api_base": "https://example.test"}),
     ("_CREDENTIAL_COLS", "get_credential", "credential", {"backend": "codex", "label": "Login", "secret_encrypted": "encrypted-only", "user_id": "owner", "needs_reconnect": False}),
@@ -58,9 +52,6 @@ async def test_public_records_follow_their_declared_projection(db, monkeypatch, 
     monkeypatch.setattr(db, projection, RecordProjection(*reversed(declared.fields)))
     record = await getattr(db, reader)(identity)
     assert {key: record[key] for key in expected} == expected
-    if reader == "get_research_job":
-        assert record["delivery_receipt"]["stage"] == "processed"
-        assert record["delivery_receipt"]["browser_confirmed_version"] == record["delivery_receipt"]["version"]
     if reader != "get_credential":
         assert "secret_encrypted" not in record
 

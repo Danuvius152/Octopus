@@ -6,67 +6,21 @@ import asyncio
 import subprocess
 import sys
 import uuid
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from server.bg_tasks import BgTaskManager, BgTaskRecord
 from server.database import Database
-from server.harness import Harness, HarnessEvent, OneshotAdapter, get_harness
-from server.harness.registry import _REGISTRY
 from server.knowledge import AdmittedRequest, admit, decode_owned, derive, encode
 from server.mcp_identity import (
-    McpScope,
     close_work,
-    register_run,
-    revoke_run,
-    scope_is_live,
 )
-from server.research.manager import ResearchManager
 from server.session_manager import SessionManager
 from server.sessions.submission import ReturnRefused
 from tests.accounts import create_account
-from tests.fake_run import FakeRunBase
 
 CREATED_AT = "2026-10-19T12:00:00+00:00"
-
-
-def _install_research_provider(monkeypatch, on_start):
-    """Use the actual pipeline with a synthetic provider at its public seam."""
-    profile = replace(
-        get_harness("claude-code").profile, binary=sys.executable,
-        oneshot=OneshotAdapter.strict(lambda ctx: (
-            [sys.executable, "-c", 'print(\'["one angle"]\')'], {"cwd": ctx.working_dir},
-        ), lambda output: output),
-    )
-    harness = Harness(profile)
-    monkeypatch.setitem(_REGISTRY, "claude-code", harness)
-
-    def create(config):
-        class Run(FakeRunBase):
-            run_lease_id = uuid.uuid4().hex
-
-            async def _start(self, prompt, *args, **kwargs):
-                if config.session_id is not None:
-                    register_run(self.run_lease_id, config.session_id, config.user_id, config.work_id)
-                await on_start(config, prompt, self)
-
-            def set_idle_handler(self, handler):
-                pass
-
-            async def _stream(self):
-                yield HarnessEvent(type="result", is_error=False)
-
-            async def _stop_process(self):
-                revoke_run(self.run_lease_id)
-
-            async def interrupt(self):
-                revoke_run(self.run_lease_id)
-
-        return Run(backend=harness.backend, config=config)
-
-    monkeypatch.setattr(harness, "create_run", create)
 
 
 @pytest.fixture
@@ -297,148 +251,6 @@ asyncio.run(main())
     assert notices == []
     assert not (tmp_path / "spawn-attempted").exists()
     assert not (tmp_path / "must-not-run").exists()
-
-
-async def test_research_return_restores_original_sources_without_borrowing_wiki_registration(
-    owned_database, tmp_path, monkeypatch,
-):
-    database = owned_database
-    observed = asyncio.Queue()
-    leaves = []
-
-    async def on_start(config, prompt, run):
-        if config.session_id is None:
-            leaves.append(config)
-        else:
-            await observed.put((config, prompt))
-
-    _install_research_provider(monkeypatch, on_start)
-    sessions = SessionManager()
-    await sessions.initialize(database)
-    agent = await database.get_system_agent()
-    session = await sessions.create_session(agent["id"], "Research", str(tmp_path))
-    research = ResearchManager()
-    research.bind(sessions, database)
-    try:
-        job = await research.start(session.id, "/wiki Compare X and Y.")
-        owned = decode_owned(job["knowledge_context"])
-        assert owned is not None
-        assert owned.return_binding.context.mode == "auto"
-        assert owned.return_binding.context.sources == ("wiki", "web")
-        assert owned.return_binding.context.maintenance.may_submit is False
-        config, prompt = await asyncio.wait_for(observed.get(), 5)
-        assert config.wiki_mode is None  # This account has no registered vault.
-        assert f"[deep-research:{job['id']}]" in prompt
-        assert "/wiki Compare X and Y." in prompt
-        assert leaves
-        assert all(leaf.mcp_servers == [] and leaf.connectors == [] and leaf.memory_dir is None for leaf in leaves)
-    finally:
-        await research.shutdown()
-        await sessions.drain_turns()
-
-
-@pytest.mark.parametrize("return_state", ["retired_lease", "new_root", "closed_work", "missing_context", "unknown_context", "cancelled_work"])
-async def test_research_return_uses_fixed_parent_after_lease_retires(
-    owned_database, tmp_path, monkeypatch, return_state,
-):
-    database = owned_database
-    sessions = SessionManager()
-    await sessions.initialize(database)
-    agent = await database.get_system_agent()
-    session = await sessions.create_session(agent["id"], "Scoped research", str(tmp_path))
-    research = ResearchManager()
-    research.bind(sessions, database)
-    launched = []
-    resumed = asyncio.Queue()
-    scopes = []
-    work_id = None if return_state == "new_root" else "research-work-" + uuid.uuid4().hex
-    leaf_started = asyncio.Event()
-    release_leaf = asyncio.Event()
-
-    async def on_start(config, prompt, run):
-        if config.session_id is None:
-            if return_state in {"cancelled_work", "new_root"}:
-                leaf_started.set()
-                await release_leaf.wait()
-            return
-        if launched:
-            if f"[deep-research:{launched[0]['id']}]" in prompt:
-                await resumed.put(config)
-            return
-        scope = McpScope(
-            session.id, user_id=session.user_id, wiki_task_id=config.wiki_task_id,
-            run_lease_id=run.run_lease_id, work_id=config.work_id,
-        )
-        scopes.append(scope)
-        launched.append(await research.start(session.id, "External evidence only", scope=scope))
-
-    _install_research_provider(monkeypatch, on_start)
-
-    delivery = asyncio.Event()
-
-    async def finished(event):
-        if event["type"] == "research_delivery":
-            delivery.set()
-        if event["type"] != "research_completed":
-            return
-        if return_state == "closed_work":
-            close_work(work_id)
-        elif return_state in {"missing_context", "unknown_context"}:
-            await database.update_research_job(
-                event["research_id"], knowledge_context=(
-                    None if return_state == "missing_context" else '{"version":999,"value":{}}'
-                ),
-            )
-
-    sessions.on_broadcast("return-contract", finished)
-    try:
-        original = await sessions.start_message(session.id, "/wiki Compare X and Y.", work_id=work_id, wiki_mode="read")
-        assert (await original.wait()).outcome.status == "success"
-        assert len(launched) == 1
-        assert not scope_is_live(scopes[0])
-        if return_state == "cancelled_work":
-            await asyncio.wait_for(leaf_started.wait(), 5)
-            close_work(work_id)
-            await research.cancel_work(work_id)
-        elif return_state == "new_root":
-            await asyncio.wait_for(leaf_started.wait(), 5)
-            later = await sessions.start_message(session.id, "A separate ordinary request.")
-            assert (await later.wait()).outcome.status == "success"
-            release_leaf.set()
-        async with asyncio.timeout(5):
-            while True:
-                row = await database.get_research_job(launched[0]["id"])
-                if (row["status"] != "running" if return_state == "cancelled_work"
-                        else row["injection_status"] != "pending"):
-                    break
-                await asyncio.sleep(0.01)
-        if return_state != "cancelled_work":
-            await asyncio.wait_for(delivery.wait(), 5)
-        if return_state == "cancelled_work":
-            assert row["status"] == "cancelled"
-            assert row["report_path"] is None
-            assert resumed.empty()
-        elif return_state in {"retired_lease", "new_root"}:
-            assert row["status"] == "completed"
-            config = await asyncio.wait_for(resumed.get(), 5)
-            assert config.wiki_mode == "read"
-            assert config.work_id == work_id
-            assert row["injection_status"] == "delivered"
-        else:
-            assert row["status"] == "completed"
-            assert row["injection_status"] == "failed"
-            assert resumed.empty()
-            assert row["report_path"]
-            inputs = [message for message in await database.load_messages(session.id) if message["role"] == "user"]
-            assert len(inputs) == 1
-            notices = [message for message in await database.load_messages(session.id) if message["type"] == "delivery_notice"]
-            assert len(notices) == 1
-            assert "retained as material" in notices[0]["content"]
-            assert row["report_path"] in notices[0]["content"]
-    finally:
-        release_leaf.set()
-        await research.shutdown()
-        await sessions.drain_turns()
 
 
 @pytest.mark.parametrize("contract", ["missing", "unknown", "closed"])

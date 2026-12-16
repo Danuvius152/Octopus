@@ -14,8 +14,8 @@ the [paused execution scope](../plans/runtime-execution-scope.md).
 <a id="1-observation-sources"></a>
 ## Observation sources
 
-The Claude Code parser normalizes `system/task_*` events. Codex exec normalizes
-`collab_tool_call` items, and the App Server driver observes native thread,
+The Claude Code parser normalizes `system/task_*` events. The Codex App Server
+driver observes native thread,
 turn and item events and collaboration tools. Ordinary Antigravity CLI observes
 sub-agent invocations from ACP tool calls. The common event carries progress,
 completion and names as reported by each runtime. The initial protocol probes
@@ -66,7 +66,7 @@ work; neither a late old wait nor duplicate terminal evidence completes it. The
 existing single output writer owns these updates, without a second completion
 ledger or lock.
 
-Codex exec can observe an original child in both stdout and the verified
+Historical Codex JSONL fixtures can represent a child in both stdout and the verified
 rollout. A verified fresh child identity links the original tool call and card
 in either arrival order. Both sources use the normal bounded stream. The
 adapter's start and result pair together without consuming a pending stdout
@@ -171,6 +171,14 @@ metadata retain their old interpretation; no ancestry is inferred from text.
 <a id="5-the-card"></a>
 ## The card
 
+Collapsed cards show the known helper, task, status, available metrics and
+up to two lines of output. Failure, interruption and uncertainty remain visible.
+Expand for the result or current output, progress, original task and on-demand
+records. Routine collaboration actions keep their raw names, arguments and
+receipts in the audit view. Codex prefers the role and then the task title.
+A wait, close or parent answer cannot establish a child's final answer.
+The same work keeps its place, expansion and selection as live evidence is saved.
+
 The visible transcript has one entry per observed child work. A parent call is
 scoped to the session, original request and attempt, and canonical tool call
 ID. Each bound child keeps its own state and cache identity. Where a call
@@ -228,6 +236,14 @@ controls and outstanding reads. Refresh can select a newly available
 reference. Archived sessions use the same reader.
 
 ### ACP session trees
+
+Production uses an ordinary ACP connection. New and resumed AGY 1.5.31
+sessions provide parent invocation evidence without a verified child target.
+Keep root activity coverage, show an unconfirmed child when only the call is
+known and hide individual cancellation. A matching title, session reference
+or common parent cannot bind a work round. Retain the tool audit even when
+a verified invocation and a child observation share a card. The following
+session-tree behavior is exercised with controlled peers.
 
 An ACP announcement binds a child to its original parent on that connection.
 A tool belongs to the outer session and its call ID. A tool's session reference
@@ -402,7 +418,7 @@ profiles and `SubagentCard`. Current regression entry points are
 Live provider selection follows [testing.md](../testing.md); the presence of a
 Claude test is not evidence of current local Claude validation.
 
-[Codex exec stream regressions](../../tests/test_native_subagent_stream.py)
+[Historical JSONL stream regressions](../../tests/test_native_subagent_stream.py)
 exercise mixed stdout and rollout arrival, call provenance, and readable tool
 output through Harness and the session surfaces. The [chat projection tests](../../web/src/components/ChatView.projection.test.tsx)
 exercise one visible card for two source records with the same call identity

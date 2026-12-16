@@ -4,6 +4,16 @@ import { useSessionStore } from "../stores/sessionStore";
 import { unreadList, type ListReadState, type RefreshResult } from "./listState";
 
 interface Account { token: string; accountGeneration: number }
+
+export function rotationUnconfirmed(row: ConnectorInstallationInfo): boolean {
+  return row.kind === "github" && row.last_refresh_error_code === "github_rotation_unconfirmed";
+}
+
+export function installationWarning(row: ConnectorInstallationInfo): string | null {
+  if (rotationUnconfirmed(row)) return "Rotation unconfirmed";
+  return row.needs_reconnect ? "needs reconnect" : null;
+}
+
 interface Read {
   controller: AbortController; timer: ReturnType<typeof setTimeout>;
   promise: Promise<RefreshResult>; finish: (result: RefreshResult) => void;
@@ -72,7 +82,11 @@ class ConnectorInstallations {
 
   connectionCompleted(account: Account): Promise<RefreshResult> {
     if (!this.sameAccount(account)) return Promise.resolve({ state: "obsolete" });
-    // A pre-login observation cannot confirm the newly installed connection.
+    return this.confirm();
+  }
+
+  /** Earlier reads can predate a completed login, rotation or missed socket event. */
+  confirm(): Promise<RefreshResult> {
     this.retire({ state: "pending" });
     return this.refresh();
   }

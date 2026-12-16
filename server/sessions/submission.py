@@ -88,7 +88,7 @@ class ReturnTarget:
     """An independent source's captured identity, never a new caller binding."""
 
     session_id: str
-    source: Literal["bg", "research", "delegation"]
+    source: Literal["bg", "delegation"]
     delivery_id: str
     work_id: str | None
     owned: OwnedTaskContext | None

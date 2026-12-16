@@ -104,18 +104,26 @@ it("restores the original session and rejects a delayed archive projection", () 
   expect(useSessionStore.getState().sessions).toEqual([]);
 });
 
-it("tracks report completion separately from follow-up delivery", () => {
-  useSessionStore.setState({ research: {} });
-  handleWsMessage({ type: "research_started", session_id: "research-owner", research_id: "report", question: "Compare X" });
-  handleWsMessage({ type: "research_completed", session_id: "research-owner", research_id: "report", verified: 2, sources: ["source"] });
-  expect(useSessionStore.getState().research["research-owner"][0]).toMatchObject({
-    status: "completed", injection_status: "pending", verified: 2,
-  });
-  handleWsMessage({ type: "research_delivery", session_id: "research-owner", research_id: "report",
-    injection_status: "failed", error: "Original work is closed" });
-  expect(useSessionStore.getState().research["research-owner"][0]).toMatchObject({
-    status: "completed", injection_status: "failed", error: "Original work is closed", verified: 2,
-  });
+it("ignores late native research frames without fetching details or recreating cards", () => {
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    const session_id = "retired";
+    useSessionStore.setState({ activeSessionId: session_id, token: "token", dispatchGeneration: "service" });
+    const before = useSessionStore.getState();
+    for (const frame of [
+      { type: "research_started", question: "Compare X" },
+      { type: "research_progress", phase: "search" },
+      { type: "research_completed", verified: 2, sources: ["source"] },
+      { type: "research_delivery", injection_status: "failed", error: "Original work is closed" },
+      { type: "research_failed", error: "Finished" },
+    ]) handleWsMessage({ session_id, research_id: "report", ...frame });
+    expect(useSessionStore.getState()).toBe(before);
+    expect(fetcher).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+    useSessionStore.setState(useSessionStore.getInitialState(), true);
+  }
 });
 
 it.each(["native", "without-randomUUID", "without-crypto"])("handles input admission in %s browsers", async (mode) => {

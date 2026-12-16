@@ -543,7 +543,10 @@ async def test_waiting_mutation_refuses_an_exited_backend_even_if_its_port_is_re
                     await asyncio.sleep(0)
             process.terminate()
             await asyncio.wait_for(process.wait(), 3)
-            assert state.state == "running" and state.process is process
+            async with asyncio.timeout(3):
+                while state.state != "failed":
+                    await asyncio.sleep(.01)
+            assert state.process is process
             trap = await asyncio.start_server(other_service, "127.0.0.1", state.port)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -630,9 +633,11 @@ async def test_async_mutation_keeps_its_original_job_after_http_waiter_cancellat
         else:
             await asyncio.wait_for(asyncio.shield(follower), 5)
         if terminal != "done":
-            assert state._retirement is not None
-            await asyncio.wait_for(asyncio.shield(state._retirement), 3)
+            async with asyncio.timeout(3):
+                while backend_supervisor.drain_blockers():
+                    await asyncio.sleep(.01)
             assert process.returncode is not None
+            assert state.process is None
         assert closed == clients and len(clients) == 1
         assert original_use.retired and not app_bridge.drain_blockers()
         assert not backend_supervisor.drain_blockers() and not app_bridge.registry.drain_blockers()
@@ -640,7 +645,7 @@ async def test_async_mutation_keeps_its_original_job_after_http_waiter_cancellat
         assert document.read_text() == "# Original async effect\n"
         changes = (await ctx["client"].get("/api/wiki/history", headers=ctx["headers"], params={"path": "note.md"})).json()["items"]
         assert [change["status"] for change in changes] == ["applied"]
-        assert state.state == ("running" if terminal == "done" else "stopped")
+        assert state.state == {"done": "running", "exit": "failed", "unrecognized": "stopped"}[terminal]
     finally:
         release.set()
         if not waiting.done():

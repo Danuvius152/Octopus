@@ -64,7 +64,7 @@ def scripted_codex(monkeypatch, *, hold=False):
         return [sys.executable, "-u", "-c", script], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     return starts
 
 
@@ -356,7 +356,7 @@ async def _retirement_recording_child(tmp_path, tmp_path_factory, monkeypatch):
 
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
-        harness.profile, build_turn_argv=argv, prepare_resume=None, activity_observer=None,
+        harness.profile, build_turn_argv=argv,
     ))
     ready = asyncio.Event()
 

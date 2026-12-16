@@ -50,7 +50,6 @@ async def held_rewind(tmp_path, monkeypatch, request, octopus_write_consumers):
     harness = get_harness("codex")
     monkeypatch.setattr(harness, "profile", process_profile(
         harness.profile, binary=sys.executable, new_driver=ClaudeDriver, can_steer=True, reusable=True,
-        activity_observer=None, prepare_resume=None,
         build_turn_argv=lambda context: (
             peer.argv(str(identity_path), str(input_path), str(retirement_path), str(request.param)),
             {"cwd": context.working_dir},

@@ -32,11 +32,8 @@ from .model_settings import (
     NativeModelDefaults,
 )
 from .profile import ManagedProbeRunner, SpawnAuthorizer
-from .run import (
-    _which_with_fallback,
-    parse_json_line,
-    require_process_working_directory,
-)
+from .run import parse_json_line
+from .spawn import require_process_working_directory, which_with_fallback
 
 ACP_ARGS = ("acp", "--process-per-session", "--dangerously-skip-permissions")
 # Allow a full session/new snapshot, a config notification and the changed
@@ -195,7 +192,7 @@ def discovery_identity(binary: str, cwd: str | None) -> tuple[object, ...]:
         except OSError:
             return None
 
-    executable = Path(_which_with_fallback(binary) or os.path.join(os.getcwd(), binary))
+    executable = Path(which_with_fallback(binary) or os.path.join(os.getcwd(), binary))
     home = Path.home()
     config_root = home / HOST_CONFIG
     project = Path(cwd) if cwd else None

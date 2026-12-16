@@ -10,15 +10,73 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 
-from ..connectors.grants import GrantDisposition, grant_stamp
+from ..connectors.grants import GITHUB_ROTATION, GrantDisposition, grant_stamp
 from .base import DatabaseBase
 from .transaction import Transaction
 from .users import owner_is_available
 
+type GrantState = Literal["current", "gone", "obsolete", "rejected", "rotation_unconfirmed"]
+
+
+async def _grant_state(tx: Transaction, installation_id: str, user_id: str | None, stamp: str) -> GrantState:
+    row = await tx.fetch_one(
+        "SELECT i.id,i.user_id,i.kind,i.auth_type,i.needs_reconnect,s.secret_encrypted,c.api_base,"
+        "i.last_refresh_error_code FROM connector_installations i "
+        "JOIN connector_installation_secrets s ON s.installation_id=i.id "
+        "LEFT JOIN custom_connectors c ON c.kind=i.kind WHERE i.id=?", (installation_id,))
+    if row is None or row[1] != user_id or not await owner_is_available(tx, user_id):
+        return "gone"
+    identity = dict(zip(("id", "user_id", "kind", "auth_type"), row[:4], strict=True))
+    if grant_stamp(identity, row[5], row[6]) != stamp:
+        return "obsolete"
+    if row[2] == "github" and row[7] == GITHUB_ROTATION:
+        return "rotation_unconfirmed"
+    return "rejected" if row[4] else "current"
+
 
 class ConnectorsMixin(DatabaseBase):
+
+    async def connector_grant_state(self, installation_id: str, user_id: str | None, stamp: str) -> GrantState:
+        async with self.transaction(write=False) as tx:
+            return await _grant_state(tx, installation_id, user_id, stamp)
+
+    async def begin_github_rotation(self, installation_id: str, user_id: str | None, stamp: str) -> GrantState:
+        async with self.transaction() as tx:
+            state = await _grant_state(tx, installation_id, user_id, stamp)
+            if state == "current":
+                await tx.execute("UPDATE connector_installations SET last_refresh_error_code=? WHERE id=?",
+                                 (GITHUB_ROTATION, installation_id))
+            return state
+
+    async def save_github_rotation(
+        self, installation_id: str, user_id: str | None, stamp: str, *,
+        encrypted: str, expires_at: str | None, scopes: list[str],
+    ) -> bool:
+        async with self.transaction() as tx:
+            if await _grant_state(tx, installation_id, user_id, stamp) != "rotation_unconfirmed":
+                return False
+            tx.tool_installations.add(installation_id)
+            await tx.execute("UPDATE connector_installation_secrets SET secret_encrypted=? WHERE installation_id=?",
+                             (encrypted, installation_id))
+            await tx.execute("UPDATE connector_installations SET scopes=?,token_expires_at=?,"
+                             "needs_reconnect=0,last_refresh_error_code=NULL WHERE id=?",
+                             (json.dumps(scopes), expires_at, installation_id))
+            return True
+
+    async def cancel_github_rotation(
+        self, installation_id: str, user_id: str | None, stamp: str, *, rejected: bool,
+    ) -> bool:
+        """Only the original exchange can prove non-delivery or permanent rejection."""
+        async with self.transaction() as tx:
+            if await _grant_state(tx, installation_id, user_id, stamp) != "rotation_unconfirmed":
+                return False
+            if rejected:
+                tx.tool_installations.add(installation_id)
+            await tx.execute("UPDATE connector_installations SET needs_reconnect=?,last_refresh_error_code=? WHERE id=?",
+                             (int(rejected), "bad_refresh_token" if rejected else None, installation_id))
+            return True
 
     async def authorize_connector_installation(
         self, *, installation_id: str, kind: str, label: str,
@@ -189,17 +247,10 @@ class ConnectorsMixin(DatabaseBase):
         self, installation_id: str, user_id: str | None, stamp: str, code: str,
     ) -> tuple[GrantDisposition, bool]:
         async with self.transaction(write=True) as tx:
-            row = await tx.fetch_one(
-                "SELECT i.id,i.user_id,i.kind,i.auth_type,i.needs_reconnect,s.secret_encrypted,c.api_base "
-                "FROM connector_installations i "
-                "JOIN connector_installation_secrets s ON s.installation_id=i.id "
-                "LEFT JOIN custom_connectors c ON c.kind=i.kind WHERE i.id=?", (installation_id,))
-            if row is None or row[1] != user_id or not await owner_is_available(tx, user_id):
-                return "gone", False
-            identity = dict(zip(("id", "user_id", "kind", "auth_type"), row[:4], strict=True))
-            if grant_stamp(identity, row[5], row[6]) != stamp:
-                return "obsolete", False
-            changed = not row[4]
+            state = await _grant_state(tx, installation_id, user_id, stamp)
+            if state in ("gone", "obsolete", "rotation_unconfirmed"):
+                return state, False
+            changed = state == "current"
             if changed:
                 tx.tool_installations.add(installation_id)
                 await tx.execute("UPDATE connector_installations SET needs_reconnect=1,last_refresh_error_code=? WHERE id=?",

@@ -100,7 +100,7 @@ original process. Restoring committed installation records preserves saved
 relationships and grants. Provider access and new writes are established on
 the target through the [Connector lifecycle](implemented/connectors.md#oauth-and-lifecycle).
 
-Current archives contain main format 18 and Wiki format 17. GitHub
+Current archives contain main format 19 and Wiki format 17. GitHub
 installations preserve their canonical numeric identity, display label, original
 installation ID, encrypted grant and Agent links through export/import. The
 importer rejects an older main marker before creating the target; it does not
@@ -127,13 +127,11 @@ body processing; Markdown remains searchable. The real account round-trips in
 `tests/test_wiki_account_portability.py` cover those boundaries, original damage,
 bounded read/readinto, oversized-text retention and receipt associations.
 
-Research reports, versioned `{job_id}/evidence.json` summaries and
-`synthesis-failure.json` materials follow the existing recursive account-tree
-collection. Session and `research_jobs` history remain excluded: import preserves
-the original files without restoring task cards or execution authority. Session
-deletion likewise retains these account files; unavailable or malformed summaries
-are not permission to delete them. A complete backup preserves the existing rows
-and matching research tree together. See the [Research file contract](implemented/native-deep-research.md#invocation-files-and-verification).
+Legacy reports, evidence and failure files under the account tree travel
+as ordinary files. Import restores no job, chat or execution authority.
+A complete installation backup must also include any custom report root,
+links and ownership markers outside the account tree. Keep these with the
+matching source database for the [offline handoff](implemented/current-storage-format.md#publication-boundary).
 
 ### Record and artifact restoration boundaries
 

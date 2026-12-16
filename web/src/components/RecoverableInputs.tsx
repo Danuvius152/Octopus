@@ -250,6 +250,7 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
       const native = item.execution.native_inputs ?? [];
       const detail = details.get(item.client_request_id);
       const savedInput = detail?.input;
+      const recoverable = item.execution.recoverable_input && (!detail || detail.execution.recoverable_input);
       const waiting = item.execution.state === "running" && native.some(
         (input) => input.kind === "steer" && (input.state === "not_sent" || input.state === "unknown"),
       );
@@ -259,7 +260,8 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
       <p className="text-xs text-muted-foreground">{waiting ? "The input is owned by the active request. Runtime acceptance has not been confirmed."
         : item.operation === "compact" ? "Review the original operation. It cannot be restored or replayed automatically."
         : item.execution.state === "withdrawn"
-        ? "This input was withdrawn before it ran. Restore it to review and send it again."
+        ? recoverable ? "This input was withdrawn before it ran. Restore it to review and send it again."
+          : "This input was withdrawn before it ran. The saved record is read-only."
         : "Review the conversation and saved input before starting new work. It will not run again automatically."}</p>
       {!waiting && native.some((input) => input.state === "unknown")
         ? <p className="text-xs text-muted-foreground">Native input acceptance is unconfirmed. A completed response does not resolve this uncertainty.</p>
@@ -279,7 +281,7 @@ export function RecoverableInputs({ sessionId, connected, disabled, onRestore }:
       </div>}
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="outline" disabled={readingOrActing} onClick={() => void action(item, "review")}>Review saved input</Button>
-        {!waiting && item.execution.recoverable_input && <Button size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}
+        {!waiting && recoverable && <Button size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}
           onClick={() => void action(item, "restore")}>{busy === item.client_request_id ? "Loading…" : "Restore to input"}</Button>}
         {!waiting && missingFiles.has(item.client_request_id) && detail?.execution.recoverable_input && <Button
           size="sm" variant="outline" disabled={disabled || readingOrActing || !connected}

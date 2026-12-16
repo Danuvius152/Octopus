@@ -32,9 +32,10 @@ async def test_unsupported_policy_is_refused_atomically_and_legacy_value_preserv
     assert invalid_create.status_code == 400
 
 
-def test_runtime_refuses_ignored_restrictions_and_renders_claude_denies(tmp_path):
+@pytest.mark.parametrize("rule", ["Read", "mcp__research__deep_research"])
+def test_runtime_refuses_ignored_restrictions_and_renders_claude_denies(tmp_path, rule):
     for backend, field in (("codex", "tool_allow"), ("codex", "tool_deny"), ("claude-code", "tool_allow")):
-        run = get_harness(backend).create_run(RunConfig(**{field: ["Read"]}))
+        run = get_harness(backend).create_run(RunConfig(**{field: [rule]}))
         with pytest.raises(ValueError, match=field):
             run.build_argv("test", str(tmp_path))
     argv, _ = get_harness("claude-code").create_run(RunConfig(tool_deny=["Write", "mcp__*"])).build_argv("test", str(tmp_path))

@@ -22,6 +22,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ..auth import verify_token
@@ -31,11 +32,13 @@ from ..database import Database
 from ..deps import ScopeUser, SessionMgr
 from ..harness import LoginDriver, LoginMethod, get_harness
 from ..harness.login import OAuthCompletion
+from ..harness.managed_process import ProbeExitError
 from ..models import (
     BackendKind,
     CreateCredentialRequest,
     CredentialInfo,
     CredentialStatus,
+    ModelProbeUnavailable,
     OAuthCancelResponse,
     UpdateCredentialRequest,
 )
@@ -162,7 +165,7 @@ async def _update_credential(
     return _row_to_info(updated)
 
 
-@router.delete("/{credential_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{credential_id}", status_code=status.HTTP_204_NO_CONTENT, responses={503: {"model": ModelProbeUnavailable}})
 async def delete_credential(
     session_manager: SessionMgr,
     credential_id: str,
@@ -173,6 +176,8 @@ async def delete_credential(
 
     try:
         row = await session_manager.delete_credential_binding(credential_id, user_id)
+    except ProbeExitError as error:
+        return JSONResponse({"detail": str(error), "code": error.code}, status_code=503)
     except CodexLoginConflict as error:
         raise HTTPException(503, str(error)) from error
     except SessionConfigurationError as error:

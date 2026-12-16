@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { mergeCardSnapshot } from "../lib/cardSnapshots";
-import { confirmResearchDetail, confirmResearchJobSeen, initializeResearchJob, mergeResearchJob, researchChangedSince, researchConfirmedByDetail, researchEventPatch, type ResearchEvent, type ResearchJob } from "../lib/researchProjection";
+import { roundKey } from "../lib/delegationState";
 import { agentOrderIsProtected, agentReadStatusIsCurrent, agentRequestIsCurrent, agentSnapshotCovers, beginAgentRequest, canApplyAgent, canApplyAgentObservation, endAgentRequest, finishAgentOrder, recordAgentChanges, recordAgentObservation, recordAgentOrder, recordAgentOrderReceipt, recordAgentSnapshot, type AgentRequest } from "../lib/agentUpdates";
 import { withPinOrder } from "../lib/sidebarPins";
 import { unreadList, type ListReadState } from "../lib/listState";
@@ -135,6 +135,7 @@ export function captureStreamingRead(sessionId: string): StreamingReadBasis {
 }
 const subagentUpdates = new WeakMap<SubagentRun, symbol>();
 const delegationUpdates = new WeakMap<Delegation, symbol>();
+const newestRoundFirst = (a: Delegation, b: Delegation) => b.created_at.localeCompare(a.created_at);
 
 // Re-export contract types under the names the rest of the frontend
 // already uses. Source of truth is `web/src/api/contracts.ts`, regenerated
@@ -151,7 +152,6 @@ export type ConnectorCatalogEntry = ApiConnectorCatalogEntry;
 export type ConnectorInstallationInfo = ApiConnectorInstallationInfo;
 export type Schedule = ScheduleInfo;
 export type AttachmentMetadata = ApiAttachmentMetadata;
-export type SessionAuxiliaryKind = "background" | "research";
 
 // An ID-only archive establishes membership, but its row keeps the timestamp
 // of the last complete Agent. Replacing the row with a complete one ends this state.
@@ -215,6 +215,11 @@ export interface Message {
   tool_output_message?: Message;
   /** Display projection of helper entries attached to a visible parent tool. */
   helper_cards?: Message[];
+  /** Verified ACP invocation used to display an audit or a dispatched work. */
+  helper_invocation?: Message;
+  /** Original collaboration records grouped only for chat display. */
+  helper_activity?: Message[];
+  helper_activity_anchor?: number;
   /** Parent audit evidence for a work entry with its own transcript row. */
   helper_parent?: Message;
   helper_work?: string;
@@ -356,7 +361,7 @@ export interface Identity {
 type DispatchReadStart = Pick<SessionStore, "accountGeneration" | "dispatchGeneration" | "dispatchStates" | "executionObservations">;
 
 type WikiJobTarget = Pick<WikiJobCard, "job_id" | "vault_id" | "state_version">;
-type WikiJobAcceptance = Pick<WikiJobCard, "attempt" | "state_version">;
+type WikiJobAcceptance = Pick<WikiJobCard, "attempt" | "state_version"> & { order: number };
 type WikiJobConfirmations = Record<string, { accepted: WikiJobAcceptance; confirmedBy: ReadonlySet<string> }>;
 type WikiJobReadStart = { generation: string | null; confirmations: WikiJobConfirmations };
 
@@ -542,7 +547,7 @@ interface SessionStore {
   wikiJobDirty: Record<string, Record<string, WikiJobTarget>>;
   wikiJobConfirmations: WikiJobConfirmations;
   invalidateWikiJob: (sessionId: string, target: WikiJobTarget) => void;
-  acceptWikiJob: (card: WikiJobCard, generation: string) => void;
+  acceptWikiJob: (card: WikiJobCard, generation: string, order: number) => void;
   mergeWikiJobs: (sessionId: string, cards: WikiJobCard[], atStart?: WikiJobReadStart) => void;
   dispatchGeneration: string | null;
   retiredDispatchGenerations: string[];
@@ -585,19 +590,19 @@ interface SessionStore {
   applyBgTaskEvent: (event: BgTaskEvent) => void;
   setBgTasks: (sessionId: string, tasks: BgTask[], baseline?: BgTask[], claim?: (id: string) => boolean) => void;
   bgTaskReadFailures: Record<string, string[]>;
-  researchReadFailures: Record<string, string[]>;
-  setAuxiliaryTaskFailure: (kind: SessionAuxiliaryKind, sessionId: string, taskId: string, failed: boolean) => void;
+  setAuxiliaryTaskFailure: (sessionId: string, taskId: string, failed: boolean) => void;
   clearAuxiliaryTaskFailures: (sessionId: string) => void;
-  sessionAuxiliaryErrors: Record<string, Partial<Record<SessionAuxiliaryKind, string>>>;
-  setSessionAuxiliaryError: (sessionId: string, kind: SessionAuxiliaryKind, error: string | null) => void;
+  sessionAuxiliaryErrors: Record<string, string>;
+  setSessionAuxiliaryError: (sessionId: string, error: string | null) => void;
 
   // Agent-to-agent delegations spawned by a parent session.
-  // Keyed by parent sessionId → list of delegation records. The
-  // request and event cards in chat resolve their live state by
-  // looking up the delegation_id in this map.
-  // (agent-collaboration.md §6)
+  // Per-parent card snapshots include exact historical reads outside
+  // the server window. Each card matches both delegation_id and work_id.
   delegations: Record<string, Delegation[]>;
-  setDelegations: (parentSessionId: string, ds: Delegation[], baseline?: Delegation[], advanceOnly?: boolean) => void;
+  // Only an accepted collection sets membership and order. Details share the rows above.
+  delegationWindow: Record<string, string[]>;
+  setDelegations: (parentSessionId: string, ds: Delegation[], baseline?: Delegation[], advanceOnly?: boolean,
+    windowKeys?: string[] | null) => void;
   upsertDelegation: (parentSessionId: string, round: Delegation) => void;
 
   // Sidebar visibility toggle for `origin === "delegation"` sessions.
@@ -623,28 +628,6 @@ interface SessionStore {
   sidebarOpen: boolean;
   setSidebarOpen: (v: boolean) => void;
 
-  // Native deep-research jobs, keyed by sessionId → list (native-deep-research.md
-  // §7). The ResearchCard renders live phase/progress; the final report arrives
-  // as a normal injected turn.
-  research: Record<string, ResearchJob[]>;
-  initializeResearch: (sessionId: string, job: ResearchJob) => void;
-  confirmResearchSeen: (sessionId: string, jobId: string, receipt: NonNullable<ResearchJob["delivery_receipt"]>) => void;
-  applyResearchEvent: (event: ResearchEvent) => void;
-  applyResearchControl: (sessionId: string, job: ResearchJob, baseline?: ResearchJob) => void;
-  applyResearchDetail: (sessionId: string, job: ResearchJob, baseline: ResearchJob | undefined, advanceOnly: boolean) => void;
-  setResearch: (sessionId: string, jobs: ResearchJob[], baseline?: ResearchJob[], canReplace?: (id: string) => boolean) => void;
-}
-
-export type { ResearchJob } from "../lib/researchProjection";
-
-function updateResearch(s: SessionStore, sessionId: string, id: string, merge: (job?: ResearchJob) => ResearchJob | undefined) {
-  const current = s.research[sessionId] ?? [];
-  const index = current.findIndex((job) => job.id === id);
-  const previous = current[index];
-  const updated = merge(previous);
-  if (!updated || updated === previous) return s;
-  const rows = index < 0 ? [...current, updated] : current.map((job, i) => i === index ? updated : job);
-  return { research: { ...s.research, [sessionId]: rows } };
 }
 
 // Live events may omit summary fields the card has yet to observe.
@@ -744,6 +727,11 @@ export type Delegation = Omit<ApiDelegationResponse,
   "work_id" | "terminal_disposition" | "terminal_delivery_error"
 >>;
 
+function sameActivityAttempt(current: DispatchState | undefined, next: DispatchState) {
+  return current?.generation === next.generation && current.active_request_id === next.active_request_id &&
+    !!next.activity && current.activity?.attempt_id === next.activity.attempt_id;
+}
+
 function dispatchUpdate(s: SessionStore, sessionId: string, snapshot: DispatchState, start?: DispatchReadStart): Partial<SessionStore> | null {
   if (start && start.accountGeneration !== s.accountGeneration) return null;
   if (s.retiredDispatchGenerations.includes(snapshot.generation)) return null;
@@ -755,7 +743,7 @@ function dispatchUpdate(s: SessionStore, sessionId: string, snapshot: DispatchSt
   delete errors[sessionId];
   return {
     dispatchGeneration: snapshot.generation,
-    ...(s.dispatchGeneration !== snapshot.generation ? { bgTaskReadFailures: {}, researchReadFailures: {} } : {}),
+    ...(s.dispatchGeneration !== snapshot.generation ? { bgTaskReadFailures: {} } : {}),
     ...(changed ? { activeAttempts: {}, executionObservations: {}, closedQuestionIds: {}, pendingQuestions: {}, questionSnoozes: {},
       sessionMembership: {}, sessionAuxiliaryErrors: {}, streamingText: {}, streamingItems: {}, contextStates: {} } : {}),
     retiredDispatchGenerations: changed ? [...s.retiredDispatchGenerations, s.dispatchGeneration!] : s.retiredDispatchGenerations,
@@ -1000,7 +988,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         const observed = start.dispatchGeneration === s.dispatchGeneration ? start.executionObservations[sessionId] ?? 0 : 0;
         if (observed !== (s.executionObservations[sessionId] ?? 0)) return s;
       }
-      const patch = dispatchUpdate(s, sessionId, snapshot, start);
+      // A detail can confirm the same execution behind a newer live sample.
+      // Keep its newer queue and timestamp together. Starts, ends and retries
+      // still invalidate the read through executionObservations above.
+      const current = s.dispatchStates[sessionId];
+      const newer = sameActivityAttempt(current, snapshot) && current.revision > snapshot.revision;
+      const patch = dispatchUpdate(s, sessionId, newer ? current : snapshot, start);
       if (!patch) return s;
       if (patch.dispatchStates?.[sessionId].active_request_id !== snapshot.active_request_id) return s;
       const attempts = patch.activeAttempts ?? s.activeAttempts;
@@ -1233,7 +1226,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     messageWindows: dropKey(s.messageWindows, id), lastAppliedSeq: dropKey(s.lastAppliedSeq, id),
     transcriptReadErrors: dropKey(s.transcriptReadErrors, id),
     bgTasks: dropKey(s.bgTasks, id), bgTaskReadFailures: dropKey(s.bgTaskReadFailures, id),
-    research: dropKey(s.research, id), researchReadFailures: dropKey(s.researchReadFailures, id), delegations: dropKey(s.delegations, id),
+    delegations: dropKey(s.delegations, id),
+    delegationWindow: dropKey(s.delegationWindow, id),
     wikiJobs: dropKey(s.wikiJobs, id), wikiJobDirty: dropKey(s.wikiJobDirty, id),
     wikiJobReadErrors: dropKey(s.wikiJobReadErrors, id), sessionAuxiliaryErrors: dropKey(s.sessionAuxiliaryErrors, id),
   })),
@@ -1522,7 +1516,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       // doesn't restate. The step trail is built here rather than sent: the
       // wire carries the step a run is *on*, and three busy sub-agents would
       // otherwise repeat their whole history every second.
-      const steps = run.steps?.length
+      const steps = run.acp_subagent_invocation || run.runtime_metadata?.record?.source.kind === "acp" ? [] : run.steps?.length
         ? run.steps
         : appendStep(prev?.steps, run.description);
       const updated = { ...prev, ...prune(run), steps };
@@ -1572,13 +1566,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   wikiJobReadErrors: {},
   wikiJobDirty: {},
   wikiJobConfirmations: {},
-  acceptWikiJob: (card, generation) => set((state) => {
+  acceptWikiJob: (card, generation, order) => set((state) => {
     // A detail can be newer than its session's card. Keep the latest acceptance
     // for the task, and require each subscriber to refresh its own projection.
     const key = wikiJobConfirmationKey(generation, card);
     const prior = state.wikiJobConfirmations[key]?.accepted;
-    if (prior && prior.attempt > card.attempt) return state;
-    const accepted = { attempt: card.attempt, state_version: card.state_version };
+    // An earlier POST can arrive during the newer operation's confirming GET.
+    // Preserve its start snapshot, including when both scopes saw the same version.
+    if (prior && (prior.attempt > card.attempt || (prior.attempt === card.attempt && prior.order >= order))) return state;
+    const accepted = { attempt: card.attempt, state_version: Math.max(card.state_version, prior?.state_version ?? 0), order };
     return { wikiJobConfirmations: { ...state.wikiJobConfirmations, [key]: { accepted, confirmedBy: new Set<string>() } } };
   }),
   invalidateWikiJob: (sessionId, target) => set((state) => {
@@ -1661,6 +1657,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const patch = dispatchUpdate(s, sessionId, snapshot, start);
       if (!patch) return s;
       applied = true;
+      if (sameActivityAttempt(s.dispatchStates[sessionId], snapshot)) return patch;
       const observations = patch.executionObservations ?? s.executionObservations;
       return { ...patch, executionObservations: { ...observations, [sessionId]: (observations[sessionId] ?? 0) + 1 } };
     });
@@ -1721,28 +1718,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   bgTasks: {},
   bgTaskReadFailures: {},
-  researchReadFailures: {},
-  setAuxiliaryTaskFailure: (kind, sessionId, taskId, failed) => set((s) => {
-    const key = kind === "background" ? "bgTaskReadFailures" : "researchReadFailures";
-    const failures = s[key];
+  setAuxiliaryTaskFailure: (sessionId, taskId, failed) => set((s) => {
+    const failures = s.bgTaskReadFailures;
     const ids = failures[sessionId] ?? [];
     if (ids.includes(taskId) === failed) return s;
     const remaining = failed ? [...ids, taskId] : ids.filter(id => id !== taskId);
-    return { [key]: remaining.length ? { ...failures, [sessionId]: remaining } : dropKey(failures, sessionId) };
+    return { bgTaskReadFailures: remaining.length ? { ...failures, [sessionId]: remaining } : dropKey(failures, sessionId) };
   }),
-  clearAuxiliaryTaskFailures: (sessionId) => set((s) => s.bgTaskReadFailures[sessionId] || s.researchReadFailures[sessionId]
-    ? { bgTaskReadFailures: dropKey(s.bgTaskReadFailures, sessionId), researchReadFailures: dropKey(s.researchReadFailures, sessionId) } : s),
+  clearAuxiliaryTaskFailures: (sessionId) => set((s) => s.bgTaskReadFailures[sessionId]
+    ? { bgTaskReadFailures: dropKey(s.bgTaskReadFailures, sessionId) } : s),
   sessionAuxiliaryErrors: {},
-  setSessionAuxiliaryError: (sessionId, kind, error) => set((s) => {
-    const current = s.sessionAuxiliaryErrors[sessionId];
-    if ((current?.[kind] ?? null) === error) return s;
-    const next = { ...current };
-    if (error) next[kind] = error;
-    else delete next[kind];
-    const errors = { ...s.sessionAuxiliaryErrors };
-    if (Object.keys(next).length) errors[sessionId] = next;
-    else delete errors[sessionId];
-    return { sessionAuxiliaryErrors: errors };
+  setSessionAuxiliaryError: (sessionId, error) => set((s) => {
+    const errors = s.sessionAuxiliaryErrors;
+    if ((errors[sessionId] ?? null) === error) return s;
+    return { sessionAuxiliaryErrors: error ? { ...errors, [sessionId]: error } : dropKey(errors, sessionId) };
   }),
   upsertBgTask: (sessionId, task, baseline, advanceOnly = false) =>
     set((s) => {
@@ -1816,48 +1805,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       return { bgTasks: { ...s.bgTasks, [sessionId]: rows } };
     }),
 
-  research: {},
-  initializeResearch: (sessionId, job) => set((s) => updateResearch(s, sessionId, job.id, (previous) =>
-    previous ? mergeResearchJob(previous, job, { kind: "creation" }) : initializeResearchJob(job, true))),
-  confirmResearchSeen: (sessionId, jobId, receipt) => set((s) => updateResearch(s, sessionId, jobId, (job) =>
-    job && confirmResearchJobSeen(job, receipt))),
-  applyResearchEvent: (event) => set((s) => updateResearch(s, event.session_id, event.research_id, (previous) => {
-    if (event.type === "research_started") {
-      return previous ?? (event.question ? initializeResearchJob({ id: event.research_id, session_id: event.session_id,
-        question: event.question, status: "running", phase: "scope" }, true) : undefined);
-    }
-    return previous && mergeResearchJob(previous, researchEventPatch(event), { kind: "event" });
-  })),
-  applyResearchControl: (sessionId, job, baseline) => set((s) => updateResearch(s, sessionId, job.id, (previous) =>
-    previous?.status === "running" ? mergeResearchJob(previous, job, { kind: "control", baseline }) : previous)),
-  applyResearchDetail: (sessionId, job, baseline, advanceOnly) => set((s) => updateResearch(s, sessionId, job.id, (previous) =>
-    confirmResearchDetail(previous ? mergeResearchJob(previous, job, { kind: "snapshot", baseline, advanceOnly }) : initializeResearchJob(job)))),
-  setResearch: (sessionId, jobs, baseline, canReplace) => set((s) => {
-    const current = s.research[sessionId] ?? [];
-    const known = new Map(current.map((job) => [job.id, job]));
-    const start = new Map((baseline ?? current).map((job) => [job.id, job]));
-    const rows = new Map<string, ResearchJob>();
-    for (const job of jobs) {
-      const previous = known.get(job.id);
-      const advanceOnly = canReplace ? !canReplace(job.id) : false;
-      rows.set(job.id, previous ? mergeResearchJob(previous, job, { kind: "snapshot", baseline: start.get(job.id), advanceOnly })
-        : initializeResearchJob(job));
-    }
-    for (const job of current) {
-      const before = start.get(job.id);
-      if (!rows.has(job.id) && (researchConfirmedByDetail(job) || !before || researchChangedSince(job, before) ||
-        before.status === "running" && job.status !== "running")) rows.set(job.id, job);
-    }
-    return { research: { ...s.research, [sessionId]: [...rows.values()] } };
-  }),
-
   delegations: {},
-  setDelegations: (parentSessionId, ds, baseline, advanceOnly) =>
+  delegationWindow: {},
+  setDelegations: (parentSessionId, ds, baseline, advanceOnly, windowKeys = ds.map(roundKey)) =>
     set((s) => ({
+      ...(!advanceOnly && windowKeys && { delegationWindow: { ...s.delegationWindow, [parentSessionId]: windowKeys } }),
       delegations: { ...s.delegations, [parentSessionId]: mergeCardSnapshot(
-        ds, s.delegations[parentSessionId] || [], baseline, (round) => `${round.delegation_id}:${round.work_id}`,
+        baseline ? ds : [...ds], s.delegations[parentSessionId] || [], baseline, roundKey,
         delegationUpdates, (round) => round.state === "running", advanceOnly,
-      ) },
+      ).sort(newestRoundFirst) },
     })),
   upsertDelegation: (parentSessionId, round) => set((s) => {
     const updated = { ...round };
@@ -1865,7 +1821,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const current = s.delegations[parentSessionId] || [];
     const found = current.some((item) => item.delegation_id === round.delegation_id && item.work_id === round.work_id);
     return { delegations: { ...s.delegations, [parentSessionId]: found ? current.map((item) =>
-      item.delegation_id === round.delegation_id && item.work_id === round.work_id ? updated : item) : [updated, ...current] } };
+      item.delegation_id === round.delegation_id && item.work_id === round.work_id ? updated : item)
+      : [updated, ...current].sort(newestRoundFirst) } };
   }),
 
   showDelegations: localStorage.getItem("octopus_show_delegations") === "true",

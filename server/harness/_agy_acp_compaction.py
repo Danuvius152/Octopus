@@ -131,6 +131,9 @@ class _SummaryStream:
 
 class AcpCompactions:
     def __init__(self) -> None:
+        # Session-local IDs outlive one foreground work. Keep ownership for
+        # both full streams and status-only notices, even after matcher eviction.
+        self._owners: dict[tuple[str, str], NativeWorkRef] = {}
         self._streams: dict[tuple[str, str], _SummaryStream] = {}
         # Status-only cards and snapshots beyond matcher capacity still
         # need an identity for loss reporting.
@@ -138,6 +141,19 @@ class AcpCompactions:
         self._unindexed_notices: dict[str, bool] = {}
         self._resume_gaps: set[tuple[str, str]] = set()
         self._gap_overflow: set[str] = set()
+
+    def bind_work(self, session: str, update: dict[str, Any], current: NativeWorkRef | None,
+                  mask: Callable[[str], str]) -> NativeWorkRef | None:
+        identifier = _identifier(update, mask)
+        if identifier is None:
+            return current
+        key = session, identifier
+        if key in self._owners:
+            return self._owners[key]
+        if current is None or len(self._owners) >= 2 * _STREAM_LIMIT:
+            return None
+        self._owners[key] = current
+        return current
 
     def _remember_notice(self, key: tuple[str, str], interrupted: bool, *, replacement: bool = False) -> None:
         if not replacement and (key in self._resume_gaps or key[0] in self._gap_overflow):
@@ -177,6 +193,8 @@ class AcpCompactions:
             if stream.matcher is None:
                 return []
             pending = list(stream.finish())
+        if key in self._owners:
+            event = replace(event, observation_work=self._owners[key])
         pending.append(_gap_patch(event, key[1], during_resume=during_resume))
         return pending
 
@@ -404,6 +422,7 @@ class AcpCompactions:
         for stream in self._streams.values():
             yield from stream.finish(prompt_complete=prompt_complete)
         self._streams.clear()
+        self._owners.clear()
         self._notices.clear()
         self._unindexed_notices.clear()
         self._resume_gaps.clear()

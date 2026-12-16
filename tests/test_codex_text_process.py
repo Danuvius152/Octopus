@@ -83,7 +83,7 @@ def text_context(tmp_path, monkeypatch):
         "  result={'authMethod':'chatgpt','authToken':'synthetic-token'} if request['method']=='getAuthStatus' else {}\n" +
         "  print(json.dumps({'id':request['id'],'result':result}),flush=True)\n")
     control.chmod(0o700)
-    monkeypatch.setattr("server.harness.run._which_with_fallback", lambda name: str(control))
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda name: str(control))
     monkeypatch.setenv("CODEX_HOME", str(home))
     return OneShotContext(prompt="x", model="synthetic-model", reasoning_effort="low", service_tier="fast",
                           working_dir=str(tmp_path),
@@ -128,7 +128,7 @@ async def test_denied_admission_does_not_start_the_text_request(text_backend, te
 
 
 async def test_missing_codex_reports_not_found_before_starting_worker(text_context, monkeypatch):
-    monkeypatch.setattr("server.harness.run._which_with_fallback", lambda name: None)
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda name: None)
 
     async def unexpected_spawn(*args, **kwargs):
         pytest.fail("Missing native CLI must be reported before starting a worker")
@@ -159,7 +159,7 @@ async def test_cancelled_worker_retires_native_control_and_its_descendant(text_b
         f"open({str(ready)!r},'w').write(json.dumps([os.getpid(),child.pid]))\n" +
         "time.sleep(30)\n")
     control.chmod(0o700)
-    monkeypatch.setattr("server.harness.run._which_with_fallback", lambda name: str(control))
+    monkeypatch.setattr("server.harness.spawn.which_with_fallback", lambda name: str(control))
     task = asyncio.create_task(worker_harness(endpoint).run_oneshot(replace(text_context, model=None)))
     try:
         async with asyncio.timeout(3):

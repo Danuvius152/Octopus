@@ -13,6 +13,7 @@ import { schedules } from "../lib/scheduleList";
 import { sessions as sessionList } from "../lib/sessionList";
 import { refreshKnownAgents } from "../lib/refreshAgents";
 import { modelCredentials } from "../lib/modelCredentials";
+import { connectorInstallations } from "../lib/connectorInstallations";
 import { applications, type ListEventSource } from "../lib/applicationList";
 import { refreshWikiJobs } from "../lib/wikiJobs";
 import type { WikiMessageMode } from "../lib/wikiComposer";
@@ -129,9 +130,16 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
     case "command_receipt":
       // Pending command ownership belongs to this hook's captured socket.
       break;
-    case "attempt_started":
-      getState().setActiveAttempt(sessionId, { request_id: data.request_id, attempt_id: data.attempt_id });
+    case "attempt_started": {
+      const state = getState();
+      const order = data.dispatch_order;
+      const current = state.dispatchStates[sessionId];
+      if (order && (state.retiredDispatchGenerations.includes(order.generation) ||
+          (current?.generation === order.generation && current.revision >= order.revision &&
+            (current.active_request_id !== data.request_id || current.activity?.attempt_id !== data.attempt_id)))) break;
+      state.setActiveAttempt(sessionId, { request_id: data.request_id, attempt_id: data.attempt_id });
       break;
+    }
     case "wiki_job_changed":
       getState().invalidateWikiJob(sessionId, { vault_id: data.vault_id, job_id: data.job_id, state_version: data.state_version });
       if (sessionId === getState().activeSessionId) void refreshWikiJobs(sessionId).catch(() => {});
@@ -172,6 +180,10 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       schedules.changed(source);
       break;
 
+    case "connector_installations_changed":
+      void connectorInstallations.confirm();
+      break;
+
     case "assistant_text":
       addMessage(sessionId, {
         role: data.tool_input?.acp_session_message ? "system" : "assistant",
@@ -190,9 +202,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       appendStreamingText(sessionId, data.content, data.runtime_metadata, data.tool_input.thinking_block_id);
       break;
 
-    // A sub-agent the model spawned inside this turn (native-subagents.md).
-    // Live state only — the Task / collab tool call in `messages` is the
-    // durable record, so nothing is added to the transcript here.
+    // Saved observations also supply the live card while the window advances.
     case "subagent":
       if (typeof data.card_id === "string") addMessage(sessionId, {
         role: "system", type: "native_subagent",
@@ -202,6 +212,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       });
       upsertSubagent(sessionId, {
         task_id: data.task_id,
+        ...(data.acp_subagent_invocation === true && seq !== null && { acp_subagent_invocation: true as const }),
         card_id: (data.card_id) ?? null,
         native_thread_id: (data.native_thread_id) ?? null,
         native_turn_id: (data.native_turn_id) ?? null,
@@ -245,6 +256,7 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
         type: "tool_result",
         content: data.output,
         native_item_type: data.native_item_type,
+        tool_name: data.tool ?? undefined,
         tool_input: data.tool_input ?? undefined,
         tool_use_id: data.tool_use_id ?? undefined,
         is_error: data.is_error,
@@ -441,8 +453,8 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
     case "bg_completed":
     case "bg_delivery": {
       getState().applyBgTaskEvent(data);
-      if (data.type === "bg_completed") confirmAuxiliaryTask("background", sessionId, data.task_id, "completion");
-      if (data.type === "bg_delivery") confirmAuxiliaryTask("background", sessionId, data.task_id, "event");
+      if (data.type === "bg_completed") confirmAuxiliaryTask(sessionId, data.task_id, "completion");
+      if (data.type === "bg_delivery") confirmAuxiliaryTask(sessionId, data.task_id, "event");
       break;
     }
 
@@ -450,16 +462,6 @@ function applyWsEvent(data: WsEvent, source?: ListEventSource) {
       const incoming = data.delegation;
       if (!incoming?.delegation_id || !incoming.work_id || incoming.parent_session_id !== sessionId) break;
       getState().upsertDelegation(sessionId, incoming);
-      break;
-    }
-
-    case "research_started":
-    case "research_progress":
-    case "research_completed":
-    case "research_delivery":
-    case "research_failed": {
-      getState().applyResearchEvent(data);
-      confirmAuxiliaryTask("research", sessionId, data.research_id, "event");
       break;
     }
 
@@ -537,6 +539,7 @@ export function useWebSocket() {
         getState().setConnected(true);
         applications.connect({ socket: ws, accountGeneration });
         schedules.connect({ socket: ws, accountGeneration });
+        void connectorInstallations.confirm();
         sessionList.connect({ socket: ws, accountGeneration });
         if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
 

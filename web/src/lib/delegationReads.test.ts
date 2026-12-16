@@ -2,14 +2,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useSessionStore, type Delegation, type SessionInfo } from "../stores/sessionStore";
 import { sessions } from "./sessionList";
 import { handleWsMessage } from "../hooks/useWebSocket";
-import { observeDelegations, refreshDelegations, watchDelegation } from "./delegationReads";
+import { delegationControlFinished, observeDelegations, refreshDelegations, watchDelegation } from "./delegationReads";
 
-function deferred() {
-  let resolve!: (value: Response) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<Response>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
+import { deferred as pendingResponse } from "../test-support/deferred";
+
+const deferred = pendingResponse<Response>;
 const round = (work_id = "original", state: Delegation["state"] = "running"): Delegation => ({
   delegation_id: "child", work_id, state, parent_session_id: "parent",
     sub_session_id: "child", target_agent_id: "agent", target_agent_name: "Helper", request: "Work",
@@ -21,6 +18,188 @@ beforeEach(() => {
   useSessionStore.getState().setDelegations("parent", [round()]);
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it.each(["list", "exact"])("accepts an older %s terminal over a newer running observation", async (kind) => {
+  const held = deferred();
+  vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(held.promise)
+    .mockResolvedValueOnce(Response.json([{ ...round(), phase: "executing" }])));
+  const older = kind === "list" ? observeDelegations("parent") : refreshDelegations("parent", round());
+  await refreshDelegations("parent").done;
+  const terminal = round("original", "completed");
+  held.resolve(Response.json(kind === "list" ? [terminal] : terminal));
+  await older.done;
+  expect(useSessionStore.getState().delegations.parent).toEqual([terminal]);
+});
+
+it("prevents a late terminal from resurrecting a round after an exact 404", async () => {
+  const held = deferred();
+  vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(held.promise)
+    .mockResolvedValueOnce(new Response(null, { status: 404 })));
+  const older = observeDelegations("parent");
+  await refreshDelegations("parent", round()).done.catch(() => null);
+  held.resolve(Response.json([round("original", "completed")]));
+  await older.done;
+  expect(useSessionStore.getState().delegations.parent).toEqual([]);
+});
+
+it.each([true, false])("shares explicit exact reads without list availability (cached=%s)", async (cached) => {
+  if (!cached) useSessionStore.getState().setDelegations("parent", []);
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/rounds/original")
+    ? Response.json(round("original", "completed")) : new Response(null, { status: 503 })));
+  const reads = [refreshDelegations("parent", round()), refreshDelegations("parent", round())];
+  await Promise.all(reads.map((r) => r.done));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(useSessionStore.getState().delegations.parent[0].state).toBe("completed");
+});
+
+it("shares confirmations only on the same side of a cancellation", async () => {
+  const held = deferred();
+  vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(held.promise)
+    .mockResolvedValueOnce(Response.json(round("original", "cancelled"))));
+  const earlier = refreshDelegations("parent", round());
+  delegationControlFinished("parent", round());
+  const confirmations = [refreshDelegations("parent", round()), refreshDelegations("parent", round())];
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await Promise.all(confirmations.map((read) => read.done));
+  held.resolve(Response.json(round()));
+  await earlier.done;
+  expect(useSessionStore.getState().delegations.parent[0].state).toBe("cancelled");
+});
+
+it("expires unobserved terminal rows outside the server window", async () => {
+  const rows = Array.from({ length: 26 }, (_, i) => round(String(i), "completed"));
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(rows.slice(1)))
+    .mockResolvedValueOnce(Response.json(rows.slice(0, 25))));
+  await observeDelegations("parent").done;
+  await observeDelegations("parent").done;
+  expect(useSessionStore.getState().delegations.parent).toEqual(rows.slice(0, 25));
+});
+
+it.each([true, false])("keeps exact terminal and delivery across a window omission (list started first=%s)", async (listFirst) => {
+  const held = deferred();
+  const final = { ...round("original", "completed"), terminal_disposition: "accepted" };
+  vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(held.promise).mockResolvedValueOnce(Response.json(listFirst ? final : [])));
+  const older = listFirst ? observeDelegations("parent") : refreshDelegations("parent", round());
+  const newer = listFirst ? refreshDelegations("parent", round()) : observeDelegations("parent");
+  await newer.done;
+  held.resolve(Response.json(listFirst ? [] : final));
+  await older.done;
+  expect(useSessionStore.getState().delegationWindow.parent).toEqual([]);
+  expect(useSessionStore.getState().delegations.parent).toEqual([final]);
+});
+
+it.each([false, true])("shares automatic and manual exact reads unless a control settled (control=%s)", async (control) => {
+  vi.useFakeTimers();
+  const held = deferred();
+  const final = round("original", "completed");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json([]))
+    .mockReturnValueOnce(held.promise).mockResolvedValueOnce(Response.json(final)));
+  const observer = watchDelegation("parent", round(), vi.fn());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  if (control) delegationControlFinished("parent", round());
+  const manual = refreshDelegations("parent", round());
+  try {
+    expect(fetch).toHaveBeenCalledTimes(control ? 3 : 2);
+    if (!control) held.resolve(Response.json(final));
+    await expect(manual.done).resolves.toEqual([final]);
+    await expect(observer.done).resolves.toEqual([final]);
+  } finally {
+    held.resolve(Response.json(round()));
+    observer.cancel();
+    manual.cancel();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+});
+
+it("rejects malformed HTTP phases and accepts later updates to that work", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json([{ ...round(), phase: "constructor" }]))
+    .mockResolvedValueOnce(Response.json({ ...round(), phase: [] }))
+    .mockResolvedValueOnce(Response.json({ ...round(), phase: "executing" })));
+  await expect(observeDelegations("parent").done).rejects.toThrow();
+  await expect(refreshDelegations("parent", round()).done).rejects.toThrow();
+  await refreshDelegations("parent", round()).done;
+  expect(useSessionStore.getState().delegations.parent[0].phase).toBe("executing");
+});
+
+it("shares a missing round query, keeps the continuation and follows the original to terminal", async () => {
+  vi.useFakeTimers();
+  let exact = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/delegations")) return Response.json([round("next")]);
+    expect(url).toMatch(/\/parent\/delegations\/child\/rounds\/original$/);
+    return Response.json(round("original", ++exact === 1 ? "running" : "completed"));
+  }));
+  const readers = [watchDelegation("parent", round(), vi.fn()), watchDelegation("parent", round(), vi.fn())];
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(exact).toBe(1);
+    expect(useSessionStore.getState().delegations.parent).toEqual(expect.arrayContaining([round(), round("next")]));
+    await vi.advanceTimersByTimeAsync(12000);
+    expect(exact).toBe(2);
+    expect(useSessionStore.getState().delegations.parent).toEqual(expect.arrayContaining([
+      round("original", "completed"), round("next"),
+    ]));
+    await Promise.all(readers.map((reader) => reader.done));
+  } finally { readers.forEach((reader) => reader.cancel()); }
+});
+
+it("keeps the list newest first after reading an older receipt", async () => {
+  vi.useFakeTimers();
+  const older = { ...round("original", "completed"), created_at: "2026-01-01" };
+  const newer = { ...round("next"), created_at: "2026-01-02" };
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/delegations")
+    ? Response.json([newer]) : Response.json(older)));
+  const observer = watchDelegation("parent", round(), vi.fn());
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(useSessionStore.getState().delegations.parent).toEqual([newer, older]);
+  } finally { observer.cancel(); }
+});
+
+it("pauses a failing exact read after three attempts despite successful lists", async () => {
+  vi.useFakeTimers();
+  const status = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/delegations")
+    ? Response.json([round("next")]) : Response.json({}, { status: 503 })));
+  const observer = watchDelegation("parent", round(), status);
+  try {
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(fetch).toHaveBeenCalledTimes(6);
+    expect(status).toHaveBeenLastCalledWith(true);
+    expect(useSessionStore.getState().delegations.parent).toContainEqual(round());
+  } finally { observer.cancel(); }
+});
+
+it.each(["ws", "list", "service", "account", "connection", "exit"] as const)(
+  "does not let a late exact read overwrite a newer %s observation", async (change) => {
+    vi.useFakeTimers();
+    const held = deferred();
+    const source = { socket: {}, accountGeneration: useSessionStore.getState().accountGeneration };
+    const fresh = { ...round("original", "completed"), terminal_disposition: "accepted" as const };
+    let lists = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/delegations")) return Response.json(++lists === 1 ? [] : [fresh]);
+      if (url.endsWith("/rounds/original")) return held.promise;
+      return Response.json([]);
+    }));
+    const reader = watchDelegation("parent", round(), vi.fn());
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      if (change === "list") await refreshDelegations("parent").done;
+      else if (change === "ws") handleWsMessage({ type: "delegation_delivery", session_id: "parent", delegation: fresh });
+      else if (change === "service") useSessionStore.setState({ dispatchGeneration: "new" });
+      else if (change === "account") useSessionStore.getState().setToken("other");
+      else if (change === "connection") sessions.connect(source);
+      else reader.cancel();
+      held.resolve(Response.json({ ...fresh, terminal_disposition: "unknown", terminal_delivery_error: "late" }));
+      await vi.advanceTimersByTimeAsync(0);
+      const row = useSessionStore.getState().delegations.parent?.[0];
+      expect(row?.terminal_delivery_error).not.toBe("late");
+      if (change === "list" || change === "ws") expect(row).toEqual(fresh);
+    } finally { reader.cancel(); if (change === "connection") sessions.disconnect(source); }
+  });
 
 it.each(["running", "completed", "failed", "cancelled", "interrupted"] as const)("accepts the %s HTTP delegation state", async (state) => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json([round("original", state)])));

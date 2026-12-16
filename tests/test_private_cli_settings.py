@@ -20,7 +20,7 @@ from server.harness import (
     get_harness,
 )
 from server.harness.private_settings import PrivateSettings
-from server.harness.run import prepare_spawn
+from server.harness.spawn import prepare_spawn
 from tests.harness_profiles import oneshot_with_builder
 
 

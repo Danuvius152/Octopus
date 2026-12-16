@@ -5,6 +5,8 @@ import { Button } from "./ui/button";
 import { backendLabel } from "../hooks/useBackendCatalog";
 import { modelOption, useModelSettings, type RuntimeModelDefault } from "../hooks/useModelSettings";
 import { PageHeader } from "./PageHeader";
+import { AttemptActivityNote } from "./AttemptActivityNote";
+import { DelegationRounds } from "./DelegationRounds";
 
 export function ChatSessionHeading({ session: activeSession, connected, runtimeModelDefaults, modelCatalogRevision, onOpenModel, onToggleSidebar }: {
   session?: SessionInfo;
@@ -15,6 +17,13 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
   onToggleSidebar: () => void;
 }) {
   const activeAgent = useSessionStore((state) => state.agents.find((agent) => agent.id === activeSession?.agent_id));
+  const activity = useSessionStore((state) => {
+    if (!activeSession) return undefined;
+    const dispatch = state.dispatchStates[activeSession.id];
+    const attempt = state.activeAttempts[activeSession.id];
+    return attempt && dispatch?.active_request_id === attempt.request_id &&
+      dispatch.activity?.attempt_id === attempt.attempt_id ? dispatch.activity : undefined;
+  });
   const idleWarning = useSessionStore((state) => {
     if (!activeSession) return undefined;
     const warning = state.dispatchStates[activeSession.id]?.idle_warning;
@@ -94,6 +103,7 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
       meta={activeSession ? renderStatusBadge(activeSession.status) : undefined}
       actions={
         <>
+          {activeSession && <DelegationRounds key={activeSession.id} sessionId={activeSession.id} />}
           {activeSession && onOpenModel && !activeSession.archived && (
             <Button
               className="btn-model-settings" variant="ghost" size="sm"
@@ -205,13 +215,16 @@ export function ChatSessionHeading({ session: activeSession, connected, runtimeM
       </div>
     ) : null;
 
-  const idleNotice = activeSession?.status === "running" && idleWarning && (
+  const idleNotice = activeSession?.status === "running" && (activity || idleWarning) && (
     <div role="status" className="shrink-0 border-b border-border bg-muted/50 px-4 py-1.5 text-xs text-muted-foreground">
-      <span>
-        No validated activity for {idleWarning.idle_seconds}s. Idle limit {idleWarning.idle_limit_seconds}s ({idleWarning.idle_policy_source}).
-      </span>{" "}
-      {idleWarning.in_flight && <><span>Last observed in progress: {idleWarning.in_flight}.</span>{" "}</>}
-      <span>You can keep waiting or use Stop.</span>
+      <AttemptActivityNote activity={activity} />
+      {idleWarning && <>
+        <span>No validated activity for {idleWarning.idle_seconds}s.
+          {!activity && ` Idle limit ${idleWarning.idle_limit_seconds}s (${idleWarning.idle_policy_source}).`}
+        </span>{" "}
+        {idleWarning.in_flight && <><span>Last observed in progress: {idleWarning.in_flight}.</span>{" "}</>}
+        <span>You can keep waiting or use Stop.</span>
+      </>}
     </div>
   );
 

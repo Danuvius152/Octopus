@@ -4,10 +4,11 @@ import { IconArchive, IconPlus, IconTrash, IconUsers } from "@tabler/icons-react
 import { setAgentPinned } from "../api/agents";
 import { applyAgentConnector, fetchAgentConnectors, reserveAgentConnector, settleAgentConnector } from "../api/connectors";
 import { newSubmissionId } from "../lib/submission";
+import { signInLabel } from "../lib/modelCredentials";
 import { openAgentChat } from "../lib/openAgentChat";
 import { pinnedInOrder } from "../lib/sidebarPins";
 import { knownAgentScope, refreshAgents, withAgentRequest } from "../lib/refreshAgents";
-import { agentRequestIsCurrent } from "../lib/agentUpdates";
+import { agentReadStatusIsCurrent, agentRequestIsCurrent } from "../lib/agentUpdates";
 import { backendLabel, hostNativeSignIn, useBackendCatalog, usesHostNativeSignIn } from "../hooks/useBackendCatalog";
 import { codexDefaultReasoningEffort, confirmedControls, effortSupport, modelOption, useModelSettings } from "../hooks/useModelSettings";
 import {
@@ -17,6 +18,7 @@ import {
   type SubagentDefinition,
 } from "../stores/sessionStore";
 import { BackendCatalogStatus } from "./BackendCatalogStatus";
+import type { BackendCatalog } from "../api";
 import { EmojiPicker } from "./EmojiPicker";
 import { ItemLibrary, type LibraryItem } from "./ItemLibrary";
 import { ModelLookupStatus, ModelSelect } from "./ModelSelect";
@@ -30,7 +32,7 @@ import { Label } from "./ui/label";
 const API = `${window.location.origin}/api/agents`;
 
 /** Built-in MCP servers every agent gets unless told otherwise. */
-const BUILTIN_MCP = ["ask", "bg", "ask_agent", "research", "schedule"] as const;
+const BUILTIN_MCP = ["ask", "bg", "ask_agent", "schedule"] as const;
 
 type AgentDraft = {
   name: string;
@@ -95,6 +97,19 @@ function agentFields(draft: AgentDraft) {
     subagents: draft.subagents.filter((sa) => sa.name.trim()),
   };
 }
+
+type AgentField = keyof ReturnType<typeof agentFields>;
+type UnconfirmedSave = {
+  name: string;
+  fields: AgentField[];
+  check: "idle" | "reading" | "failed" | "ready";
+};
+
+const fieldLabels: Record<AgentField, string> = {
+  name: "Name", description: "One-line role", avatar: "Avatar", system_prompt: "System prompt",
+  credential_id: "Sign-in", model: "Model", reasoning_effort: "Reasoning effort", service_tier: "Speed",
+  backend: "Engine", tool_allow: "Allowed tools", tool_deny: "Blocked tools", subagents: "Sub-agents",
+};
 
 /** The Agents page — "Agents › All", "Agents › New Agent", "Agents › <name>".
  *
@@ -215,6 +230,22 @@ function AgentFormInstance({
     if (saving.current) { event.preventDefault(); event.stopPropagation(); }
   };
   const [error, setError] = useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedSave | null>(null);
+  const checkSaved = async (save: UnconfirmedSave) => {
+    const reading = { ...save, check: "reading" as const };
+    setUnconfirmed(reading);
+    try {
+      const fresh = await withAgentRequest(async request => {
+        await refreshAgents(request);
+        return agentRequestIsCurrent(request, useSessionStore.getState()) && agentReadStatusIsCurrent(request);
+      }, "all");
+      if (isCurrent()) setUnconfirmed(current => current === reading ? { ...save, check: fresh ? "ready" : "failed" } : current);
+    } catch {
+      if (isCurrent()) setUnconfirmed(current => current === reading ? { ...save, check: "failed" } : current);
+    }
+  };
+  const savedRows = unconfirmed?.check === "ready" ? [...agents, ...archived].filter(row =>
+    editingAgentId ? row.id === editingAgentId : row.name === unconfirmed.name) : [];
   // External updates do not turn untouched fields into draft changes.
   const initialFields = useRef(agentFields(initialDraft));
 
@@ -284,6 +315,8 @@ function AgentFormInstance({
     const body = editingAgentId
       ? Object.fromEntries(Object.entries(fields).filter(([key, value]) =>
         JSON.stringify(value) !== JSON.stringify(initial?.[key as keyof typeof fields])
+        // A lost acknowledgment can make restoring the opening value a real edit.
+        || unconfirmed?.fields.includes(key as AgentField)
         // Changing the engine intentionally resets its associated settings,
         // including values that another client may have changed in the meantime.
         || (backendChanged && ["credential_id", "model", "reasoning_effort", "service_tier"].includes(key))
@@ -291,6 +324,7 @@ function AgentFormInstance({
       : { ...fields, mcp_servers: [...BUILTIN_MCP] };
     const request = useSessionStore.getState().beginAgentRequest();
     let repairField: string | undefined;
+    let unknown = true;
     try {
       const res = await fetch(editingAgentId ? `${API}/${editingAgentId}` : API, {
         method: editingAgentId ? "PATCH" : "POST",
@@ -298,12 +332,15 @@ function AgentFormInstance({
         body: JSON.stringify(body),
       });
       if (!res.ok) {
+        unknown = res.status >= 500 || res.status === 408;
+        if (unknown) throw new Error(`HTTP ${res.status}`);
         const { detail } = await res.json().catch(() => ({}));
         if (detail?.field === "reasoning_effort") repairField = "agent-reasoning-effort";
         if (detail?.field === "service_tier") repairField = "agent-service-tier";
         throw new Error(typeof detail === "string" ? detail : detail?.message ?? `HTTP ${res.status}`);
       }
       const saved = (await res.json()) as Agent;
+      unknown = false;
       if (!agentRequestIsCurrent(request, useSessionStore.getState())) return;
       upsertAgent(saved, request);
       const current = useSessionStore.getState();
@@ -315,7 +352,14 @@ function AgentFormInstance({
       showChat();
     } catch (e) {
       if (isCurrent() && agentRequestIsCurrent(request, useSessionStore.getState())) {
-        setError(e instanceof Error ? e.message : "Failed to save agent");
+        if (unknown) {
+          setUnconfirmed({
+            name: fields.name, check: "idle",
+            fields: (Object.keys(fields) as AgentField[]).filter(key => key in body),
+          });
+        } else {
+          setError(e instanceof Error ? e.message : "Failed to save agent");
+        }
         const field = repairField;
         if (field) requestAnimationFrame(() => {
           if (isCurrent() && !saving.current) focusModelDefault(field);
@@ -565,6 +609,37 @@ function AgentFormInstance({
 
       <div className="page-body">
         <div className="mx-auto w-full max-w-4xl">
+          {unconfirmed && tab === "form" && (
+            <div role="alert" className="mb-4 rounded-lg border border-warn-border p-3 text-sm">
+              <p>Save result unknown. Your draft is still here. Check the saved values before saving again.</p>
+              <button type="button" className="underline" disabled={busy || unconfirmed.check === "reading"}
+                onClick={() => void checkSaved(unconfirmed)}>
+                {unconfirmed.check === "reading" ? "Checking…" : "Check saved values"}
+              </button>
+              {unconfirmed.check === "failed" && <p>Could not read saved values. Try checking again.</p>}
+              {unconfirmed.check === "ready" && !savedRows.length && <p>No matching agent was found.</p>}
+              {savedRows.map(row => (
+                <div key={row.id} className="mt-2 max-h-48 overflow-auto break-words">
+                  <strong>{editingAgentId ? "Saved values" : "Agent with this name"}{row.archived && " (archived)"}</strong>
+                  {unconfirmed.fields.map(field => {
+                    const value = row[field];
+                    if (Array.isArray(value)) return <div key={field}>
+                      {fieldLabels[field]}: {!value.length && "—"}
+                      {value.map((item, index) => <div key={index} className="mt-1 border-l pl-2 whitespace-pre-wrap">
+                        <strong>{item.name}</strong>
+                        <p>Description: {item.description || "—"}</p>
+                        <p>Prompt: {item.prompt || "—"}</p>
+                        <p>Model: {item.model || "Inherit"}</p>
+                        <p>Tools: {item.tools.join(", ") || "Inherit"}</p>
+                      </div>)}
+                    </div>;
+                    const display = field === "credential_id" && value ? signInLabel(credentials, value) : value;
+                    return <p key={field} className="whitespace-pre-wrap">{fieldLabels[field]}: {display || "—"}</p>;
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
           {error && (
             <div className="agent-form-error mb-4 rounded-lg border border-danger-border bg-danger-bg px-3.5 py-2.5 text-[13px] text-destructive">
               {error}
@@ -682,6 +757,7 @@ function AgentFormInstance({
                     })}
                   </div>
                   <BackendCatalogStatus read={backendRead} />
+                  {engineCatalog && <TurnLimits catalog={engineCatalog} backend={backend} />}
                   {hostNative ? <p className="text-xs text-muted-foreground">{hostNativeSignIn}</p> : <>
                   <Label htmlFor="agent-credential">Default sign-in</Label>
                   <select
@@ -693,11 +769,11 @@ function AgentFormInstance({
                   >
                     <option value="">Host default sign-in</option>
                     {credentialId && !backendCreds.some((c) => c.id === credentialId) && (
-                      <option value={credentialId}>Saved credential</option>
+                      <option value={credentialId}>{signInLabel(credentials, credentialId)}</option>
                     )}
                     {backendCreds.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.label}
+                        {signInLabel(credentials, c.id)}
                       </option>
                     ))}
                   </select>
@@ -846,7 +922,11 @@ function AgentFormInstance({
                 </div>
               </div>
 
-              <SubagentEditor value={subagents} onChange={setSubagents} backend={backend} />
+              {backend === "claude-code" ? <SubagentEditor value={subagents} onChange={setSubagents} /> : (
+                <p className="text-xs text-gray-700">
+                  Claude Code sub-agents do not apply to this engine. Switch back to Claude Code to view or edit them.
+                </p>
+              )}
             </fieldset>
           )}
         </div>
@@ -865,11 +945,9 @@ function AgentFormInstance({
 function SubagentEditor({
   value,
   onChange,
-  backend,
 }: {
   value: SubagentDefinition[];
   onChange: (next: SubagentDefinition[]) => void;
-  backend: string;
 }) {
   const update = (i: number, patch: Partial<SubagentDefinition>) =>
     onChange(value.map((sa, n) => (n === i ? { ...sa, ...patch } : sa)));
@@ -889,9 +967,6 @@ function SubagentEditor({
           Add
         </button>
       </div>
-      {backend !== "claude-code" && (
-        <p className="text-xs text-gray-700">Custom sub-agents are saved for Claude Code.</p>
-      )}
 
       {value.length === 0 ? (
         <p className="subagent-empty text-[12.5px] text-gray-700">
@@ -1087,4 +1162,21 @@ function AgentLibrary({
       }
     />
   );
+}
+
+function TurnLimits({ catalog, backend }: { catalog: BackendCatalog; backend: string }) {
+  const policy = catalog.idle_policy?.[backend];
+  if (!policy) return null;
+  const { hard_seconds: hard, soft_seconds: soft, profile_hard_seconds: limit,
+    profile_soft_seconds: threshold, source, global_below_profile: shortened } = policy;
+  const overall = catalog.overall_limit_seconds;
+  return <div aria-label="Turn limits" className="space-y-1 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+    <p>{hard ? `Idle limit ${hard}s` : "Idle checks and warnings are off"} ({source})
+      {" · "}{overall ? `Overall limit ${overall}s` : "No overall limit"}</p>
+    {hard > 0 && <>
+      {shortened && limit != null && <p>The global setting shortens the engine default of {limit}s.</p>}
+      <p>{soft != null ? `Warning after ${soft}s` : threshold != null && threshold > 0
+        ? `Warnings require a limit above ${threshold}s.` : "No warning configured."}</p>
+    </>}
+  </div>;
 }

@@ -139,7 +139,7 @@ async def test_codex_explicit_wiki_and_native_helper(
     await manager.initialize(db)
     agent = await db.get_system_agent()
     # The task grants add the real Wiki namespace; native helpers do not need
-    # the unrelated bg/ask/research/schedule namespaces.
+    # the unrelated bg/ask/schedule namespaces.
     await db.update_agent(agent["id"], reasoning_effort="low", mcp_servers=[])
     vault = tmp_path / "vault"
     vault.mkdir()

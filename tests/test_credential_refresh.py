@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+import traceback
 
 import pytest
 
@@ -140,6 +141,25 @@ async def test_cancelled_waiters_leave_refresh_owned_until_database_close(refres
         assert (await second).secret == "fresh-first"
         assert (await resolve()).secret == "fresh-first"
     assert calls == ["first"]
+
+
+async def test_refresh_exception_chain_is_safe_before_run_creation(refreshing, monkeypatch, caplog):
+    db, manager, owner, key, resolve, *_ = refreshing
+    credential = "refreshing"
+    access, refresh = "synthetic-expired-access", "synthetic-old-refresh"
+    await db.save_credential(credential, "claude-code", credential, "oauth", encrypt(json.dumps({
+        "access_token": access, "refresh_token": refresh, "expires_at_epoch": 0,
+    }), key), "now", user_id=owner["id"])
+
+    async def refused(token):
+        raise RuntimeError(f"Refresh refused {token}") from ValueError(f"Old access {access}")
+
+    monkeypatch.setattr(get_provider("claude-code"), "refresh_access_token", refused)
+    with pytest.raises(ValueError) as caught:
+        await resolve(credential)
+    detail = caplog.text + "".join(traceback.format_exception(caught.value))
+    assert "Refresh refused" in detail and "Old access" in detail and "ValueError" in caplog.text
+    assert access not in detail and refresh not in detail
 
 
 @pytest.mark.parametrize("kind", ["503", "network", "timeout", "unknown", "invalid_grant"])

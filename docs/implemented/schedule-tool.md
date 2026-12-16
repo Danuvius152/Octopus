@@ -131,7 +131,7 @@ semantics belong to [scheduled runs](scheduled-runs.md).
 ## The route: the agent is derived, never passed
 
 The shim POSTs to `/api/sessions/{sid}/schedules`, alongside
-`…/delegations` and `…/research`. The session id comes from
+`…/delegations`. The session id comes from
 `OCTOPUS_SESSION_ID`, injected when the harness spawns the MCP process; it
 is not a tool parameter, so the model cannot get it wrong or aim it
 somewhere else. The route resolves the session's owning agent and scopes
@@ -221,7 +221,7 @@ separate unconfirmed result rather than being disguised as bad user timing.
 <a id="7-on-by-default"></a>
 ## On by default
 
-`schedule` joins `ask`, `bg`, `ask_agent` and `research` in the default
+`schedule` joins `ask`, `bg` and `ask_agent` in the default
 per-agent MCP set, in the `CREATE TABLE` default for new databases, in the
 UI's `BUILTIN_MCP` list for newly created agents. Existing agents keep their
 saved tool choices across startup and upgrades; users enable additional tools

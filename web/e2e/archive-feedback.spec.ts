@@ -44,73 +44,15 @@ test("both tabs observe archive while only the initiating tab follows the succes
   } finally { await observer.close(); }
 });
 
-test("only a visible chat confirms rendered Research, including cards outside the viewport", async ({ page, request }) => {
-  const headers = { Authorization: `Bearer ${accountToken()}` };
-  const imported = await request.post(`${API}/sessions/import`, { headers, data: {
-    name: "Research foreground", messages: [{ role: "user", type: "text", content: "Original chat" }],
-  } });
-  expect(imported.ok(), await imported.text()).toBeTruthy();
-  const session: { id: string; name: string } = await imported.json();
-  const delivery = { request_id: "foreground-follow-up", version: 1, stage: "queued" };
-  const confirmations: unknown[] = [];
-  let release!: () => void;
-  const researchGate = new Promise<void>((resolve) => { release = resolve; });
-  await page.route(`**/api/sessions/${session.id}/research`, async (route) => {
-    await researchGate;
-    await route.fulfill({ json: [{ id: "report", session_id: session.id, question: "Foreground report", status: "completed", phase: "done",
-      injection_status: "delivered", delivery_receipt: delivery }] });
-  });
-  await page.route(`**/api/sessions/${session.id}/research/report/seen`, (route) => {
-    confirmations.push(route.request().postDataJSON());
-    return route.fulfill({ json: { delivery_receipt: { ...delivery, browser_confirmed_version: delivery.version } } });
-  });
-  const paint = () => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  const visibility = (state: DocumentVisibilityState) => page.evaluate((value) => {
-    Object.defineProperty(document, "visibilityState", { configurable: true, value });
-    document.dispatchEvent(new Event("visibilitychange"));
-  }, state);
-  try {
-    await openAsCurrentAccount(page);
-    await expect(page.locator(".conn-status.on")).toBeVisible();
-    const agent = page.locator(".agent-item", { hasText: "Octo" });
-    if (!(await agent.locator(".agent-fold.rotate-90").count())) await agent.click();
-    const row = page.locator(".session-item", { hasText: session.name });
-    await row.click();
-    await expect(page.getByText("Original chat", { exact: true })).toBeVisible();
-    await page.locator(".btn-manage-schedules").click();
-    await expect(page.getByText("Original chat", { exact: true })).toBeHidden();
-    release();
-
-    const card = page.locator(".research-card", { hasText: "Foreground report" });
-    await expect(card).toContainText("Report queued for follow-up");
-    await expect(card).toBeHidden();
-    await paint();
-    expect(confirmations).toEqual([]);
-
-    await visibility("hidden");
-    await row.click();
-    await expect(card).toBeVisible();
-    await page.addStyleTag({ content: ".research-card { transform: translateY(100vh); }" });
-    await expect(card).not.toBeInViewport();
-    await paint();
-    expect(confirmations).toEqual([]);
-
-    await visibility("visible");
-    await expect(card).toContainText("Browser received this status");
-    expect(confirmations).toEqual([{ request_id: delivery.request_id, version: delivery.version }]);
-  } finally { release(); }
-});
-
 for (const [scenario, title, initialHeight] of [
   ["handoff", "archive waits for the successor's readable layout before changing the foreground"],
-  ["abandoned", "abandoning a mounted archive successor does not confirm its Research status"],
+  ["abandoned", "abandoning a mounted archive successor keeps the newly selected chat visible"],
   ["reopened", "a late archive keeps the reading position of the reopened source"],
   ...[360, 280].map((height) => ["short", `archive keeps the reading position at ${height}px viewport height`, height] as const),
 ] as const) {
 test(title, async ({ page, request }, info) => {
   const reopened = scenario === "reopened";
   const abandoned = scenario === "abandoned";
-  const checkResearch = scenario === "handoff" || abandoned;
   const headers = { Authorization: `Bearer ${accountToken()}` };
   const imported = await request.post(`${API}/sessions/import`, { headers, data: {
     name: "Archive layout source", messages: [
@@ -171,17 +113,6 @@ test(title, async ({ page, request }, info) => {
         body_state: "preview", message_seq: 0, detail_ref: `/api/sessions/${successorId}/messages/0`, questions: [] }],
     } });
   });
-  const delivery = { request_id: "successor-follow-up", version: 2, stage: "processed" };
-  const confirmations: unknown[] = [];
-  if (checkResearch) {
-    await page.route((url) => Boolean(successorId) && url.pathname === `/api/sessions/${successorId}/research`, (route) =>
-      route.fulfill({ json: [{ id: "report", session_id: successorId, question: "Successor Research", status: "completed", phase: "done",
-        injection_status: "delivered", delivery_receipt: delivery }] }));
-    await page.route((url) => Boolean(successorId) && url.pathname === `/api/sessions/${successorId}/research/report/seen`, (route) => {
-      confirmations.push(route.request().postDataJSON());
-      return route.fulfill({ json: { delivery_receipt: { ...delivery, browser_confirmed_version: delivery.version } } });
-    });
-  }
   try {
     await openAsCurrentAccount(page);
     // Keep the normal sidebar entry while testing the compact chat column.
@@ -281,21 +212,14 @@ test(title, async ({ page, request }, info) => {
       `[data-chat-session="${successorId}"][inert] .chat-messages { height: 0 !important; flex: none !important; }` });
 
     const staged = page.locator(`[data-chat-session="${successorId}"][inert]`);
-    const expectNoPreparedConfirmation = async () => {
-      await expect(staged.locator(".research-status")).toContainText("Follow-up processed");
-      await expect(staged.locator(".research-card")).toBeHidden();
-      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-      expect(confirmations).toEqual([]);
-    };
     if (abandoned) {
       release();
-      await expectNoPreparedConfirmation();
+      await expect(staged.locator(".chat-messages")).toBeAttached();
       await page.locator(".session-item", { hasText: otherName }).click();
       await expect(page.locator(".chat-messages").getByText(otherName, { exact: true })).toBeInViewport();
       await expect(staged).toHaveCount(0);
       await layoutGate.evaluate((element) => element.parentNode?.removeChild(element));
-      await expect(page.getByText("Successor Research", { exact: true })).toHaveCount(0);
-      expect(confirmations).toEqual([]);
+      await expect(page.getByText(tail, { exact: true })).toHaveCount(0);
       expect(writes).toBe(1);
       return;
     }
@@ -369,7 +293,6 @@ test(title, async ({ page, request }, info) => {
         const preparing = staged.locator(".chat-messages");
         await expect(preparing).toHaveCount(1);
         expect(await preparing.evaluate((element) => element.clientHeight)).toBe(0);
-        await expectNoPreparedConfirmation();
         await expect(original).toBeInViewport();
         const stagedSourceTop = await sourceViewport.evaluate((element) => element.scrollTop);
         expect(stagedSourceTop).toBe(sourceTop);
@@ -377,9 +300,6 @@ test(title, async ({ page, request }, info) => {
         await expect.poll(() => sourceViewport.evaluate((element) => element.scrollTop)).toBeLessThan(stagedSourceTop - 150);
         await layoutGate.evaluate((element) => element.parentNode?.removeChild(element));
         await expect(page.getByText(tail, { exact: true })).toBeInViewport();
-        await expect(page.locator(`[data-chat-session="${successorId}"]:not([inert]) .research-status`))
-          .toContainText("Browser received this status");
-        expect(confirmations).toEqual([{ request_id: delivery.request_id, version: delivery.version }]);
         await expect(page.getByLabel("Questions outside the history window")).toBeVisible();
         const first = await tracker.evaluate((record) => record.read());
         await info.attach("archive-handoff.json", { contentType: "application/json", body: JSON.stringify({ first, frames }) });

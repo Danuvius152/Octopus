@@ -201,7 +201,7 @@ async def main():
         return [sys.executable,"-u","-c",code], {"cwd":context.working_dir}
     harness = get_harness("codex")
     from tests.harness_profiles import process_profile
-    harness.profile = process_profile(harness.profile,build_turn_argv=argv,prepare_resume=None,activity_observer=None)
+    harness.profile = process_profile(harness.profile,build_turn_argv=argv)
     receipts=[]
     start = manager.start_message
     async def capture(*args,**kwargs):
@@ -300,7 +300,7 @@ async def test_actual_dispatch_waits_for_storage_then_preserves_stop_pause(datab
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv, prepare_resume=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     original = database.record_terminal
 
     entered, release = asyncio.Event(), asyncio.Event()
@@ -354,8 +354,7 @@ async def test_committed_outcome_survives_failure_and_duplicate_input_observatio
         return [sys.executable, "-u", "-c", code], {"cwd": context.working_dir}
 
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv,
-                                                   prepare_resume=None, activity_observer=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     committed = asyncio.Event()
     record, projection, broadcast = database.record_terminal, database.message_sequence_state, manager._broadcast
 
@@ -445,8 +444,7 @@ async def test_duplicate_late_terminal_uses_original_callback_without_settling_n
 
     manager.on_broadcast("late-terminal", observe)
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv,
-                                                   prepare_resume=None, activity_observer=None))
+    monkeypatch.setattr(harness, "profile", process_profile(harness.profile, build_turn_argv=argv))
     try:
         first = await manager.start_message(session.id, "first")
         assert (await asyncio.wait_for(first.wait(), 5)).outcome.status == "success"

@@ -39,6 +39,16 @@ it("adds an announced session once and preserves newer status and archive facts"
   expect(useSessionStore.getState().archivedSessions).toEqual([{ ...creation.session, status: "running", archived: true }]);
 });
 
+it("rejects invalid phases while allowing later phase evidence for the same round", () => {
+  const phaseEvent = (phase: unknown) => ({ ...delegationEvent, delegation: { ...delegationEvent.delegation, phase } });
+  for (const phase of ["constructor", "invented", {}, []]) {
+    expect(decodeWsEvent(phaseEvent(phase)).kind).toBe("invalid");
+  }
+  expect(decodeWsEvent(phaseEvent(null)).kind).toBe("event");
+  handleWsMessage(phaseEvent("starting"));
+  expect(useSessionStore.getState().delegations.parent[0].phase).toBe("starting");
+});
+
 it.each(["running", "completed", "failed", "cancelled", "interrupted"])("decodes the %s delegation state", (state) => {
   const event = { ...delegationEvent, delegation: { ...delegationEvent.delegation, state } };
   expect(decodeWsEvent(event).kind).toBe("event");
@@ -76,6 +86,29 @@ it("applies the real partial archive frame as shared activity and a successor re
   } finally {
     tracked.finish();
   }
+});
+
+it("checks the bounded ordering fields on an attempt start", () => {
+  const frame = producers.attempt_started;
+  expect(decodeWsEvent({ ...frame, dispatch_order: { generation: "service", revision: 1 } }).kind).toBe("event");
+  expect(decodeWsEvent({ ...frame, dispatch_order: { generation: "", revision: 1 } }).kind).toBe("invalid");
+  expect(decodeWsEvent({ ...frame, dispatch_order: { generation: "service", revision: -1 } }).kind).toBe("invalid");
+});
+
+it.each([producers.recovery, producers.result])("checks $type activity before accepting its sequence", (frame) => {
+  const activity = { attempt_id: frame.attempt_id, coverage: "root", unconfirmed_calls: 1,
+    idle_limit_seconds: 1800, warning_seconds: 300, idle_policy_source: "profile", overall_limit_seconds: 0 };
+  const valid = { ...frame, content: { ...frame.content, activity } };
+  const before = useSessionStore.getState();
+  for (const change of [{ unconfirmed_calls: -1 }, { attempt_id: "other" }]) {
+    const invalid = { ...frame, content: { ...frame.content, activity: { ...activity, ...change } } };
+    expect(decodeWsEvent(invalid).kind).toBe("invalid");
+    handleWsMessage(invalid);
+    expect(useSessionStore.getState()).toBe(before);
+  }
+  handleWsMessage(valid);
+  const row = useSessionStore.getState().messages[frame.session_id][0];
+  expect((row.outcome ?? row.recovery)?.activity).toEqual(activity);
 });
 
 it("keeps the original structured Owner outcome through the decoder and store", () => {
@@ -306,7 +339,6 @@ it.each([
   { type: "assistant_text", session_id: "s", content: "Text", seq: "9" },
   { type: "question_request", session_id: "s", question_id: "q", questions: [{ question: "Q", options: ["Bad option"] }] },
   { type: "bg_completed", session_id: "s", task_id: "b", status: "invented", completed_at: null },
-  { type: "research_delivery", session_id: "s", research_id: "r", injection_status: "invented" },
   { type: "wiki_job_changed", session_id: "s", vault_id: "v", job_id: "j", state_version: 0 },
   { type: "agent_deleted" }, { type: "application_deleted", application_id: 1 },
   { type: "session_unarchived", session_id: "s", session: { id: "s" } },
@@ -336,18 +368,16 @@ it.each([
       failure_stage: "schedule_rebinding", message: "Storage unavailable", ...changed } }).kind).toBe("invalid");
 });
 
-it("feeds real producers into their original consumers without inventing missing Research cards", () => {
+it("feeds real producers into their original consumers", () => {
   const app = decodeWsEvent(producers.application_updated);
   if (app.kind !== "event" || app.event.type !== "application_updated") throw new Error("Expected an application update fixture");
   useSessionStore.setState({ applications: [{ ...app.event.application, status: "ready", pinned: false }] });
   handleWsMessage(producers.agent_updated);
   handleWsMessage(producers.application_updated);
   handleWsMessage(producers.assistant_text);
-  handleWsMessage(producers.research_failed);
   expect(useSessionStore.getState().agents[0].id).toBe("agent");
   expect(useSessionStore.getState().applications[0]).toMatchObject({
     id: "application", status: app.event.application.status, pinned: false,
   });
   expect(useSessionStore.getState().messages.session[0].content).toBe("Complete text");
-  expect(useSessionStore.getState().research.session).toBeUndefined();
 });

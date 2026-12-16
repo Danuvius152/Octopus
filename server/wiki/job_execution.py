@@ -143,7 +143,6 @@ async def retire(manager, reference):
     """Join the original work's captured resources, including a held backend."""
     from ..bg_tasks import bg_task_manager
     from ..mcp_identity import close_work
-    from ..research import research_manager
 
     work_id = reference["work_id"]
     close_work(work_id)
@@ -152,7 +151,7 @@ async def retire(manager, reference):
         affected = await manager.close_work(work_id)
         await manager.finish_work_cancellation([affected])
 
-    await join_retirement(bg_task_manager.cancel_work(work_id), research_manager.cancel_work(work_id), sessions())
+    await join_retirement(bg_task_manager.cancel_work(work_id), sessions())
 
 
 async def join_retirement(*operations):

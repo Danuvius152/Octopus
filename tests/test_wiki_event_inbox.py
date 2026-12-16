@@ -368,6 +368,19 @@ def test_invalid_ledger_binding_or_watermark_fails_closed(inbox, field, value):
     assert sql_rows(inbox, "SELECT * FROM filesystem_inbox WHERE seq=?", (sequence,)) == before
 
 
+def test_same_move_cookie_cannot_cross_observer_epochs(vault):
+    store, reopen = vault
+    inbox = store.events.journal
+    for epoch, mask, path in [("first", 0x40, "old.md"), ("second", 0x80, "new.md")]:
+        inbox.receive([{"type": "kernel", "mask": mask, "path": path, "cookie": 17}],
+                      epoch, store.events.root_generation, armed=False)
+    pending = sql_rows(inbox, "SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq")
+    store.close()
+    with pytest.raises(WikiError, match="crossed observer epochs"):
+        reopen()
+    assert sql_rows(inbox, "SELECT * FROM filesystem_inbox WHERE status='pending' ORDER BY seq") == pending
+
+
 def test_applied_watermark_cannot_silently_hide_a_pending_receipt(inbox):
     sequence = receive(inbox, batch_id="watermark-control")
     with sqlite3.connect(inbox.db_path) as db:

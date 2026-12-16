@@ -25,7 +25,7 @@ from typing import Any, Literal
 import httpx
 
 from ...connectors.errors import ConnectorTokenError, TokenFailureKind
-from ...connectors.grants import GrantDisposition
+from ...connectors.grants import ROTATION_GUIDANCE, GrantDisposition
 from ...mcp_identity import note_call_effect
 from .. import _host
 
@@ -187,7 +187,9 @@ def response_failure(
     status = response.status_code
     if 200 <= status < 300:
         return None
-    reason = f"HTTP {status}: {response.text[:_HTTP_ERROR_CHARS]}"
+    reason = f"HTTP {status}"
+    if response.text:
+        reason += f": {response.text[:_HTTP_ERROR_CHARS]}"
     if 300 <= status < 400:
         reason = f"HTTP {status}: upstream redirect refused; check the original API target."
     if status in rejected_statuses:
@@ -264,7 +266,7 @@ async def request_with_retry(
     method: str, url: str, *, retry_safe: bool, operation: str, check: str,
     delay_for_response: Callable[[httpx.Response, int], float | None] = retry_delay,
     max_response_bytes: int | None = None,
-    include_error_detail: bool = False,
+    include_error_detail: bool | None = None,
     **kwargs: Any,
 ) -> tuple[httpx.Response | None, RequestFailure | None]:
     """One resource budget includes response bodies, all attempts and backoff.
@@ -273,6 +275,8 @@ async def request_with_retry(
     the host loop: closing a per-call asyncio.run would wait for DNS threads.
     """
     deadline = time.monotonic() + RESOURCE_CALL_BUDGET_SECONDS
+    if include_error_detail is None:
+        include_error_detail = max_response_bytes is None
     reason = f"resource call budget ({RESOURCE_CALL_BUDGET_SECONDS:g}s) exhausted"
     code: FailureCode = "budget"
     if max_response_bytes is not None:
@@ -290,6 +294,10 @@ async def request_with_retry(
                         response = await client.request(method, url, timeout=remaining, **kwargs)
                         delay = delay_for_response(response, attempt)
                         if delay is None:
+                            # The retry policy may inspect a rate-limit body. Keep
+                            # only the status for callers that prohibit disclosure.
+                            if not include_error_detail and not 200 <= response.status_code < 300:
+                                return httpx.Response(response.status_code), None
                             return response, None
                     else:
                         async with client.stream(method, url, timeout=remaining, **kwargs) as response:
@@ -324,7 +332,12 @@ async def request_with_retry(
     except httpx.HTTPError as error:
         # Preserve the old direct-failure behavior for transport errors. An
         # unsafe write may already have taken effect before any such error.
-        reason = f"request failed: {error}"
+        if include_error_detail:
+            reason = f"request failed: {error}"
+        elif isinstance(error, httpx.ConnectError):
+            reason = "connection unavailable"
+        else:
+            reason = "resource transport failed"
         code = "transport"
     return None, RequestFailure(request_failure(reason, retry_safe=retry_safe, operation=operation, check=check), code)
 
@@ -335,6 +348,9 @@ class ConnectorContext:
     Callback identity is resolved on every call, including the legacy
     environment-based diagnostic path.
     """
+
+    def __init__(self, *, token_read_timeout: float = _HTTP_TIMEOUT) -> None:
+        self._token_timeout = httpx.Timeout(_HTTP_TIMEOUT, read=token_read_timeout)
 
     # Resolved per call from the request's verified scope and from settings.
     # These used to read the process environment, which worked when each
@@ -369,8 +385,13 @@ class ConnectorContext:
             r = httpx.get(
                 f"{self.api_base}/api/connectors/{self.installation_id}/token",
                 headers=self._headers(),
-                timeout=_HTTP_TIMEOUT,
+                timeout=self._token_timeout,
             )
+        except httpx.ReadTimeout:
+            raise ConnectorTokenError(
+                "Token lookup timed out. Check the installation in Octopus Connectors before retrying",
+                kind="temporary", code="callback_timeout",
+            ) from None
         except httpx.HTTPError as e:
             logger.warning("token fetch failed: %s", e)
             raise ConnectorTokenError("Connector token service is temporarily unavailable", kind="temporary", code="transport") from e
@@ -408,7 +429,7 @@ class ConnectorContext:
             )
             if response.status_code == 200:
                 disposition = response.json().get("disposition")
-                if disposition in {"applied", "obsolete", "gone"}:
+                if disposition in {"applied", "obsolete", "gone", "rotation_unconfirmed"}:
                     return disposition
         except (ValueError, AttributeError) as error:
             logger.warning("Invalid connector rejection receipt: %s", error)
@@ -418,6 +439,8 @@ class ConnectorContext:
 
     def rejection_message(self, info: dict[str, Any]) -> str:
         disposition = self.mark_needs_reconnect(info["grant_stamp"])
+        if disposition == "rotation_unconfirmed":
+            return f"Error: the API rejected this request. {ROTATION_GUIDANCE}"
         if disposition == "applied":
             return "Error: the API rejected the current connector authorization. Ask the user to reconnect it in Octopus."
         if disposition == "obsolete":

@@ -83,12 +83,14 @@ class HistoryDriver(RunDriver):
             elif self._creation is not None and obj.get("id") == self._creation.request_id:
                 self._receive_creation(self._creation, obj)
             else:
-                self._rpc.receive(obj)
+                assert self._io is not None
+                self._rpc.receive(obj, format_error=self._io.format_provider_error)
             return ParseOutput(activity=False)
         except Exception as error:
             self._rpc.reject_all(error, exclude=self._protected_creation())
             if self._io is not None:
-                self._io.note_protocol_issue("fatal_protocol_error", json.dumps(diagnostic_frame(obj)), error=error)
+                frame = self._io.format_provider_error(diagnostic_frame(obj))
+                self._io.note_protocol_issue("fatal_protocol_error", json.dumps(frame), error=error)
                 self._io.retire()
             return ParseOutput(events=[HarnessEvent(type="result", is_error=True,
                 error_code="native_protocol_failed", content=str(error))], end_of_stream=True)
@@ -103,7 +105,8 @@ class HistoryDriver(RunDriver):
         if "error" in frame:
             if "result" in frame or not isinstance(frame["error"], dict):
                 raise NativeProtocolError("Malformed native fork response")
-            self._rpc.receive(frame)
+            assert self._io is not None
+            self._rpc.receive(frame, format_error=self._io.format_provider_error)
             return
         result = frame.get("result")
         if not isinstance(result, dict):

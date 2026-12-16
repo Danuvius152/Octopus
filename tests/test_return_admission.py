@@ -92,6 +92,46 @@ async def test_slow_preparation_does_not_block_human_input_or_restore_a_closed_w
         await delivery
 
 
+async def test_work_closure_before_commit_only_preserves_the_existing_return(runtime, monkeypatch):
+    from server.db.transaction import Transaction
+    from server.mcp_identity import close_work
+
+    manager, db, session, _, starts, _ = runtime
+    await manager.interrupt(session.id)
+    first = target_for(session, work_id="return-commit-work")
+    second = replace(first, delivery_id="bg:second")
+
+    async def prepare():
+        return ReturnBody("Original task result")
+
+    accepted = await manager.admit_return(first, prepare=prepare)
+    assert isinstance(accepted, SubmissionReceipt)
+    finish = Transaction.finish
+    inserted = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_after_insert(tx):
+        if await tx.fetch_one("SELECT 1 FROM client_submissions WHERE session_id=? AND client_id=?",
+                              (session.id, "bg:bg:second")):
+            inserted.set()
+            await release.wait()
+        await finish(tx)
+
+    monkeypatch.setattr(Transaction, "finish", wait_after_insert)
+    pending = asyncio.create_task(manager.admit_return(second, prepare=prepare))
+    try:
+        await asyncio.wait_for(inserted.wait(), 3)
+        close_work(first.work_id)
+    finally:
+        release.set()
+    refused = await pending
+    assert isinstance(refused, ReturnRefused) and refused.reason == "admission_closed"
+    assert await db.get_source_submission("bg", second.delivery_id, session_id=session.id) is None
+    duplicate = await manager.admit_return(first, prepare=prepare)
+    assert isinstance(duplicate, SubmissionReceipt) and duplicate.request_id == accepted.request_id
+    assert starts.empty()
+
+
 async def test_concurrent_preparation_can_repeat_but_commits_only_one_input(runtime):
     manager, _, session, _, starts, _ = runtime
     target = target_for(session)

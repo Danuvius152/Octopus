@@ -1,3 +1,4 @@
+import { AttemptActivityNote } from "./AttemptActivityNote";
 import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   IconChevronDown,
@@ -34,13 +35,13 @@ import { SavedToolUpdates } from "./SavedToolUpdates";
 import { CopiedManagedReturnStatus, ManagedReturnStatus } from "./ManagedReturnStatus";
 import { ToolInputDetails } from "./ToolInputDetails";
 import { effectiveToolInput } from "../lib/messagePresentation";
-import { nativeCardKey, nativeCardMountKey } from "../lib/nativeOutput";
+import { nativeCardKey, nativeCardMountKey, parentHelperKey, unnamedReceipt } from "../lib/nativeOutput";
 import { chatRehypePlugins, chatRemarkPlugins } from "./chatMarkdown";
 import { markdownImageOptions } from "./MarkdownImage";
 import { chatLinkUrl } from "../lib/fileReference";
 import { ChatLink } from "./MarkdownFileLink";
 import type { ConversationHandoffSelection } from "../lib/conversationHandoff";
-import { acpToolKind, foldedSuccess, toolResultPresentation, usesSavedAcpOutput } from "./toolResultPresentation";
+import { acpToolKind, collaborationLabel, foldedSuccess, toolResultPresentation, usesSavedAcpOutput } from "./toolResultPresentation";
 import { ToolResultBlock } from "./ToolResultBlock";
 
 // Store and composer updates still render the card's controls and attribution.
@@ -93,7 +94,7 @@ interface MessageBubbleProps {
 
 function OutcomeResult({ message, onRestoreInput, restoreInputDisabled, formPrompts }: Pick<MessageBubbleProps,
   "message" | "onRestoreInput" | "restoreInputDisabled" | "formPrompts">) {
-  const { label, primary, supplement, answerUnavailable, showFailure } = presentOutcome(message);
+  const { outcome, label, primary, supplement, answerUnavailable, showFailure } = presentOutcome(message);
   const rejected = message.tool_input?.rejected_input as { attachment_ids?: unknown } | undefined;
   const hasFiles = Array.isArray(rejected?.attachment_ids) && rejected.attachment_ids.length > 0;
   const formReplies = acpFormReplyNotices(message.tool_input?.native_response_evidence);
@@ -104,6 +105,7 @@ function OutcomeResult({ message, onRestoreInput, restoreInputDisabled, formProm
       {label}{message.cost != null ? ` · $${message.cost.toFixed(4)}` : ""}
     </span>
     {primary && <div className="max-w-[85%] whitespace-pre-wrap break-words text-sm">{primary}</div>}
+    <AttemptActivityNote activity={outcome.activity} />
     {answerUnavailable && <div className="text-sm text-muted-foreground">The reply is unavailable.</div>}
     {supplement && <div className="text-sm text-muted-foreground">{supplement}</div>}
     {message.tool_input?.form_replies_deferred === true && <p className="text-sm text-muted-foreground">
@@ -151,6 +153,7 @@ function RecoveryMessage({ message, onStartNewConversation }: Pick<MessageBubble
       {recovery.attempt != null && recovery.maximum != null ? ` · attempt ${recovery.attempt}/${recovery.maximum}` : ""}
     </summary>
     <div className="mt-2 whitespace-pre-wrap break-words">{recovery.message}</div>
+    <AttemptActivityNote activity={recovery.activity} />
   </details>;
 }
 
@@ -217,7 +220,35 @@ function AttachmentList({
 
 const noToolSettlement: Message = { role: "tool", type: "tool_result" };
 
+function AssistantActivity({ message, sessionId }: { message: Message; sessionId: string }) {
+  const [open, setOpen] = useState(false);
+  const rows = message.helper_activity;
+  // Use the same keyed reader before and after the original call arrives.
+  // Until then the standalone result toggle owns the future group's state.
+  return <div className={rows ? "text-xs text-muted-foreground" : undefined}>
+    {rows && <button type="button" className="assistant-activity-toggle flex items-center gap-1 rounded px-2 py-1 hover:bg-accent"
+      aria-expanded={open} onClick={() => setOpen(!open)}>
+      {open ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
+      Assistant activity · {rows.length} {rows.length === 1 ? "record" : "records"}
+    </button>}
+    {(!rows || open) && <div className={rows ? "space-y-1 pl-3" : undefined}>{(rows ?? [message]).map(row =>
+      <div key={row.seq} data-activity-seq={row.seq}>
+        <MessageRecord message={row} sessionId={sessionId} onResultToggle={rows ? undefined : setOpen} />
+      </div>
+    )}</div>}
+  </div>;
+}
+
 export function MessageBubble(props: MessageBubbleProps) {
+  const activity = props.message.helper_activity || (!props.message.is_error && unnamedReceipt(props.message));
+  return <>
+    {activity ? <AssistantActivity message={props.message} sessionId={props.sessionId} /> : <MessageRecord {...props} />}
+    {props.message.helper_cards?.map((row) => <NativeSubagentCard key={nativeCardKey(row)}
+      sessionId={props.sessionId} row={row} parent={props.message} />)}
+  </>;
+}
+
+function MessageRecord(props: MessageBubbleProps & { onResultToggle?: (open: boolean) => void }) {
   if (props.message.type === "native_compaction") {
     return props.message.compactionView ? <div className="msg msg-system py-1 text-sm text-muted-foreground">
       <AcpCompactionSummary sessionId={props.sessionId} view={props.message.compactionView} />
@@ -226,7 +257,7 @@ export function MessageBubble(props: MessageBubbleProps) {
   const work = props.message.type === "native_subagent" ? nativeCardMountKey(props.message) : undefined;
   const call = props.message.type === "tool_use" || props.message.type === "tool_result"
     ? versionedToolOrigin(props.message.runtime_metadata) : undefined;
-  return <><SavedToolUpdates key={JSON.stringify([props.sessionId, work ?? call ?? props.message.seq,
+  return <SavedToolUpdates key={JSON.stringify([props.sessionId, work ?? call ?? props.message.seq,
     work ? "native" : call ? "tool" : props.message.detail_ref])} sessionId={props.sessionId} message={props.message}>
     {(projected, updates) => <MessageDetails sessionId={props.sessionId} message={projected}
       toolRecord={projected.tool_records?.find((row) => row.seq === projected.seq)}
@@ -234,7 +265,12 @@ export function MessageBubble(props: MessageBubbleProps) {
         if (message !== projected && (message.type === "native_subagent" || projected.identity_unavailable)) {
           return <SavedMessageRecord message={message} label={projected.identity_unavailable ? "Full saved message record" : "Full saved helper record"} />;
         }
-        const visible = message === projected ? normalizeMessage(message) : withFullToolRecord(projected, normalizeMessage(message));
+        let visible = message === projected ? normalizeMessage(message) : withFullToolRecord(projected, normalizeMessage(message));
+        // A full old exec receipt also lacks the action recovered from its opener.
+        if (message !== projected && unnamedReceipt(visible) && collaborationLabel(projected) &&
+            parentHelperKey(visible.runtime_metadata) === parentHelperKey(projected.runtime_metadata)) {
+          visible = { ...visible, tool_name: projected.tool_name };
+        }
         if (!visible.tool_records && !visible.tool_output_message) return <>
           <MessageBody {...props} message={visible} onExpand={loadDetail} updates={updates} />
           {visible.type === "tool_use" && <ToolReceiptControls message={visible} sessionId={props.sessionId} />}
@@ -253,10 +289,7 @@ export function MessageBubble(props: MessageBubbleProps) {
           }}
         </MessageDetails>;
       }}</MessageDetails>}
-  </SavedToolUpdates>
-    {props.message.helper_cards?.map((row) => <NativeSubagentCard key={nativeCardKey(row)}
-      sessionId={props.sessionId} row={row} parent={props.message} />)}
-  </>;
+  </SavedToolUpdates>;
 }
 
 function StreamingMessageText({ text }: { text: string }) {
@@ -276,8 +309,9 @@ function MessageBody({
   onStartNewConversation,
   formPrompts,
   onExpand,
+  onResultToggle,
   updates,
-}: MessageBubbleProps & { onExpand?: () => void; updates: ReactNode }) {
+}: MessageBubbleProps & { onExpand?: () => void; onResultToggle?: (open: boolean) => void; updates: ReactNode }) {
   const assistantLabel = agentName || "Assistant";
   // Mirror the header's avatar treatment: show the agent's emoji, falling
   // back to the default octopus when an agent exists but set no avatar.
@@ -434,7 +468,7 @@ function MessageBody({
         updates={updates} />;
 
     case "tool_result":
-      return <><ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpand} />{updates}</>;
+      return <><ToolResultBlock message={message} sessionId={sessionId} onExpand={onExpand} onExpandedChange={onResultToggle} />{updates}</>;
 
     case "tool_approval_request":
       return (
@@ -536,6 +570,7 @@ function ToolUseBlock({
 }) {
   const [expanded, setExpanded] = useState(false);
   const input = effectiveToolInput(message);
+  const action = collaborationLabel(message);
   const folded = foldedSuccess(message.tool_output_message);
   const preview = (() => {
     if (!input || typeof input !== "object" || Array.isArray(input)) return null;
@@ -562,8 +597,8 @@ function ToolUseBlock({
             {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
           </span>
           <IconTool size={14} className="text-primary shrink-0" />
-          <span className="tool-name shrink-0 font-medium text-primary">
-            {message.tool_name}
+          <span className="tool-name min-w-0 break-words font-medium text-primary">
+            {action ? `${action} · ${message.tool_name}` : message.tool_name}
           </span>
           {folded && <span className="text-green-700">Completed</span>}
           {preview && (

@@ -405,8 +405,7 @@ class AppAgentManager:
         async with self._admission_locks.setdefault(app_id, asyncio.Lock()):
             if self._closing:
                 raise AppAgentError("Application agent admission is closed", status_code=503)
-            rows = await mgr.db.load_sessions(include_archived=True)
-            victims = [s["id"] for s in rows if s["origin"] == ORIGIN_APP and s["app_id"] == app_id]
+            victims = await mgr.db.application_conversation_ids(app_id)
             for sid in victims:
                 await mgr.delete_session(sid)
                 if turn := self._turns.get(sid):

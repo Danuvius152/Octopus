@@ -1398,14 +1398,19 @@ it.each([["live", "idle", "Idle timeout"], ["history", "overall", "Turn time lim
     const watchdog = { reason, limit_seconds: 1800, idle_policy_source: "profile", retirement: "proven",
       cancel_requested: true, native_cancel_observed: false };
     const content = { kind: "outcome", operation: "message", request_id: "watchdog", status: "failed",
-      code: "turn_timeout", recording_integrity: "incomplete", watchdog };
+      code: "turn_timeout", recording_integrity: "incomplete", watchdog,
+      activity: { attempt_id: "original", idle_limit_seconds: 1800, idle_policy_source: "profile",
+        warning_seconds: 300, overall_limit_seconds: 1800, coverage: "root_and_child", unconfirmed_calls: null,
+        last_activity_scope: "child", last_activity_at: "2026-12-15T12:30:00Z" } };
     useSessionStore.setState({ messages: {}, lastAppliedSeq: {} });
-    handleWsMessage({ type: "result", session_id: "watchdog", terminal: true, seq: 1, content });
+    handleWsMessage({ type: "result", session_id: "watchdog", terminal: true, seq: 1, content,
+      request_id: content.request_id, attempt_id: content.activity.attempt_id });
     const message = path === "live" ? useSessionStore.getState().messages.watchdog[0] :
       normalizeMessage({ role: "system", type: "result", content });
     expect(message.outcome?.watchdog).toEqual(watchdog);
     const view = render(<MessageBubble sessionId="watchdog" message={message} />);
     expect(view.getByText(label)).toBeVisible();
+    expect(view.getByText(/Last child activity/)).toHaveTextContent("Root and child activity observed");
     expect(view.getByText("Completion records are incomplete.")).toBeVisible();
   },
 );
@@ -1547,7 +1552,7 @@ it("keeps a native follow-up card separate from the same helper's earlier result
   const rows = nativeChatMessages(openings, Object.values(useSessionStore.getState().subagents[sessionId]));
   const { getByText, getAllByText, container } = render(<>{rows.map((row) =>
     <MessageBubble key={row.runtime_metadata?.tool_call_id} sessionId={sessionId} message={row} />)}</>);
-  expect(getByText("subagent:followup_task")).toBeTruthy();
+  expect(getByText("Continue task · subagent:followup_task")).toBeVisible();
   expect(getAllByText("Earlier verified answer")).toHaveLength(1);
   expect(getByText("done")).toBeTruthy();
   expect(getByText("interrupted")).toBeTruthy();

@@ -2,7 +2,7 @@ import { deferred } from "../test-support/deferred";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { captureStreamingRead, observeAcceptedText, useSessionStore, type BgTask, type SubagentRun, type SessionInfo } from "../stores/sessionStore";
 import { handleWsMessage } from "../hooks/useWebSocket";
-import { applySessionSnapshot, hydrateSession, loadBgTaskSnapshot, loadResearchSnapshot, loadSessionSnapshots, loadSessionSnapshot, observeSession, observeSessionAuxiliary } from "./hydrateSession";
+import { applySessionSnapshot, hydrateSession, loadBgTaskSnapshot, loadSessionSnapshots, loadSessionSnapshot, observeSession, observeSessionAuxiliary } from "./hydrateSession";
 import { selectSession } from "./selectSession";
 import { nativeItemKey, nativeRootPreviews } from "./nativeOutput";
 import { sessions } from "./sessionList";
@@ -239,8 +239,8 @@ it.each([200, 503])("another task's newer HTTP %s cannot prevent this detail fro
   useSessionStore.getState().setBgTasks("s", [backgroundTask("a"), backgroundTask("b")]);
   const first = deferred<Response>(), second = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise));
-  const a = observeSessionAuxiliary("s", "background", "a").done;
-  const b = observeSessionAuxiliary("s", "background", "b").done.catch(() => {});
+  const a = observeSessionAuxiliary("s", "a").done;
+  const b = observeSessionAuxiliary("s", "b").done.catch(() => {});
   second.resolve(status === 200 ? json(backgroundTask("b")) : new Response("Unavailable", { status }));
   await b;
   first.resolve(json(backgroundTask("a", { output_preview: "Complete original output", delivery_disposition: null, delivery_error: null })));
@@ -267,8 +267,8 @@ it.each([false, true])("a list fills final output across an execution event whil
 it.each([true, false])("a finished newer detail or list retains per-task authority until older overlapping reads finish (%s)", async (listFirst) => {
   const old = deferred<Response>(), fresh = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise));
-  const older = observeSessionAuxiliary("s", "background", listFirst ? undefined : "a").done;
-  const newer = observeSessionAuxiliary("s", "background", listFirst ? "a" : undefined).done;
+  const older = observeSessionAuxiliary("s", listFirst ? undefined : "a").done;
+  const newer = observeSessionAuxiliary("s", listFirst ? "a" : undefined).done;
   const current = backgroundTask("a", { output_preview: "New output", delivery_error: null, delivery_disposition: null });
   fresh.resolve(json(listFirst ? current : [current]));
   await newer;
@@ -282,8 +282,8 @@ it.each([true, false])("same-task successes use request order for the preview (n
   useSessionStore.getState().setBgTasks("s", [backgroundTask("a")]);
   const old = deferred<Response>(), fresh = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise));
-  const older = observeSessionAuxiliary("s", "background", "a").done;
-  const newer = observeSessionAuxiliary("s", "background", "a").done;
+  const older = observeSessionAuxiliary("s", "a").done;
+  const newer = observeSessionAuxiliary("s", "a").done;
   const oldData = backgroundTask("a", { output_preview: "Complete original output", delivery_error: "Older diagnosis" });
   const newData = backgroundTask("a", { output_preview: "Complete", delivery_error: "New diagnosis" });
   if (newerFirst) { fresh.resolve(json(newData)); await newer; old.resolve(json(oldData)); await older; }
@@ -295,8 +295,8 @@ it("a newer same-task failure owns only the error surface, leaving older success
   useSessionStore.getState().setBgTasks("s", [backgroundTask("a")]);
   const old = deferred<Response>(), fresh = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise));
-  const older = observeSessionAuxiliary("s", "background", "a").done;
-  const newer = observeSessionAuxiliary("s", "background", "a").done.catch(() => {});
+  const older = observeSessionAuxiliary("s", "a").done;
+  const newer = observeSessionAuxiliary("s", "a").done.catch(() => {});
   fresh.resolve(new Response("Unavailable", { status: 503 })); await newer;
   old.resolve(json(backgroundTask("a", { output_preview: "Saved output", delivery_error: null, delivery_disposition: null }))); await older;
   expect(useSessionStore.getState().bgTasks.s[0]).toMatchObject({ output_preview: "Saved output", delivery_error: null });
@@ -315,7 +315,7 @@ it.each([false, true])("a newer list only supersedes detail errors for tasks it 
     lists++;
     return Promise.resolve(json(lists === 1 && covered || lists === 3 ? [task, other] : [other]));
   }));
-  const older = observeSessionAuxiliary("s", "background", task.id).done.catch(() => {});
+  const older = observeSessionAuxiliary("s", task.id).done.catch(() => {});
   await loadBgTaskSnapshot("s");
   detail.resolve(new Response(null, { status: 503 }));
   await older;
@@ -330,9 +330,9 @@ it.each([false, true])("a newer list only supersedes detail errors for tasks it 
 it("view cancellation releases a read without publishing its late data or poisoning future reads", async () => {
   const old = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(old.promise).mockResolvedValueOnce(json(backgroundTask("a", { delivery_error: "Current" }))));
-  const cancelled = observeSessionAuxiliary("s", "background", "a");
+  const cancelled = observeSessionAuxiliary("s", "a");
   cancelled.cancel();
-  await observeSessionAuxiliary("s", "background", "a").done;
+  await observeSessionAuxiliary("s", "a").done;
   old.resolve(json(backgroundTask("a", { delivery_error: "Obsolete" }))); await cancelled.done;
   expect(useSessionStore.getState().bgTasks.s[0].delivery_error).toBe("Current");
 });
@@ -590,7 +590,7 @@ it("shows selected history and finishes navigation while background data is stil
   const fetcher = vi.fn((url: string) => url.endsWith("bg-task-summaries") ? background.promise : detail.promise);
   vi.stubGlobal("fetch", fetcher);
   const loaded = selectSession("selected", "agent");
-  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(fetcher).toHaveBeenCalledTimes(3);
   expect(useSessionStore.getState().activeSessionId).toBe("selected");
   expect(useSessionStore.getState().activeAgentId).toBe("agent");
   detail.resolve(json({ id: "selected", name: "Child", messages: [{ role: "assistant", type: "text", content: "History", seq: 0 }], dispatch_state: dispatch("service") }));
@@ -612,7 +612,7 @@ it("keeps archived history available when background refresh fails", async () =>
   detail.resolve(json({ id: "archived", archived: true, messages: [], dispatch_state: null }));
   background.reject(new Error("offline"));
   await loaded;
-  await vi.waitFor(() => expect(useSessionStore.getState().sessionAuxiliaryErrors.archived?.background).toBeTruthy());
+  await vi.waitFor(() => expect(useSessionStore.getState().sessionAuxiliaryErrors.archived).toBeTruthy());
   expect(useSessionStore.getState().messages.archived).toEqual([]);
   expect(useSessionStore.getState().dispatchUnavailable.archived).toBeUndefined();
 
@@ -634,14 +634,13 @@ it("keeps a background body from an obsolete service out of the current cards", 
   expect(useSessionStore.getState().sessionAuxiliaryErrors.s).toBeUndefined();
 });
 
-it.each(["background", "research"] as const)("a newer %s success retires an older failure", async (kind) => {
+it("a newer background success retires an older failure", async () => {
   const first = deferred<Response>();
   const second = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise));
-  const reader = kind === "background" ? loadBgTaskSnapshot : loadResearchSnapshot;
-  const older = reader("s");
+  const older = loadBgTaskSnapshot("s");
   const oldFailure = expect(older).rejects.toThrow("offline");
-  const newer = reader("s");
+  const newer = loadBgTaskSnapshot("s");
   second.resolve(json([]));
   await newer;
   first.reject(new Error("offline"));
@@ -649,21 +648,10 @@ it.each(["background", "research"] as const)("a newer %s success retires an olde
   expect(useSessionStore.getState().sessionAuxiliaryErrors.s).toBeUndefined();
 });
 
-it("does not let a pending research body delay selected history", async () => {
-  const research = deferred<Response>();
-  vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/research") ? research.promise : Promise.resolve(json(
-    url.endsWith("/bg-task-summaries") ? [] : { id: "s", dispatch_state: dispatch("service"), messages: [] },
-  ))));
-  await selectSession("s");
-  expect(useSessionStore.getState().messages.s).toEqual([]);
-  research.resolve(json([]));
-  await Promise.resolve();
-});
-
 it("holds early auxiliary data until the detail accepts its service", async () => {
   const detail = deferred<Response>();
   vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/bg-task-summaries") ? Promise.resolve(json([backgroundTask("bg", { status: "running" })])) :
-    url.endsWith("/research") ? Promise.resolve(json([])) : detail.promise));
+    detail.promise));
   const loaded = loadSessionSnapshots("s");
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(useSessionStore.getState().bgTasks.s).toBeUndefined();
@@ -762,7 +750,7 @@ it("ends all parts of an observation without cancelling server work", async () =
   expect(fetch).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ method: "POST" }));
 });
 
-const auxiliarySuffixes = ["/bg-task-summaries", "/research", "/delegations"] as const;
+const auxiliarySuffixes = ["/bg-task-summaries", "/delegations"] as const;
 const suffixes = ["", ...auxiliarySuffixes] as const;
 const pathFor = (id: string, suffix: string) => `/api/sessions/${id}${suffix}`;
 const selectionInfo = (id: string) => ({ id, agent_id: `agent-${id}`, name: id, status: "idle", archived: false } as SessionInfo);
@@ -771,18 +759,18 @@ const selectionDetail = (id: string, generation = "service", content = `Cached $
 });
 const selectionRows = (id: string, prefix: string) => ({
   "/bg-task-summaries": [backgroundTask(`${prefix}-bg`, { session_id: id })],
-  "/research": [{ id: `${prefix}-research`, session_id: id, status: "completed", question: "Research complete", phase: null }],
-  "/delegations": [{ delegation_id: `${prefix}-child`, work_id: `${prefix}-work`, state: "completed", parent_session_id: id }],
+  "/delegations": [{ delegation_id: `${prefix}-child`, work_id: `${prefix}-work`, state: "completed", parent_session_id: id,
+    sub_session_id: `${prefix}-child`, target_agent_id: "vera", target_agent_name: "Vera", request: "Review",
+    created_at: "start", finished_at: "end", error: null }],
 });
 
 function expectAuxiliaryRows(id: string, prefix: string) {
   const state = useSessionStore.getState();
   expect(state.bgTasks[id]?.map((row) => row.id)).toEqual([`${prefix}-bg`]);
-  expect(state.research[id]?.map((row) => row.id)).toEqual([`${prefix}-research`]);
   expect(state.delegations[id]?.map((row) => row.delegation_id)).toEqual([`${prefix}-child`]);
 }
 
-it("shares detail, BG, Research and delegation GETs through A to B to A selection", async () => {
+it("shares detail, BG and delegation GETs through A to B to A selection", async () => {
   const known = [selectionInfo("a"), selectionInfo("b")];
   useSessionStore.setState({ dispatchGeneration: "service", sessions: known });
   const aResponses = new Map(suffixes.map((suffix) => [pathFor("a", suffix), deferred<unknown>()]));
@@ -927,7 +915,6 @@ it.each([false, true])("releases a cancelled delegation replacement synchronousl
     const state = useSessionStore.getState();
     expect(state.delegations.s?.map((row) => row.delegation_id)).toEqual(keepCard ? ["current-child"] : undefined);
     expect(state.bgTasks.s).toBeUndefined();
-    expect(state.research.s).toBeUndefined();
   } finally { card?.cancel(); first.cancel(); next.cancel(); }
 });
 
@@ -945,7 +932,6 @@ it("retires cold-start auxiliary responses after the first accepted service is r
     const state = useSessionStore.getState();
     expect(state.dispatchGeneration).toBe("current");
     expect(state.bgTasks.s).toBeUndefined();
-    expect(state.research.s).toBeUndefined();
     expect(state.delegations.s).toBeUndefined();
     for (const suffix of auxiliarySuffixes) expect(http.count(suffix)).toBe(1);
   } finally { opening.cancel(); }
@@ -1001,7 +987,6 @@ it("uses fresh GETs for a post-write observation and keeps ordinary navigation s
     await vi.waitFor(() => {
       const state = useSessionStore.getState();
       expect(state.bgTasks.s?.[0].id).toBe("after-bg");
-      expect(state.research.s?.[0].id).toBe("after-research");
       expect(state.delegations.s?.[0].delegation_id).toBe("after-child");
     });
   } finally { beforeWrite.cancel(); afterWrite.cancel(); ordinary.cancel(); }
@@ -1054,7 +1039,6 @@ it.each(["complete", "detail"] as const)("invalidates a %s read when its unknown
   await Promise.resolve();
   expect(useSessionStore.getState().messages.unknown).toBeUndefined();
   expect(useSessionStore.getState().bgTasks.unknown).toBeUndefined();
-  expect(useSessionStore.getState().research.unknown).toBeUndefined();
   expect(useSessionStore.getState().delegations.unknown).toBeUndefined();
 });
 

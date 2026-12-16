@@ -53,23 +53,25 @@ it.each([403, 409])("retains the original HTTP %s control error when GET also fa
   let controlled = false;
   let recovered = false;
   let posts = 0;
-  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST") { controlled = true; posts++; return Response.json({}, { status }); }
+    if (url.includes("/details")) return Response.json({ detail: "Detail unavailable" }, { status: 503 });
     if (controlled && !recovered) return Response.json({}, { status: 503 });
     return Response.json([card]);
   }));
   useSessionStore.getState().mergeWikiJobs("original", [card]);
   render(<WikiJobCards sessionId="original" />);
-  await act(async () => {});
+  fireEvent.click(screen.getByText("Task details"));
+  await screen.findByText("Detail unavailable");
   fireEvent.click(screen.getByRole("button", { name: "Cancel maintenance" }));
-  const error = await screen.findByRole("alert");
-  const original = error.textContent;
-  expect(original).toContain(status === 409 ? "task changed" : "HTTP 403");
+  const rejection = status === 409 ? /task changed/ : /HTTP 403/;
+  expect(await screen.findAllByText(rejection)).toHaveLength(2);
   await screen.findByText(/State refresh failed:.*503/);
   recovered = true;
   fireEvent.click(screen.getByRole("button", { name: "Refresh task state" }));
   await waitFor(() => expect(screen.queryByText(/State refresh failed/)).toBeNull());
-  expect(error.textContent).toBe(original);
+  expect(screen.getAllByText(rejection)).toHaveLength(2);
+  expect(screen.getAllByText("Detail unavailable")).toHaveLength(1);
   expect(posts).toBe(1);
 });
 
@@ -96,15 +98,17 @@ it("preserves accepted verification and existing detail evidence when its card r
   const verify = await screen.findByRole("button", { name: "Verify saved result and index" });
   await waitFor(() => expect(verify).toBeEnabled());
   fireEvent.click(verify);
-  await screen.findByText("Verification request accepted for attempt 1.");
+  expect(await screen.findAllByText("Verification request accepted for attempt 1.")).toHaveLength(2);
   await screen.findByText(/State refresh failed:.*503/);
   expect(screen.getByText("Original retained evidence")).toBeTruthy();
+  expect(screen.getAllByText("Current task state is unconfirmed.")).toHaveLength(2);
   await act(async () => { fireEvent.click(verify); });
   expect([posts, details]).toEqual([1, 1]);
   expect(verify).toBeDisabled();
   recovered = true;
   fireEvent.click(screen.getByText("Refresh task state"));
   await waitFor(() => expect(verify).toBeEnabled());
+  expect(screen.queryByText("Current task state is unconfirmed.")).toBeNull();
   expect(details).toBe(2);
   expect(posts).toBe(1);
 });
@@ -262,7 +266,7 @@ it("reuses the explicit continuation identity after a lost control response", as
   fireEvent.click(screen.getByText("Task details"));
   await waitFor(() => expect(screen.getByText("Continue unfinished work")).toBeTruthy());
   fireEvent.click(screen.getByText("Continue unfinished work"));
-  await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("503"));
+  expect(await screen.findAllByText(/HTTP 503/)).toHaveLength(2);
   fireEvent.click(screen.getByText("Continue unfinished work"));
   await waitFor(() => expect(posts).toHaveLength(2));
   expect(posts[0].body).toEqual(posts[1].body);
@@ -271,7 +275,7 @@ it("reuses the explicit continuation identity after a lost control response", as
 });
 
 it("starts a new explicit verification after a confirmed verification and content repair", async () => {
-  const card = wikiJob({ status: "completed_with_attention" });
+  const card = wikiJob({ status: "completed_with_attention", state_version: 3 });
   useSessionStore.getState().mergeWikiJobs("original", [card]);
   const accepted = new Set<string>();
   const operations: string[] = [];

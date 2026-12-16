@@ -359,7 +359,7 @@ async def test_stop_respects_outcome_selection_while_storage_cannot_delay_retire
     manager, database, session, mode, starts, events = native_runtime
     mode[0] = "control_group"
     entered, release, killed = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    append, record, terminate = database.append_message, database.record_terminal, run_module._terminate_process_group
+    append, record, terminate = database.append_message, database.record_terminal, run_module.signal_process_group
 
     async def gated_append(**kwargs):
         if gate == "prefix" and kwargs.get("role") == "assistant" and kwargs.get("content") == "Root final":
@@ -381,7 +381,7 @@ async def test_stop_respects_outcome_selection_while_storage_cannot_delay_retire
 
     monkeypatch.setattr(database, "append_message", gated_append)
     monkeypatch.setattr(database, "record_terminal", gated_terminal)
-    monkeypatch.setattr(run_module, "_terminate_process_group", observe_signal)
+    monkeypatch.setattr(run_module, "signal_process_group", observe_signal)
     receipt = await manager.start_message(session.id, "Root final", source="human")
     await until(lambda: (tmp_path / "native-group-ready").exists())
     run = session._run.backend

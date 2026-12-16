@@ -25,7 +25,7 @@ export function composerCommand(trimmed: string) {
   if (/^\/showme(?:\s|$)/i.test(trimmed)) return "/showme";
   const lower = trimmed.toLowerCase();
   if (lower === "/reset" || lower === "/archive" || lower === "/rewind") return lower;
-  return (["/fork", "/schedule", "/research"] as const).find(
+  return (["/fork", "/schedule"] as const).find(
     (name) => lower === name || lower.startsWith(name + " "),
   );
 }

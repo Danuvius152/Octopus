@@ -1,10 +1,9 @@
 import type { components } from "../api/contracts";
 import type { Agent, Application, AttachmentMetadata, Delegation, QuestionItem, SessionInfo } from "../stores/sessionStore";
-import { isResearchReceipt } from "./researchProjection";
-import { isInputAction, readDispatchState, type DispatchState } from "./sessionDispatch";
+import { isInputAction, readActivity, readDispatchState, type DispatchState } from "./sessionDispatch";
 import { readRuntimeMetadata } from "./toolIdentity";
 import { readContextState, type ContextState } from "./sessionContext";
-import { isDelegationState } from "./delegationState";
+import { isDelegationPhase, isDelegationState } from "./delegationState";
 import { readArchiveResult } from "./sessionArchive";
 import { isVersionedAnswer, orderedAnswerSequences, usesAnswerPromotions, versionedTerminalBinds } from "./versionedAnswer";
 import { isToolPatchShape, toolPatchFields } from "./toolPatch";
@@ -43,7 +42,6 @@ const oneOf = <const T extends string | number,>(...values: T[]): Guard<T> => (v
 function fields<const S extends Rules>(rules: S): Guard<Fields<S>> {
   return (v): v is Fields<S> => record(v) && Object.entries(rules).every(([key, check]) => check(v[key]));
 }
-const numberMap: Guard<Record<string, number>> = (v): v is Record<string, number> => record(v) && Object.values(v).every(number);
 const countMap: Guard<Record<string, number>> = (v): v is Record<string, number> => record(v) && Object.values(v).every(integer);
 const dispatch: Guard<DispatchState> = (v): v is DispatchState => readDispatchState(v) !== null;
 const archiveResult: Guard<Dto["SessionArchiveResult"]> = (v): v is Dto["SessionArchiveResult"] => readArchiveResult(v) !== null;
@@ -83,9 +81,9 @@ export const isSessionInfo: Guard<SessionInfo> = fields({
   fork_is_full_copy: boolean, acp_history_unverified: optional(nullable(array(id))), archived: boolean,
 });
 const terminalDisposition = oneOf("accepted", "duplicate", "steered", "closed", "unbound", "unavailable", "not_replayed", "stopped", "unknown");
-const delegation: Guard<Delegation & { work_id: string }> = fields({
+export const isDelegation: Guard<Delegation & { work_id: string }> = fields({
   delegation_id: id, sub_session_id: id, parent_session_id: id, target_agent_id: id, target_agent_name: text,
-  request: text, work_id: id, state: isDelegationState,
+  request: text, work_id: id, state: isDelegationState, phase: optional(nullable(isDelegationPhase)),
   created_at: text, finished_at: nullable(text), error: nullable(text),
   terminal_disposition: optional(nullable(terminalDisposition)), terminal_delivery_error: maybeText,
 });
@@ -130,10 +128,11 @@ const compactResult: Guard<Dto["CompactResult"]> = fields({
   connection_generation: maybeText, thread_id: maybeText, turn_id: maybeText, item_ids: optional(array(id)),
   command_completed: optional(nullable(boolean)), command_source: maybeText, request_returned: optional(nullable(boolean)),
 });
-const outcome: Guard<Pick<Dto["TurnOutcome"], "kind" | "operation" | "request_id" | "status" | "message" | "code" | "provider_code" | "recovery" | "final_answer" | "native_status" | "compact" | "ticket_supplement">> = fields({
+const activity: Guard<Dto["AttemptActivity"]> = (v): v is Dto["AttemptActivity"] => readActivity(v) !== undefined;
+const outcome: Guard<Pick<Dto["TurnOutcome"], "kind" | "operation" | "request_id" | "status" | "message" | "code" | "provider_code" | "recovery" | "final_answer" | "native_status" | "compact" | "ticket_supplement" | "activity">> = fields({
   kind: oneOf("outcome"), operation: oneOf("message", "compact"), request_id: id, status: oneOf("success", "failed", "interrupted"),
   message: maybeText, code: maybeText, provider_code: maybeText,
-  recovery: optional(countMap), final_answer: optional(nullable(finalAnswer)),
+  recovery: optional(countMap), final_answer: optional(nullable(finalAnswer)), activity: optional(nullable(activity)),
   native_status: optional(nullable(oneOf("completed", "failed", "interrupted"))),
   compact: optional(nullable(compactResult)),
   ticket_supplement: optional(nullable(oneOf("adopted", "not_applied"))),
@@ -141,6 +140,7 @@ const outcome: Guard<Pick<Dto["TurnOutcome"], "kind" | "operation" | "request_id
   recording_locations: optional(array(record)),
 });
 const recovery = fields({ kind: oneOf("recovery"), request_id: id, phase: oneOf("diagnostic", "retrying", "recovered"),
+  activity: optional(nullable(activity)),
   code: text, message: text, attempt: optional(nullable(integer)), maximum: optional(nullable(integer)), delay: maybeNumber,
   risk: optional(nullable(oneOf(...resumeRisks))), blocking_request_id: maybeText, blocking_attempt_id: maybeText,
   missing_evidence: optional(array(isResumeEvidence)), read_budget_exceeded: optional(boolean) });
@@ -166,7 +166,8 @@ const definitions = [
     state: optional(nullable(oneOf("unknown"))), execution: optional(execution) }),
   event("command_receipt", { ...inSession, client_command_id: id, operation: oneOf("interrupt", "answer_question", "snooze_question", "cancel_compact"),
     accepted: boolean, message: maybeText, code: maybeText }),
-  event("attempt_started", { ...inSession, request_id: id, attempt_id: id }),
+  event("attempt_started", { ...inSession, request_id: id, attempt_id: id,
+    dispatch_order: optional(fields({ generation: id, revision: integer })) }),
   event("dispatch_state", { ...inSession, dispatch_state: dispatch }),
   event("queued", { ...inSession, dispatch_state: dispatch }),
   event("dequeued", { ...inSession, dispatch_state: dispatch }),
@@ -180,12 +181,14 @@ const definitions = [
     tool_input: fields({ provider: oneOf("antigravity-cli"), thinking_block_id: id }) }),
   event("subagent", { ...inSession, task_id: id, card_id: maybeText, native_thread_id: maybeText, native_turn_id: maybeText,
     display_truncated: optional(boolean), acp_subagent_invocation: optional(boolean),
+    acp_type: optional(text), acp_root: optional(id), acp_dispatch: optional(array(id)),
+    acp_dispatch_call: optional(id),
     parent_thread_id: maybeText, tool_call_id: maybeText, tool_use_id: maybeText,
     status: optional(oneOf("running", "completed", "failed", "cancelled", "interrupted", "unknown")), stop_reason: maybeText,
     name: optional(text), description: optional(text), prompt: optional(text), summary: optional(text),
     tokens: maybeNumber, tool_uses: maybeNumber, duration_ms: maybeNumber }),
   event("tool_use", { ...inSession, tool: id, input: nullable(record), tool_use_id: maybeText }),
-  event("tool_result", { ...inSession, output: optional(legacyOr(record)), tool_use_id: maybeText, is_error: optional(boolean),
+  event("tool_result", { ...inSession, output: optional(legacyOr(record)), tool: maybeText, tool_use_id: maybeText, is_error: optional(boolean),
     native_item_type: optional(oneOf("fileChange")) }),
   event("tool_patch", { ...inSession, seq: integer, runtime_metadata: runtime, tool_use_id: maybeText,
     tool: maybeText, tool_patch_omitted: optional(array(oneOf(...toolPatchFields))),
@@ -213,16 +216,9 @@ const definitions = [
     exit_code: maybeNumber, truncated: optional(boolean), completed_at: nullable(text),
     idle_timeout_seconds: maybeNumber, timeout_seconds: maybeNumber, stop_reason: maybeText }),
   event("bg_delivery", { ...inSession, task_id: id, delivery_disposition: optional(nullable(oneOf("stopped", "unknown"))), delivery_error: maybeText }),
-  event("delegation_delivery", { ...inSession, delegation }),
-  event("research_started", { ...inSession, research_id: id, question: text }),
-  event("research_progress", { ...inSession, research_id: id, phase: maybeText, detail: optional(text), counts: optional(numberMap) }),
-  event("research_completed", { ...inSession, research_id: id, report_path: maybeText, sources: optional(array(text)),
-    evidence: optional(nullable(record)), evidence_state: optional(text),
-    verified: optional(integer), unverified: optional(integer), injection_status: optional(oneOf("pending", "delivered", "failed", "unknown")) }),
-  event("research_failed", { ...inSession, research_id: id, status: optional(oneOf("failed", "cancelled", "interrupted")), error: maybeText }),
-  event("research_delivery", { ...inSession, research_id: id, injection_status: oneOf("pending", "delivered", "failed", "unknown"),
-    error: maybeText, delivery_receipt: optional(nullable(isResearchReceipt)) }),
+  event("delegation_delivery", { ...inSession, delegation: isDelegation }),
   event("schedules_changed", {}),
+  event("connector_installations_changed", {}),
   event("application_created", { application, application_id: optional(id) }),
   event("application_updated", { application, application_id: optional(id) }),
   event("application_archived", { application_id: optional(id), application: optional(application) }),
@@ -244,6 +240,10 @@ export type ApplicationEvent = Extract<WsEvent, { type: `application_${string}` 
 export type WsDecodeResult = { kind: "event"; event: WsEvent } | { kind: "unknown"; type: string } | { kind: "invalid"; type: string | null };
 
 function identitiesAgree(data: WsEvent): boolean {
+  if ((data.type === "result" || data.type === "recovery") && data.content && typeof data.content !== "string") {
+    if (data.request_id != null && data.request_id !== data.content.request_id) return false;
+    if (data.content.activity && data.content.activity.attempt_id !== data.attempt_id) return false;
+  }
   switch (data.type) {
     case "submission":
       return !data.accepted || id(data.request_id);
@@ -271,7 +271,6 @@ function identitiesAgree(data: WsEvent): boolean {
     case "result": {
       const { content, runtime_metadata: metadata, answer_promotions: promotions } = data;
       if (!content || typeof content === "string") return promotions === undefined && metadata?.record === undefined;
-      if (data.request_id != null && data.request_id !== content.request_id) return false;
       const answer = content.final_answer;
       const versioned = answer && "version" in answer ? answer : undefined;
       if (metadata?.record === undefined && !versioned) return promotions === undefined;
@@ -281,8 +280,6 @@ function identitiesAgree(data: WsEvent): boolean {
       return promotions?.length === versioned.message_seqs.length &&
         promotions.every((bodySeq, index) => bodySeq === versioned.message_seqs[index]);
     }
-    case "recovery":
-      return !data.content || typeof data.content === "string" || data.request_id == null || data.request_id === data.content.request_id;
     case "delivery_notice":
       return data.content != null || data.message != null;
     case "tool_patch":

@@ -1236,6 +1236,29 @@ async def test_held_child_run_and_agent_body_survive_reused_aliases(claude_runti
                for event in events)
 
 
+async def test_held_reused_task_and_tool_require_the_written_input(claude_runtime, tmp_path):
+    manager, _, session, _, events = claude_runtime
+    (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))
+    task = {"type": "system", "task_id": "short", "tool_use_id": "agent", "session_id": SID}
+    for index, name in enumerate(("reader", "reviewer"), 1):
+        turn = await manager.start_message(session.id, name)
+        source = (await inputs(tmp_path, index))[-1]["input"]["uuid"]
+        call = assistant(source, f"call-{index}")
+        call["message"]["content"] = [{"type": "tool_use", "id": "agent", "name": "Agent", "input": {}}]
+        bound = {**task, "user_message_uuid": source}
+        inject(tmp_path, call, {**bound, "subtype": "task_started", "subagent_type": name, "prompt": f"Task {index}"},
+               *([{**task, "subtype": "task_notification", "status": "failed", "summary": "Ambiguous"}] if index == 2 else []),
+               {**bound, "subtype": "task_notification", "status": "completed", "summary": f"Answer {index}"},
+               terminal(source))
+        assert (await asyncio.wait_for(turn.wait(), 3)).outcome.status == "success"
+        await wait_dispatch_idle(manager, session.id)
+    cards = (await get_session(manager, session.id, user_id=session.user_id)).subagents
+    assert {(card.name, card.prompt, card.status, card.summary) for card in cards} == {
+        ("reader", "Task 1", "completed", "Answer 1"), ("reviewer", "Task 2", "completed", "Answer 2")}
+    assert len({card.tool_call_id for card in cards}) == 2
+    assert not any(event.get("summary") == "Ambiguous" for event in events)
+
+
 async def test_held_task_later_run_id_updates_the_existing_card(claude_runtime, tmp_path):
     manager, _, session, _, events = claude_runtime
     (tmp_path / "claude-plan.json").write_text(json.dumps({"hold": True}))

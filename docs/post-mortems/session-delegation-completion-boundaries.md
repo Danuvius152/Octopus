@@ -124,7 +124,7 @@ commentary 和工具输出不保证传给调用者。该规则已与实际正文
 - 共享完整返回接管，来源继续拥有业务结论；迁移时删除旧的重复编排。
 - 审查结果到达仍需读取并处置正文，completed 元数据不能自动产生质量判断。
 
-该成功门槛属于受委派 work 的必要子责任，不扩成主会话等待所有 BG、Research
+该成功门槛属于受委派 work 的必要子责任，不扩成主会话等待所有 BG
 或人工输入，也不新增自动合批或 steer。原生 helper 见[原生子任务](../implemented/native-subagents.md)；
 现行命名委派与返回合同见[委派](../implemented/agent-collaboration.md)和
 [公共返回接管](../implemented/input-reliability.md#公共返回接管)。

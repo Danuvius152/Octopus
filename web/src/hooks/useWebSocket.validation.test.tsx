@@ -91,13 +91,6 @@ it("keeps omitted task patch fields and applies explicit nullable clears", () =>
   expect(useSessionStore.getState().bgTasks.s[0]).toMatchObject({ delivery_disposition: "unknown", delivery_error: null });
   handleWsMessage({ type: "bg_delivery", session_id: "s", task_id: "bg", delivery_disposition: null });
   expect(useSessionStore.getState().bgTasks.s[0].delivery_disposition).toBeNull();
-
-  handleWsMessage({ type: "research_started", session_id: "s", research_id: "report", question: "Question" });
-  handleWsMessage({ type: "research_progress", session_id: "s", research_id: "report", phase: "search", detail: "Original detail" });
-  handleWsMessage({ type: "research_progress", session_id: "s", research_id: "report", counts: { sources: 2 } });
-  expect(useSessionStore.getState().research.s[0]).toMatchObject({ phase: "search", detail: "Original detail", counts: { sources: 2 } });
-  handleWsMessage({ type: "research_progress", session_id: "s", research_id: "report", phase: null });
-  expect(useSessionStore.getState().research.s[0]).toMatchObject({ phase: null, detail: "Original detail" });
 });
 
 it("renders and answers a producer's free-text question without an options list", async () => {

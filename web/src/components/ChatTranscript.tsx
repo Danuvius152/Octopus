@@ -20,7 +20,7 @@ import { QuestionPrompt, type QuestionAnswerPayload } from "./QuestionPrompt";
 import { isAcpForm } from "../lib/acpForms";
 import { TranscriptIntegrityNotice } from "./TranscriptIntegrityNotice";
 import { TranscriptOutputLayout, backgroundOutputOutside, chatProjection, chatProjectionIndex, collapsedBackgroundHasChangedText,
-  collapsedHelperHasChangedText, matchTranscriptTransfers,
+  collapsedHelperHasChangedText, groupAssistantActivity, matchTranscriptTransfers,
   readableChangeOutside, readableSpansOutside, recordTranscriptOutput,
   savedOutputHasBody, savedOutputOutside, scrollportBounds,
   type PendingTranscriptOutput } from "./chatOutputVisibility";
@@ -98,6 +98,8 @@ function atLoadedStart(viewport: HTMLElement, first: Message | undefined): boole
 interface ReadingAnchor {
   key: string;
   offset: number;
+  activitySeq?: string;
+  cardSelection?: { range: Range; offset: number };
   textOffset?: true;
   selected?: { range: Range; restored?: Range; projected: ReturnType<typeof projectMarkdownOutput>; offset: number; backward: boolean };
 }
@@ -110,9 +112,44 @@ function visibleReadingRow(viewport: HTMLElement) {
   });
 }
 
-function captureReadingAnchor(viewport: HTMLElement): ReadingAnchor | null {
-  const row = visibleReadingRow(viewport);
-  return row ? { key: row.dataset.messageKey!, offset: row.getBoundingClientRect().top - viewport.getBoundingClientRect().top } : null;
+function selectedWork(selection?: Selection | null) {
+  const node = selection?.anchorNode;
+  const element = node instanceof Element ? node : node?.parentElement;
+  return element?.closest<HTMLElement>(".subagent-card, [data-activity-seq]");
+}
+
+function captureReadingAnchor(viewport: HTMLElement, selection?: Selection | null, firstVisible?: HTMLElement) {
+  const bounds = viewport.getBoundingClientRect();
+  // A receipt above a selected card can shrink when its opener arrives.
+  const part = selectedWork(selection);
+  const box = part?.getBoundingClientRect();
+  const preferred = box && box.bottom > bounds.top && box.top < bounds.bottom ? part : null;
+  const row = preferred?.closest<HTMLElement>("[data-message-key]") ?? firstVisible ?? visibleReadingRow(viewport);
+  if (!row) return null;
+  // A missing call may enter inside an existing group. Use the receipt's
+  // sequence to detect the insertion and its own offset to correct it.
+  const activity = preferred ?? Array.from(row.querySelectorAll<HTMLElement>("[data-activity-seq]")).find(item => {
+    const rect = item.getBoundingClientRect();
+    return rect.bottom > bounds.top && rect.top < bounds.bottom;
+  });
+  const target = activity?.dataset.activitySeq !== undefined ? activity : row;
+  const activitySeq = target.dataset.activitySeq;
+  // Older pages can insert both output and labels inside an open card.
+  // Its top edge no longer identifies the passage being read.
+  const range = preferred?.classList.contains("subagent-card") && selection?.getRangeAt(0);
+  const top = range && preferred?.contains(range.commonAncestorContainer) ? range.getClientRects()[0]?.top : undefined;
+  const cardSelection = range && top !== undefined ? { range, offset: top - bounds.top } : undefined;
+  return { key: row.dataset.messageKey!, activitySeq, cardSelection,
+    sourceSeq: activitySeq === undefined ? renderedMessages.get(row)?.seq : Number(activitySeq),
+    offset: target.getBoundingClientRect().top - bounds.top };
+}
+
+// Virtuoso may still be rendering the pre-merge range. Keep expanded or
+// selected work mounted until the normal range has reached its position.
+function keepReadingRows(viewport: HTMLElement, selection: Selection | null): true | undefined {
+  return selectedWork(selection) || viewport.querySelector(
+    ".subagent-summary-row[aria-expanded='true'], .assistant-activity-toggle[aria-expanded='true'], [data-activity-seq] .tool-header[aria-expanded='true']"
+  ) ? true : undefined;
 }
 
 function captureTransferredSelection(body: HTMLElement, selection: Selection, viewportTop: number) {
@@ -286,7 +323,7 @@ function chatMessageKey(message: Message): string {
     const call = versionedToolOrigin(message.runtime_metadata);
     if (call) return `tool:${call}`;
   }
-  if (message.seq !== undefined) return `message:${message.seq}`;
+  if (message.seq !== undefined) return `message:${message.helper_activity_anchor ?? message.seq}`;
   let key = localMessageKeys.get(message);
   if (!key) { key = `local-message:${++localMessageSerial}`; localMessageKeys.set(message, key); }
   return key;
@@ -333,8 +370,14 @@ function alignReadingAnchor(operation: Extract<ViewportPosition, { kind: "histor
   const { viewport } = operation;
   const movedSelection = operation.selected && transferredSelection(element, operation.selected);
   const selectedTop = movedSelection && Array.from(movedSelection.getClientRects())[0]?.top;
-  const top = typeof selectedTop === "number" ? selectedTop : operation.textOffset ? transcriptTextTop(element) : element.getBoundingClientRect().top;
-  const offset = typeof selectedTop === "number" ? operation.selected!.offset : operation.offset;
+  const activity = operation.activitySeq && element.querySelector<HTMLElement>(`[data-activity-seq="${operation.activitySeq}"]`);
+  const passage = operation.cardSelection;
+  const current = passage && viewport.ownerDocument.getSelection();
+  const passageTop = passage && current?.rangeCount && current.getRangeAt(0) === passage.range &&
+    element.contains(passage.range.commonAncestorContainer) ? passage.range.getClientRects()[0]?.top : undefined;
+  const top = passageTop ?? (typeof selectedTop === "number" ? selectedTop : operation.textOffset ? transcriptTextTop(element) :
+    (activity || element).getBoundingClientRect().top);
+  const offset = passageTop !== undefined ? passage!.offset : typeof selectedTop === "number" ? operation.selected!.offset : operation.offset;
   const delta = top - viewport.getBoundingClientRect().top - offset;
   const before = viewport.scrollTop;
   const aligned = Math.abs(delta) <= 1;
@@ -470,10 +513,11 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     const state = useSessionStore.getState();
     return { sessionId: activeSessionId, account: state.accountGeneration, window: state.messageWindows[activeSessionId] };
   });
-  const [mounts, setMounts] = useState({ input: projectedRows, view: viewportView, rows: projectedRows });
+  const [mounts, setMounts] = useState(() => ({ input: projectedRows, view: viewportView, rows: groupAssistantActivity(projectedRows) }));
   let chatMessages = mounts.rows;
   if (mounts.input !== projectedRows || mounts.view !== viewportView) {
-    chatMessages = mounts.view === viewportView ? retainNativeHelperMounts(projectedRows, mounts.rows) : projectedRows;
+    const previous = mounts.view === viewportView ? mounts.rows : EMPTY_MESSAGES;
+    chatMessages = groupAssistantActivity(retainNativeHelperMounts(projectedRows, previous), previous);
     setMounts({ input: projectedRows, view: viewportView, rows: chatMessages });
   }
   const currentView = useRef<ChatViewportView | null>(null);
@@ -618,7 +662,10 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         const work = card.dataset.helperWork!;
         const change = pending.helpers.get(work);
         const body = change && card.querySelector<HTMLElement>(".subagent-summary");
-        if (!change || !body || body.textContent !== change.text) continue;
+        if (!change || !body) continue;
+        const text = Array.from(body.childNodes, node =>
+          node instanceof Element && node.hasAttribute("data-output-heading") ? "" : node.textContent).join("");
+        if (text !== change.text) continue;
         pending.helpers.delete(work);
         const clip = body.closest(".subagent-detail") ? undefined : body.getBoundingClientRect();
         if (readableSpansOutside(body, change.spans, port, clip)) { offerReturn(); return; }
@@ -1215,6 +1262,14 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
           // The list's measurement notifications wake the still-owned correction.
           if (!measured) return;
         }
+        if (result === "aligned" && operation.retainPageRows) {
+          // Releasing the temporary range can change Virtuoso's estimates.
+          // Confirm the offset in the normal range before retiring the anchor.
+          operation.retainPageRows = undefined;
+          setPageOverscan(0);
+          schedulePosition();
+          return;
+        }
         if (result === "moved" || result === "aligned" && operation.alignedHeight !== viewport.scrollHeight) {
           // A write can change the virtual range. Confirm the same anchor
           // after measurement, and end the operation after a physical clamp.
@@ -1556,7 +1611,7 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
     // Rebind a pending anchor only while its own position witness still
     // holds. A second handoff must not make an obsolete anchor current again.
     const current = correction && (correction.expectedTop === undefined || correction.expectedTop === top) ? correction : null;
-    const anchor = current ? { key: current.key, offset: current.offset, textOffset: current.textOffset }
+    const anchor = current ? { key: current.key, offset: current.offset, textOffset: current.textOffset, activitySeq: current.activitySeq }
       : viewport.clientHeight ? captureReadingAnchor(viewport) : null;
     readingHandoff.current = { view, anchor,
       physical: { viewport, top: current?.physicalTop ?? top },
@@ -1678,12 +1733,15 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
         // A continuous reconnect can fill a sequence gap before a mounted
         // reader without changing the window or invoking a prepend callback.
         if (!position.current && readingRow && oldRows && rows && state.oldestSeq[sid] === before.oldestSeq[sid]) {
-          const seq = renderedMessages.get(readingRow)?.seq;
+          const anchor = captureReadingAnchor(viewport, selected, readingRow);
+          const seq = anchor?.sourceSeq;
           const index = seq === undefined ? -1 : oldRows.findIndex((row) => row.seq === seq);
           const nextIndex = seq === undefined ? -1 : rows.findIndex((row) => row.seq === seq);
-          if (index >= 0 && nextIndex > index) {
-            position.current = { kind: "history", view, viewport, frame: null, key: readingRow.dataset.messageKey!,
-              offset: readingRow.getBoundingClientRect().top - bounds.top, physicalTop: viewport.scrollTop, alignOnMount: true };
+          if (anchor && index >= 0 && nextIndex > index) {
+            const retainPageRows = keepReadingRows(viewport, selected);
+            position.current = { kind: "history", view, viewport, frame: null, ...anchor,
+              physicalTop: viewport.scrollTop, alignOnMount: true, retainPageRows };
+            if (retainPageRows) setPageOverscan(nextIndex - index);
           }
         }
       }
@@ -1767,18 +1825,11 @@ export function ChatTranscript({ sessionId: activeSessionId, session: activeSess
       // The incoming page may commit before an existing scroll is reported.
       if (!settleContactBeforeLayout(element, view) && !following.current) scrollNavigation.current = null;
       if (following.current && !selectionPaused(element)) return;
-      const anchor = captureReadingAnchor(element);
+      const selected = transcriptSelection(element);
+      const anchor = captureReadingAnchor(element, selected);
       retirePosition();
       const top = element.scrollTop;
-      // The virtual range can still be at the pre-merge position when the
-      // new rows commit. Keep expanded or selected work until the correction.
-      const selected = transcriptSelection(element)?.anchorNode;
-      const selectionElement = selected instanceof Element ? selected : selected?.parentElement;
-      const expanded = element.querySelectorAll(".subagent-summary-row[aria-expanded='true']");
-      const retainPageRows = anchor && [selectionElement?.closest(".subagent-card"), ...expanded].some((part) => {
-        const row = part?.closest<HTMLElement>("[data-message-key]");
-        return row && renderedMessages.get(row)?.runtime_metadata?.native;
-      }) ? true : undefined;
+      const retainPageRows = anchor ? keepReadingRows(element, selected) : undefined;
       mergedPosition = anchor ? { kind: "history", view, viewport: element, ...anchor, frame: null, physicalTop: top,
         expectedTop: navigationContact.current?.source === "scrollbar" ? top : undefined, retainPageRows } : null;
       position.current = mergedPosition;

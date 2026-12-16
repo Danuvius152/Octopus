@@ -30,6 +30,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import sqlite3
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -239,7 +240,16 @@ class UserManager:
         }
 
     async def _insert(self, prepared: dict[str, Any]) -> dict[str, Any]:
-        user = await self.db.create_user(**prepared)
+        try:
+            user = await self.db.create_user(**prepared)
+        except sqlite3.IntegrityError as error:
+            # Another creator can claim the name after either entry point's precheck.
+            if (
+                getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+                and str(error) == "UNIQUE constraint failed: users.username"
+            ):
+                raise UserError("That username is taken", status_code=409) from error
+            raise
         await self._ensure_directories(user["id"])
         return user
 

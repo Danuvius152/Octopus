@@ -101,16 +101,16 @@ async def native_runtime(tmp_path, monkeypatch):
             "cwd": context.working_dir, "env": {**os.environ, "CODEX_HOME": str(tmp_path / "codex-home")},
         }
 
-    prepare = codex_app_server.AppServerDriver.prepare
+    bind = codex_app_server.AppServerDriver.bind_launch
 
-    async def capture_preparation(driver, run, context, args, kwargs):
+    def capture_launch(driver, context, env):
         starts.append(context)
-        await prepare(driver, run, context, args, kwargs)
+        return bind(driver, context, env)
 
     monkeypatch.setattr(codex_app_server, "build_argv", argv)
-    monkeypatch.setattr(codex_app_server.AppServerDriver, "prepare", capture_preparation)
+    monkeypatch.setattr(codex_app_server.AppServerDriver, "bind_launch", capture_launch)
     harness = get_harness("codex")
-    monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(harness.profile),
+    monkeypatch.setattr(harness, "profile", replace(codex_app_server.profile(),
         build_turn_argv=lambda context: codex_app_server.build_argv(context)))
     database = Database(str(tmp_path / "product.db"))
     await database.initialize()

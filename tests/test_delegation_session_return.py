@@ -8,13 +8,13 @@ from server.agent_manager import AgentManager
 from server.delegations import DelegationManager
 from server.harness import HarnessEvent
 from tests.fake_run import FakeRunBase, model_run_factory
-from tests.test_research_session_return import returning_research as returning_research
+from tests.return_session import return_session as return_session
 
 
 @pytest.mark.parametrize("paused", [False, True])
 @pytest.mark.parametrize("question", [False, True])
-async def test_delegation_reply_restores_parent_and_keeps_child_for_followup(returning_research, monkeypatch, paused, question):
-    db, manager, _, _, _, _ = returning_research
+async def test_delegation_reply_restores_parent_and_keeps_child_for_followup(return_session, monkeypatch, paused, question):
+    db, manager, _ = return_session
     entered, release = asyncio.Event(), asyncio.Event()
     processed = asyncio.Queue()
 

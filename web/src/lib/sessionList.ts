@@ -163,14 +163,14 @@ export class SessionList {
     this.engaged = true;
     if (source.socket !== this.socket) {
       this.retire({ state: "obsolete" }); this.socket = source.socket; this.connection++;
-      useSessionStore.setState({ bgTaskReadFailures: {}, researchReadFailures: {} });
+      useSessionStore.setState({ bgTaskReadFailures: {} });
     }
     this.invalidate();
   }
   disconnect(source: ListEventSource): void {
     if (source.socket !== this.socket) return;
     this.socket = null; this.connection++; this.dirty = false;
-    useSessionStore.setState({ bgTaskReadFailures: {}, researchReadFailures: {} });
+    useSessionStore.setState({ bgTaskReadFailures: {} });
     this.retire({ state: "obsolete" }); this.state({ stale: true });
   }
   private state(patch: Partial<ListReadState>): void {

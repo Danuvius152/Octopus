@@ -12,11 +12,11 @@ from server.sessions.submission import (
     ReturnUnconfirmed,
     SubmissionReceipt,
 )
-from tests.test_research_session_return import returning_research as returning_research
+from tests.return_session import return_session as return_session
 
 
-async def test_background_reconciliation_keeps_full_masked_exception_chain(returning_research, monkeypatch, tmp_path, caplog):
-    db, manager, _, _, _, _ = returning_research
+async def test_background_reconciliation_keeps_full_masked_exception_chain(return_session, monkeypatch, tmp_path, caplog):
+    db, manager, _ = return_session
     agent = await db.get_system_agent()
     session = await manager.create_session(agent['id'], 'Original transport diagnostic')
     await manager.interrupt(session.id)
@@ -46,8 +46,8 @@ async def test_background_reconciliation_keeps_full_masked_exception_chain(retur
 
 @pytest.mark.parametrize("paused", [False, True])
 @pytest.mark.parametrize("exit_code", [0, 7])
-async def test_background_command_survives_archive_and_returns_once(returning_research, tmp_path, paused, exit_code):
-    db, manager, _, _, _, processed = returning_research
+async def test_background_command_survives_archive_and_returns_once(return_session, tmp_path, paused, exit_code):
+    db, manager, processed = return_session
     agent = await db.get_system_agent()
     session = await manager.create_session(agent["id"], "Original background caller")
     gate, executions = tmp_path / "release", tmp_path / "executions"
@@ -100,11 +100,11 @@ async def test_background_command_survives_archive_and_returns_once(returning_re
 @pytest.mark.parametrize("receipt_readable", [False, True])
 @pytest.mark.parametrize("diagnostic_failure", [False, True])
 async def test_background_lost_ack_observes_only_original_receipt(
-    returning_research, monkeypatch, tmp_path, receipt_readable, diagnostic_failure,
+    return_session, monkeypatch, tmp_path, receipt_readable, diagnostic_failure,
 ):
     from server.sessions.runtime_types import SessionOwnerUnavailable
 
-    db, manager, _, _, _, processed = returning_research
+    db, manager, processed = return_session
     agent = await db.get_system_agent()
     session = await manager.create_session(agent["id"], "Unconfirmed background return")
     await manager.interrupt(session.id)
@@ -170,9 +170,9 @@ async def test_background_lost_ack_observes_only_original_receipt(
 
 
 async def test_background_permanent_transcript_refusal_preserves_success(
-    returning_research, monkeypatch, tmp_path,
+    return_session, monkeypatch, tmp_path,
 ):
-    db, manager, _, _, _, processed = returning_research
+    db, manager, processed = return_session
     agent = await db.get_system_agent()
     session = await manager.create_session(agent["id"], "Damaged background destination")
     await manager.archive_session(session.id, replace=False)
@@ -213,10 +213,10 @@ async def test_background_permanent_transcript_refusal_preserves_success(
         await background.shutdown()
 
 
-async def test_background_identity_conflict_is_retained_and_propagated(returning_research, monkeypatch, tmp_path):
+async def test_background_identity_conflict_is_retained_and_propagated(return_session, monkeypatch, tmp_path):
     from server.submission_models import SubmissionConflict
 
-    db, manager, _, _, _, _ = returning_research
+    db, manager, _ = return_session
     agent = await db.get_system_agent()
     session = await manager.create_session(agent['id'], 'Conflicting return identity')
     conflict = SubmissionConflict('Original delivery identity has conflicting content')
@@ -245,8 +245,8 @@ async def test_background_identity_conflict_is_retained_and_propagated(returning
         await background.shutdown()
 
 
-async def test_background_returns_keep_acceptance_order_and_stop_through_human_correction(returning_research, tmp_path):
-    db, manager, _, _, _, processed = returning_research
+async def test_background_returns_keep_acceptance_order_and_stop_through_human_correction(return_session, tmp_path):
+    db, manager, processed = return_session
     session = await manager.create_session((await db.get_system_agent())["id"], "Paused returns")
     await manager.interrupt(session.id)
     background = BgTaskManager()
@@ -282,8 +282,8 @@ async def test_background_returns_keep_acceptance_order_and_stop_through_human_c
         await background.shutdown()
 
 
-async def test_background_settlement_reentry_refusal_cannot_clear_unknown(returning_research, tmp_path, monkeypatch):
-    db, manager, _, _, _, _ = returning_research
+async def test_background_settlement_reentry_refusal_cannot_clear_unknown(return_session, tmp_path, monkeypatch):
+    db, manager, _ = return_session
     session = await manager.create_session((await db.get_system_agent())["id"], "Unknown remains unknown")
     attempts = []
 

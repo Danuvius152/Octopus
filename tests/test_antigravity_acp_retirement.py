@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import replace
 
 import pytest
 from websockets.asyncio.client import connect
@@ -726,20 +727,33 @@ async def test_acp_eof_closes_observations_with_the_last_proved_disposition(acp_
         sid = await _conversation(client, work, agent_id)
         frames = await _turn(address, sid, "child-eof", f"fixture standard child EOF {stop_reason}")
         assert frames[-1]["content"]["status"] == "failed"
-        cards = {event["name"]: event for event in frames if event["type"] == "subagent"}
-        first, second = cards["First work"], cards["Second work"]
-        assert first["description"] == "Previous assignment"
+        cards = [event for event in frames if event["type"] == "subagent"]
+        first, restarted = [event for event in cards if event["task_id"] == "first-child"
+                            and event["runtime_metadata"]["record"]["observation"]["observation_status"] == "open"]
+        second = next(event for event in cards if event["task_id"] == "second-child")
+        assert len({event["card_id"] for event in (first, restarted, second)}) == 3
+        assert (first["name"], first["description"]) == ("First work", "Previous assignment")
+        assert (restarted["name"], restarted["description"]) == ("ACP child session", "")
         second_status = "completed" if stop_reason == "end_turn" else "failed"
         second_states = [event["status"] for event in frames if event.get("task_id") == "second-child"]
         assert second_states == [second_status, "unknown", second_status]
-        for opening, status, reason, title in ((first, "unknown", None, "ACP child session"),
-                                                (second, second_status, stop_reason, "Second work")):
+        for opening, status, reason, title, description in (
+            (first, "cancelled", "cancelled", "First work", "Previous assignment"),
+            (restarted, "unknown", None, "ACP child session", ""),
+            (second, second_status, stop_reason, "Second work", ""),
+        ):
+            closed, = [event for event in cards if event["card_id"] == opening["card_id"]
+                       and event["runtime_metadata"]["record"]["observation"]["observation_status"] == "closed"]
+            assert (closed["status"], closed.get("stop_reason")) == (status, reason)
             detail_url = f"/api/sessions/{sid}/native-details/{opening['seq']}"
             response = await client.get(detail_url)
             assert response.status_code == 200, response.text
-            child = response.json()["child"]
+            detail = response.json()
+            child = detail["child"]
+            assert child["card_id"] == opening["card_id"]
             assert (child["name"], child["status"], child.get("stop_reason")) == (title, status, reason)
-            assert child["description"] == ""
+            assert child["description"] == description
+            assert [row["content"] for row in detail["messages"]] == (["Still running"] if opening is restarted else [])
             observation = child["runtime_metadata"]["record"]["observation"]
             assert observation["observation_status"] == "closed"
 
@@ -1014,7 +1028,9 @@ async def test_acp_retirement_preserves_deadline_at_close(
         await stop_on_timeout(runtime, active, reason)
 
     def fatal(error, *, diagnostic):
-        assert error is failure
+        # The Owner shares a sanitized exception with cross-session waiters.
+        assert isinstance(error, RuntimeError) and str(error) == str(failure)
+        assert diagnostic[0] == "OCTOPUS_AGY_ATTEMPT"
         diagnostics.append(json.loads(diagnostic[1]))
         failed.set()
 
@@ -1310,7 +1326,7 @@ async def test_acp_owner_failure_reports_original_resource_retirement(acp_instal
 
 @pytest.mark.parametrize("proof_finishes", [True, False])
 async def test_acp_failed_retirement_joins_matched_input_proof_without_waiting_for_eof(
-    acp_peer, monkeypatch, proof_finishes,
+    acp_peer, monkeypatch, proof_finishes, caplog,
 ):
     work = acp_peer
     run = get_harness(BACKEND).create_run(RunConfig(model="fixture", mcp_servers=[]))
@@ -1348,6 +1364,10 @@ async def test_acp_failed_retirement_joins_matched_input_proof_without_waiting_f
             assert [proof.stop_reason for proof in accepted] == (["end_turn"] if proof_finishes else [])
             assert run.protocol_issues.get("native_input_recording_failed", 0) == (0 if proof_finishes else 1)
             assert events[-1].error_code == "native_retirement_failed"
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="Fixture could not join"):
+                    await run.stop()
+            assert caplog.text.count("RuntimeError: Fixture could not join the original reader") == 1
             assert run._stdout_task is not None and not run._stdout_task.done()
     finally:
         release.set()
@@ -1456,8 +1476,8 @@ async def test_acp_retirement_persists_large_escaped_root_fragments_before_the_t
 
 
 @pytest.mark.parametrize(("source_length", "kind", "prompt"), [
-    (261_823, "text", "fixture one scalar below the saved frame limit"),
-    (523_693, "thinking", "fixture one thought below the saved frame limit"),
+    (261_830, "text", "fixture one scalar below the saved frame limit"),
+    (523_707, "thinking", "fixture one thought below the saved frame limit"),
 ], ids=["without-preview", "without-truncation-flag"])
 async def test_acp_accepts_root_output_by_the_actual_saved_envelope(acp_peer, source_length, kind, prompt):
     work = acp_peer
@@ -1476,13 +1496,17 @@ async def test_acp_accepts_root_output_by_the_actual_saved_envelope(acp_peer, so
             await run.wait_retirement()
         saved, = [event for event in events if event.type == kind]
         assert saved.content == "🎋"
+        assert EVENT_BUFFER_BYTES == 1024 * 1024
         assert EVENT_BUFFER_BYTES - 64 < event_payload_size(saved) <= EVENT_BUFFER_BYTES
         if kind == "text":
+            assert event_payload_size(replace(saved, type="text_delta")) > EVENT_BUFFER_BYTES
             assert not any(event.type == "text_delta" for event in events)
             assert events[-1].type == "result" and not events[-1].is_error
         else:
             # The terminal itself repeats the root identity once more than the
             # thinking envelope. The separately accepted thinking survives it.
+            truncated = replace(saved, tool_input={**(saved.tool_input or {}), "thinking_truncated": True})
+            assert event_payload_size(truncated) > EVENT_BUFFER_BYTES
             assert events[-1].error_code == "native_output_overflow"
             assert events.index(saved) < len(events) - 1
     finally:

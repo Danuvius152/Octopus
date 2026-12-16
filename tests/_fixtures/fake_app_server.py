@@ -306,6 +306,8 @@ for line in frames():
             "turn": {"id": turn_id, "status": "completed"}}})
         continue
     if method == "turn/start":
+        if mode == "offline_ui" and selected["model"] == "fixture-steering":
+            mode = "steer_gate"
         if params.get("collaborationMode"):
             controls = params["collaborationMode"]["settings"]
             selected = {"model": controls["model"], "effort": controls["reasoning_effort"]}
@@ -384,7 +386,8 @@ for line in frames():
                     send({"method": "item/" + phase, "params": event_params})
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
             "item": {"type": "agentMessage", "id": "answer-" + turn_id, "phase": "final_answer",
-                "text": "Native answer after compaction" if any(json.loads(line).get("type") == "compacted"
+                "text": "Offline UI execution complete." if mode == "offline_ui" else
+                    "Native answer after compaction" if any(json.loads(line).get("type") == "compacted"
                     for line in history.read_text().splitlines()) else "Native answer"}}})
         if mode == "late_bad_item":
             send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,

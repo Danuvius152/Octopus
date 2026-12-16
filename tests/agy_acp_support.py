@@ -28,7 +28,6 @@ from server.mcp_identity import (
     mint,
     verify,
 )
-from server.research.manager import ResearchManager
 from server.routers import (
     agents,
     applications,
@@ -37,7 +36,6 @@ from server.routers import (
     delegations,
     files,
     questions,
-    research,
     sessions,
     ws,
 )
@@ -80,6 +78,8 @@ async def acp_installation(acp_peer, tmp_path, monkeypatch, request, _worker_mas
             monkeypatch.setattr(settings, key, value)
     else:
         monkeypatch.setattr(settings, "master_key", _worker_master_key)
+    # A host-specific backend limit would mask the test's global or profile clock.
+    monkeypatch.setattr(settings, "turn_idle_timeout_by_backend", {})
     db = Database(str(tmp_path / "product.sqlite"))
     await db.initialize()
     account, token = await create_account(db, extra_roots=[work])
@@ -98,12 +98,9 @@ async def acp_installation(acp_peer, tmp_path, monkeypatch, request, _worker_mas
         background = BgTaskManager()
         background.bind(database, manager.deliver_bg_result, manager._broadcast, session_mgr=manager)
         await background.start()
-        research_manager = ResearchManager()
-        research_manager.bind(manager, database)
         delegated = DelegationManager()
         delegated.bind(manager, database)
         monkeypatch.setattr(bg_tasks, "bg_task_manager", background)
-        monkeypatch.setattr(research, "research_manager", research_manager)
         monkeypatch.setattr(delegations, "delegation_manager", delegated)
         app_routes = ()
         if with_applications:
@@ -115,7 +112,7 @@ async def acp_installation(acp_peer, tmp_path, monkeypatch, request, _worker_mas
             monkeypatch.setattr(applications, "app_agent_manager", app_agent)
             app_routes = (applications.router, applications.static_router)
         api = await start_callback_api(
-            sessions.router, ws.router, bg_tasks.router, research.router, questions.router, delegations.router,
+            sessions.router, ws.router, bg_tasks.router, questions.router, delegations.router,
             backends.router, agents.router, files.router, *app_routes, mcp=mcp, websocket=True,
             private_callbacks=private_callbacks,
             overrides={get_session_manager: lambda: manager},

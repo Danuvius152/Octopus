@@ -987,13 +987,11 @@ def verify_storage(config: Settings) -> dict:
             "main_format_version": main_version, "registered_wiki_ledgers": _verify_registered_wikis(config)}
 
 
-def verify_publication_recovery(config: Settings, recovery: PublicationRecovery) -> None:
+def verify_publication_recovery(config: Settings, recovery: PublicationRecovery, *, writer_started: bool) -> None:
     """Use the bound release's finite verifier while its start receipt exists."""
-    import runpy
+    from scripts.upgrade_main_18_to_19 import verify_running_recovery
 
-    converter = Path(__file__).resolve().parents[1] / "scripts" / "upgrade-main-17-to-18.py"
-    verify = runpy.run_path(str(converter))["verify_running_recovery"]
-    verify(config, recovery.source, recovery.proof, recovery.backup, recovery.digest)
+    verify_running_recovery(config, recovery, writer_started=writer_started)
 
 
 def verify_publication_storage(config: Settings) -> dict:

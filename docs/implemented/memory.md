@@ -119,10 +119,8 @@ runtime's configured filesystem authority. Codex keeps its selected runtime
 home for configuration and native history. Native automatic memory follows
 Codex's own configuration.
 
-The constrained Research exec leaf has `injects_memory_prompt=False`; it is
-not the ordinary conversation path. The tool-free text worker does not gain
-the ordinary file/tool loop through memory wiring. See the
-[three Codex paths](codex-backend.md) for their separate scope and retirement.
+The tool-free text worker does not gain the ordinary file/tool loop through
+memory wiring. See [Codex](codex-backend.md) for worker scope and retirement.
 
 <a id="4-plumbing"></a>
 ## Plumbing

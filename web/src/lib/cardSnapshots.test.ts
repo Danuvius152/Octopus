@@ -1,11 +1,11 @@
 import { beforeEach, expect, it } from "vitest";
-import { useSessionStore, type BgTask, type Delegation, type SubagentRun, type ResearchJob } from "../stores/sessionStore";
+import { useSessionStore, type BgTask, type Delegation, type SubagentRun } from "../stores/sessionStore";
 import { handleWsMessage } from "../hooks/useWebSocket";
 import { applySessionSnapshot } from "./hydrateSession";
 import { nativeCardState } from "./nativeOutput";
 import { deferred } from "../test-support/deferred";
 
-beforeEach(() => useSessionStore.setState({ subagents: {}, bgTasks: {}, research: {}, delegations: {} }));
+beforeEach(() => useSessionStore.setState({ subagents: {}, bgTasks: {}, delegations: {} }));
 
 const subagentDispatch = { generation: "cards", revision: 0, paused: false, active_request_id: null,
   active_operation: null, items: [] };
@@ -141,17 +141,12 @@ it("retains a delivery observation through list and completion updates while a d
   });
 });
 
-it("merges background and research snapshots using request-start entities", () => {
+it("merges background snapshots using request-start entities", () => {
   const store = useSessionStore.getState();
   const bg = { id: "bg", status: "running" } as BgTask;
-  const research = { id: "research", question: "q", status: "running" } as ResearchJob;
   store.setBgTasks("s", [bg]);
-  store.setResearch("s", [research]);
   const before = useSessionStore.getState();
   store.upsertBgTask("s", { ...bg, status: "completed", output_preview: "new result" });
-  handleWsMessage({ type: "research_completed", session_id: "s", research_id: "research", verified: 2 });
   store.setBgTasks("s", [bg], before.bgTasks.s);
-  store.setResearch("s", [research], before.research.s);
   expect(useSessionStore.getState().bgTasks.s[0].output_preview).toBe("new result");
-  expect(useSessionStore.getState().research.s[0].verified).toBe(2);
 });

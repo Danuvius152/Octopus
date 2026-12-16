@@ -54,6 +54,7 @@ from ..runtime_record_reads import (
     RuntimeRecordError,
     SavedToolContext,
     acp_steer_link,
+    bound_activity_content,
     history_message,
 )
 from ..session_operations import ConversationHandoffSource
@@ -336,14 +337,11 @@ class LifecycleMixin(SessionManagerBase):
     def _close_independent_session_work(self, session_id: str, *, permanent: bool = False) -> None:
         from ..bg_tasks import bg_task_manager
         from ..delegations import delegation_manager
-        from ..research import research_manager
 
         if bg_task_manager._db is self.db:
             bg_task_manager.close_session(session_id)
         if delegation_manager.db is self.db:
             delegation_manager.close_session(session_id, permanent=permanent)
-        if permanent and research_manager.db is self.db:
-            research_manager.release_session_publications(session_id)
 
     async def _retire_application_history(self, session: Session) -> None:
         if session.app_id is None and self.db is not None:
@@ -852,7 +850,11 @@ class LifecycleMixin(SessionManagerBase):
                 "terminal_request_id": message.terminal_request_id if typed_transcript else None,
                 "created_at": message.created_at or datetime.now(UTC).isoformat(),
                 "tool_input": _imported_tool_input(message, typed_backend=typed_backend),
-                "content": transcript_result_content(message.type, message.content),
+                "content": bound_activity_content(
+                    message.type, transcript_result_content(message.type, message.content),
+                    message.tool_input if typed_transcript else None, message.terminal_request_id,
+                    message.runtime_metadata.model_dump() if message.runtime_metadata else None,
+                ),
             })
             for seq, message in enumerate(messages or [])
         ]
@@ -1676,15 +1678,12 @@ class LifecycleMixin(SessionManagerBase):
     async def _finish_session_deletion(self, session_id: str, session: Session | None, audience: str) -> bool:
         from ..bg_tasks import bg_task_manager
         from ..delegations import delegation_manager
-        from ..research import research_manager
 
         work: list[Awaitable[None]] = []
         if bg_task_manager._db is self.db:
             work.append(bg_task_manager.retire_session(session_id))
         if delegation_manager.db is self.db:
             work.append(delegation_manager.retire_session(session_id, permanent=True))
-        if research_manager.db is self.db:
-            work.append(research_manager.retire_session(session_id))
         results = await asyncio.gather(*work, return_exceptions=True)
         errors = [result for result in results if isinstance(result, BaseException)]
         if len(errors) == 1:

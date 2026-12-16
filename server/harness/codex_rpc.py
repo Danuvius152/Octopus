@@ -46,11 +46,11 @@ async def list_models(request: Callable[[str, dict[str, Any]], Awaitable[dict[st
 class NativeRpcError(NativeProtocolError):
     """Retain the exact RPC error alongside its typed provider facts."""
 
-    def __init__(self, error: dict[str, Any]) -> None:
+    def __init__(self, error: dict[str, Any], *, diagnostic: dict[str, Any]) -> None:
         self.error = error
         details = error.get("data")
         self.provider_error = {**(details if isinstance(details, dict) else {}), "message": error.get("message")}
-        super().__init__(json.dumps(error))
+        super().__init__(json.dumps(diagnostic))
 
 
 def frame_fingerprint(frame: dict[str, Any]) -> str:
@@ -112,12 +112,13 @@ class RpcConnection:
         if future is not None and not future.done():
             future.set_exception(error)
 
-    def receive(self, frame: dict[str, Any]) -> None:
+    def receive(self, frame: dict[str, Any], *, format_error: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
         identifier = frame.get("id")
         if identifier not in self._pending:
             return
         if "error" in frame:
-            self.reject(identifier, NativeRpcError(frame["error"]))
+            error = frame["error"]
+            self.reject(identifier, NativeRpcError(error, diagnostic=format_error(error)))
         elif isinstance(frame.get("result"), dict):
             self.resolve(identifier, frame["result"])
         else:

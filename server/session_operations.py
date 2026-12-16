@@ -280,6 +280,11 @@ def adopted_ticket_batch(payload: dict[str, Any]) -> str | None:
     return payload.get("ticket_batch_update_for", payload.get("finish_ticket_batch_for"))
 
 
+def permits_input_recovery(payload: dict[str, Any]) -> bool:
+    """Keep historical receipts readable without turning them into new work."""
+    return payload.get("source") not in {"handoff", "research"} and payload["operation"]["kind"] == "message"
+
+
 def source_submission_client_id(source: str, delivery_id: str) -> str:
     """The retained client key used to look up an original source receipt."""
     return f"{source}:{delivery_id}"

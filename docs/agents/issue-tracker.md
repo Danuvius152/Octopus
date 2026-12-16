@@ -46,7 +46,7 @@ on their paths. Move older non-document artifacts from `.scratch/` or
 `docs/review/` to the workspace once those consumers can be updated safely;
 write new artifacts to the assigned root immediately. Moving an active task
 requires updating its scripts and references, not just moving files. Managed
-application/research output and private publication resources keep their owners.
+application output and private publication resources keep their owners.
 
 ## Files and operations
 

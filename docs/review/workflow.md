@@ -6,7 +6,7 @@
 
 **最值得迁移的是“研究能续接”的方法：围绕问题取证，保留结论成立的条件，把实际采用的约定与历史资料分开，再验证下一次能否找到并正确使用它们。** 优先把这些方法用于论文比较、研究想法、实验和项目写作；数学证明管理、特定计算后端与完整的资料存储引擎按各自用途取舍。
 
-本文提供候选文本与流程，不修改已保存的 agent 配置，不安装参考包。已有工程范围由[研究工作流计划](../plans/ai-research-workflow.md)承接，Wiki 扩展由[Wiki 计划](../plans/wiki-future-plan.md)承接。文中的参考文件路径相对于 Pika Math Learning Toolkit 2.2.0 的解包目录。
+本文提供候选文本与流程，不修改已保存的 agent 配置，不安装参考包。Wiki 扩展由[Wiki 计划](../plans/wiki-future-plan.md)承接。文中的参考文件路径相对于 Pika Math Learning Toolkit 2.2.0 的解包目录。
 
 ## 1. 八个 skill，分别取什么
 
@@ -261,10 +261,7 @@ claim and report the exact issue while completing independent style improvements
 
 | 已有能力 | 仍需补足的研究语义与接入 |
 | --- | --- |
-| Research 已有角度拆解、检索、主动反证和综合 | [`Finding`](../../server/research/schemas.py)主要为 `claim/url/angle/verification`；需要原文定位、版本、条件与问点覆盖。 |
-| 核验已区分正向支持与未能反驳 | [编排](../../server/research/orchestrator.py)主要消费 verdict 和 positive verification；`note` 未进入完整结构化结果，被反驳条目不在最终 survivors 中。应保留反对依据和理由。 |
-| Web leaf 使用隔离配置，不继承 Wiki、memory 或 MCP | [Leaf](../../server/research/leaf.py)需要由有权限的主会话传入有界本地上下文；仅改 prompt 无法让它访问本地知识。具体入口与数据流仍待实施。 |
-| Report、返回处理与资源退休已有各自事实 | 沿[现有 Research 生命周期](../implemented/native-deep-research.md)扩展证据充分性，不再建设通用任务完成状态机；中途阶段续跑仍属计划范围。 |
+| 普通会话按原授权查询网页，已有报告作为文件保留 | 研究材料需要可核对的原文位置、条件、反对依据和问点覆盖。保留文件的边界见[备份说明](../backup-and-migrate.md#account-export-and-import)。 |
 | Wiki 已有来源版本与[直接依赖观察](../../server/wiki/maintenance_dependencies.py) | 可继续补充主张和产出层面的解释、采纳范围与待复查提示；不能把已有版本观察说成全语义影响图。 |
 
 ### 5.2 先有足够的表示，再决定是否自动化

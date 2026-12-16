@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from server.harness.claude_code import ClaudeDriver
-from server.harness.codex import CODEX_WEB_LEAF, CodexEventParser, CodexExecDriver
 from server.harness.profile import OneshotAdapter, RuntimeProfile, TurnContext
 from server.process_groups import group_exists
 from server.submission_models import NativeInputEvidence
+from tests.codex_jsonl import CODEX_JSONL, CodexEventParser, JsonlDriver
 
 
 class JsonlProcessDriver(ClaudeDriver):
@@ -85,12 +85,12 @@ def process_profile(profile: RuntimeProfile, **changes: Any) -> RuntimeProfile:
         "resume_input_proof": None, "requires_native_answer_source": False,
     }
     if profile.backend == "codex":
-        selected.update(new_driver=CodexExecDriver, can_steer=False, can_continue=True, discover_model_settings=None,
-            inline_large_inputs=False, activity_observer=None, prepare_resume=None, fork_copy=None,
-            auth_error_patterns=CODEX_WEB_LEAF.auth_error_patterns,
-            transient_error_patterns=CODEX_WEB_LEAF.transient_error_patterns,
-            transient_error_codes=CODEX_WEB_LEAF.transient_error_codes,
-            stale_session_patterns=CODEX_WEB_LEAF.stale_session_patterns)
+        selected.update(new_driver=JsonlDriver, can_steer=False, can_continue=True, discover_model_settings=None,
+            inline_large_inputs=False, fork_copy=None,
+            auth_error_patterns=CODEX_JSONL.auth_error_patterns,
+            transient_error_patterns=CODEX_JSONL.transient_error_patterns,
+            transient_error_codes=CODEX_JSONL.transient_error_codes,
+            stale_session_patterns=CODEX_JSONL.stale_session_patterns)
     selected.update(changes)
     if selected.get("new_driver", profile.new_driver) is ClaudeDriver:
         selected["new_driver"] = (

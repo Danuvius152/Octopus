@@ -610,6 +610,14 @@ body {
   }
 }
 
+/* Keep the conversation name and engine visible alongside the rounds button.
+   The settings button still announces the complete model and effort. */
+@container chat (max-width: 26rem) {
+  .chat-model-label {
+    display: none;
+  }
+}
+
 @media (max-width: 768px) {
   /* A phone has no room to spend 20px of screen under the composer. */
   .chat-input-bar {

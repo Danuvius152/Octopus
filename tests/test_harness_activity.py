@@ -6,10 +6,10 @@ import json
 
 import pytest
 
-from server.harness import RunConfig
-from server.harness.codex import CODEX_WEB_LEAF as CODEX
-from server.harness.codex import CodexEventParser
+from server.harness.codex_activity import CodexActivityObserver
 from server.harness.run import HarnessRun
+from tests.codex_jsonl import CODEX_JSONL as CODEX
+from tests.codex_jsonl import CodexEventParser
 
 
 @pytest.mark.asyncio
@@ -27,62 +27,42 @@ async def test_empty_reasoning_updates_activity_without_display():
     run.unbind_activity(token)
 
 
-@pytest.mark.parametrize("sessions_exists", [False, True])
-async def test_native_rollout_published_after_thread_identity_is_still_observed(tmp_path, caplog, sessions_exists):
-    from server.harness.codex_activity import CodexActivityObserver
-
-    thread = "018f0000-1111-7222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
-    root = tmp_path / "sessions"
-    if sessions_exists:
-        root.mkdir()
-    ticks = []
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append,
-                                    wall_clock=lambda: 101.0, monotonic=lambda: 11.0)
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-19T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
-    await observer.poll_once()
-    root.mkdir(exist_ok=True)
-    path = root / f"rollout-late-{thread}.jsonl"
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n" + json.dumps({
-        "type": "event_msg", "payload": {"type": "item_completed", "thread_id": thread,
-        "turn_id": turn, "item": {"type": "Reasoning", "id": "late-reasoning"},
-        "started_at_ms": 101000, "completed_at_ms": 101000},
-    }) + "\n")
-    await observer.drain_observations()
-    assert ticks == [11.0]
-    assert observer.identity_confirmed
-    assert "rollout_missing" not in caplog.text
-    await observer.close()
+def _child_rollout(thread):
+    stamp = "1970-01-01T00:01:41Z"
+    rows = [
+        {"type": "session_meta", "payload": {"id": thread}},
+        {"timestamp": stamp, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn"}},
+        {"timestamp": stamp, "type": "token_usage_record",
+         "payload": {"response_id": "fresh", "usage": {"output_tokens": 7}}},
+        {"timestamp": stamp, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn"}},
+    ]
+    return "".join(json.dumps(row) + "\n" for row in rows)
 
 
-async def test_terminal_discovery_finishes_a_late_fork_rollout_in_a_large_store(tmp_path, caplog):
-    from server.harness.codex_activity import CodexActivityObserver
-
+@pytest.mark.parametrize("store_size", [None, 0, 3000])
+async def test_terminal_discovery_collects_a_late_child_rollout(tmp_path, caplog, store_size):
     thread = "018f0000-1111-4222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
     root = tmp_path / "sessions"
-    root.mkdir()
-    for index in range(3000):
-        (root / f"unrelated-{index}.jsonl").touch()
-    ticks = []
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append,
-                                    wall_clock=lambda: 101.0, monotonic=lambda: 11.0)
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-19T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
-    for _ in range(6):
-        await observer.poll_once()
-    path = root / f"rollout-late-{thread}.jsonl"
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n" + json.dumps({
-        "type": "event_msg", "payload": {"type": "item_completed", "thread_id": thread,
-        "turn_id": turn, "item": {"type": "Reasoning", "id": "late-fork"},
-        "started_at_ms": 101000, "completed_at_ms": 101000},
-    }) + "\n")
-    await observer.drain_observations()
-    observer.invalidate()
-    await observer.close()
-    assert ticks == [11.0]
-    assert "rollout_missing" not in caplog.text
+    if store_size is not None:
+        root.mkdir()
+        for index in range(store_size):
+            (root / f"unrelated-{index}.jsonl").touch()
+    events = []
+    observer = CodexActivityObserver(
+        {"CODEX_HOME": str(tmp_path)}, native_thread_id=thread, wall_clock=lambda: 101.0, monotonic=lambda: 11.0,
+    )
+    observer.set_event_handler(events.extend)
+    try:
+        for _ in range(6):
+            await observer.poll_once()
+        root.mkdir(exist_ok=True)
+        (root / f"rollout-late-{thread}.jsonl").write_text(_child_rollout(thread))
+        await observer.drain_observations()
+        assert [event.raw["response_id"] for event in events] == ["fresh"]
+        assert observer.metrics_status == "verified"
+        assert "rollout_missing" not in caplog.text
+    finally:
+        await observer.close()
 
 
 async def test_terminal_discovery_reports_its_limit_without_adopting_an_unverified_match(tmp_path, caplog, monkeypatch):
@@ -91,23 +71,16 @@ async def test_terminal_discovery_reports_its_limit_without_adopting_an_unverifi
     from server.harness import codex_activity
 
     thread = "018f0000-1111-4222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
     root = tmp_path / "sessions"
     root.mkdir()
     for index in range(100):
         (root / f"unrelated-{index}.jsonl").touch()
-    ticks = []
-    observer = codex_activity.CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append,
-                                                  wall_clock=lambda: 101.0, monotonic=lambda: 11.0)
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-19T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
+    events = []
+    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, native_thread_id=thread, wall_clock=lambda: 101.0)
+    observer.set_event_handler(events.extend)
     await observer.poll_once()
     path = root / f"rollout-late-{thread}.jsonl"
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n" + json.dumps({
-        "type": "event_msg", "payload": {"type": "item_completed", "thread_id": thread,
-        "turn_id": turn, "item": {"type": "Reasoning", "id": "limited-fork"},
-        "started_at_ms": 101000, "completed_at_ms": 101000},
-    }) + "\n")
+    path.write_text(_child_rollout(thread))
     scan = codex_activity.os.scandir
 
     @contextmanager
@@ -118,39 +91,11 @@ async def test_terminal_discovery_reports_its_limit_without_adopting_an_unverifi
     monkeypatch.setattr(codex_activity.os, "scandir", candidate_first)
     monkeypatch.setattr(codex_activity, "_FINAL_DISCOVERY_ENTRIES", 8)
     await observer.drain_observations()
-    observer.invalidate()
     await observer.close()
-    assert ticks == []
+    assert events == []
     assert "rollout_discovery_limit" in caplog.text
     assert "rollout_missing" not in caplog.text
 
-@pytest.mark.asyncio
-async def test_native_metadata_requires_current_process_identity(tmp_path):
-    from server.harness.codex_activity import CodexActivityObserver
-
-    thread = "018f0000-1111-7222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
-    path = tmp_path / "sessions" / "2026" / "10" / "14" / f"rollout-test-{thread}.jsonl"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    ticks = []
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append,
-                                    wall_clock=lambda: 100.0, monotonic=lambda: 10.0)
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    await observer.poll_once()
-    row = {"type": "event_msg", "payload": {"type": "item_completed",
-           "thread_id": thread, "turn_id": turn, "item": {"type": "Reasoning", "id": "rs_1"},
-           "started_at_ms": 100000, "completed_at_ms": 100000}}
-    with path.open("a") as f:
-        f.write(json.dumps(row) + "\n")
-    await observer.poll_once()
-    assert ticks == []
-    assert observer.consume_stderr(f"2026-10-14T00:00:00Z  INFO codex_exec: Sent prompt with event ID: {turn}")
-    with path.open("a") as f:
-        f.write(json.dumps({**row, "payload": {**row["payload"], "item": {"type": "Reasoning", "id": "rs_2"}}}) + "\n")
-    await observer.poll_once()
-    assert ticks == [10.0]
-    await observer.close()
 
 @pytest.mark.asyncio
 async def test_noise_retired_generation_and_terminal_cannot_update_clock():
@@ -171,67 +116,6 @@ async def test_noise_retired_generation_and_terminal_cannot_update_clock():
     assert len(second) == count
     run.unbind_activity(current)
 
-
-@pytest.mark.asyncio
-async def test_native_metadata_rejects_stale_wrong_turn_replay_and_cancel(tmp_path):
-    from server.harness.codex_activity import CodexActivityObserver
-
-    thread = "018f0000-1111-7222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
-    path = tmp_path / "sessions" / f"rollout-test-{thread}.jsonl"
-    path.parent.mkdir()
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    clock = {"wall": 100.0, "mono": 10.0}
-    ticks = []
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append,
-                                    wall_clock=lambda: clock["wall"], monotonic=lambda: clock["mono"])
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-14T00:00:00Z  INFO codex_exec: Sent prompt with event ID: {turn}")
-    await observer.poll_once()
-
-    def append(identifier, **fields):
-        payload = {"type": "item_completed", "thread_id": thread, "turn_id": turn,
-                   "item": {"type": "Reasoning", "id": identifier},
-                   "started_at_ms": 100000, "completed_at_ms": 101000, **fields}
-        with path.open("a") as f:
-            f.write(json.dumps({"type": "event_msg", "payload": payload}) + "\n")
-
-    clock.update(wall=103.0, mono=13.0)
-    append("wrong", turn_id="018f0000-aaaa-7bbb-8ccc-dddddddddddd")
-    append("old", started_at_ms=99000)
-    append("valid")
-    await observer.poll_once()
-    # Use the actual completion time, not the observer's later read time.
-    assert ticks == [11.0]
-    clock.update(wall=110.0, mono=20.0)
-    append("valid")
-    await observer.poll_once()
-    assert ticks == [11.0]
-    clock.update(wall=150.0, mono=60.0)
-    append("stale")
-    await observer.poll_once()
-    assert ticks == [11.0]
-    observer.invalidate()
-    append("after_cancel", completed_at_ms=150000)
-    await observer.poll_once()
-    assert ticks == [11.0]
-    await observer.close()
-
-
-@pytest.mark.asyncio
-async def test_new_diagnostics_are_consumed_and_conflict_disables_native_source(tmp_path, caplog):
-    from server.harness.codex_activity import CodexActivityObserver
-
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, lambda _: None)
-    turn = "018f0000-5555-7666-8777-888888888888"
-    assert observer.consume_stderr(f"2026-10-14T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
-    assert observer.consume_stderr("\x1b[32m2026-10-14T00:00:00Z  INFO codex_exec: init secret user metadata\x1b[0m")
-    assert observer.consume_stderr("2026-10-14T00:00:00Z WARN codex_exec: private diagnostic details")
-    assert not observer.consume_stderr("2026-10-14T00:00:00Z ERROR codex_exec: existing error")
-    assert observer.consume_stderr("changed formatter INFO codex_exec Sent prompt with event ID: unsupported")
-    assert "diagnostic_format" in caplog.text
-    assert "private" not in caplog.text and "secret" not in caplog.text
-    await observer.close()
 
 @pytest.mark.asyncio
 async def test_duplicate_stdout_records_do_not_grant_activity():
@@ -301,164 +185,35 @@ def test_unknown_stdout_identity_falls_back_without_exposing_payload(caplog):
     }}).activity is True
 
 
-@pytest.mark.asyncio
-async def test_native_activity_continues_past_4096_and_replays_cannot_renew_it(tmp_path):
-    from server.harness.codex_activity import CodexActivityObserver
-
-    thread = "018f0000-1111-7222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
-    path = tmp_path / "sessions" / f"rollout-test-{thread}.jsonl"
-    path.parent.mkdir()
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    clock = {"wall": 100.0, "mono": 10.0}
-    ticks = []
-    observer = CodexActivityObserver(
-        {"CODEX_HOME": str(tmp_path)}, ticks.append,
-        wall_clock=lambda: clock["wall"], monotonic=lambda: clock["mono"],
-    )
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-14T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
-    await observer.poll_once()
-
-    def record(index):
-        return {"type": "event_msg", "payload": {
-            "type": "item_completed", "thread_id": thread, "turn_id": turn,
-            "item": {"type": "Reasoning", "id": f"rs_{index}"},
-            "started_at_ms": 100000, "completed_at_ms": 100000 + index,
-        }}
-
-    try:
-        for batch in range(5):
-            with path.open("a") as stream:
-                for index in range(batch * 1000 + 1, (batch + 1) * 1000 + 1):
-                    stream.write(json.dumps(record(index)) + "\n")
-            clock.update(wall=101.0 + batch, mono=11.0 + batch)
-            await observer.poll_once()
-        assert len(ticks) == 5000
-        assert ticks[-1] == 15.0
-        clock.update(wall=110.0, mono=20.0)
-        with path.open("a") as stream:
-            for index in (1, 4096, 5000):
-                stream.write(json.dumps(record(index)) + "\n")
-        await observer.poll_once()
-        assert len(ticks) == 5000 and ticks[-1] == 15.0
-    finally:
-        await observer.close()
-
-
-@pytest.mark.asyncio
-async def test_delayed_native_activity_uses_source_time_instead_of_a_fresh_idle_window(tmp_path):
-    from server.harness.codex_activity import CodexActivityObserver
-
-    thread = "018f0000-1111-7222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
-    path = tmp_path / "sessions" / f"rollout-test-{thread}.jsonl"
-    path.parent.mkdir()
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    clock = {"wall": 100.0, "mono": 10.0}
-    ticks = []
-    observer = CodexActivityObserver(
-        {"CODEX_HOME": str(tmp_path)}, ticks.append,
-        wall_clock=lambda: clock["wall"], monotonic=lambda: clock["mono"],
-    )
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-14T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
-    await observer.poll_once()
-    row = {"type": "event_msg", "payload": {
-        "type": "item_completed", "thread_id": thread, "turn_id": turn,
-        "item": {"type": "Reasoning", "id": "rs_delayed"},
-        "started_at_ms": 100000, "completed_at_ms": 110000,
-    }}
-    try:
-        clock.update(wall=150.0, mono=60.0)
-        with path.open("a") as stream:
-            stream.write(json.dumps(row) + "\n")
-        await observer.poll_once()
-        assert ticks == [20.0]
-        clock.update(wall=500.0, mono=410.0)
-        with path.open("a") as stream:
-            stream.write(json.dumps(row) + "\n")
-        await observer.poll_once()
-        assert ticks == [20.0]
-    finally:
-        await observer.close()
-
-
-@pytest.mark.asyncio
-async def test_native_discovery_continues_across_large_fork_store(tmp_path, caplog):
-    from server.harness.codex_activity import CodexActivityObserver
-
-    # Native fork copies use UUIDv4 and cannot be located by a birth-date hint.
+@pytest.mark.parametrize("watch", [False, True])
+async def test_native_discovery_continues_across_large_fork_store(tmp_path, caplog, watch):
     thread = "018f0000-1111-4222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
     root = tmp_path / "sessions"
     root.mkdir()
     for index in range(1500):
         (root / f"unrelated-{index}.jsonl").touch()
-    path = root / f"rollout-fork-{thread}.jsonl"
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    with path.open("a") as stream:
-        stream.write(json.dumps({"type": "event_msg", "payload": {
-            "type": "item_completed", "thread_id": thread, "turn_id": turn,
-            "item": {"type": "Reasoning", "id": "rs_fork"},
-            "started_at_ms": 100000, "completed_at_ms": 100000,
-        }}) + "\n")
-    ticks = []
-    observer = CodexActivityObserver(
-        {"CODEX_HOME": str(tmp_path)}, ticks.append,
-        wall_clock=lambda: 100.0, monotonic=lambda: 10.0,
-    )
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-14T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
-    try:
-        for _ in range(3):
-            await observer.poll_once()
-        assert ticks == [10.0]
-        assert observer.identity_confirmed
-        assert caplog.text == ""
-    finally:
-        await observer.close()
-
-
-@pytest.mark.asyncio
-async def test_confirmed_process_identity_can_wait_for_incremental_discovery(tmp_path):
-    import asyncio
-
-    from server.harness.codex_activity import CodexActivityObserver
-
-    thread = "018f0000-1111-4222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
-    root = tmp_path / "sessions"
-    root.mkdir()
-    for index in range(4000):
-        (root / f"unrelated-{index}.jsonl").touch()
-    path = root / f"rollout-fork-{thread}.jsonl"
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    with path.open("a") as stream:
-        stream.write(json.dumps({"type": "event_msg", "payload": {
-            "type": "item_completed", "thread_id": thread, "turn_id": turn,
-            "item": {"type": "Reasoning", "id": "rs_fork"},
-            "started_at_ms": 100000, "completed_at_ms": 100000,
-        }}) + "\n")
-    clock = {"wall": 100.0, "mono": 10.0}
+    (root / f"rollout-fork-{thread}.jsonl").write_text(_child_rollout(thread))
     ready = asyncio.Event()
-    ticks = []
+    responses = []
 
-    def notify(tick):
-        ticks.append(tick)
+    def receive(events):
+        responses.extend(event.raw["response_id"] for event in events)
         ready.set()
 
-    observer = CodexActivityObserver(
-        {"CODEX_HOME": str(tmp_path)}, notify,
-        wall_clock=lambda: clock["wall"], monotonic=lambda: clock["mono"],
-    )
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-14T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
-    clock.update(wall=140.0, mono=50.0)
+    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, native_thread_id=thread,
+                                     started_at=100.0, wall_clock=lambda: 140.0)
+    observer.set_event_handler(receive)
     try:
-        await observer.start()
-        await asyncio.wait_for(ready.wait(), 1)
-        assert ticks == [10.0]
+        if watch:
+            observer.start_live()
+            await asyncio.wait_for(ready.wait(), 2)
+        else:
+            await observer.poll_once()
+            assert not responses
+            await observer.poll_once()
+        assert responses == ["fresh"]
+        assert observer.metrics_status == "verified"
+        assert caplog.text == ""
     finally:
         await observer.close()
 
@@ -498,17 +253,13 @@ async def test_process_diagnostics_remain_local_and_do_not_publish_activity_meta
 
 @pytest.mark.asyncio
 async def test_native_wrong_header_falls_back_with_redacted_warning(tmp_path, caplog):
-    from server.harness.codex_activity import CodexActivityObserver
-
     thread = "018f0000-1111-7222-8333-444444444444"
     path = tmp_path / "sessions" / f"rollout-test-{thread}.jsonl"
     path.parent.mkdir()
     path.write_text(json.dumps({"type": "session_meta", "payload": {"id": "private-invalid-identity"}}) + "\n")
-    ticks = []
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append)
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
+    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, native_thread_id=thread)
     await observer.poll_once()
-    assert not observer.identity_confirmed and ticks == []
+    assert observer.metrics_status == "rollout_identity_mismatch"
     assert "rollout_identity_mismatch" in caplog.text
     assert "private-invalid-identity" not in caplog.text and str(tmp_path) not in caplog.text
     await observer.close()
@@ -516,121 +267,30 @@ async def test_native_wrong_header_falls_back_with_redacted_warning(tmp_path, ca
 
 @pytest.mark.asyncio
 async def test_native_observer_refuses_sessions_symlink(tmp_path, caplog):
-    from server.harness.codex_activity import CodexActivityObserver
-
     home = tmp_path / "home"
     home.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
     (home / "sessions").symlink_to(outside, target_is_directory=True)
-    observer = CodexActivityObserver({"CODEX_HOME": str(home)}, lambda _: pytest.fail("symlink activity"))
-    observer.observe_stdout({"type": "thread.started", "thread_id": "018f0000-1111-7222-8333-444444444444"})
+    observer = CodexActivityObserver({"CODEX_HOME": str(home)}, native_thread_id="child")
     await observer.poll_once()
-    assert not observer.identity_confirmed
+    assert observer.metrics_status == "rollout_root_symlink"
     assert "rollout_root_symlink" in caplog.text
     assert str(outside) not in caplog.text
     await observer.close()
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_activity_startup_drains_owned_observer(tmp_path, monkeypatch):
-    import asyncio
-    from dataclasses import replace
-
-    entered = asyncio.Event()
-    closed = asyncio.Event()
-
-    class WaitingObserver:
-        def set_event_handler(self, handler):
-            pass
-
-        async def drain_observations(self):
-            pass
-
-        def observe_stdout(self, obj):
-            pass
-
-        def consume_stderr(self, line):
-            return False
-
-        async def start(self):
-            entered.set()
-            await asyncio.Event().wait()
-
-        def invalidate(self):
-            pass
-
-        async def close(self, *, deadline=None):
-            closed.set()
-            return True
-
-    async def forbidden_spawn(*args, **kwargs):
-        pytest.fail("cancelled startup spawned a CLI")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
-    profile = replace(CODEX, activity_observer=lambda *args, **kwargs: WaitingObserver())
-    run = HarnessRun(profile, RunConfig(web_research=True, mcp_servers=[]))
-    run.bind_activity(lambda _: None)
-    starting = asyncio.create_task(run.start("prompt", str(tmp_path)))
-    await entered.wait()
-    starting.cancel()
-    await asyncio.gather(starting, return_exceptions=True)
-    await run.stop()
-    assert closed.is_set()
-
-
-@pytest.mark.asyncio
-async def test_unbound_run_keeps_local_diagnostics_without_starting_native_reader(tmp_path):
-    import sys
-    from dataclasses import replace
-
-    class Scrubber:
-        def set_event_handler(self, handler):
-            pass
-
-        async def drain_observations(self):
-            pass
-
-        def observe_stdout(self, obj):
-            pass
-
-        def consume_stderr(self, line):
-            return True
-
-        async def start(self):
-            pytest.fail("unbound run started a native activity reader")
-
-        def invalidate(self):
-            pass
-
-        async def close(self, *, deadline=None):
-            return True
-
-    profile = replace(CODEX, activity_observer=lambda *args, **kwargs: Scrubber(),
-                      build_turn_argv=lambda _: ([sys.executable, "-c", "import sys; print('private diagnostic', file=sys.stderr)"], {}))
-    run = HarnessRun(profile)
-    await run.start("prompt", str(tmp_path))
-    try:
-        assert [event async for event in run.stream()] == []
-    finally:
-        await run.stop()
-    assert run.stderr_text == "private diagnostic"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("complete_line", [True, False])
 async def test_oversize_activity_metadata_falls_back_with_redacted_warning(tmp_path, caplog, complete_line):
-    from server.harness.codex_activity import CodexActivityObserver
-
     thread = "018f0000-1111-7222-8333-444444444444"
     turn = "018f0000-5555-7666-8777-888888888888"
     path = tmp_path / "sessions" / f"rollout-test-{thread}.jsonl"
     path.parent.mkdir()
     path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    ticks = []
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append)
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-14T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
+    events = []
+    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, native_thread_id=thread, wall_clock=lambda: 101.0)
+    observer.set_event_handler(events.extend)
     await observer.poll_once()
     row = {"type": "event_msg", "payload": {"type": "item_completed", "thread_id": thread,
            "turn_id": turn, "item": {"type": "Reasoning", "id": "large_item",
@@ -639,7 +299,7 @@ async def test_oversize_activity_metadata_falls_back_with_redacted_warning(tmp_p
     with path.open("a") as f:
         f.write(json.dumps(row) + ("\n" if complete_line else ""))
     await observer.poll_once()
-    assert ticks == []
+    assert events == []
     assert "activity_line_limit" in caplog.text
     assert "private-oversize-metadata" not in caplog.text and str(path) not in caplog.text
     await observer.close()
@@ -648,29 +308,22 @@ async def test_oversize_activity_metadata_falls_back_with_redacted_warning(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("complete_line", [True, False])
 async def test_oversize_unrelated_native_body_remains_safely_skipped(tmp_path, caplog, complete_line):
-    from server.harness.codex_activity import CodexActivityObserver
-
     thread = "018f0000-1111-7222-8333-444444444444"
-    turn = "018f0000-5555-7666-8777-888888888888"
     path = tmp_path / "sessions" / f"rollout-test-{thread}.jsonl"
     path.parent.mkdir()
     path.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
-    ticks = []
-    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, ticks.append,
-                                    wall_clock=lambda: 100.0, monotonic=lambda: 10.0)
-    observer.observe_stdout({"type": "thread.started", "thread_id": thread})
-    observer.consume_stderr(f"2026-10-14T00:00:00Z INFO codex_exec: Sent prompt with event ID: {turn}")
+    events = []
+    observer = CodexActivityObserver({"CODEX_HOME": str(tmp_path)}, native_thread_id=thread, wall_clock=lambda: 101.0)
+    observer.set_event_handler(events.extend)
     await observer.poll_once()
     body = {"type": "response_item", "payload": {"type": "reasoning", "encrypted_content": "x" * (300 * 1024)}}
     with path.open("a") as f:
         f.write(json.dumps(body) + ("\n" if complete_line else ""))
     await observer.poll_once()
-    assert ticks == [] and caplog.text == ""
-    row = {"type": "event_msg", "payload": {"type": "item_completed", "thread_id": thread,
-           "turn_id": turn, "item": {"type": "Reasoning", "id": "valid_after_body"},
-           "started_at_ms": 100000, "completed_at_ms": 100000}}
+    assert events == [] and caplog.text == ""
     with path.open("a") as f:
-        f.write(("" if complete_line else "\n") + json.dumps(row) + "\n")
+        f.write(("" if complete_line else "\n") + _child_rollout(thread).split("\n", 1)[1])
     await observer.poll_once()
-    assert ticks == [10.0] and caplog.text == ""
+    assert [event.raw["response_id"] for event in events] == ["fresh"]
+    assert caplog.text == ""
     await observer.close()

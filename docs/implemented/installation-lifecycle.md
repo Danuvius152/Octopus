@@ -24,20 +24,19 @@ invocation，在已保存的写者属于同一主机、安装及受管范围且�
 ## 领域事实与封口收据
 
 各原 owner 的 `drain_blockers()` 即时解释自己的接纳、执行、交付与清理责任。
-安装层显式组合 HTTP/WS、会话、BG、Research、委派、Wiki worker/Registry/通知、
+安装层显式组合 HTTP/WS、会话、BG、委派、Wiki worker/Registry/通知、
 AppAgent/backend/bridge、各 Harness 的 one-shot、登录、scheduler 与主库事实，
 不读取其私有队列、锁或第三方 executor 字段；不另建活动账本、持久 idle 状态
 或通用关闭事务。
 观察只说明本次阻塞，不能跨 await 当作交接许可，也不启动、取消或重绑业务。
 
 会话包括 Owner 命令、准备与迟到 spawn、输入队列、问题、发布、退休和失败接管，
-以及短锁外仍被原 owner 持有的配置/lifecycle 操作。BG/Research/委派继续保有原
+以及短锁外仍被原 owner 持有的配置/lifecycle 操作。BG/委派继续保有原
 启动、终态回流和保存责任，已结束但清理未确认的任务仍阻塞。失败 Owner 只有原
 清理成功、原通知退出且没有保留输入时才能解除阻塞。空闲 held 模型宿主及 App
 server 可留到正常 shutdown 退休，不能仅因进程存活永久等待。
 准备失败的收束遵守原领域规则：[委派](agent-collaboration.md#invocation-and-identity)
-先完成引用准备再创建 child；[Research](native-deep-research.md#researchmanager-async-job-like-bgdelegationsscheduler)
-目录准备错误经原终态事务收束，确认后退休无叶执行的 task/context 注册。
+先完成引用准备再创建 child。
 尚未确认的输入、提交或资源清理仍保留 blocker；它不是活模型或子进程的证明，
 也不能因数据库已有 failed 就绕过原 owner。
 

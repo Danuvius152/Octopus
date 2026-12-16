@@ -1,26 +1,33 @@
 """Acceptance failures must stay failures even when the test command exits zero."""
 
 import base64
+import copy
 import errno
+import hashlib
 import json
 import math
 import os
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
 import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import codex_live
+from scripts.codex_live_evidence import coverage as read_coverage
+from scripts.codex_live_evidence import receipt_digest
 
 pytestmark = pytest.mark.gate_selftest
 
 
-def test_live_retry_follows_the_selected_account_and_configuration(tmp_path, monkeypatch):
+def test_live_retry_follows_the_selected_account_and_configuration(tmp_path, monkeypatch, live_checkout):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     auth = tmp_path / "auth.json"
     config = tmp_path / "config.toml"
@@ -95,6 +102,34 @@ def test_execute_reaps_the_child_when_the_start_message_cannot_be_written(tmp_pa
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=2)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_direct_live_retires_detached_descendant_before_settlement(tmp_path, matrix, interrupt):
+    pid = tmp_path / "descendant"
+    case = tmp_path / "checkout/tests/test_live.py"
+    case.write_text(f"""
+import os, signal, subprocess, sys, pytest, time
+from pathlib import Path
+@pytest.mark.real
+@pytest.mark.real_codex
+def test_live():
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    Path({str(pid)!r}).write_text(str(process.pid))
+    if {interrupt!r}:
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(30)
+""")
+    path = run_matrix(matrix, "retired", expected=143 if interrupt else 0)
+    assert not Path("/proc", pid.read_text()).exists()
+    if interrupt:
+        interrupted = json.loads(path.read_bytes())
+        assert interrupted["state"] == "interrupted" and interrupted["exit_code"] == 143
+        assert interrupted["gates"][0]["retired"] is True and interrupted["inputs_changed"] is None
+        rejected, = coverage(path)["rejected"]
+        assert "interrupted" in rejected["reason"] and "143" in rejected["reason"]
+    else:
+        assert coverage(path, passed=True)["passed"]
 
 
 def _receive_headers(connection):
@@ -692,13 +727,14 @@ def test_runner_applies_hard_success_conditions_and_preserves_evidence(tmp_path,
     assert result["selected_login_unchanged"] is (failure != "source_changed")
     assert (tmp_path / "evidence/pytest.log").is_file()
     assert "Codex tunnel usage (pytest)" in (tmp_path / "evidence/pytest.log").read_text()
-    assert set(result["execution"]) == {"pytest"}
+    assert set(result["execution"]) == ({"pytest", "browser"} if failure == "late_audit_error" else {"pytest"})
     if failure == "none":
         assert (source / "auth.json").read_text() == "stand-in-login"
     if failure == "auth_attempt":
         assert result["network"]["stop_reason"] == "authentication_blocked"
     if failure == "late_audit_error":
         assert result["network"]["stop_reason"] == "proxy_error"
+        assert result["execution"]["browser"]["dispatched"] is False
 
 
 def test_existing_evidence_directory_is_not_reused(tmp_path):
@@ -708,11 +744,12 @@ def test_existing_evidence_directory_is_not_reused(tmp_path):
 
 
 @pytest.fixture
-def live_checkout(tmp_path, monkeypatch, clean_pytest_selection):
+def live_checkout(tmp_path, monkeypatch, clean_pytest_selection, _hermetic_execution_boundary):
     source = tmp_path / "login"
     source.mkdir()
     (source / "auth.json").write_text("stand-in")
     (source / "codex").symlink_to(sys.executable)
+    _hermetic_execution_boundary.allow_fake_executable(source / "codex")
     monkeypatch.setenv("PATH", str(source) + os.pathsep + os.environ["PATH"])
     checkout = tmp_path / "checkout"
     checkout.mkdir()
@@ -727,6 +764,813 @@ def live_checkout(tmp_path, monkeypatch, clean_pytest_selection):
     (checkout / "scripts").symlink_to(codex_live.ROOT / "scripts", target_is_directory=True)
     monkeypatch.setattr(codex_live, "ROOT", checkout)
     return checkout
+
+
+@pytest.fixture(scope="module")
+def cli_builds(tmp_path_factory):
+    """Compile two offline version probes once, using the project's Bun toolchain."""
+    root = tmp_path_factory.mktemp("live-cli")
+    builds = {}
+    for version in ("0.177.4", "0.174.0"):
+        source = root / "version.js"
+        source.write_text(f'console.log("codex-cli {version}")\n')
+        builds[version] = root / f"codex-{version}"
+        subprocess.run(["bun", "build", "--compile", source, "--outfile", builds[version]], cwd=root, check=True)
+    return builds
+
+
+@pytest.fixture
+def matrix(live_checkout, tmp_path, monkeypatch, cli_builds):
+    """Both real CLI entry points, with a local provider and audit boundary."""
+    root = live_checkout
+    scripts = root / "scripts"
+    source = scripts.resolve()
+    scripts.unlink()
+    shutil.copytree(source, scripts, ignore=shutil.ignore_patterns("__pycache__"))
+    (root / "web").mkdir()
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=root, check=True)
+    login = tmp_path / "login"
+    binary = login / "codex"
+    binary.unlink()
+    binary.symlink_to(cli_builds["0.177.4"])
+    monkeypatch.setenv("CODEX_HOME", str(login))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OCTOPUS_CODEX_APP_SERVER_BINARY", raising=False)
+    (root / "tests/test_live.py").write_text(f"""
+import pytest, subprocess
+from pathlib import Path
+@pytest.mark.real
+@pytest.mark.real_codex
+@pytest.mark.parametrize("i", range(20))
+def test_live(i):
+    assert subprocess.check_output(["codex", "--version"]).startswith(b"codex-cli ")
+    assert i != 17 or not Path({str(tmp_path / 'fail')!r}).exists()
+""")
+    entry = tmp_path / "live.py"
+    entry.write_text(f"""
+import sys, json
+from pathlib import Path
+sys.path.insert(0, {str(Path(codex_live.__file__).parents[1])!r})
+from scripts import codex_live
+codex_live.ROOT = Path({str(root)!r})
+execute = codex_live.execute
+mode = Path({str(tmp_path / 'browser-mode')!r})
+fault = mode.read_text() if mode.exists() else "test"
+def rotate():
+    source = Path({str(tmp_path / 'login/auth.json')!r})
+    login = json.loads(source.read_bytes())
+    login["tokens"]["access_token"] = "fixture-replacement"
+    source.write_text(json.dumps(login))
+if fault == "between" and "browser" in sys.argv:
+    rotate()
+def controlled(argv, **kwargs):
+    if "pytest" not in argv:
+        if fault == "login-change":
+            rotate()
+        if fault == "blocked":
+            kwargs["proxy"].record("browser.example", 443, "proxy_error")
+            return execute([sys.executable, "-c", "raise AssertionError"], **kwargs)
+        if fault == "wait-error":
+            from unittest.mock import patch
+            with patch.object(codex_live.GateChildren, "wait", side_effect=OSError("browser wait failed")):
+                return execute([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+        if fault != "silent":
+            kwargs["proxy"].record("browser.example", 443, "forwarded")
+        if fault != "missing":
+            Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(
+                {{"stats": {{"expected": 1, "unexpected": int(fault == "test"), "skipped": 0, "flaky": 0}}, "errors": []}}))
+        code = execute([sys.executable, "-c", "raise SystemExit(%d)" % int(fault == "test")], **kwargs)
+        if fault == "unknown-retirement":
+            kwargs["proxy"].owner.retirement_confirmed = False
+        if fault == "proxy":
+            kwargs["proxy"].record("browser.example", 443, "proxy_error")
+        if fault == "append":
+            from unittest.mock import patch
+            with patch.object(Path, "open", side_effect=OSError("cannot append")):
+                kwargs["proxy"].record("browser.example", 443, "forwarded")
+        return code
+    elif not Path({str(tmp_path / 'no-network')!r}).exists():
+        kwargs["proxy"].record("models.example", 443, "forwarded")
+    return execute(argv, **kwargs)
+codex_live.execute = controlled
+raise SystemExit(codex_live.main())
+""")
+    driver = scripts / "codex_live.py"
+    driver.write_text(driver.read_text().replace("    raise SystemExit(main())",
+                      f"    import runpy\n    runpy.run_path({str(entry)!r})"))
+    return entry
+
+
+def run_matrix(entry, name, *, joint=False, nodes=(), expected=0, suite="pytest", browser=True):
+    output = entry.parent / name
+    root = entry.parent / "checkout"
+    if joint:
+        command = ["./scripts/check.sh", "--release", "--gate", "codex-live-pytest",
+                   *(["--gate", "codex-live-browser"] if browser else []), "--output", str(output),
+                   *(f"--codex-live-target={node}" for node in nodes)]
+    else:
+        command = [sys.executable, str(entry), "--output", str(output), "--suite", suite,
+                   *(f"--pytest-target={node}" for node in nodes)]
+    assert subprocess.run(command, cwd=root if joint else entry.parent).returncode == expected
+    return output / "results.json"
+
+
+def coverage(*paths, passed=False):
+    process = subprocess.run([sys.executable, "-B", "-m", "scripts.codex_live_evidence", *paths],
+                             cwd=Path(codex_live.__file__).parents[1], capture_output=True, text=True)
+    assert process.returncode == int(not passed), (process.stdout, process.stderr)
+    return json.loads(process.stdout)
+
+
+@pytest.mark.parametrize("joint_first", [True, False])
+def test_rebuild_live_coverage_across_entries(tmp_path, matrix, monkeypatch, joint_first):
+    auth = tmp_path / "login/auth.json"
+    tokens = {"login_owner_id": "fixture", "account_id": "one", "access_token": "old"}
+    auth.write_text(json.dumps({"tokens": tokens}))
+    failure = tmp_path / "fail"
+    failure.touch()
+    first = run_matrix(matrix, "first", joint=joint_first, expected=1)
+    nodes = [f"tests/test_live.py::test_live[{i}]" for i in range(20)]
+    saved = first.read_bytes()
+    original = json.loads(saved)["gates"][0]
+    assert original["live_nodes"] == {"passed": nodes[:17], "failed": nodes[17:18],
+                                     "skipped": [], "unexecuted": nodes[18:]}
+    partial = coverage(first)
+    assert partial["missing"] == nodes[17:] and partial["reused"] == nodes[:17]
+    failure.unlink()
+    auth.write_text(json.dumps({"tokens": {**tokens, "access_token": "refreshed"}}))
+    monkeypatch.setenv("HTTPS_PROXY", "http://localhost:8042")
+    second = run_matrix(matrix, "second", joint=not joint_first, nodes=nodes[17:], expected=int(not joint_first))
+    combined = coverage(first, second, passed=True)
+    assert combined["passed"] and combined["missing"] == []
+    assert combined["reused"] == nodes[:17] and combined["supplemented"] == nodes[17:]
+    assert combined["sources"] == {node: str(first if i < 17 else second) for i, node in enumerate(nodes)}
+    assert first.read_bytes() == saved
+    assert coverage(first, second, second)["rejected"]
+
+
+def test_direct_all_settles_pytest_separately_from_browser(tmp_path, matrix):
+    output = tmp_path / "all"
+    assert subprocess.run([sys.executable, matrix, "--output", output], cwd=tmp_path).returncode == 1
+    result = json.loads((output / "result.json").read_text())
+    assert result["suites"]["browser"]["failed"] == 1
+    assert result["suites"]["pytest"]["passed"] == 20
+    receipt = json.loads((output / "results.json").read_bytes())
+    live, browser = receipt["gates"]
+    assert receipt["exit_code"] == 1 and receipt["inputs_changed"] is False
+    assert live["status"] == "passed" and browser["status"] == "failed"
+    assert live["retired"] is True and live["live_files"]["pytest.xml"]
+    binary = tmp_path / "login/codex"
+    cli = live["executables"]["codex"]
+    assert cli["path"] == str(binary) and cli["resolved"] == str(binary.resolve())
+    assert cli["version"] == "0.177.4" and cli["sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest()
+    assert coverage(output / "results.json", passed=True)["runs"][0]["browser"] == "failed"
+
+
+def test_browser_cannot_supply_missing_pytest_tunnel(tmp_path, matrix):
+    (tmp_path / "no-network").touch()
+    path = run_matrix(matrix, "no-tunnel", suite="all", expected=1)
+    assert coverage(path)["rejected"]
+    assert "browser" not in json.loads(path.with_name("result.json").read_bytes())["execution"]
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_sealed_pytest_survives_browser_dispatch_block(tmp_path, matrix, joint):
+    (tmp_path / "browser-mode").write_text("blocked")
+    path = run_matrix(matrix, "blocked", suite="all", expected=1, joint=joint)
+    receipt = json.loads(path.read_bytes())
+    browser = receipt["gates"][1]
+    assert receipt["exit_code"] == 1 and browser["status"] == ("failed" if joint else "not-run")
+    assert coverage(path, passed=True)["runs"][0]["browser"] == "not-run"
+    details = json.loads(Path(browser["report"]).read_bytes())
+    assert details["execution"]["browser"]["dispatched"] is False
+    assert details["network"]["stop_reason"] == "proxy_error"
+
+
+@pytest.mark.parametrize("part", ["prefix", "suffix"])
+def test_direct_rechecks_sealed_audit_at_commit(tmp_path, matrix, part):
+    (tmp_path / "browser-mode").write_text("blocked")
+    matrix.write_text(matrix.read_text().replace("raise SystemExit(codex_live.main())", f"""
+import os
+sync = os.fsync
+def change_audit(fd):
+    sync(fd)
+    proposal = Path("/proc/self/fd", str(fd)).resolve()
+    if proposal.name.startswith(".results-"):
+        os.fsync = sync
+        audit = proposal.with_name("network.jsonl")
+        if {part!r} == "prefix":
+            audit.write_bytes(audit.read_bytes().replace(b"models.example", b"edited.example"))
+        else:
+            with audit.open("ab") as stream:
+                stream.write(b"partial browser append")
+os.fsync = change_audit
+raise SystemExit(codex_live.main())
+"""))
+    path = run_matrix(matrix, "sealed", suite="all", expected=1)
+    receipt = json.loads(path.read_bytes())
+    live, browser = receipt["gates"]
+    assert browser["status"] == "not-run" and live["returncode"] == 0
+    audit = path.with_name("network.jsonl").read_bytes()
+    if part == "prefix":
+        assert b"edited.example" in audit
+        assert live["status"] == "failed" and live["rerun"] == {"scope": "full"}
+        assert "audit" in live["evidence_error"] and "audit" in coverage(path)["rejected"][0]["reason"]
+    else:
+        assert audit.endswith(b"partial browser append")
+        assert live["status"] == "passed" and live["rerun"] is None
+        assert coverage(path, passed=True)["runs"][0]["browser"] == "not-run"
+
+
+def test_dispatched_browser_requires_retirement(tmp_path, matrix):
+    (tmp_path / "browser-mode").write_text("unknown-retirement")
+    path = run_matrix(matrix, "unsettled", suite="all", expected=1)
+    assert "browser retirement" in coverage(path)["rejected"][0]["reason"]
+
+
+@pytest.mark.parametrize("joint", [True, False])
+def test_browser_wait_error_keeps_observed_dispatch_and_exit(tmp_path, matrix, joint):
+    (tmp_path / "browser-mode").write_text("wait-error")
+    path = run_matrix(matrix, "wait-error", joint=joint, suite="all", expected=1)
+    browser = json.loads(path.read_bytes())["gates"][1]
+    report = Path(browser["report"])
+    observed = json.loads(report.read_bytes())["execution"]["browser"]
+    assert browser["status"] == "failed" and observed["dispatched"] is True
+    assert browser["retired"] is True and observed["retired"] is True
+    assert type(observed["exit_code"]) is int
+    if joint:
+        assert browser["returncode"] == 1 and browser["execution_error"] is None
+        assert browser["browser_files"]["result.json"] == hashlib.sha256(report.read_bytes()).hexdigest()
+        inner = browser["browser_execution"]
+        assert inner["dispatched"] is True and inner["retired"] is True
+        assert inner["exit_code"] == observed["exit_code"] and "browser wait failed" in inner["execution_error"]
+    else:
+        assert browser["returncode"] == observed["exit_code"]
+        assert "browser wait failed" in browser["execution_error"]
+    assert "browser wait failed" in coverage(path)["rejected"][0]["reason"]
+
+
+@pytest.mark.parametrize("when", ["between", "login-change"])
+def test_joint_browser_detects_same_account_change_during_execution(tmp_path, matrix, when):
+    auth = tmp_path / "login/auth.json"
+    auth.write_text(json.dumps({"tokens": {"login_owner_id": "fixture", "account_id": "one", "access_token": "old"}}))
+    before = codex_live.selected_login(auth)
+    (tmp_path / "browser-mode").write_text(when)
+    path = run_matrix(matrix, when, joint=True, expected=1)
+    assert before == codex_live.selected_login(auth)
+    receipt = json.loads(path.read_bytes())
+    live, browser = receipt["gates"]
+    assert "fixture-replacement" in auth.read_text() and "fixture-replacement" not in path.read_text()
+    for gate in (live, browser):
+        native = json.loads(Path(gate["report"]).read_bytes())
+        assert native["selected_login_unchanged"] is (gate is live or when == "between")
+        if when == "between":
+            assert gate["returncode"] == 0
+    assert receipt["codex_login_unchanged"] is False
+    assert receipt["inputs_changed"] is True and live["rerun"] == {"scope": "full"}
+    assert "inputs changed" in coverage(path)["rejected"][0]["reason"]
+
+
+def test_missing_login_does_not_block_independent_gate(tmp_path, matrix, monkeypatch):
+    from scripts import check_runner
+
+    root = tmp_path / "checkout"
+    output = tmp_path / "release"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "deleted"))
+    gates = [g for g in check_runner.release_gates(root, supervisor=False, codex_full=True)
+             if g.report == "codex-live"]
+    gates.append(check_runner.Gate("independent", "independent", (sys.executable, "-c", "print('ran')"),
+                                   root, "offline"))
+    assert check_runner.run_checks(root, gates, output) == 1
+    path = output / "results.json"
+    receipt = json.loads(path.read_bytes())
+    live, browser, independent = receipt["gates"]
+    assert independent["status"] == "passed" and independent["returncode"] == 0
+    assert (output / "independent.log").read_text().strip() == "ran"
+    assert receipt["state"] == "complete" and receipt["inputs_changed"] is None
+    for gate in (live, browser):
+        assert gate["status"] == "failed" and gate["returncode"] is None
+        assert "login" in gate["evidence_error"] and "deleted" in gate["evidence_error"]
+    assert live["rerun"] == {"scope": "full"}
+    assert "login" in coverage(path)["rejected"][0]["reason"]
+
+
+def test_joint_browser_selection_requires_wrapper_proof(tmp_path, matrix):
+    without = run_matrix(matrix, "pytest-only", joint=True, browser=False)
+    assert coverage(without, passed=True)["runs"][0]["browser"] == "not-selected"
+    incomplete = json.loads(without.read_bytes())
+    assert incomplete.pop("codex_login_unchanged") is True
+    incomplete["live_receipt_sha256"] = receipt_digest(incomplete)
+    without.write_text(json.dumps(incomplete))
+    assert "login" in read_coverage([without])["rejected"][0]["reason"]
+    path = run_matrix(matrix, "both", joint=True, expected=1)
+    receipt = json.loads(path.read_bytes())
+    browser = receipt["gates"][1]
+    browser.update(status="not-run", returncode=None)
+    del browser["browser_execution"], browser["browser_files"]
+    receipt["live_receipt_sha256"] = receipt_digest(receipt)
+    path.write_text(json.dumps(receipt))
+    assert read_coverage([path])["rejected"]
+    receipt["gates"].pop()
+    receipt.update(success=True, exit_code=0)
+    receipt["live_receipt_sha256"] = receipt_digest(receipt)
+    path.write_text(json.dumps(receipt))
+    assert read_coverage([path])["rejected"]
+
+
+def test_joint_browser_failure_rechecks_supervision_before_reuse(tmp_path, matrix):
+    path = run_matrix(matrix, "assertion", joint=True, expected=1)
+    receipt = json.loads(path.read_bytes())
+    browser = receipt["gates"][1]
+    assert browser["returncode"] == 1 and browser["status"] == "failed"
+    assert coverage(path, passed=True)["runs"][0]["browser"] == "failed"
+    report = Path(browser["report"])
+    content = report.read_bytes()
+    for field, value in (("live_inputs_changed", True), ("selected_login_unchanged", False),
+                         ("selected_login_unchanged", None)):
+        details = json.loads(content)
+        if value is None:
+            del details[field]
+        else:
+            details[field] = value
+        report.write_text(json.dumps(details))
+        altered = copy.deepcopy(receipt)
+        altered["gates"][1]["browser_files"]["result.json"] = hashlib.sha256(report.read_bytes()).hexdigest()
+        altered["live_receipt_sha256"] = receipt_digest(altered)
+        path.write_text(json.dumps(altered))
+        assert read_coverage([path])["rejected"], field
+    path.write_text(json.dumps(receipt))
+    report.unlink()
+    assert read_coverage([path])["rejected"]
+    report.write_bytes(content + b" ")
+    assert read_coverage([path])["rejected"]
+    report.write_bytes(content)
+    assert browser["browser_execution"]["execution_error"] is None
+    for field, value in (("status", "not-run"), ("retired", False), ("returncode", 0),
+                         ("execution_error", "wrapper failed")):
+        altered = copy.deepcopy(receipt)
+        altered["gates"][1][field] = value
+        altered["live_receipt_sha256"] = receipt_digest(altered)
+        path.write_text(json.dumps(altered))
+        assert read_coverage([path])["rejected"], field
+    for field, value in (("exit_code", None), ("retired", False), ("dispatched", False),
+                         ("execution_error", "supervision failed")):
+        altered = copy.deepcopy(receipt)
+        altered["gates"][1]["browser_execution"][field] = value
+        altered["live_receipt_sha256"] = receipt_digest(altered)
+        path.write_text(json.dumps(altered))
+        assert read_coverage([path])["rejected"], field
+
+
+def test_browser_exit_is_required_even_when_receipt_hashes_agree(tmp_path, matrix):
+    path = run_matrix(matrix, "browser", suite="all", expected=1)
+    report = path.with_name("result.json")
+    receipt = json.loads(path.read_bytes())
+    details = json.loads(report.read_bytes())
+    for value in (None, False, "missing"):
+        if value == "missing":
+            del details["execution"]["browser"]["exit_code"]
+            value = None
+        else:
+            details["execution"]["browser"]["exit_code"] = value
+        report.write_text(json.dumps(details))
+        live, browser = receipt["gates"]
+        browser["returncode"] = value
+        live["live_files"]["result.json"] = hashlib.sha256(report.read_bytes()).hexdigest()
+        receipt["live_receipt_sha256"] = receipt_digest(receipt)
+        path.write_text(json.dumps(receipt))
+        assert "browser exit" in read_coverage([path])["rejected"][0]["reason"]
+
+
+@pytest.mark.parametrize("mode", ["silent", "missing", "proxy", "append", "ok", "joint"])
+def test_browser_evidence_is_independent_of_pytest(tmp_path, matrix, mode):
+    (tmp_path / "browser-mode").write_text(mode)
+    success = mode in {"ok", "joint"}
+    receipt = run_matrix(matrix, "both", joint=mode == "joint", suite="all", expected=int(not success))
+    run, = coverage(receipt, passed=True)["runs"]
+    assert run["browser"] == ("passed" if success else "failed")
+    if mode == "append":
+        network = json.loads(receipt.with_name("result.json").read_bytes())["network"]
+        assert network["stop_reason"] == "audit_write_error" and "sha256" not in network
+        audit = receipt.with_name("network.jsonl")
+        audit.write_bytes(audit.read_bytes().replace(b"models.example", b"altered.example"))
+        assert coverage(receipt)["rejected"]
+    if success:
+        browser = Path(json.loads(receipt.read_bytes())["gates"][1]["report"]).with_name("browser.json")
+        audit = browser.with_name("network.jsonl")
+        original = audit.read_bytes()
+        audit.write_bytes(original.replace(b"browser.example", b"other.example"))
+        assert coverage(receipt, passed=True)["runs"][0]["browser"] == "unverified"
+        audit.write_bytes(original)
+        browser.write_bytes(browser.read_bytes() + b" ")
+        assert coverage(receipt, passed=True)["runs"][0]["browser"] == "unverified"
+        browser.unlink()
+        assert coverage(receipt, passed=True)["runs"][0]["browser"] == "unverified"
+
+
+def test_collection_cannot_replace_selected_cli(tmp_path, matrix):
+    root = tmp_path / "checkout"
+    alternate = tmp_path / "other-bin"
+    alternate.mkdir()
+    (alternate / "codex").write_text("#!/bin/sh\necho codex-cli 0.174.0\n")
+    (alternate / "codex").chmod(0o700)
+    (root / "tests/test_extra.py").write_text(
+        f'import os\nos.environ["PATH"] = {str(alternate)!r} + os.pathsep + os.environ["PATH"]\n')
+    case = root / "tests/test_live.py"
+    case.write_text(case.read_text().replace('.startswith(b"codex-cli ")', '.strip() == b"codex-cli 0.177.4"'))
+    receipt = run_matrix(matrix, "collection")
+    assert coverage(receipt, passed=True)["passed"]
+
+
+def test_direct_live_rejects_output_inside_sources_before_launch(tmp_path, matrix):
+    output = tmp_path / "checkout/new-reports"
+    assert subprocess.run([sys.executable, matrix, "--output", output], cwd=tmp_path).returncode != 0
+    assert not output.exists()
+
+
+def test_direct_live_does_not_import_host_bytecode(tmp_path, matrix, monkeypatch):
+    import py_compile
+
+    root = tmp_path / "checkout"
+    stale = tmp_path / "stale"
+    source = root / "helper.py"
+    source.write_text("value = False\n")
+    py_compile.compile(str(source), cfile=str(stale / source.parent.relative_to("/") / f"helper.{sys.implementation.cache_tag}.pyc"),
+                       invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH, doraise=True)
+    source.write_text("value = True\n")
+    (root / "tests/test_live.py").write_text(
+        'import helper, pytest\n@pytest.mark.real\n@pytest.mark.real_codex\ndef test_live(): assert helper.value\n')
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(stale))
+    assert coverage(run_matrix(matrix, "fresh"), passed=True)["passed"]
+
+
+@pytest.mark.parametrize(("edited", "pytest_exit"), [
+    ("source", 0), ("source", 1), ("cli", 0), ("catalog", 0), ("login", 0), ("login", 1),
+])
+def test_direct_input_change_during_receipt_sync(tmp_path, matrix, cli_builds, edited, pytest_exit):
+    if pytest_exit:
+        (tmp_path / "fail").touch()
+    auth = tmp_path / "login/auth.json"
+    auth.write_text(json.dumps({"tokens": {"login_owner_id": "fixture", "account_id": "one", "access_token": "old"}}))
+    before = codex_live.selected_login(auth)
+    matrix.write_text(matrix.read_text().replace("raise SystemExit(codex_live.main())", f"""
+import os
+sync = os.fsync
+def edit_at_sync(fd):
+    sync(fd)
+    if Path("/proc/self/fd", str(fd)).resolve().name.startswith(".results-"):
+        os.fsync = sync
+        login = Path({str(tmp_path / "login")!r})
+        if {edited!r} == "source":
+            with (codex_live.ROOT / "tests/test_live.py").open("a") as file:
+                file.write("# changed")
+        elif {edited!r} == "cli":
+            (login / "codex").unlink()
+            (login / "codex").symlink_to({str(cli_builds["0.174.0"])!r})
+        elif {edited!r} == "catalog":
+            (login / "models_cache.json").write_text("[]")
+        else:
+            rotate()
+os.fsync = edit_at_sync
+raise SystemExit(codex_live.main())
+"""))
+    path = run_matrix(matrix, "during-sync", expected=1)
+    assert ("fixture-replacement" in auth.read_text()) is (edited == "login")
+    assert before == codex_live.selected_login(auth)
+    receipt = json.loads(path.read_bytes())
+    assert receipt["inputs_changed"] is True and receipt["codex_login_unchanged"] is (edited != "login")
+    assert receipt["exit_code"] == 1 and receipt["success"] is False
+    live, = receipt["gates"]
+    assert live["status"] == "failed" and live["returncode"] == pytest_exit and live["retired"] is True
+    assert live["rerun"] == {"scope": "full"}
+    result = coverage(path)
+    assert "inputs changed" in result["rejected"][0]["reason"] and result["reused"] == []
+
+
+@pytest.mark.parametrize("edited", [
+    "checkout/tests/test_live.py", "login/config.toml", "cli", "priority", "same-file", "catalog",
+])
+def test_direct_live_rechecks_source_after_final_environment_probe(tmp_path, matrix, cli_builds, edited):
+    if edited == "same-file":
+        binary = tmp_path / "login/codex"
+        binary.unlink()
+        shutil.copy2(cli_builds["0.177.4"], binary)
+    matrix.write_text(matrix.read_text().replace("raise SystemExit(codex_live.main())", f"""
+from scripts import check_runner
+probe = check_runner.inspect_environment
+def edit_during_final_probe(*args, **kwargs):
+    if Path(sys.argv[sys.argv.index("--output")+1], "result.json").is_file():
+        binary = Path({str(tmp_path / "login/codex")!r})
+        if {edited!r} == "cli":
+            binary.unlink()
+            binary.symlink_to({str(cli_builds["0.174.0"])!r})
+        elif {edited!r} == "priority":
+            alternate = Path.home() / ".local/bin/codex"
+            alternate.parent.mkdir(parents=True, exist_ok=True)
+            alternate.symlink_to({str(cli_builds["0.174.0"])!r})
+        elif {edited!r} == "same-file":
+            with binary.open("ab") as file:
+                file.write(b"changed payload")
+        elif {edited!r} == "catalog":
+            binary.with_name("models_cache.json").write_text("[]")
+        else:
+            with Path({str(tmp_path / edited)!r}).open("a") as file:
+                file.write("# changed")
+    return probe(*args, **kwargs)
+check_runner.inspect_environment = edit_during_final_probe
+raise SystemExit(codex_live.main())
+"""))
+    receipt = run_matrix(matrix, "changed", expected=1)
+    details = json.loads(receipt.read_bytes())
+    assert details["inputs_changed"] is True
+    assert "inputs changed" in coverage(receipt)["rejected"][0]["reason"]
+    assert details["gates"][0]["status"] == "failed" and details["gates"][0]["returncode"] == 0
+    assert details["codex_login_unchanged"] is (edited != "login/config.toml")
+
+
+def test_joint_cli_replaced_during_final_probe(tmp_path, matrix, monkeypatch, cli_builds, _hermetic_execution_boundary):
+    from scripts import check_runner
+
+    root = tmp_path / "checkout"
+    output = tmp_path / "joint"
+    probe = check_runner.inspect_environment
+    binary = tmp_path / "login/codex"
+    for executable in cli_builds.values():
+        _hermetic_execution_boundary.allow_fake_executable(executable)
+
+    def replace_during_probe(*args, **kwargs):
+        ready = any(json.loads(p.read_bytes()).get("codex_login_unchanged") for p in output.glob(".results-*"))
+        if ready and binary.resolve() == cli_builds["0.177.4"]:
+            binary.unlink()
+            binary.symlink_to(cli_builds["0.174.0"])
+        return probe(*args, **kwargs)
+
+    monkeypatch.setattr(check_runner, "inspect_environment", replace_during_probe)
+    gates = [g for g in check_runner.release_gates(root, supervisor=False, codex_full=True)
+             if g.id == "codex-live-pytest"]
+    assert check_runner.run_checks(root, gates, output, cold=True, publish_ledger=True) == 1
+    assert binary.resolve() == cli_builds["0.174.0"]
+    path = output / "results.json"
+    receipt = json.loads(path.read_bytes())
+    assert receipt["inputs_changed"] is True and receipt["gates"][0]["returncode"] == 0
+    assert "inputs changed" in coverage(path)["rejected"][0]["reason"]
+
+
+def test_unverified_dispatch_wrapper_cannot_supply_cli_identity(tmp_path, matrix):
+    binary = tmp_path / "login/codex"
+    other = tmp_path / "payload"
+    binary.rename(other)
+    binary.write_text(f'#!/bin/sh\nexec "{other}" "$@"\n')
+    binary.chmod(0o700)
+    receipt = run_matrix(matrix, "wrapper", expected=1)
+    assert coverage(receipt)["rejected"]
+
+
+def test_supplements_require_the_same_cli_content_and_remaining_scope(tmp_path, matrix, cli_builds):
+    binary = tmp_path / "login/codex"
+    binary.unlink()
+    shutil.copy2(cli_builds["0.177.4"], binary)
+    (tmp_path / "fail").touch()
+    original = run_matrix(matrix, "original", expected=1)
+    (tmp_path / "fail").unlink()
+    targets = [f"tests/test_live.py::test_live[{i}]" for i in range(17, 20)]
+    managed = tmp_path / ".local/bin/codex"
+    managed.parent.mkdir(parents=True)
+    managed.symlink_to(cli_builds["0.174.0"])
+    other = run_matrix(matrix, "other", joint=True, nodes=targets, expected=1)
+    cli = json.loads(other.read_bytes())["gates"][0]["executables"]["codex"]
+    assert cli["path"] == str(managed) and cli["version"] == "0.174.0"
+    assert "executables" in coverage(original, other)["rejected"][0]["reason"]
+    managed.unlink()
+    size = binary.stat().st_size
+    with binary.open("ab") as stream:
+        stream.write(b"// revision\n")
+    replaced = run_matrix(matrix, "replaced", nodes=targets)
+    assert (json.loads(original.read_bytes())["gates"][0]["live_inputs_sha256"]
+            != json.loads(replaced.read_bytes())["gates"][0]["live_inputs_sha256"])
+    assert "executables" in coverage(original, replaced)["rejected"][0]["reason"]
+    with binary.open("rb+") as stream:
+        stream.truncate(size)
+    short = run_matrix(matrix, "short", nodes=targets[:2])
+    assert coverage(original, short)["missing"] == targets[2:]
+    wide = run_matrix(matrix, "wide", nodes=["tests/test_live.py"])
+    assert coverage(original, wide)["rejected"]
+    source = tmp_path / "checkout/tests/test_live.py"
+    source.write_text(source.read_text() + "\n")
+    drift = run_matrix(matrix, "drift", nodes=targets)
+    assert coverage(original, drift)["rerun"] == {"scope": "full"}
+
+
+def test_node_launcher_cannot_certify_an_unused_package_binary(tmp_path, matrix, cli_builds):
+    binary = tmp_path / "login/codex"
+    binary.unlink()
+    launcher = binary.parent / "package/bin/codex.js"
+    decoy = binary.parent / "package/vendor/linux/codex/codex"
+    launcher.parent.mkdir(parents=True)
+    decoy.parent.mkdir(parents=True)
+    decoy.symlink_to(sys.executable)
+    launcher.write_text(
+        '#!/usr/bin/env node\n'
+        f'require("node:child_process").execFileSync({json.dumps(str(cli_builds["0.177.4"]))}, '
+        '["--version"], {stdio: "inherit"})\n')
+    launcher.chmod(0o700)
+    binary.symlink_to(launcher)
+    receipt = run_matrix(matrix, "node", expected=1)
+    assert "Unverified Codex executable identity" in receipt.with_name("pytest.log").read_text()
+    assert coverage(receipt)["rejected"]
+
+
+def native_matrix(tmp_path):
+    test = tmp_path / "checkout/tests/test_live.py"
+    test.write_text("import os\n" + test.read_text().replace(
+        "@pytest.mark.real_codex", "@pytest.mark.real_codex\n@pytest.mark.native_codex"
+    ).replace('["codex",', '[os.environ["OCTOPUS_CODEX_APP_SERVER_BINARY"],'))
+    unused = tmp_path / "login/codex"
+    unused.unlink()
+    unused.write_text("#!/bin/sh\nexit 42\n")
+    unused.chmod(0o700)
+    return unused
+
+
+def test_direct_rechecks_replacement_after_optional_cli_change(tmp_path, matrix, monkeypatch, cli_builds):
+    unused = native_matrix(tmp_path)
+    unused.unlink()
+    unused.symlink_to(cli_builds["0.177.4"])
+    monkeypatch.setenv("OCTOPUS_CODEX_APP_SERVER_BINARY", str(cli_builds["0.177.4"]))
+    matrix.write_text(matrix.read_text().replace("raise SystemExit(codex_live.main())", f"""
+import os
+sync = os.fsync
+def edit_at_sync(fd):
+    sync(fd)
+    if Path("/proc/self/fd", str(fd)).resolve().name.startswith(".results-"):
+        unused = Path({str(unused)!r})
+        if unused.exists():
+            unused.unlink()
+        else:
+            os.fsync = sync
+            with (codex_live.ROOT / "tests/test_live.py").open("a") as file:
+                file.write("# changed at second sync")
+os.fsync = edit_at_sync
+raise SystemExit(codex_live.main())
+"""))
+    path = run_matrix(matrix, "optional", nodes=["tests/test_live.py::test_live[0]"], expected=1)
+    receipt = json.loads(path.read_bytes())
+    live, = receipt["gates"]
+    assert live["returncode"] == 0 and set(live["executables"]) == {"native"}
+    assert (tmp_path / "checkout/tests/test_live.py").read_text().endswith("# changed at second sync")
+    assert receipt["inputs_changed"] is True and "inputs changed" in coverage(path)["rejected"][0]["reason"]
+
+
+def test_native_selection_uses_checkout_settings_despite_unverified_path_cli(tmp_path, matrix, monkeypatch, cli_builds):
+    root = tmp_path / "checkout"
+    monkeypatch.setenv("OCTOPUS_ENV_FILE", ".env")
+    (tmp_path / ".env").write_text("OCTOPUS_CODEX_APP_SERVER_BINARY=wrong\n")
+    (root / ".env").write_text("OCTOPUS_CODEX_APP_SERVER_BINARY=./app\n")
+    payload = root / "app"
+    payload.symlink_to(cli_builds["0.174.0"])
+    native_matrix(tmp_path)
+    receipt = run_matrix(matrix, "native", nodes=["tests/test_live.py::test_live[0]"])
+    proof = json.loads(receipt.read_bytes())["gates"][0]["executables"]["native"]
+    assert proof["resolved"] == str(payload.resolve()) and proof["version"] == "0.174.0"
+    assert proof["sha256"] == hashlib.sha256(payload.read_bytes()).hexdigest()
+    assert coverage(receipt, passed=True)["passed"]
+    payload.unlink()
+    missing = run_matrix(matrix, "missing", nodes=["tests/test_live.py::test_live[0]"], expected=1)
+    assert_blocked_selection(missing, ["tests/test_live.py::test_live[0]"], "native")
+
+
+def assert_blocked_selection(path, nodes, role):
+    row = json.loads(path.read_bytes())["gates"][0]
+    assert role in row["evidence_error"] and row["live_nodes"]["unexecuted"] == nodes
+    assert json.loads(Path(row["report"]).with_name("pytest-execution.json").read_bytes())["phases"] == {}
+    rejected, = coverage(path)["rejected"]
+    assert role in rejected["reason"] and rejected["unexecuted"] == nodes
+    for name in ("result.json", "pytest-selection.json", "pytest-execution.json"):
+        native = Path(row["report"]).with_name(name)
+        original = native.read_bytes()
+        native.unlink()
+        assert "unexecuted" not in read_coverage([path])["rejected"][0]
+        native.write_bytes(original + b" ")
+        assert "unexecuted" not in read_coverage([path])["rejected"][0]
+        native.write_bytes(original)
+        assert row["live_files"][name] == hashlib.sha256(original).hexdigest()
+    assert read_coverage([path])["rejected"][0]["unexecuted"] == nodes
+
+
+def test_native_supplement_ignores_unused_cli_change(tmp_path, matrix, monkeypatch, cli_builds):
+    monkeypatch.setenv("OCTOPUS_CODEX_APP_SERVER_BINARY", str(cli_builds["0.174.0"]))
+    binary = native_matrix(tmp_path)
+    failure = tmp_path / "fail"
+    failure.touch()
+    first = run_matrix(matrix, "original", expected=1)
+    failure.unlink()
+    binary.unlink()
+    binary.symlink_to(cli_builds["0.177.4"])
+    nodes = [f"tests/test_live.py::test_live[{i}]" for i in range(17, 20)]
+    second = run_matrix(matrix, "retry", joint=True, nodes=nodes, expected=1)
+    assert coverage(first, second, passed=True)["supplemented"] == nodes
+
+
+def test_native_retry_still_verifies_original_mixed_roles(tmp_path, matrix, monkeypatch, cli_builds):
+    monkeypatch.setenv("OCTOPUS_CODEX_APP_SERVER_BINARY", str(cli_builds["0.174.0"]))
+    binary = native_matrix(tmp_path)
+    binary.unlink()
+    binary.symlink_to(cli_builds["0.177.4"])
+    case = tmp_path / "checkout/tests/test_live.py"
+    case.write_text(case.read_text().replace("range(20)", "[pytest.param(0, marks=pytest.mark.codex_bin), 17]")
+                    .replace("def test_live(i):", 'def test_live(i):\n    if i == 0: subprocess.check_call(["codex", "--version"])'))
+    failure = tmp_path / "fail"
+    failure.touch()
+    first = run_matrix(matrix, "original", expected=1)
+    failure.unlink()
+    binary.unlink()
+    binary.symlink_to(cli_builds["0.174.0"])
+    nodes = ["tests/test_live.py::test_live[17]"]
+    changed = run_matrix(matrix, "changed", nodes=nodes)
+    assert "executables" in coverage(first, changed)["rejected"][0]["reason"]
+    binary.unlink()
+    binary.symlink_to(cli_builds["0.177.4"])
+    fixed = run_matrix(matrix, "fixed", nodes=nodes)
+    assert coverage(first, fixed, passed=True)["supplemented"] == nodes
+
+
+def test_history_transport_roles_follow_real_parameters(tmp_path, matrix, monkeypatch, cli_builds):
+    import ast
+
+    # Collect the product module's actual marks and parameters. Only the
+    # offline version check is permitted to run in place of the live bodies.
+    module = Path(__file__).with_name("test_codex_app_server_real.py")
+    names = ["test_live_native_start_and_precise_resume", "test_live_old_and_native_history_fork_continue_independently"]
+    lines = ["import os, pytest, subprocess"]
+    for item in ast.parse(module.read_text()).body:
+        if isinstance(item, ast.Assign) and ast.unparse(item.targets[0]) == "pytestmark":
+            lines.append(ast.unparse(item))
+        if isinstance(item, ast.AsyncFunctionDef) and item.name in names:
+            lines.extend("@" + ast.unparse(mark) for mark in item.decorator_list)
+            lines.append(f"def {item.name}(first_transport):")
+            lines.append('    subprocess.check_call([os.environ["OCTOPUS_CODEX_APP_SERVER_BINARY"], "--version"])')
+    (tmp_path / "checkout/tests/test_live.py").write_text("\n".join(lines))
+    monkeypatch.setenv("OCTOPUS_CODEX_APP_SERVER_BINARY", str(cli_builds["0.174.0"]))
+    binary = tmp_path / "login/codex"
+    binary.unlink()
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o700)
+    for index, name in enumerate(names):
+        node = f"tests/test_live.py::{name}[exec]"
+        path = run_matrix(matrix, f"exec-{index}", nodes=[node], expected=1, joint=bool(index))
+        assert_blocked_selection(path, [node], "codex")
+    nodes = [f"tests/test_live.py::{name}[app-server]" for name in names]
+    assert coverage(run_matrix(matrix, "app", nodes=nodes), passed=True)["passed"]
+
+
+def test_live_reconstruction_rejects_incomplete_or_substituted_evidence(tmp_path, matrix, monkeypatch):
+    (tmp_path / "fail").touch()
+    path = run_matrix(matrix, "first", expected=1)
+    original = path.read_bytes()
+    receipt = json.loads(original)
+    live = receipt["gates"][0]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Reconciliation may not start a child or rewrite a file")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(subprocess, "Popen", forbidden)
+        guard.setattr(Path, "write_text", forbidden)
+        guard.setattr(Path, "write_bytes", forbidden)
+        assert len(read_coverage([path])["reused"]) == 17
+    assert path.read_bytes() == original
+    for outer, field, value in [
+        (True, "state", "incomplete"), (True, "inputs_changed", None), (True, "inputs_changed", True),
+        (True, "exit_code", 0), (True, "evidence_errors", ["missing"]), (True, "env_sha256", ""),
+        (True, "live_receipt_sha256", None), (False, "retired", None), (False, "returncode", 0),
+        (False, "evidence_error", "missing"), (False, "execution_error", "unsettled"),
+        (False, "executables", {}), (False, "live_scope_checked", False), (False, "live_scope", {}),
+        (False, "live_nodes", {}), (False, "live_sources", []), (False, "live_files", {}),
+    ]:
+        altered = copy.deepcopy(receipt)
+        subject = altered if outer else altered["gates"][0]
+        if value is None:
+            del subject[field]
+        else:
+            subject[field] = value
+        path.write_text(json.dumps(altered))
+        assert read_coverage([path])["rejected"], field
+    path.write_bytes(original)
+    for name in ("pytest.xml", "pytest.log", "pytest-execution.json", "pytest-selection.json",
+                 "pytest-execution-failures.jsonl", "network.jsonl", "result.json"):
+        file = Path(live["report"]).with_name(name)
+        data = file.read_bytes()
+        file.unlink()
+        assert read_coverage([path])["rejected"], name
+        file.write_bytes(data + b" ")
+        assert read_coverage([path])["rejected"], name
+        file.write_bytes(data)
+    path.unlink()
+    assert read_coverage([path])["rejected"]
+    assert read_coverage([Path(live["report"])])["rejected"]
 
 
 @pytest.mark.parametrize("failure", ["sixth", "gap", "skip", "teardown", "empty"])

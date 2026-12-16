@@ -21,7 +21,7 @@ from server import deps, main, mcp_http, mcp_identity
 from server.agent_manager import AgentManager
 from server.config import settings
 from server.database import Database
-from server.harness.codex import CODEX, CODEX_WEB_LEAF, CodexEventParser
+from server.harness.codex import CODEX
 from server.harness.run import HarnessRun
 from server.monitor import MetricsStore, query, set_store
 from server.users import UserManager
@@ -30,8 +30,9 @@ from server.wiki.history import WikiHistory
 from server.wiki.jobs import WikiJobs, WikiWorker
 from server.wiki.registry import registry
 from server.wiki.store import WikiError
-from tests import test_service_shutdown, test_session_manager
+from tests import codex_jsonl, test_service_shutdown, test_session_manager
 from tests import wiki_job_runtime as test_wiki_jobs
+from tests.codex_jsonl import CODEX_JSONL, CodexEventParser
 from tests.fake_run import FakeRunBase, model_run_factory
 
 service = test_service_shutdown.service
@@ -682,7 +683,7 @@ async def test_timeout_before_chat_input_is_recorded_preserves_complete_draft(ma
 async def test_captured_web_lifecycle_prevents_idle_but_replays_and_silence_do_not(manager, monkeypatch, tmp_path):
     rows = [json.loads(line) for line in (Path(__file__).parent / "fixtures/codex-web-search-0.162.1.jsonl").read_text().splitlines()]
     clock = SimpleNamespace(now=299.0)
-    run = HarnessRun(CODEX_WEB_LEAF)
+    run = HarnessRun(CODEX_JSONL)
     ticks = []
 
     def touch(_):
@@ -702,7 +703,7 @@ async def test_captured_web_lifecycle_prevents_idle_but_replays_and_silence_do_n
     await run._handle_line(json.dumps({"type": "item.completed", "item": {"type": "web_search", "id": "exec-11111111-1111-4111-8111-111111111111"}}))
     assert ticks == [299.0, 299.0]
 
-    observed = HarnessRun(CODEX_WEB_LEAF)
+    observed = HarnessRun(CODEX_JSONL)
     validated = []
     active, replay, replayed, stopped = (asyncio.Event() for _ in range(4))
 
@@ -775,10 +776,8 @@ async def test_captured_web_lifecycle_prevents_idle_but_replays_and_silence_do_n
 
 @pytest.mark.parametrize("failed", [False, True])
 def test_codex_results_measure_monotonic_attempt_duration(monkeypatch, failed):
-    import server.harness.codex as codex
-
     clock = SimpleNamespace(now=100.0)
-    monkeypatch.setattr(codex, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(codex_jsonl, "time", SimpleNamespace(monotonic=lambda: clock.now))
     parser = CodexEventParser()
     parser.parse({"type": "turn.started"})
     clock.now = 100.125
@@ -788,15 +787,11 @@ def test_codex_results_measure_monotonic_attempt_duration(monkeypatch, failed):
 
 
 async def test_codex_attempt_durations_reach_persisted_metrics_across_retry(manager, monkeypatch, tmp_path):
-    import server.harness.codex as codex
     import server.sessions.owner_runtime as owner_runtime
     import server.sessions.turns as turns
 
-    store = MetricsStore(str(tmp_path / "metrics.db"))
-    await store.initialize()
-    set_store(store)
     clock = SimpleNamespace(now=time.monotonic())
-    monkeypatch.setattr(codex, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(codex_jsonl, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(turns, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(owner_runtime, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(type(manager), "_TRANSIENT_RETRY_BASE_DELAY", 0)
@@ -833,7 +828,10 @@ async def test_codex_attempt_durations_reach_persisted_metrics_across_retry(mana
             await self.stop()
 
     monkeypatch.setattr(manager, "_make_run", model_run_factory(lambda *a, **k: ParsedRun()))
+    store = MetricsStore(str(tmp_path / "metrics.db"))
     try:
+        await store.initialize()
+        set_store(store)
         events = []
 
         async def observe(event):

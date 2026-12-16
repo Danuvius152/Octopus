@@ -4,6 +4,7 @@ import { useSessionStore } from "../stores/sessionStore";
 import { SidebarSectionHeader } from "./SidebarSectionHeader";
 import { nextRunLabel, schedules as scheduleList, selectNextScheduleRun } from "../lib/scheduleList";
 import { modelCredentials } from "../lib/modelCredentials";
+import { rotationUnconfirmed } from "../lib/connectorInstallations";
 
 /** The MANAGE group — the system half of the sidebar.
  *
@@ -34,7 +35,8 @@ export function SidebarManage() {
   }, [token, accountGeneration]);
 
   const needsReconnect = installations.some((i) => i.needs_reconnect);
-  const connectorError = needsReconnect || !!installationRead.error;
+  const unconfirmed = installations.some(rotationUnconfirmed);
+  const connectorError = needsReconnect || unconfirmed || !!installationRead.error;
   const credentialError = !!credentialRead.error || credentials.some(
     (c) => c.needs_reconnect
   );
@@ -67,7 +69,9 @@ export function SidebarManage() {
           onClick={() => openManage("connectors")}
           summary={
             <>
-              {installationRead.error ? "not synchronized" : needsReconnect ? (
+              {installationRead.error ? "not synchronized" : unconfirmed ? (
+                <span className="text-right leading-tight text-warn-foreground">Rotation unconfirmed<br />Reconnect GitHub</span>
+              ) : needsReconnect ? (
                 <span className="text-warn-foreground">needs reconnect</span>
               ) : (
                 installationRead.loading && !installationRead.loaded && !installations.length ? "loading…" : installations.length
