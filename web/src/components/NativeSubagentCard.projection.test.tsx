@@ -291,8 +291,12 @@ it.each(["direct", "transcript"])("keeps four cards and two open readers stable 
   const cards = container.querySelectorAll<HTMLElement>(".subagent-card");
   expect(cards).toHaveLength(4);
   expect(fetch).not.toHaveBeenCalled();
-  for (const card of [cards[0], cards[1]]) fireEvent.click(within(card).getByRole("button"));
-  await screen.findAllByText("Observed helper state: running");
+  // Both detail pages supply work keys. Finish their subscriptions before counting commits.
+  const readers = [cards[0], cards[1]];
+  await act(async () => {
+    for (const card of readers) fireEvent.click(within(card).getByRole("button"));
+  });
+  for (const card of readers) expect(within(card).getByText("Observed helper state: running")).toBeVisible();
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(answers.mock.calls.map(([text]) => text)).toEqual(expect.arrayContaining(
     [0, 1, 2, 3].map(i => `Saved child ${i}`)));

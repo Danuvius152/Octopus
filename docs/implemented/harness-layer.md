@@ -346,24 +346,22 @@ The Antigravity execution binding captures the directory identity, executable,
 effective user, project settings, host settings and login material. Each
 supported configuration file is limited to 1 MiB. A metadata change triggers
 a bounded check of the file. An atomic rewrite can pass with the same path,
-mode, ownership and bytes. Appearance, disappearance or a different executable
-invalidates the prepared input. The [steering contract](inline-steering.md#current-capability-and-delivery)
-also requires continuous observation through the active interval. A Run
-can bind the same observed bytes at multiple aliases. A settings snapshot
-at each endpoint alone cannot rule out an intervening change.
+mode, ownership and bytes. A changed executable or a change in which settings
+files exist invalidates the prepared input. On first launch, AGY 1.5.31 can
+create its built-in default configuration. The Run accepts only the recognized
+initial contents at the expected path and binds subsequent checks to that file.
 
-Configuration observation is optional for chat. If the Run cannot prepare
-the observation mount before spawning a helper, it closes steering and
-rechecks launch authority before starting the process. Once a helper exists,
-the Run can retry launch only on `ObservationMountUnavailable` while it can
-still rule out a business write. The observation timeout covers waiting for
-the helper's readiness signal and checking its reported mount. Before a
-second launch, the Run confirms process group retirement, pipe EOF and
-reader exit, closes steering and obtains fresh launch authority.
+Ordinary startup executes the selected program directly. For
+[steering](inline-steering.md#current-capability-and-delivery), the Run uses
+targeted inotify watches on effective configuration sources and native MCP
+routes. It does not scan every plugin or skill file. If the Run cannot verify
+the assembly or loses observation, steering closes for this attempt. Ordinary
+chat can proceed while its own binding, authority and deadline remain valid.
 
-Both paths rebuild the private ask mount when selected. Its required settings
-checks and original preparation deadline still apply. A failure of those
-checks, an expired deadline, Stop or denied launch authority ends the attempt.
+The [private ask bridge](#antigravity-的长-ask) requires a verified mount.
+The Run checks the executable, working directory, authority and deadline
+before granting a single launch permit. A failed check ends the attempt
+without retrying or falling back to ordinary startup.
 
 After asynchronous preparation, the Owner holds a SQLite write transaction
 from the account, credential and application checks through the synchronous

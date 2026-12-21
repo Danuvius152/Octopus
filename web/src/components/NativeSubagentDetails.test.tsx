@@ -452,6 +452,11 @@ test("a stopped helper's saved tool keeps capture counts after refresh", async (
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
+async function openHelperBeforeLiveEvents() {
+  // The first page supplies the work key. Flush its subscription before sending live frames.
+  await act(async () => { render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />); });
+}
+
 test("shows truncation for the original helper live and after refreshing its saved prefix", async () => {
   const metadata = (truncated: boolean, state = "open", attempt = "attempt") => ({
     request_id: "request", attempt_id: attempt, record: {
@@ -467,8 +472,8 @@ test("shows truncation for the original helper live and after refreshing its sav
       messages: first.messages.map((row) => ({ ...row, runtime_metadata: metadata(false) })) };
   };
   vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(respond(saved(false))).mockResolvedValueOnce(respond(saved(true))));
-  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
-  expect(await screen.findByText("Saved child prefix")).toBeVisible();
+  await openHelperBeforeLiveEvents();
+  expect(screen.getByText("Saved child prefix")).toBeVisible();
   const notice = /Helper history was truncated/;
   expect(screen.queryByText(notice)).not.toBeInTheDocument();
   const frame = { type: "subagent", session_id: "s", task_id: "child", card_id: "child", status: "running" };
@@ -477,10 +482,12 @@ test("shows truncation for the original helper live and after refreshing its sav
   act(() => handleWsMessage({ ...frame, runtime_metadata: metadata(true) }));
   expect(screen.getByText(notice)).toBeVisible();
   expect(screen.getByText("Saved child prefix")).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(1);
   act(() => useSessionStore.setState({ subagents: {} }));
   fireEvent.click(screen.getByRole("button", { name: "Refresh details" }));
   expect(await screen.findByText(notice)).toBeVisible();
   expect(screen.getByText("Saved child prefix")).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 test("shows the ACP source and closed state together after the original helper closes live", async () => {
@@ -499,8 +506,8 @@ test("shows the ACP source and closed state together after the original helper c
     } } },
     messages: saved.messages.map((row) => ({ ...row, runtime_metadata })),
   })));
-  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
-  expect(await screen.findByText("Saved ACP child output")).toBeVisible();
+  await openHelperBeforeLiveEvents();
+  expect(screen.getByText("Saved ACP child output")).toBeVisible();
   const coverage = /Only part of this helper’s history was collected/;
   expect(screen.getByText("Observed helper state: running")).toBeVisible();
   expect(screen.queryByText(coverage)).not.toBeInTheDocument();
@@ -519,6 +526,7 @@ test("shows the ACP source and closed state together after the original helper c
   expect(screen.getByText(coverage)).toHaveTextContent("Showing saved ACP records. Local transcript supplement is unavailable.");
   expect(screen.getByText("Saved ACP child output")).toBeVisible();
   expect(screen.queryByText(/history was truncated|history was not collected/)).not.toBeInTheDocument();
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 test.each(["open", "closed"])("keeps saved ACP state ahead of an older live cache (%s)", async (phase) => {
@@ -631,8 +639,8 @@ test("an open work reader shows a thinking block as soon as it is saved", async 
   const fetch = vi.fn().mockResolvedValue(respond({ ...first, child: { ...first.child, runtime_metadata },
     messages: [], next_after_seq: null, availability: "not_collected" }));
   vi.stubGlobal("fetch", fetch);
-  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
-  expect(await screen.findByText(/Helper history was not collected/)).toBeVisible();
+  await openHelperBeforeLiveEvents();
+  expect(screen.getByText(/Helper history was not collected/)).toBeVisible();
   useSessionStore.getState().setActiveAttempt("s", { request_id: "request", attempt_id: "attempt" });
   const frame = { session_id: "s", runtime_metadata, content: "Saved child thinking",
     tool_input: { provider: "antigravity-cli", thinking_block_id: "block" } };
@@ -659,8 +667,8 @@ test.each([true, false])("waits for a contiguous message body before applying li
     messages: [{ ...saved.messages[0], content: "New", seq: 4 }], next_after_seq: 4, has_more: false,
   }));
   vi.stubGlobal("fetch", fetch);
-  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
-  expect(await screen.findByText("Old")).toBeVisible();
+  await openHelperBeforeLiveEvents();
+  expect(screen.getByText("Old")).toBeVisible();
   useSessionStore.getState().setActiveAttempt("s", { request_id: "request", attempt_id: "attempt" });
   const frame = { type: "assistant_text", session_id: "s", runtime_metadata };
   act(() => {
@@ -765,8 +773,8 @@ test("a saved child page advances its cursor without hiding a known same-sequenc
     .mockResolvedValueOnce(respond({ ...first, messages: [next], next_after_seq: 52 }))
     .mockResolvedValueOnce(respond({ ...first, messages: [], next_after_seq: null, has_more: false }));
   vi.stubGlobal("fetch", fetch);
-  render(<NativeSubagentDetails sessionId="s" anchorSeq={1} />);
-  expect(await screen.findByText("First page")).toBeVisible();
+  await openHelperBeforeLiveEvents();
+  expect(screen.getByText("First page")).toBeVisible();
   act(() => handleWsMessage({ ...next, session_id: "s", body_state: undefined, detail_ref: undefined, tool_patch_omitted: undefined,
     content: { ...next.content, raw_input: { kept: false } } }));
   fireEvent.click(screen.getByRole("button", { name: "Updated" }));

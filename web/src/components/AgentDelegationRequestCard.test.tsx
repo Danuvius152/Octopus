@@ -32,6 +32,16 @@ const delegation = (overrides: Partial<Delegation> = {}): Delegation => ({
 const card = (message = toolUse(), agentName = "Vera", files?: string[]) => <AgentDelegationRequestCard
   sessionId="parent" message={message} agentName={agentName} request="review the readme" files={files} />;
 
+function stubPendingReads() {
+  const replies: ((response: Response) => void)[] = [];
+  vi.stubGlobal("fetch", vi.fn(() => {
+    const read = deferred<Response>();
+    replies.push(read.resolve);
+    return read.promise;
+  }));
+  return replies;
+}
+
 beforeEach(() => {
   useSessionStore.setState({ ...useSessionStore.getInitialState(), token: "token" }, true);
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([delegation()]))));
@@ -60,8 +70,7 @@ it("rechecks starts, continuations and outside deliveries once per batch, in col
   const start = (work_id: string) => handleWsMessage({ type: "delegation_started", session_id: "parent",
     delegation_id: "child", work_id });
   const deliver = (row: Delegation) => handleWsMessage({ type: "delegation_delivery", session_id: "parent", delegation: row });
-  const replies: ((response: Response) => void)[] = [];
-  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  const replies = stubPendingReads();
   render(<DelegationRounds sessionId="parent" />);
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
   await act(async () => replies[0](Response.json([])));
@@ -90,8 +99,7 @@ it("confirms a start after an older list misses it and independently confirms an
   vi.useFakeTimers();
   const first = delegation({ work_id: "first" });
   const terminal = delegation({ work_id: "outside", state: "completed" });
-  const replies: ((response: Response) => void)[] = [];
-  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  const replies = stubPendingReads();
   render(<DelegationRounds sessionId="parent" />);
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
   const start = { type: "delegation_started", session_id: "parent", delegation_id: "child", work_id: "first" };
@@ -209,8 +217,7 @@ it.each([1, 2])("rechecks a newly finished continuation when the confirmation dr
   const next = delegation({ work_id: "continuation" });
   const finish = (row: Delegation) => handleWsMessage({ type: "delegation_delivery", session_id: "parent",
     delegation: { ...row, state: "completed", terminal_disposition: "accepted" } });
-  const replies: ((response: Response) => void)[] = [];
-  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  const replies = stubPendingReads();
   render(<DelegationRounds sessionId="parent" />);
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delegation rounds" })));
   await act(async () => old.forEach(finish));
@@ -306,8 +313,7 @@ it("issues confirmation after an unknown cancel while the older ordinary GET is 
 
 it.each([false, true])("does not confirm a later receipt's absence with an older GET (live row=%s)", async (liveRow) => {
   vi.useFakeTimers();
-  const replies: ((response: Response) => void)[] = [];
-  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  const replies = stubPendingReads();
   useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
   const view = render(card());
   await act(async () => {
@@ -329,8 +335,7 @@ it.each([false, true])("does not confirm a later receipt's absence with an older
 
 it("ends only the missing exact-work demand while the other work continues refreshing", async () => {
   vi.useFakeTimers();
-  const replies: ((response: Response) => void)[] = [];
-  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  const replies = stubPendingReads();
   useSessionStore.getState().setMessages("parent", [toolUse(), result(), toolUse("other-call"), result("other-call", "other-work")]);
   const other = delegation({ work_id: "other-work", target_agent_name: "Weber" });
   const view = render(<>{card()}{card(toolUse("other-call"), "Weber")}</>);
@@ -712,8 +717,7 @@ it("opens the receipt's child and keeps the task brief and files readable", asyn
 });
 
 it("accepts a completed round after its polling success while another list read overlaps", async () => {
-  const replies: ((response: Response) => void)[] = [];
-  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))));
+  const replies = stubPendingReads();
   useSessionStore.getState().setMessages("parent", [toolUse(), result()]);
   useSessionStore.getState().setDelegations("parent", [delegation()]);
   render(card());

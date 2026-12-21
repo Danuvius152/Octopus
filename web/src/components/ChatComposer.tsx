@@ -72,7 +72,7 @@ export function ChatComposer({ sessionId, editor, contextMeter, running, childre
   const slashCommands = useMemo(() => filterSlashCommands(input), [input]);
   const showSlashMenu = slashCommands.length > 0 && !slashDismissed;
 
-  // Hover leaves focus elsewhere. Dismiss before ChatView's window Escape interrupts the turn.
+  // Hover leaves focus elsewhere. Handle Escape on document before the window listener can stop the turn.
   useEffect(() => {
     if (!showHint) return;
     const dismiss = (event: globalThis.KeyboardEvent) => {
